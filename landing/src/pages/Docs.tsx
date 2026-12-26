@@ -85,7 +85,7 @@ export function Docs() {
         </nav>
         <main ref={mainRef}>
           <h1>Documentation</h1>
-          <p>How to run Devour, send data to it, and find what is wrong. For early access.</p>
+          <p>How to run Devour, send data to it, and find what is wrong.</p>
           {CHAPTERS.map((c) => (
             <div key={c.id} dangerouslySetInnerHTML={{ __html: c.html }} />
           ))}

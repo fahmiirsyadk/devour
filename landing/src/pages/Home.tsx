@@ -15,8 +15,8 @@ import {
 const CMDS: [string, string, string][] = [
   [
     'install',
-    'blood pkg fetch && blood build devour.main --release --strip-blame -o ~/.local/bin/devour',
-    'No download yet: early access builds it from the source, with Blood 0.0.23. Takes a few minutes.',
+    'curl -fsSL https://github.com/fahmiirsyadk/devour/releases/latest/download/install.sh | sh',
+    'Static Linux binary (x86-64 and arm64), verified with SHA-256. No Docker, no dependencies.',
   ],
   ['run', 'devour serve', 'Listens on this computer only, on ports 4317 and 4318.'],
   [
@@ -45,7 +45,7 @@ const RACE_DATA = [
   [1.7, 7.4, 6.1, 9.5, 105],
   [20, 11, 230, 371, 3.2],
   [10, 534, 1956, 1224, 1323],
-  [8.9, 25, 115, 523, 114],
+  [6.7, 25, 115, 523, 114],
 ];
 
 const SAMPLE_LOGS: [string, number, string, string, string?][] = [
@@ -317,7 +317,7 @@ export function Home() {
               <p>At a thousand spans a second. When nothing comes in, too little to measure.</p>
             </div>
             <div>
-              <b>8.9 MB</b>
+              <b>6.7 MB</b>
               <h3>on disk</h3>
               <p>The whole program, in one file. A million spans add 49 MB.</p>
             </div>

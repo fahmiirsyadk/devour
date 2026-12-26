@@ -169,7 +169,7 @@ export function Compare() {
                 <tr><th>Traces taken in</th><td className="won">603,000 spans a second</td><td>105,000 spans a second</td></tr>
                 <tr><th>Finding one trace</th><td className="won">20 ms</td><td>371 ms</td></tr>
                 <tr><th>Most memory</th><td className="won">10 MiB</td><td>1,224 MiB</td></tr>
-                <tr><th>Size of the program</th><td className="won">8.9 MB</td><td>523 MB</td></tr>
+                <tr><th>Size of the program</th><td className="won">6.7 MB</td><td>523 MB</td></tr>
               </tbody>
             </table>
           </div>
