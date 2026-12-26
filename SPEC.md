@@ -593,6 +593,10 @@ UI (`devour tui`), CLI (`--json`), and MCP (`devour mcp`).
 - **B8** `GET /api/status` returns a minimal public uptime summary (`overall`, `checks` with `name`, `state`,
   `uptime_24h`, `uptime_30d`, `active_incidents`, `updated_ms`) with no internal URLs, reasons, logs, traces,
   or alert rules.
+- **B9** `GET /api/events` long-polls for newly stored telemetry batches: accepts optional `after=<day>/<id>`
+  and `wait_ms=<0..=15000>` (default `5000`). Checks disk every 100 ms and returns `200 OK` JSON
+  (`changed`, `newest`, `days`, `now_ms`) immediately when `newest` differs from `after`, or after `wait_ms`
+  with `changed: false`.
 
 ### MCP (`devour mcp`)
 

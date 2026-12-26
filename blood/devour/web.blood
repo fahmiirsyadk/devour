@@ -12,7 +12,7 @@ OPTIONS:
   --api-key-hash <hex>   require Authorization: Bearer <key> (SHA-256 hex from `devour key`)
   --cors-origin <origin> allow one exact http(s):// origin for custom frontends (requires --api-key-hash)
 
-Endpoints: GET /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,uptime,status,state}
+Endpoints: GET /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,uptime,status,state,events}
 
 It can be used while `devour serve` runs. It listens on 127.0.0.1 only and has no login:
 whoever can use this computer can read everything. From another computer, use SSH or a
@@ -184,6 +184,7 @@ priv fn web_document(what: str, query: str, data_dir: str) -> Option<std.bytes.B
         "uptime" => { no_options(query)?; .Some(uptime_document(data_dir, true, .Some(100))?.0) }
         "status" => { no_options(query)?; .Some(status_document(data_dir)?) }
         "state" => { no_options(query)?; .Some(state_document(data_dir)?) }
+        "events" => .Some(events_document(query, data_dir)?)
         _ => .None
     }
 }
@@ -260,8 +261,7 @@ priv fn web_errors(query: str, data_dir: str) -> std.bytes.Bytes needs { std.sys
     errors_document(data_dir, since, o.service, o.environment, o.all, o.limit)?
 }
 
-/// Changes when anything new is stored, and which days there are, newest first.
-priv fn state_document(data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+priv fn newest_state(data_dir: str) -> (str, Vec<acore.Day>) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let days = stored_or_none(data_dir)?
     let newest: i64 = 0
     if !days.is_empty() {
@@ -269,10 +269,58 @@ priv fn state_document(data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, std
         defer reader.close()
         newest = reader.newest_id()?
     }
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"newest\":\"${if days.is_empty() { "" } else { "${days[0].iso()}/$newest" }}\",\"days\":[")
+    let token = if days.is_empty() { "" } else { "${days[0].iso()}/$newest" }
+    (token, days)
+}
+
+priv fn push_state_fields(mut out: std.bytes.Bytes, newest: str, days: Vec<acore.Day>) needs { std.sys.Clock } {
+    out.push_str("\"newest\":\"$newest\",\"days\":[")
     for i in 0..days.len() { if i > 0 { out.push_byte(',') }; out.push_str("\"${days[i].iso()}\"") }
     out.push_str("],\"now_ms\":${wall_now().ms}}")
+}
+
+/// Changes when anything new is stored, and which days there are, newest first.
+priv fn state_document(data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let (newest, days) = newest_state(data_dir)?
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    push_state_fields(mut out, newest, days)
+    out
+}
+
+/// Long-poll for newly stored batches (SPEC B9).
+priv fn events_document(query: str, data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
+    let pairs = try { http.parse_query_pairs(query)? } catch { _ => fail BadOption { message: "damaged parameters" } }
+    let after: Option<str> = .None
+    let wait_ms: Option<u64> = .None
+    for (key, value) in pairs {
+        if key == "after" {
+            if after.is_some() { fail BadOption { message: "after is given twice" } }
+            after = .Some(value.clone())
+        } else if key == "wait_ms" {
+            if wait_ms.is_some() { fail BadOption { message: "wait_ms is given twice" } }
+            let n = try { std.num.parse_u64(value)? } catch { _ => fail BadOption { message: "wait_ms must be 0..=15000" } }
+            if n > 15_000 { fail BadOption { message: "wait_ms $n is outside 0..=15000" } }
+            wait_ms = .Some(n)
+        } else {
+            fail BadOption { message: "unknown parameter $key" }
+        }
+    }
+    let want = after ?? ""
+    let max_wait = wait_ms ?? 5_000
+    let deadline = std.sys.Clock.now() + max_wait * 1_000_000
+    let (newest, days) = newest_state(data_dir)?
+    while newest == want && std.sys.Clock.now() < deadline {
+        let left_ms = deadline.saturating_sub(std.sys.Clock.now()) / 1_000_000
+        if left_ms == 0 { break }
+        std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(left_ms, 100).to_i64()))
+        let next = newest_state(data_dir)?
+        newest = next.0
+        days = next.1
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"changed\":${newest != want},")
+    push_state_fields(mut out, newest, days)
     out
 }
 
