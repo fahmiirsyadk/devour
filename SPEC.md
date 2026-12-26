@@ -581,6 +581,9 @@ UI (`devour tui`), CLI (`--json`), and MCP (`devour mcp`).
   independent listener threads; all threads drain on `SIGINT`/`SIGTERM` or if any thread fails.
 - **B6** `/api/state` reflects newly stored data as soon as it is on disk so clients can poll cheaply.
 - **B7** A folder that does not exist counts as empty.
+- **B8** `GET /api/status` returns a minimal public uptime summary (`overall`, `checks` with `name`, `state`,
+  `uptime_24h`, `uptime_30d`, `active_incidents`, `updated_ms`) with no internal URLs, reasons, logs, traces,
+  or alert rules.
 
 ### MCP (`devour mcp`)
 

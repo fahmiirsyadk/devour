@@ -295,6 +295,41 @@ priv fn pause_text(paused: Option<acore.Millis>) -> str { if paused is .Some(t) 
 
 /// The same as JSON, for `--json` and for agents, and whether a check is down or an alert
 /// fires. Without `checks` only the incidents, at most `incidents_of`; without a number only the checks.
+/// Minimal public uptime status summary with no internal URLs, reasons, or alert rules (SPEC B8).
+priv fn status_document(data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let out = std.bytes.Bytes.new()
+    let now = wall_now()
+    let reader = match move astore.UptimeReader.open(data_dir)? {
+        .Some(r) => move r
+        .None => {
+            out.push_str("{\"overall\":\"empty\",\"checks\":[],\"active_incidents\":0,\"updated_ms\":${now.ms}}")
+            return out
+        }
+    }
+    defer reader.close()
+    let incidents = reader.incidents(1_000)?
+    let (rows, _) = apart(check_rows(mut reader, incidents, now)?)
+    let active: u64 = 0
+    for inc in incidents { if !inc.alert && inc.until.is_none() { active += 1 } }
+    let any_down = active > 0
+    for r in rows { if is_trouble(r.state) { any_down = true } }
+    let overall = if rows.is_empty() { "empty" } else if any_down { "degraded" } else { "operational" }
+    out.push_str("{\"overall\":\"$overall\",\"checks\":[")
+    for n in 0..rows.len() {
+        let r = rows[n].clone()
+        if n > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        put_field(mut out, "name", r.last.check)
+        put_field(mut out, "state", r.state)
+        put_field(mut out, "uptime_24h", percent(r.day.up, r.day.failed))
+        out.push_str("\"uptime_30d\":")
+        std.json.push_str(mut out, percent(r.month.up, r.month.failed))
+        out.push_byte('}')
+    }
+    out.push_str("],\"active_incidents\":$active,\"updated_ms\":${now.ms}}")
+    out
+}
+
 priv fn uptime_document(data_dir: str, checks: bool, incidents_of: Option<u64>) -> (std.bytes.Bytes, bool) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let out = std.bytes.Bytes.new()
     let reader = match move astore.UptimeReader.open(data_dir)? {

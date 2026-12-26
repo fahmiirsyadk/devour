@@ -12,7 +12,7 @@ OPTIONS:
   --api-key-hash <hex>   require Authorization: Bearer <key> (SHA-256 hex from `devour key`)
   --cors-origin <origin> allow one exact http(s):// origin for custom frontends (requires --api-key-hash)
 
-Endpoints: GET /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,uptime,state}
+Endpoints: GET /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,uptime,status,state}
 
 It can be used while `devour serve` runs. It listens on 127.0.0.1 only and has no login:
 whoever can use this computer can read everything. From another computer, use SSH or a
@@ -182,6 +182,7 @@ priv fn web_document(what: str, query: str, data_dir: str) -> Option<std.bytes.B
             .Some(story_document(web_options(rest, .Services, data_dir, false)?, from, to)?)
         }
         "uptime" => { no_options(query)?; .Some(uptime_document(data_dir, true, .Some(100))?.0) }
+        "status" => { no_options(query)?; .Some(status_document(data_dir)?) }
         "state" => { no_options(query)?; .Some(state_document(data_dir)?) }
         _ => .None
     }

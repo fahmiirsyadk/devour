@@ -1,10 +1,10 @@
-# A tag such as v0.1.0 makes a draft of a release. A person looks at it and publishes it.
+# A tag such as v0.2.0 makes a draft of a release. A person looks at it and publishes it.
 name: release
 on:
   push:
     tags: ["v*"]
     # A trial when this part changes: the files are kept with the run, and there is no release.
-    branches: ["feat/**", main]
+    branches: ["feat/**", "dev", main]
     paths: ["release/**", ".github/**"]
   workflow_dispatch:
 permissions:
@@ -15,31 +15,41 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: ubuntu-24.04, name: devour-linux-x86_64 }
-          - { runner: ubuntu-24.04-arm, name: devour-linux-arm64 }
+          - { runner: ubuntu-24.04, name: devour-linux-x86_64, kind: linux }
+          - { runner: ubuntu-24.04-arm, name: devour-linux-arm64, kind: linux }
+          - { runner: macos-15, name: devour-macos-arm64, kind: macos }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: sh .github/blood.sh "$RUNNER_TEMP/blood" && echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-      - run: sudo apt-get update && sudo apt-get install -y clang musl-dev
+      - if: matrix.kind == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y clang musl-dev
       - run: release/build.sh out "https://github.com/$GITHUB_REPOSITORY/releases"
       - name: It runs on old and small systems
+        if: matrix.kind == 'linux'
         run: |
           for image in debian:11 ubuntu:20.04 alpine:3.20 rockylinux:8; do
             docker run --rm -v "$PWD/out:/out:ro" "$image" "/out/${{ matrix.name }}" version
           done
       # The static program has another allocator than the one that ci.yml checks.
       - name: It passes the checks from outside
+        if: matrix.kind == 'linux'
         run: |
           sudo apt-get install -y strace openssl curl
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           cd blood && blood pkg fetch && blood build checks.main -o ./checks-bin
           for part in ingest errors alerts uptime server storage search mcp web tui; do ./checks-bin $part ../out/${{ matrix.name }}; done
       - name: How fast it is, beside the usual build
+        if: matrix.kind == 'linux'
         run: |
-          cd blood && blood build devour.main --release --strip-blame -o ./devour-bin
+          cd blood && blood build devour.main --release --opt s --strip-blame -o ./devour-bin
           for program in ./devour-bin ../out/${{ matrix.name }}; do echo "== $program"; ./checks-bin alert-load $program; done
+      - name: Smoke test on macOS
+        if: matrix.kind == 'macos'
+        run: |
+          out/${{ matrix.name }} version
+          cd blood && blood pkg fetch && blood check && blood test --release acore
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with: { name: "${{ matrix.name }}", path: out, if-no-files-found: error }
   draft:
@@ -53,12 +63,12 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with: { path: all }
-      - name: Put the files of both together
+      - name: Put the files together
         run: |
           mkdir out
-          cp all/devour-linux-x86_64/* all/devour-linux-arm64/devour-linux-arm64 out/
+          cp all/devour-linux-x86_64/* all/devour-linux-arm64/devour-linux-arm64 all/devour-macos-arm64/devour-macos-arm64 out/
           test "v$(cat out/VERSION)" = "$GITHUB_REF_NAME"
-          cd out && sha256sum devour-linux-x86_64 devour-linux-arm64 install.sh > SHA256SUMS && cat SHA256SUMS
+          cd out && sha256sum devour-linux-x86_64 devour-linux-arm64 devour-macos-arm64 install.sh > SHA256SUMS && cat SHA256SUMS
       - run: gh release create "$GITHUB_REF_NAME" out/* --draft --verify-tag --title "Devour ${GITHUB_REF_NAME#v}" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

@@ -16,13 +16,16 @@ main() {
         http://127.0.0.1:*) proto='=http' ;;
         *) stop "this script does not know where releases are; set DEVOUR_FROM" ;;
     esac
-    [ "$(uname -s)" = Linux ] || stop "there is only a program for Linux"
-    case "$(uname -m)" in
-        x86_64 | amd64) name=devour-linux-x86_64 ;;
-        aarch64 | arm64) name=devour-linux-arm64 ;;
-        *) stop "there is no program for $(uname -m)" ;;
+    case "$(uname -s):$(uname -m)" in
+        Linux:x86_64 | Linux:amd64) name=devour-linux-x86_64 ;;
+        Linux:aarch64 | Linux:arm64) name=devour-linux-arm64 ;;
+        Darwin:arm64) name=devour-macos-arm64 ;;
+        *) stop "there is no program for $(uname -s) $(uname -m)" ;;
     esac
-    for tool in curl sha256sum awk mktemp; do command -v "$tool" >/dev/null || stop "$tool is needed"; done
+    for tool in curl awk mktemp; do command -v "$tool" >/dev/null || stop "$tool is needed"; done
+    if command -v sha256sum >/dev/null; then hasher="sha256sum"
+    elif command -v shasum >/dev/null; then hasher="shasum -a 256"
+    else stop "sha256sum or shasum is needed"; fi
 
     if [ -n "${DEVOUR_DIR:-}" ]; then dir=$DEVOUR_DIR
     elif [ "$(id -u)" = 0 ]; then dir=/usr/local/bin
@@ -40,7 +43,7 @@ main() {
     get "$base/$name" "$tmp/devour"
 
     want=$(awk -v name="$name" '$2 == name || $2 == "*" name { print $1 }' "$tmp/SHA256SUMS")
-    have=$(sha256sum "$tmp/devour" | awk '{ print $1 }')
+    have=$($hasher "$tmp/devour" | awk '{ print $1 }')
     [ "${#want}" = 64 ] && [ "$want" = "$have" ] || stop "the checksum is wrong; nothing was installed"
     chmod 755 "$tmp/devour"
     said=$("$tmp/devour" version 2>/dev/null) || stop "the program does not run on this machine; nothing was installed"
