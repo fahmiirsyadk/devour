@@ -1,0 +1,103 @@
+/// Computes the critical path of a distributed trace (SPEC D19).
+///
+/// Starting from the root span's end time, walks backward picking the latest-finishing
+/// child span at each step. The sum of `self_ns` across all spans on the critical path
+/// equals the root span's total duration.
+namespace acore
+
+/// Minimal span geometry for critical-path computation.
+pub struct TraceSpan {
+    pub id: str,
+    pub parent_id: str,
+    pub start_ns: u64,
+    pub end_ns: u64,
+}
+
+/// One span on the trace's critical path, with its own blocking time (`self_ns`).
+pub struct CriticalStep {
+    pub index: u64,
+    pub self_ns: u64,
+}
+
+priv fn has_span(spans: [TraceSpan], id: str) -> bool {
+    if id.is_empty() { return false }
+    for s in spans { if s.id == id { return true } }
+    false
+}
+
+/// Picks the root span: no parent in `spans`, breaking ties by earliest `start_ns` then longest duration.
+priv fn find_root(spans: [TraceSpan]) -> Option<u64> {
+    if spans.len == 0 { return .None }
+    let best: Option<u64> = .None
+    for i in 0..spans.len {
+        if has_span(spans, spans[i].parent_id) { continue }
+        if best is .Some(b) {
+            let (si, sb) = (spans[i].start_ns, spans[b].start_ns)
+            let (di, db) = (spans[i].end_ns.saturating_sub(si), spans[b].end_ns.saturating_sub(sb))
+            if si < sb || (si == sb && di > db) { best = .Some(i) }
+        } else {
+            best = .Some(i)
+        }
+    }
+    if best.is_some() { return best }
+    // Fallback if spans form a cycle: earliest start_ns.
+    let first: u64 = 0
+    for i in 1..spans.len {
+        if spans[i].start_ns < spans[first].start_ns { first = i }
+    }
+    .Some(first)
+}
+
+priv fn add_self(mut out: Vec<CriticalStep>, index: u64, ns: u64) {
+    for i in 0..out.len() {
+        if out[i].index == index { out[i].self_ns = out[i].self_ns.saturating_add(ns); return }
+    }
+    out.push(CriticalStep { index, self_ns: ns })
+}
+
+priv fn walk_critical(spans: [TraceSpan], idx: u64, win_start: u64, win_end: u64, mut visited: Vec<bool>, mut out: Vec<CriticalStep>) {
+    if win_end <= win_start || visited[idx] { return }
+    visited[idx] = true
+    let parent_id = spans[idx].id.clone()
+    let cur = win_end
+    let self_ns: u64 = 0
+    loop {
+        if cur <= win_start { break }
+        // Find the child whose clipped end within [win_start, cur] is the latest.
+        let best_child: Option<u64> = .None
+        let best_end: u64 = 0
+        for i in 0..spans.len {
+            if visited[i] || spans[i].parent_id != parent_id { continue }
+            let cs = std.num.max(spans[i].start_ns, win_start)
+            let ce = std.num.min(spans[i].end_ns, cur)
+            if ce <= cs { continue }
+            if best_child.is_none() || ce > best_end {
+                best_child = .Some(i)
+                best_end = ce
+            }
+        }
+        let .Some(child) = best_child else {
+            self_ns = self_ns.saturating_add(cur.saturating_sub(win_start))
+            break
+        }
+        self_ns = self_ns.saturating_add(cur.saturating_sub(best_end))
+        let child_start = std.num.max(spans[child].start_ns, win_start)
+        walk_critical(spans, child, child_start, best_end, mut visited, mut out)
+        cur = child_start
+    }
+    add_self(mut out, idx, self_ns)
+}
+
+/// Computes the critical path of `spans`, returning `(root_duration_ns, steps)` ordered by
+/// `self_ns` descending. The sum of `steps[i].self_ns` equals `root_duration_ns`.
+pub fn critical_path(spans: [TraceSpan]) -> (u64, Vec<CriticalStep>) {
+    let .Some(root) = find_root(spans) else { return (0, []) }
+    let start = spans[root].start_ns
+    let end = spans[root].end_ns
+    if end <= start { return (0, []) }
+    let visited = Vec.filled<bool>(spans.len, false)
+    let out: Vec<CriticalStep> = []
+    walk_critical(spans, root, start, end, mut visited, mut out)
+    out.sort_by { a, b => b.self_ns.cmp(a.self_ns) }
+    (end - start, out)
+}

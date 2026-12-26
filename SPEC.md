@@ -484,6 +484,11 @@ between the queue (Q5) and arriving bodies (H18), at most half of it for the lat
   500 are counted in `other_count`), sorted by count descending, with the newest sample, max severity, and
   first/last timestamps.
 
+- **D19** When querying a single trace (`devour spans --trace <id> --json`, `GET /api/spans?trace=<id>`, or MCP
+  `get_trace`), the response includes `critical_path`: the spans that determined the root span's total duration,
+  each with its blocking `self_ns` and percentage `share`. The sum of `self_ns` across `critical_path` equals
+  the root span's duration.
+
 ## 6. What "accurate" means
 
 - Times come from the source, not from when data was received. That is stored separately.

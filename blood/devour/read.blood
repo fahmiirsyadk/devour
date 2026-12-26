@@ -479,9 +479,33 @@ priv fn logs_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sys.
     (document("logs", logs_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped), found.damaged)
 }
 
+priv fn append_critical_path(mut doc: std.bytes.Bytes, entries: Vec<aingest.SpanEntry>) {
+    let nodes = [acore.TraceSpan { id: e.span_id.clone(), parent_id: e.parent_id.clone(), start_ns: e.start_ns, end_ns: e.end_ns } for e in entries]
+    let (total_ns, steps) = acore.critical_path(nodes)
+    if total_ns == 0 || steps.is_empty() || doc.len() == 0 { return }
+    let trimmed = doc.view_range(0, doc.len() - 1).to_vec()
+    let out = std.bytes.Bytes.from_vec(move trimmed)
+    out.push_str(",\"critical_path\":[")
+    for i in 0..steps.len() {
+        let s = steps[i]
+        let e = entries[s.index].clone()
+        let pct = (s.self_ns * 1_000 + total_ns / 2) / total_ns
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        put_field(mut out, "span_id", e.span_id)
+        put_field(mut out, "service", e.service)
+        put_field(mut out, "name", e.name)
+        out.push_str("\"self_ns\":\"${s.self_ns}\",\"share\":\"${pct / 10}.${pct % 10}%\"}")
+    }
+    out.push_str("]}")
+    doc = move out
+}
+
 priv fn spans_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let found = find_spans(o)?
-    (document("spans", spans_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped), found.damaged)
+    let doc = document("spans", spans_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped)
+    if o.filter.trace_id.is_some() && !found.entries.is_empty() { append_critical_path(mut doc, found.entries) }
+    (move doc, found.damaged)
 }
 
 /// Prints and gives the exit code.
