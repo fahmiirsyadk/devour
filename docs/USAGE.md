@@ -31,6 +31,10 @@ Without Prometheus, Devour can read `/metrics` pages itself. Name them in the se
 { "scrape": [{ "name": "node", "url": "http://127.0.0.1:9100/metrics" }], "allow_private_addresses": true }
 ```
 
+On Linux, `--host-metrics <seconds>` (5 to 300) samples `/proc/stat`, `/proc/meminfo`, and `/proc/loadavg` directly without `node_exporter`.
+
+To trim noisy traffic before queuing, pass `--drop-logs-below <debug|info|warn|error|fatal>` and/or `--sample-traces <1..=100>` (tail-aware: error spans and spans >= 500 ms are always kept).
+
 ## Look at it
 
 | Command | Shows |
@@ -39,15 +43,16 @@ Without Prometheus, Devour can read `/metrics` pages itself. Name them in the se
 | `devour services` | requests per second, failures, p50, p95 and p99 of each service |
 | `devour service <name>` | one service in detail: its operations, and the databases, queues and services it calls |
 | `devour deploys` | when new versions began, and whether they fail more or are slower than the one before |
-| `devour logs`, `devour spans` | matching logs or spans. `--trace <id>` shows one trace |
+| `devour logs`, `devour spans` | matching logs or spans. `--trace <id>` shows one trace (including `critical_path` in `--json`) |
+| `devour patterns` | similar log lines grouped into `<*>` templates, sorted by count |
 | `devour metrics` | the last value of every metric. `--name <name> --points yes` shows its points |
 | `devour errors` | errors in groups. `--resolve <id>` marks one as fixed, and it shows as `back` if it returns |
 | `devour uptime` | checks, alerts and the last incidents |
-| `devour web` | read-only HTTP JSON API (`GET /api/{services,service,deploys,errors,lens,story,logs,spans,series,uptime,state}`) on `http://127.0.0.1:4319` |
+| `devour web` | read-only HTTP JSON API (`GET /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,uptime,status,state,events}`) on `http://127.0.0.1:4319` |
 
 `--since 2h` and `--until` choose a time in most of them, and `--env production` an environment. All can run while `devour serve` does.
 
-To reach the HTTP JSON API from another machine: `ssh -L 4319:127.0.0.1:4319 <server>` (or pass `--api-key-hash <hash>` and `--cors-origin https://your-ui.example` behind a TLS reverse proxy for a custom web frontend). `--threads` sets worker concurrency (1 to 8, default 4).
+To reach the HTTP JSON API from another machine: `ssh -L 4319:127.0.0.1:4319 <server>` (or pass `--api-key-hash <hash>` and `--cors-origin https://your-ui.example` behind a TLS reverse proxy for a custom web frontend). `--threads` sets worker concurrency (1 to 8, default 4). Use `GET /api/status` for a minimal public uptime summary and `GET /api/events?after=<day>/<id>&wait_ms=5000` for live long-poll updates.
 
 ## Environments and versions
 
@@ -127,6 +132,12 @@ devour uptime --resume-all
 
 Everything is still checked and shown. What begins and ends during the pause is never told. What is still wrong when
 it ends is told then.
+
+For recurring daily quiet hours (UTC), add `"quiet_hours"` to `uptime.json` (overnight windows wrap across midnight):
+
+```json
+{ "quiet_hours": [{ "from": "22:00", "until": "06:00" }] }
+```
 
 A heartbeat expects a report whenever a job finishes, for example from cron:
 
