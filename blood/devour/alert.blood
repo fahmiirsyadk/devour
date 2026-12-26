@@ -102,7 +102,7 @@ pub fn Follower.read(mut f: Follower, data_dir: str, now: acore.Millis) -> bool 
         match (try f.read_day(data_dir, day, if first { .Some(since) } else { .None }, until)) {
             .Ok(left) => more = more || left
             // Retention may delete a day at any moment (D6).
-            .Err(e) => if !astore.is_gone(data_dir, day) { fail e }
+            .Err(e) => if !disappeared(data_dir, day) { fail e }
         }
     }
     if first { f.began = .Some(now) }

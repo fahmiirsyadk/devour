@@ -77,7 +77,7 @@ fn each_tally(o: ReadOptions, since: acore.Millis, until: acore.Millis, in_order
         match (try w.walk_day(o, day, since, until, visit)) {
             .Ok(_) => ()
             // Retention may delete a day at any moment (D6).
-            .Err(e) => if !astore.is_gone(o.data_dir, day) { fail e }
+            .Err(e) => if !disappeared(o.data_dir, day) { fail e }
         }
         if w.stopped { break }
     }

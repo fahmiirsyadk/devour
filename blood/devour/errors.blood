@@ -71,7 +71,7 @@ pub fn group_round(data_dir: str) -> (bool, u64) needs { std.sys.Fs, std.sys.Clo
         match (try group_day(data_dir, day, from, first, until, mut tally, mut damaged)) {
             .Ok((batch, left)) => { more = left; if from != .Some(batch) { upto.push(astore.Counted { day, batch }) } }
             // Retention may delete a day at any moment (D6).
-            .Err(e) => if !astore.is_gone(data_dir, day) { fail e }
+            .Err(e) => if !disappeared(data_dir, day) { fail e }
         }
     }
     if !upto.is_empty() { store.add(tally.all, upto, now)? }

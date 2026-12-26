@@ -136,13 +136,23 @@ priv struct Found<T: Discard> {
 /// Collects the last `limit` entries by arrival. `decode` cannot be a closure
 /// (Blood refuses to call a closure parameter in a loop), so logs and spans
 /// each have their own few lines below.
+/// Whether `day` was deleted by retention, waiting briefly if retention is mid-`sync_dir_os`
+/// between removing `-wal`/`-shm` and removing the `.db` file (SPEC D6, R7).
+priv fn disappeared(dir: str, day: acore.Day) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..40 {
+        if astore.is_gone(dir, day) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    astore.is_gone(dir, day)
+}
+
 priv fn find_logs(o: ReadOptions) -> Found<aingest.LogEntry> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let found: Found<aingest.LogEntry> = Found {}
     for day in days_of(o)? {
         match (try add_logs(mut found, o, day)) {
             .Ok(_) => ()
             // Retention may delete a day at any moment (D6).
-            .Err(e) => if !astore.is_gone(o.data_dir, day) { fail e }
+            .Err(e) => if !disappeared(o.data_dir, day) { fail e }
         }
         if found.more { break }
     }
@@ -179,7 +189,7 @@ priv fn find_spans(o: ReadOptions) -> Found<aingest.SpanEntry> needs { std.sys.F
         match (try add_spans(mut found, o, day)) {
             .Ok(_) => ()
             // Retention may delete a day at any moment (D6).
-            .Err(e) => if !astore.is_gone(o.data_dir, day) { fail e }
+            .Err(e) => if !disappeared(o.data_dir, day) { fail e }
         }
         if found.more { break }
     }

@@ -155,7 +155,7 @@ priv fn find_series(o: ReadOptions, most: u64) -> Found<Series> needs { std.sys.
         let over = match (try add_series(mut found, mut places, o, day, most)) {
             .Ok(x) => x
             // Retention may delete a day at any moment (D6).
-            .Err(e) => { if !astore.is_gone(o.data_dir, day) { fail e }; false }
+            .Err(e) => { if !disappeared(o.data_dir, day) { fail e }; false }
         }
         if over { break }
     }
@@ -199,7 +199,7 @@ priv fn find_points(o: ReadOptions) -> Found<aingest.PointEntry> needs { std.sys
     for day in days_of(o)? {
         match (try add_points(mut found, o, day)) {
             .Ok(_) => ()
-            .Err(e) => if !astore.is_gone(o.data_dir, day) { fail e }
+            .Err(e) => if !disappeared(o.data_dir, day) { fail e }
         }
         if found.more { break }
     }

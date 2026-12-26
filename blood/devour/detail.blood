@@ -132,7 +132,7 @@ priv fn find_detail(o: ReadOptions) -> Detail needs { std.sys.Fs, std.sys.Clock 
         match (try d.read_day(look, day)) {
             .Ok(_) => ()
             // Retention may delete a day at any moment (D6).
-            .Err(e) => if !astore.is_gone(o.data_dir, day) { fail e }
+            .Err(e) => if !disappeared(o.data_dir, day) { fail e }
         }
         if d.stopped { break }
     }
