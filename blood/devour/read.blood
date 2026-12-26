@@ -197,6 +197,12 @@ priv fn find_spans(o: ReadOptions) -> Found<aingest.SpanEntry> needs { std.sys.F
     found
 }
 
+priv fn decode_span_batch(mut unpacker: acore.Unpacker, batch: astore.Stored, o: ReadOptions, mut found: Found<aingest.SpanEntry>) {
+    let read = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { found.damaged += 1; return } }
+    read.sort_by { a, b => b.start_ns.cmp(a.start_ns) }
+    for e in move read { if found.entries.len() < o.limit { found.entries.push(move e) } else { found.more = true } }
+}
+
 priv fn add_spans(mut found: Found<aingest.SpanEntry>, o: ReadOptions, day: acore.Day) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let reader = astore.Reader.open(o.data_dir, day)?
     defer reader.close()
@@ -207,9 +213,7 @@ priv fn add_spans(mut found: Found<aingest.SpanEntry>, o: ReadOptions, day: acor
         if found.entries.len() >= o.limit { found.more = true; break }
         if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
         before = batch.id
-        let read = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { found.damaged += 1; continue } }
-        read.sort_by { a, b => b.start_ns.cmp(a.start_ns) }
-        for e in move read { if found.entries.len() < o.limit { found.entries.push(move e) } else { found.more = true } }
+        decode_span_batch(mut unpacker, batch, o, mut found)
     }
 }
 
@@ -222,8 +226,8 @@ priv fn is_too_old(b: astore.Stored, o: ReadOptions) -> bool { o.since is .Some(
 
 /// When the newest batch of this kind in the range came, whether anything in it fits or not.
 priv fn newest_before(mut reader: astore.Reader, signal: acore.Signal, before: i64, o: ReadOptions) -> Option<acore.Millis> needs { std.sys.Fs } fails { astore.StoreError } {
-    let .Some(b) = reader.previous(signal, before, .None)? else { return .None }
-    if is_too_old(b, o) { .None } else { .Some(b.received_at) }
+    let .Some(at) = reader.newest_received_at(signal, before)? else { return .None }
+    if o.since is .Some(t) && at.ms < t.ms { .None } else { .Some(at) }
 }
 
 /// What a batch must have so that something in it can fit (S11).
@@ -501,11 +505,14 @@ priv fn append_critical_path(mut doc: std.bytes.Bytes, entries: Vec<aingest.Span
     doc = move out
 }
 
-priv fn spans_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
-    let found = find_spans(o)?
+priv fn spans_document_from(o: ReadOptions, found: Found<aingest.SpanEntry>) -> (std.bytes.Bytes, u64) {
     let doc = document("spans", spans_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped)
     if o.filter.trace_id.is_some() && !found.entries.is_empty() { append_critical_path(mut doc, found.entries) }
     (move doc, found.damaged)
+}
+
+priv fn spans_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    spans_document_from(o, find_spans(o)?)
 }
 
 /// Prints and gives the exit code.

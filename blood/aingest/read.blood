@@ -111,9 +111,15 @@ priv fn must_appear_raw(part: str, logs: bool) -> bool {
 }
 
 /// Fast raw-byte pre-filter for Protobuf batches: skips full protobuf decoding when a
-/// required literal substring (rare text or attribute key) does not appear anywhere in the batch.
+/// required literal substring, attribute key, or 16-byte trace_id does not appear anywhere in the batch.
 priv fn raw_batch_may_match(encoding: acore.Encoding, raw: [u8], f: Filter, logs: bool) -> bool {
     if !(encoding is .Protobuf) { return true }
+    if f.trace_id is .Some(hex) && hex.len() == 32 {
+        let raw_id: [u8; 16] = [0; 16]
+        if (std.enc.hex_decode(hex, mut raw_id) ?? 0) == 16 && std.bytes.find(raw, 0, raw.len, raw_id) == raw.len {
+            return false
+        }
+    }
     if !f.search_attributes && f.contains is .Some(part) && must_appear_raw(part, logs) {
         if std.bytes.find(raw, 0, raw.len, std.bytes.of_str(part)) == raw.len { return false }
     }

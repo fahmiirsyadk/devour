@@ -47,8 +47,8 @@ priv enum ApiApp {
     Mcp(McpHttpConfig),
 }
 
-/// The answers. It needs no state: every request reads anew.
-priv layer Api(app: ApiApp): http.App needs { std.sys.Fs, std.sys.Clock } {
+/// The answers. Uses a bounded in-memory trace filter cache for single-trace lookups.
+priv layer Api(app: ApiApp, cache: TraceCache): http.App needs { std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         match app {
             .Web(config) => {
@@ -60,7 +60,7 @@ priv layer Api(app: ApiApp): http.App needs { std.sys.Fs, std.sys.Clock } {
     }
     fn handle(mut req: http.Request) -> http.Response {
         match app {
-            .Web(config) => guarded(req, config)
+            .Web(config) => guarded(req, config, cache)
             .Mcp(config) => handle_mcp_http(req, config)
         }
     }
@@ -86,7 +86,7 @@ priv fn valid_origin(origin: str) -> bool {
     true
 }
 
-priv fn guarded(req: http.Request, config: WebConfig) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn guarded(req: http.Request, config: WebConfig, cache: TraceCache) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let origin = req.header("origin")
     let cors_match = config.cors_origin is .Some(allowed) && origin is .Some(got) && got == allowed
     let answer = if !is_local(req.header("host") ?? "") { refused(403, "open this API as http://localhost or http://127.0.0.1") }
@@ -104,7 +104,7 @@ priv fn guarded(req: http.Request, config: WebConfig) -> http.Response needs { s
         } else if config.key is .Some(expected) && !bearer_matches(req.header("authorization") ?? "", expected) {
             refused(401, "missing or wrong api key").with_header("www-authenticate", "Bearer")
         } else {
-            answer_to(req, config.data_dir)
+            answer_to(req, config, cache)
         }
     let corp = if cors_match { "cross-origin" } else { "same-origin" }
     for (name, value) in [("content-security-policy", POLICY), ("x-content-type-options", "nosniff"), ("referrer-policy", "no-referrer"), ("cross-origin-resource-policy", corp), ("cache-control", "no-store")] {
@@ -139,9 +139,9 @@ priv fn refused(status: u16, why: str) -> http.Response {
 
 priv fn json(status: u16, move body: std.bytes.Bytes) -> http.Response { http.Response.bytes(status, body.into_vec()).with_content_type("application/json") }
 
-priv fn answer_to(req: http.Request, data_dir: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn answer_to(req: http.Request, config: WebConfig, cache: TraceCache) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let query = std.text.from_utf8_lossy(req.query())
-    let made = try { web_document(req.param(0) ?? "", query, data_dir)? } catch {
+    let made = try { web_document(req.param(0) ?? "", query, config.data_dir, cache)? } catch {
         BadOption { message } => return refused(400, message)
         e => return refused(500, e.message())
     }
@@ -149,7 +149,7 @@ priv fn answer_to(req: http.Request, data_dir: str) -> http.Response needs { std
 }
 
 /// The JSON for `/api/<what>?<query>`, or `None` when there is no such thing.
-priv fn web_document(what: str, query: str, data_dir: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
+priv fn web_document(what: str, query: str, data_dir: str, trace_cache: TraceCache) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
     match what {
         "logs" => {
             let o = web_options(query, .Logs, data_dir, true)?
@@ -162,7 +162,9 @@ priv fn web_document(what: str, query: str, data_dir: str) -> Option<std.bytes.B
         }
         "spans" => {
             let o = web_options(query, .Spans, data_dir, true)?
-            .Some(if without_data(data_dir)? { nothing("spans") } else { spans_document(o)?.0 })
+            .Some(if trace_of(o.filter) is .Some(hash) {
+                trace_cache.spans_for_trace(o, hash)?
+            } else if without_data(data_dir)? { nothing("spans") } else { spans_document(o)?.0 })
         }
         "series" => {
             let o = web_options(query, .Metrics, data_dir, true)?
@@ -183,8 +185,8 @@ priv fn web_document(what: str, query: str, data_dir: str) -> Option<std.bytes.B
         }
         "uptime" => { no_options(query)?; .Some(uptime_document(data_dir, true, .Some(100))?.0) }
         "status" => { no_options(query)?; .Some(status_document(data_dir)?) }
-        "state" => { no_options(query)?; .Some(state_document(data_dir)?) }
-        "events" => .Some(events_document(query, data_dir)?)
+        "state" => { no_options(query)?; .Some(state_document(data_dir, trace_cache)?) }
+        "events" => .Some(events_document(query, data_dir, trace_cache)?)
         _ => .None
     }
 }
@@ -261,16 +263,8 @@ priv fn web_errors(query: str, data_dir: str) -> std.bytes.Bytes needs { std.sys
     errors_document(data_dir, since, o.service, o.environment, o.all, o.limit)?
 }
 
-priv fn newest_state(data_dir: str) -> (str, Vec<acore.Day>) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
-    let days = stored_or_none(data_dir)?
-    let newest: i64 = 0
-    if !days.is_empty() {
-        let reader = astore.Reader.open(data_dir, days[0])?
-        defer reader.close()
-        newest = reader.newest_id()?
-    }
-    let token = if days.is_empty() { "" } else { "${days[0].iso()}/$newest" }
-    (token, days)
+priv fn newest_state(data_dir: str, cache: TraceCache) -> (str, Vec<acore.Day>) fails { astore.StoreError } {
+    cache.newest_state(data_dir)?
 }
 
 priv fn push_state_fields(mut out: std.bytes.Bytes, newest: str, days: Vec<acore.Day>) needs { std.sys.Clock } {
@@ -280,8 +274,8 @@ priv fn push_state_fields(mut out: std.bytes.Bytes, newest: str, days: Vec<acore
 }
 
 /// Changes when anything new is stored, and which days there are, newest first.
-priv fn state_document(data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
-    let (newest, days) = newest_state(data_dir)?
+priv fn state_document(data_dir: str, cache: TraceCache) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let (newest, days) = newest_state(data_dir, cache)?
     let out = std.bytes.Bytes.new()
     out.push_byte('{')
     push_state_fields(mut out, newest, days)
@@ -289,7 +283,7 @@ priv fn state_document(data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, std
 }
 
 /// Long-poll for newly stored batches (SPEC B9).
-priv fn events_document(query: str, data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
+priv fn events_document(query: str, data_dir: str, cache: TraceCache) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
     let pairs = try { http.parse_query_pairs(query)? } catch { _ => fail BadOption { message: "damaged parameters" } }
     let after: Option<str> = .None
     let wait_ms: Option<u64> = .None
@@ -309,12 +303,12 @@ priv fn events_document(query: str, data_dir: str) -> std.bytes.Bytes needs { st
     let want = after ?? ""
     let max_wait = wait_ms ?? 5_000
     let deadline = std.sys.Clock.now() + max_wait * 1_000_000
-    let (newest, days) = newest_state(data_dir)?
+    let (newest, days) = newest_state(data_dir, cache)?
     while newest == want && std.sys.Clock.now() < deadline {
         let left_ms = deadline.saturating_sub(std.sys.Clock.now()) / 1_000_000
         if left_ms == 0 { break }
         std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(left_ms, 100).to_i64()))
-        let next = newest_state(data_dir)?
+        let next = newest_state(data_dir, cache)?
         newest = next.0
         days = next.1
     }
@@ -412,7 +406,7 @@ priv fn web_options_for(threads: u64, index: u64) -> http.ServeOptions {
     http.ServeOptions { max_conns: std.num.max(share, 1), drain_ms: 1_000, tick_ms: .Some(50) }
 }
 
-priv fn run_http_worker(app: ApiApp, handover: std.sync.Channel<i32>, options: http.ServeOptions, stop: std.sync.WaitFlag) -> Option<std.sys.IoError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn run_http_worker(app: ApiApp, cache: TraceCache, handover: std.sync.Channel<i32>, options: http.ServeOptions, stop: std.sync.WaitFlag) -> Option<std.sys.IoError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let raw = match (try handover.recv()) {
         .Ok(r) => r
         .Err(_) => return .None
@@ -420,7 +414,7 @@ priv fn run_http_worker(app: ApiApp, handover: std.sync.Channel<i32>, options: h
     let listener = std.os.from_raw(raw)
     defer std.sys.Net.close_quiet(move listener)
     let failed = try {
-        provide { Api(app) } {
+        provide { Api(app, cache) } {
             http.serve_on(listener, options, { _ => if stop.is_set() { .Stop } else { .Continue } })?
         }
         .None
@@ -432,12 +426,12 @@ priv fn run_http_worker(app: ApiApp, handover: std.sync.Channel<i32>, options: h
     failed
 }
 
-priv fn serve_http_rest(app: ApiApp, handover: std.sync.Channel<i32>, primary: std.os.Fd, signals: std.sys.SignalWatcher, threads: u64, remaining: u64, stop: std.sync.WaitFlag) -> Option<std.sys.IoError> needs { std.sys.Host, std.tasks.Tasks } {
+priv fn serve_http_rest(app: ApiApp, cache: TraceCache, handover: std.sync.Channel<i32>, primary: std.os.Fd, signals: std.sys.SignalWatcher, threads: u64, remaining: u64, stop: std.sync.WaitFlag) -> Option<std.sys.IoError> needs { std.sys.Host, std.tasks.Tasks } {
     if remaining > 0 {
         let options = web_options_for(threads, remaining)
         scope {
-            let worker = fork { run_http_worker(app, handover, options, stop) }
-            let first = serve_http_rest(app, handover, primary, signals, threads, remaining - 1, stop)
+            let worker = fork { run_http_worker(app, cache, handover, options, stop) }
+            let first = serve_http_rest(app, cache, handover, primary, signals, threads, remaining - 1, stop)
             stop.notify_all()
             let second = worker.join_ok()
             if first.is_some() { first } else { second }
@@ -445,7 +439,7 @@ priv fn serve_http_rest(app: ApiApp, handover: std.sync.Channel<i32>, primary: s
     } else {
         let options = web_options_for(threads, 0)
         let failed: Option<std.sys.IoError> = try {
-            provide { Api(app) } {
+            provide { Api(app, cache) } {
                 http.serve_on_signals(primary, signals, options, { _ => if stop.is_set() { .Stop } else { .Continue } })?
             }
             .None
@@ -459,6 +453,8 @@ priv fn serve_http_rest(app: ApiApp, handover: std.sync.Channel<i32>, primary: s
 }
 
 priv fn serve_http_app(app: ApiApp, port: u16, threads: u64, suffix: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cache = TraceCache.new()
+    defer TraceCache.release(move cache)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
     let primary = if threads == 1 { http.listen(port)? } else { http.listen_reuseport(port)? }
@@ -477,5 +473,12 @@ priv fn serve_http_app(app: ApiApp, port: u16, threads: u64, suffix: str) needs 
     say("open http://127.0.0.1:$bound_port$suffix")
     let stop = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move stop)
-    if serve_http_rest(app, handover, primary, signals, threads, threads - 1, stop) is .Some(err) { fail err }
+    let failed = scope {
+        let actor = fork { run_trace_cache(cache) }
+        let res = serve_http_rest(app, cache, handover, primary, signals, threads, threads - 1, stop)
+        cache.close()
+        actor.join_ok()
+        res
+    }
+    if failed is .Some(err) { fail err }
 }

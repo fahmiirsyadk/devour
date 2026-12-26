@@ -1,0 +1,240 @@
+/// Dedicated reader actor for `devour web`: keeps the newest day's read-only SQLite `Reader`
+/// open and caches up to 16 MiB of its `trace_filter` rows in RAM (SPEC B4, B6, S9).
+/// Eliminates per-request SQLite open/WAL/PRAGMA overhead (~7 ms) and full filter scans.
+namespace devour
+
+priv const MAX_TRACE_CACHE_BYTES: u64 = 16 * 1024 * 1024
+
+priv linear struct OpenReader {
+    priv data_dir: str,
+    priv day: acore.Day,
+    priv reader: astore.Reader,
+}
+
+priv struct TraceFilterState {
+    priv day: Option<acore.Day> = .None,
+    priv filtered_from: i64 = std.i64.MAX,
+    priv loaded_to: i64 = 0,
+    priv newest_received: Option<acore.Millis> = .None,
+    priv bytes: u64 = 0,
+    priv overflowed: bool = false,
+    priv entries: Vec<(i64, Vec<u8>)> = [],
+}
+
+priv enum CacheReply {
+    StateOk { token: str, days: Vec<acore.Day> },
+    BytesOk(std.bytes.Bytes),
+    Failed,
+}
+
+priv enum CacheReq {
+    NewestState(str),
+    FindTrace { o: ReadOptions, hash: u64 },
+}
+
+/// Handle passed to HTTP worker threads to query the reader actor.
+pub struct TraceCache {
+    priv gate: std.sync.Mutex<u64>,
+    priv inbox: std.sync.Channel<CacheReq>,
+    priv outbox: std.sync.Channel<CacheReply>,
+}
+
+pub fn TraceCache.new() -> TraceCache {
+    TraceCache {
+        gate: std.sync.Mutex.new<u64>(0),
+        inbox: std.sync.Channel.new<CacheReq>(1),
+        outbox: std.sync.Channel.new<CacheReply>(1),
+    }
+}
+
+pub fn TraceCache.close(c: TraceCache) {
+    c.inbox.close()
+    c.outbox.close()
+}
+
+pub fn TraceCache.release(move c: TraceCache) {
+    let TraceCache { gate, inbox, outbox } = move c
+    let _ = std.sync.Mutex.into_inner(move gate)
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move outbox)
+}
+
+/// Runs on one background task inside `serve_http_app` until `inbox` is closed.
+pub fn run_trace_cache(cache: TraceCache) needs { std.sys.Fs, std.sys.Clock } {
+    let open: Option<OpenReader> = .None
+    let filter = TraceFilterState {}
+    loop {
+        let req = match move (try cache.inbox.recv()) {
+            .Ok(r) => move r
+            .Err(_) => break
+        }
+        let ans = match move req {
+            .NewestState(data_dir) => match (try actor_newest_state(data_dir, mut open)) {
+                .Ok((token, days)) => CacheReply.StateOk { token, days }
+                .Err(_) => CacheReply.Failed
+            }
+            .FindTrace { o, hash } => match (try actor_find_trace(o, hash, mut open, mut filter)) {
+                .Ok(doc) => CacheReply.BytesOk(move doc)
+                .Err(_) => CacheReply.Failed
+            }
+        }
+        if cache.outbox.send(move ans).is_err() { break }
+    }
+    match move open {
+        .Some(o) => { let OpenReader { reader, .. } = move o; reader.close() }
+        .None => ()
+    }
+}
+
+pub fn TraceCache.newest_state(c: TraceCache, data_dir: str) -> (str, Vec<acore.Day>) fails { astore.StoreError } {
+    let ans = c.gate.with { _ =>
+        if c.inbox.send(.NewestState(data_dir.clone())).is_err() { return CacheReply.Failed }
+        match move (try c.outbox.recv()) { .Ok(r) => move r, .Err(_) => CacheReply.Failed }
+    }
+    match move ans {
+        .StateOk { token, days } => (token, days)
+        _ => fail astore.StoreError.TooLarge { seq: 0, len: 0 }
+    }
+}
+
+pub fn TraceCache.spans_for_trace(c: TraceCache, o: ReadOptions, hash: u64) -> std.bytes.Bytes fails { astore.StoreError } {
+    let ans = c.gate.with { _ =>
+        if c.inbox.send(.FindTrace { o: o.clone(), hash }).is_err() { return CacheReply.Failed }
+        match move (try c.outbox.recv()) { .Ok(r) => move r, .Err(_) => CacheReply.Failed }
+    }
+    match move ans {
+        .BytesOk(doc) => doc
+        _ => fail astore.StoreError.TooLarge { seq: 0, len: 0 }
+    }
+}
+
+priv fn take_open(mut open: Option<OpenReader>, data_dir: str, day: acore.Day) -> astore.Reader needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let prev = std.mem.replace<Option<OpenReader>>(mut open, .None)
+    match move prev {
+        .Some(o) => {
+            let OpenReader { data_dir: prev_dir, day: prev_day, reader } = move o
+            if prev_dir == data_dir && prev_day == day { return move reader }
+            reader.close()
+        }
+        .None => ()
+    }
+    astore.Reader.open(data_dir, day)?
+}
+
+priv fn put_open(mut open: Option<OpenReader>, data_dir: str, day: acore.Day, move reader: astore.Reader) needs { std.sys.Fs } {
+    let prev = std.mem.replace<Option<OpenReader>>(mut open, .Some(OpenReader { data_dir: data_dir.clone(), day, reader: move reader }))
+    match move prev {
+        .Some(o) => { let OpenReader { reader: old, .. } = move o; old.close() }
+        .None => ()
+    }
+}
+
+priv fn actor_newest_state(data_dir: str, mut open: Option<OpenReader>) -> (str, Vec<acore.Day>) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let days = stored_or_none(data_dir)?
+    let newest: i64 = 0
+    if !days.is_empty() {
+        let reader = take_open(mut open, data_dir, days[0])?
+        errdefer reader.close()
+        newest = reader.newest_id()?
+        put_open(mut open, data_dir, days[0], move reader)
+    }
+    let token = if days.is_empty() { "" } else { "${days[0].iso()}/$newest" }
+    (token, days)
+}
+
+priv fn actor_find_trace(o: ReadOptions, hash: u64, mut open: Option<OpenReader>, mut st: TraceFilterState) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let days = days_of(o)?
+    if days.is_empty() { return nothing("spans") }
+    let found: Found<aingest.SpanEntry> = Found {}
+    for idx in 0..days.len() {
+        let day = days[idx]
+        if idx == 0 && o.since.is_none() && o.until_at.is_none() {
+            match (try actor_add_newest_day(mut found, o, day, hash, mut open, mut st)) {
+                .Ok(_) => ()
+                .Err(e) => if !disappeared(o.data_dir, day) { fail e }
+            }
+        } else {
+            match (try add_spans(mut found, o, day)) {
+                .Ok(_) => ()
+                .Err(e) => if !disappeared(o.data_dir, day) { fail e }
+            }
+        }
+        if found.more { break }
+    }
+    found.entries.sort_by { a, b => a.start_ns.cmp(b.start_ns) }
+    spans_document_from(o, found).0
+}
+
+priv fn actor_add_newest_day(mut found: Found<aingest.SpanEntry>, o: ReadOptions, day: acore.Day, hash: u64, mut open: Option<OpenReader>, mut st: TraceFilterState) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = take_open(mut open, o.data_dir, day)?
+    errdefer reader.close()
+    let newest_id = reader.newest_id()?
+    if newest_id == 0 { put_open(mut open, o.data_dir, day, move reader); return }
+
+    if st.day != .Some(day) {
+        st.day = .Some(day)
+        st.filtered_from = reader.filtered_from_id()
+        st.loaded_to = 0
+        st.newest_received = .None
+        st.bytes = 0
+        st.overflowed = false
+        st.entries = []
+    }
+    if newest_id > st.loaded_to || st.newest_received is .None {
+        st.newest_received = reader.newest_received_at(.Traces, std.i64.MAX)?
+    }
+    if found.newest is .None { found.newest = st.newest_received }
+    if !st.overflowed && newest_id > st.loaded_to {
+        let cursor = st.loaded_to
+        while cursor < newest_id {
+            let chunk = reader.filters_after(.Traces, cursor, 2_048)?
+            if chunk.is_empty() { break }
+            for (id, bits) in move chunk {
+                if id > cursor { cursor = id }
+                let cost = bits.len() + 24
+                if st.bytes + cost > MAX_TRACE_CACHE_BYTES {
+                    st.overflowed = true
+                    st.entries = []
+                    st.bytes = 0
+                    break
+                }
+                st.bytes += cost
+                st.entries.push((id, move bits))
+            }
+            if st.overflowed { break }
+        }
+        if !st.overflowed { st.loaded_to = newest_id }
+    }
+
+    if st.overflowed {
+        add_spans_with_reader(mut found, o, mut reader, hash, std.i64.MAX)?
+        put_open(mut open, o.data_dir, day, move reader)
+        return
+    }
+
+    let unpacker = acore.Unpacker.new()
+    let i = st.entries.len()
+    while i > 0 {
+        i -= 1
+        if !acore.may_contain(st.entries[i].1, hash) { continue }
+        if found.entries.len() >= o.limit { found.more = true; break }
+        if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
+        let .Some(batch) = reader.batch_by_id(st.entries[i].0)? else { continue }
+        decode_span_batch(mut unpacker, batch, o, mut found)
+    }
+    if st.filtered_from < std.i64.MAX && st.filtered_from > 1 && !found.more {
+        add_spans_with_reader(mut found, o, mut reader, hash, st.filtered_from)?
+    }
+    put_open(mut open, o.data_dir, day, move reader)
+}
+
+priv fn add_spans_with_reader(mut found: Found<aingest.SpanEntry>, o: ReadOptions, mut reader: astore.Reader, hash: u64, start_before: i64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let unpacker = acore.Unpacker.new()
+    let before = start_before
+    while reader.previous(.Traces, before, .Some(hash))? is .Some(batch) {
+        if found.entries.len() >= o.limit { found.more = true; break }
+        if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
+        before = batch.id
+        decode_span_batch(mut unpacker, batch, o, mut found)
+    }
+}

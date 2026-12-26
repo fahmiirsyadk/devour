@@ -14,6 +14,7 @@ pub struct Stored {
 pub linear struct Reader {
     priv path: str,
     priv db: bsqlite.Database,
+    priv empty: bool,
     /// Batches with a smaller id have no filter (S9); all of them in an old file.
     priv filtered_from: i64,
     /// Whether those of metrics have one too (S10).
@@ -42,11 +43,11 @@ pub fn Reader.open(dir: str, day: acore.Day) -> Reader needs { std.sys.Fs, std.s
     let db = open_when_free(path)?
     errdefer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.Duration { ns: BUSY_TIMEOUT_NS })
-    let _ = is_new(mut db, path)? // refuses an unknown version (S6)
-    let version = as_int(read(mut db, path, "PRAGMA user_version")?)
-    let filtered_from = if version != PLAIN_VERSION && version != UNFILTERED_VERSION && version != 0 { first_filtered(mut db, path)? } else { std.i64.MAX }
-    let noted_from = if version == SCHEMA_VERSION || version == NO_ENVIRONMENT_VERSION { first_noted(mut db, path)? } else { std.i64.MAX }
-    Reader { path, db, filtered_from, metrics_too: version >= UNNOTED_VERSION, noted_from, ahead: Ahead {}, looked_at: 0 }
+    let empty = is_new(mut db, path)? // refuses an unknown version (S6)
+    let version = if empty { 0 } else { as_int(read(mut db, path, "PRAGMA user_version")?) }
+    let filtered_from = if !empty && version != PLAIN_VERSION && version != UNFILTERED_VERSION && version != 0 { first_filtered(mut db, path)? } else { std.i64.MAX }
+    let noted_from = if !empty && (version == SCHEMA_VERSION || version == NO_ENVIRONMENT_VERSION) { first_noted(mut db, path)? } else { std.i64.MAX }
+    Reader { path, db, empty, filtered_from, metrics_too: version >= UNNOTED_VERSION, noted_from, ahead: Ahead {}, looked_at: 0 }
 }
 
 /// Opens a database to read, and waits while another process is just opening or
@@ -88,10 +89,10 @@ priv const NOTES_AFTER: str = "SELECT id, signal, received_ms, tallies FROM batc
 pub fn Reader.previous_with(mut r: Reader, signal: acore.Signal, before: i64, trace: Option<u64>, want: acore.Want) -> Option<Stored> needs { std.sys.Fs } fails { StoreError } {
     // The filter of a trace leaves out more than any of these.
     if trace.is_some() || want.is_any() { return r.previous(signal, before, trace)? }
-    if is_new(mut r.db, r.path)? { return .None }
+    if r.empty { return .None }
     // Usually the next question after the last one, and then the answer is known already.
     let known = r.ahead.fits(signal, before, .None, want)
-    if known && !r.ahead.ids.is_empty() { return r.take_ahead(signal)? }
+    if known && !r.ahead.ids.is_empty() { return r.take_ahead()? }
     let at = if known { r.ahead.looked_to } else { before }
     r.ahead = Ahead { signal: .Some(signal), trace: .None, want: want.clone(), before, looked_to: at }
     while at > r.noted_from {
@@ -109,7 +110,7 @@ pub fn Reader.previous_with(mut r: Reader, signal: acore.Signal, before: i64, tr
         }
         if rows.len() < NOTES_AT_ONCE { at = std.num.min(at, r.noted_from) }
         r.ahead.looked_to = at
-        if !r.ahead.ids.is_empty() { return r.take_ahead(signal)? }
+        if !r.ahead.ids.is_empty() { return r.take_ahead()? }
     }
     r.previous(signal, std.num.min(before, r.noted_from), .None)?
 }
@@ -130,11 +131,53 @@ priv fn Ahead.fits(a: Ahead, signal: acore.Signal, before: i64, trace: Option<u6
     a.signal == .Some(signal) && a.trace == trace && a.before == before && a.want.level == want.level && a.want.longest_ns == want.longest_ns && a.want.service == want.service && a.want.environment == want.environment
 }
 
-priv fn Reader.take_ahead(mut r: Reader, signal: acore.Signal) -> Option<Stored> needs { std.sys.Fs } fails { StoreError } {
+priv fn Reader.take_ahead(mut r: Reader) -> Option<Stored> needs { std.sys.Fs } fails { StoreError } {
     let id = r.ahead.ids.pop_front() ?? { return .None }
     r.ahead.before = id
-    r.any_previous(signal, id + 1)?
+    r.batch_by_id(id)?
 }
+
+/// Fetches one batch directly by its INTEGER PRIMARY KEY without scanning `signal` or `id < ?`.
+pub fn Reader.batch_by_id(mut r: Reader, id: i64) -> Option<Stored> needs { std.sys.Fs } fails { StoreError } {
+    if r.empty { return .None }
+    let rows = try { r.db.query_params(BY_ID, [.Int(id)])? } catch { e => fail StoreError.Sqlite { path: r.path.clone(), error: e } }
+    stored_at(rows)
+}
+
+/// Timestamp of the newest batch of `signal` before `before`, without reading its `body` BLOB.
+pub fn Reader.newest_received_at(mut r: Reader, signal: acore.Signal, before: i64) -> Option<acore.Millis> needs { std.sys.Fs } fails { StoreError } {
+    if r.empty { return .None }
+    let rows = if r.has_rows(signal) && before > r.filtered_from {
+        let .Some(id) = r.filter_id(LAST_OF, before, signal)? else {
+            return r.newest_received_at(signal, r.filtered_from)?
+        }
+        try { r.db.query_params(RECEIVED_BY_ID, [.Int(id)])? } catch { e => fail StoreError.Sqlite { path: r.path.clone(), error: e } }
+    } else {
+        let key: [bsqlite.OwnedVal; 2] = [.Int(signal_code(signal)), .Int(before)]
+        try { r.db.query_params(RECEIVED_PREV, key)? } catch { e => fail StoreError.Sqlite { path: r.path.clone(), error: e } }
+    }
+    if rows.len() == 0 { return .None }
+    let ms = whole_cell(rows, 0)
+    .Some(acore.Millis { ms: if ms > 0 { ms.to_u64() } else { 0 } })
+}
+
+/// Delta of `trace_filter` rows for `signal` with `id > after`, oldest first, up to `limit` rows.
+pub fn Reader.filters_after(mut r: Reader, signal: acore.Signal, after: i64, limit: u64) -> Vec<(i64, Vec<u8>)> needs { std.sys.Fs } fails { StoreError } {
+    if r.empty || r.filtered_from == std.i64.MAX { return [] }
+    let key: [bsqlite.OwnedVal; 3] = [.Int(after), .Int(signal_code(signal)), .Int(limit.to_i64())]
+    let rows = try { r.db.query_params(FILTERS_AFTER, key)? } catch { e => fail StoreError.Sqlite { path: r.path.clone(), error: e } }
+    r.looked_at += rows.len()
+    let out: Vec<(i64, Vec<u8>)> = []
+    for i in 0..rows.len() {
+        let id = int_at(rows, i, 0)
+        let bits: Vec<u8> = if rows.cell(i, 1) is .Some(v) && v is .Blob(b) { b.clone() } else { [] }
+        out.push((id, move bits))
+    }
+    out
+}
+
+/// First batch id that has a row in `trace_filter` (or `i64.MAX` if none).
+pub fn Reader.filtered_from_id(r: Reader) -> i64 { r.filtered_from }
 
 /// The note of one batch.
 pub struct Noted { pub id: i64, pub signal: Option<acore.Signal>, pub received_at: acore.Millis, pub tallies: Vec<u8> }
@@ -159,18 +202,19 @@ pub fn Reader.some_unnoted(mut r: Reader, after: i64) -> bool needs { std.sys.Fs
 priv fn int_at(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 { if rows.cell(row, column) is .Some(v) && v is .Int(n) { n } else { 0 } }
 
 /// Filters that are looked at in one go.
-priv const FILTERS_AT_ONCE: u64 = 512
+priv const FILTERS_AT_ONCE: u64 = 2_048
 
 priv const FILTERS: str = "SELECT id, bits FROM trace_filter WHERE id < ?1 AND signal = ?2 ORDER BY id DESC LIMIT ?3"
+priv const FILTERS_AFTER: str = "SELECT id, bits FROM trace_filter WHERE id > ?1 AND signal = ?2 ORDER BY id ASC LIMIT ?3"
 
 /// The newest batch of `signal` that was stored before the one with id `before`.
 /// Start with `std.i64.MAX`. One batch at a time, because they can be large (D5).
 /// With the hash of a trace, batches are left out that surely do not contain it (S9).
 pub fn Reader.previous(mut r: Reader, signal: acore.Signal, before: i64, trace: Option<u64>) -> Option<Stored> needs { std.sys.Fs } fails { StoreError } {
-    if is_new(mut r.db, r.path)? { return .None }
+    if r.empty { return .None }
     let .Some(hash) = trace else { return r.previous_of(signal, before)? }
     let known = r.ahead.fits(signal, before, trace, acore.Want {})
-    if known && !r.ahead.ids.is_empty() { return r.take_ahead(signal)? }
+    if known && !r.ahead.ids.is_empty() { return r.take_ahead()? }
     let at = if known { r.ahead.looked_to } else { before }
     r.ahead = Ahead { signal: .Some(signal), trace, before, looked_to: at }
     while at > r.filtered_from {
@@ -184,7 +228,7 @@ pub fn Reader.previous(mut r: Reader, signal: acore.Signal, before: i64, trace: 
         }
         if rows.len() < FILTERS_AT_ONCE { at = std.num.min(at, r.filtered_from) }
         r.ahead.looked_to = at
-        if !r.ahead.ids.is_empty() { return r.take_ahead(signal)? }
+        if !r.ahead.ids.is_empty() { return r.take_ahead()? }
     }
     r.any_previous(signal, std.num.min(before, r.filtered_from))?
 }
@@ -210,7 +254,7 @@ priv fn Reader.filter_id(mut r: Reader, sql: str, at: i64, signal: acore.Signal)
 
 /// The oldest batch of `signal` that was stored after the one with id `after`.
 pub fn Reader.next(mut r: Reader, signal: acore.Signal, after: i64) -> Option<Stored> needs { std.sys.Fs } fails { StoreError } {
-    if is_new(mut r.db, r.path)? { return .None }
+    if r.empty { return .None }
     if r.has_rows(signal) && after >= r.filtered_from {
         let .Some(id) = r.filter_id(FIRST_AFTER, after, signal)? else { return .None }
         return r.any_previous(signal, id + 1)?
@@ -234,7 +278,7 @@ pub fn Reader.before(mut r: Reader, since: acore.Millis) -> i64 needs { std.sys.
 
 /// The id of the newest batch of any kind, or 0.
 pub fn Reader.newest_id(mut r: Reader) -> i64 needs { std.sys.Fs } fails { StoreError } {
-    if is_new(mut r.db, r.path)? { return 0 }
+    if r.empty { return 0 }
     match read(mut r.db, r.path, "SELECT max(id) FROM batch")? { .Int(n) => n, _ => 0 }
 }
 
@@ -261,6 +305,10 @@ priv fn stored_at(rows: bsqlite.RowSet) -> Option<Stored> {
         body: if rows.cell(0, 3) is .Some(v) && v is .Blob(b) { b.clone() } else { [] },
     })
 }
+
+priv const BY_ID: str = "SELECT id, received_ms, encoding, body FROM batch WHERE id = ?1"
+priv const RECEIVED_BY_ID: str = "SELECT received_ms FROM batch WHERE id = ?1"
+priv const RECEIVED_PREV: str = "SELECT received_ms FROM batch WHERE signal = ?1 AND id < ?2 ORDER BY id DESC LIMIT 1"
 
 priv const PREVIOUS: str = "SELECT id, received_ms, encoding, body FROM batch
 WHERE signal = ?1 AND id < ?2 ORDER BY id DESC LIMIT 1"
