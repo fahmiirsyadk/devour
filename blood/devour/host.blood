@@ -1,0 +1,46 @@
+/// Built-in Linux host metrics collector reading `/proc` without `node_exporter` (SPEC H19).
+namespace devour
+
+/// Periodically samples `/proc/stat`, `/proc/meminfo`, and `/proc/loadavg` until `Watch.stop`.
+pub fn Watch.collect_host(w: Watch, interval_s: u64, queue: IngestQueue, limit: u64, hide: bool, secret_names: [str]) needs { std.sys.Fs, std.sys.Clock } {
+    if interval_s == 0 { return }
+    let every_ns = interval_s * 1_000_000_000
+    let prev_cpu: Option<(u64, u64)> = read_proc_stat()
+    loop {
+        if w.quit.wait_timeout(every_ns) { return }
+        let lines = ""
+        let cur_cpu = read_proc_stat()
+        if prev_cpu is .Some(p) && cur_cpu is .Some(c) {
+            lines.push("# TYPE host_cpu_utilization_ratio gauge\nhost_cpu_utilization_ratio ${acore.host_cpu_ratio(p, c)}\n")
+        }
+        prev_cpu = cur_cpu
+        if read_proc_meminfo() is .Some((used, total)) {
+            lines.push("# TYPE host_memory_used_bytes gauge\nhost_memory_used_bytes $used\n")
+            lines.push("# TYPE host_memory_total_bytes gauge\nhost_memory_total_bytes $total\n")
+        }
+        if read_proc_loadavg() is .Some(load) {
+            lines.push("# TYPE host_load1 gauge\nhost_load1 $load\n")
+        }
+        if lines.is_empty() { continue }
+        let job = aingest.Scrape { job: "host", instance: "localhost", at: wall_now(), took_ms: 0 }
+        let (batch, _) = aingest.scraped(job, .Some(std.bytes.of_str(lines)), limit, hide, secret_names)
+        if batch is .Some(b) {
+            if queue.offer_packed(move b) is .Closed { return }
+        }
+    }
+}
+
+priv fn read_proc_stat() -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read("/proc/stat")? } catch { _ => return .None }
+    acore.parse_proc_stat(std.text.from_utf8_lossy(raw))
+}
+
+priv fn read_proc_meminfo() -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read("/proc/meminfo")? } catch { _ => return .None }
+    acore.parse_proc_meminfo(std.text.from_utf8_lossy(raw))
+}
+
+priv fn read_proc_loadavg() -> Option<f64> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read("/proc/loadavg")? } catch { _ => return .None }
+    acore.parse_proc_loadavg(std.text.from_utf8_lossy(raw))
+}

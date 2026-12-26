@@ -128,6 +128,7 @@ priv fn run(options: Options, uptime: Option<awatch.Config>) -> u8 needs { http.
         let grouping = fork { watch.group_errors(options.data_dir) }
         let secret_names = options.server.secret_names()
         let scraping = fork { watch.scrape_all(sources, queue, options.server.max_body(), options.server.masks(), secret_names) }
+        let hosting = fork { watch.collect_host(options.host_metrics_s, queue, options.server.max_body(), options.server.masks(), secret_names) }
         let code: u8 = 1
         let problem = opened.recv() ?? .Some("the writer did not start")
         let writer_runs = problem.is_none()
@@ -169,6 +170,7 @@ priv fn run(options: Options, uptime: Option<awatch.Config>) -> u8 needs { http.
         watching.join_ok()
         checking.join_ok()
         scraping.join_ok()
+        hosting.join_ok()
         grouping.join_ok()
         code
     }

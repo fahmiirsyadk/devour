@@ -27,6 +27,7 @@ OPTIONS:
   --max-connections <number>  default 64
   --client-timeout-ms <ms>    default 10000
   --threads <number>          server threads, 1 to 4, default 2
+  --host-metrics <seconds>    sample Linux CPU, RAM, and load every N seconds (5 to 300; off by default)
   --write-timeout-ms <ms>     when storage counts as stalled, default 5000
 
 SIGTERM or Ctrl-C stores what was accepted and stops within 10 seconds. The
@@ -49,6 +50,8 @@ pub struct Options {
     pub queue: u64,
     pub batch: u64,
     pub write_timeout_ms: u64,
+    /// Interval in seconds for built-in Linux host metrics, or 0 when off (H19).
+    pub host_metrics_s: u64 = 0,
     /// Most bytes of telemetry in memory at once, and how they are shared (C19).
     pub memory: u64,
     pub room: Room,
@@ -93,6 +96,7 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
     let connections: u64 = 64
     let client_ms: u64 = 10_000
     let write_ms: u64 = 5_000
+    let host_metrics_s: u64 = 0
     let threads: u64 = 2
     let retention: Option<u32> = .None
     let uptime: Option<str> = .None
@@ -134,6 +138,11 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
             "--max-connections" => connections = number(name, value)?,
             "--client-timeout-ms" => client_ms = number(name, value)?,
             "--threads" => threads = number(name, value)?,
+            "--host-metrics" => {
+                let s = number(name, value)?
+                if s < 5 || s > 300 { fail BadOption { message: "--host-metrics $s is outside 5..=300 seconds" } }
+                host_metrics_s = s
+            }
             "--write-timeout-ms" => write_ms = number(name, value)?,
             _ => fail BadOption { message: "unknown option $name" },
         }
@@ -166,5 +175,5 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
     if write_ms < 100 || write_ms > 60_000 { fail BadOption { message: "write timeout $write_ms ms is outside 100..=60000" } }
     // All limits were checked above, so this cannot overflow.
     let (memory, room) = share_memory(wanted, max_body, connections, threads)?
-    Options { server, data_dir, uptime, retention_days: retention, overflow, queue, batch, write_timeout_ms: write_ms, memory, room }
+    Options { server, data_dir, uptime, retention_days: retention, overflow, queue, batch, write_timeout_ms: write_ms, host_metrics_s, memory, room }
 }

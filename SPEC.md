@@ -374,6 +374,10 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   entirely, is larger than C7, or does not arrive in time has failed, and nothing of it is stored. Failure
   and recovery are reported once, without the URL (U6). Missed turns are not made up (U2), and one stuck
   target does not hold up the others. If the queue is full, that scrape is lost and reported.
+- **H19** With `--host-metrics <seconds>` (5 to 300, off by default), `devour serve` samples Linux `/proc/stat`,
+  `/proc/meminfo`, and `/proc/loadavg` at that interval and stores `host_cpu_utilization_ratio`,
+  `host_memory_used_bytes`, `host_memory_total_bytes`, and `host_load1` as metrics under service `host`, without
+  needing `node_exporter`. Stops cleanly on shutdown.
 
 The most memory that ingest uses for telemetry is set by C19, and `devour serve` prints it at the start. Of it, three
 bodies (C7) for each server thread, two for the writer and 16 KiB for each connection are set aside. The rest is shared

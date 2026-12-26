@@ -1,0 +1,60 @@
+/// Pure parsers for Linux `/proc` host metrics (SPEC H19). No I/O in `acore`.
+namespace acore
+
+/// Parses the first `cpu ...` line of `/proc/stat` into `(busy_ticks, total_ticks)`.
+pub fn parse_proc_stat(text: str) -> Option<(u64, u64)> {
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("cpu ") { continue }
+        let nums: Vec<u64> = []
+        for tok in trimmed.split(" ") {
+            if tok == "" || tok == "cpu" { continue }
+            let parsed: Option<u64> = try std.num.parse_u64(tok)
+            if parsed is .Some(v) { nums.push(v) }
+        }
+        if nums.len() < 4 { return .None }
+        let total: u64 = 0
+        for v in nums { total = total.saturating_add(v) }
+        // idle is field 3, iowait is field 4 (when present).
+        let idle = nums[3].saturating_add(if nums.len() > 4 { nums[4] } else { 0 })
+        return .Some((total.saturating_sub(idle), total))
+    }
+    .None
+}
+
+/// CPU utilization ratio `0.0..=1.0` between two `/proc/stat` samples.
+pub fn host_cpu_ratio(prev: (u64, u64), cur: (u64, u64)) -> f64 {
+    let dt = cur.1.saturating_sub(prev.1)
+    if dt == 0 { return 0.0 }
+    let db = std.num.min(cur.0.saturating_sub(prev.0), dt)
+    db.to_f64() / dt.to_f64()
+}
+
+/// Parses `MemTotal` and `MemAvailable` from `/proc/meminfo` into `(used_bytes, total_bytes)`.
+pub fn parse_proc_meminfo(text: str) -> Option<(u64, u64)> {
+    let (total_kb, avail_kb): (Option<u64>, Option<u64>) = (.None, .None)
+    for line in text.split("\n") {
+        let t = line.trim()
+        let is_total = t.starts_with("MemTotal:")
+        let is_avail = t.starts_with("MemAvailable:")
+        if !is_total && !is_avail { continue }
+        for tok in t.split(" ") {
+            let parsed: Option<u64> = try std.num.parse_u64(tok)
+            if parsed is .Some(v) {
+                if is_total { total_kb = .Some(v) } else { avail_kb = .Some(v) }
+                break
+            }
+        }
+    }
+    let (.Some(tot), .Some(av)) = (total_kb, avail_kb) else { return .None }
+    let tot_b = tot.saturating_mul(1_024)
+    let av_b = av.saturating_mul(1_024)
+    .Some((tot_b.saturating_sub(av_b), tot_b))
+}
+
+/// Parses the 1-minute load average from `/proc/loadavg`.
+pub fn parse_proc_loadavg(text: str) -> Option<f64> {
+    let first = text.trim().split(" ")[0]
+    if first.is_empty() { return .None }
+    try std.num.parse_f64(first)
+}

@@ -1,0 +1,25 @@
+/// Tests for Linux `/proc` host metric parsers (SPEC H19).
+namespace acore
+
+test "H19: parse_proc_stat, host_cpu_ratio, parse_proc_meminfo, and parse_proc_loadavg" {
+    let s1 = "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 50 0 25 400 25 0 0 0 0 0\n"
+    let s2 = "cpu  160 0 70 820 50 0 0 0 0 0\n"
+    let .Some(p1) = parse_proc_stat(s1) else { assert false; return }
+    let .Some(p2) = parse_proc_stat(s2) else { assert false; return }
+    assert p1.0 == 150 && p1.1 == 1_000
+    assert p2.0 == 230 && p2.1 == 1_100
+    // delta busy = 80, delta total = 100 => 0.80
+    let ratio = host_cpu_ratio(p1, p2)
+    assert ratio > 0.79 && ratio < 0.81
+    assert host_cpu_ratio(p2, p2) == 0.0
+    assert parse_proc_stat("garbage").is_none()
+
+    let mem = "MemTotal:       16384000 kB\nMemFree:         2000000 kB\nMemAvailable:    6144000 kB\n"
+    let .Some((used, total)) = parse_proc_meminfo(mem) else { assert false; return }
+    assert total == 16_384_000 * 1_024 && used == 10_240_000 * 1_024
+    assert parse_proc_meminfo("MemTotal: 100 kB\n").is_none()
+
+    let .Some(load) = parse_proc_loadavg("1.42 0.98 0.75 2/412 12345\n") else { assert false; return }
+    assert load > 1.41 && load < 1.43
+    assert parse_proc_loadavg("").is_none()
+}
