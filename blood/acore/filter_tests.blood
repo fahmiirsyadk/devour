@@ -1,0 +1,31 @@
+/// Tests for ingest drop & tail-aware trace sampling (SPEC H20).
+namespace acore
+
+test "H20: IngestFilter drops low-severity logs and samples healthy traces while keeping errors and slow spans" {
+    let default_f = IngestFilter {}
+    let debug_note = Note { level: 5, longest_ns: 0, tallies: [] }
+    let warn_note = Note { level: 13, longest_ns: 0, tallies: [] }
+    let err_note = Note { level: 17, longest_ns: 0, tallies: [] }
+    let slow_note = Note { level: 0, longest_ns: SLOW_KEEP_NS, tallies: [] }
+    let fast_note = Note { level: 0, longest_ns: 10_000_000, tallies: [] }
+
+    // Default keeps everything.
+    assert default_f.keep(.Logs, debug_note, 0) && default_f.keep(.Traces, fast_note, 0) && default_f.keep(.Metrics, fast_note, 0)
+
+    // --drop-logs-below warn (13) drops debug (5) and keeps warn (13) and error (17).
+    let log_f = IngestFilter { min_log_severity: 13, trace_sample_pct: 100 }
+    assert !log_f.keep(.Logs, debug_note, 1)
+    assert log_f.keep(.Logs, warn_note, 1)
+    assert log_f.keep(.Logs, err_note, 1)
+    assert log_f.keep(.Traces, fast_note, 1)
+
+    // --sample-traces 20 always keeps error and slow traces, and keeps ~20% of fast healthy traces.
+    let sample_f = IngestFilter { min_log_severity: 0, trace_sample_pct: 20 }
+    let kept: u64 = 0
+    for i in 0u64..1_000 {
+        assert sample_f.keep(.Traces, err_note, i)
+        assert sample_f.keep(.Traces, slow_note, i)
+        if sample_f.keep(.Traces, fast_note, i) { kept += 1 }
+    }
+    assert kept >= 150 && kept <= 250
+}

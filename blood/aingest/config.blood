@@ -47,6 +47,8 @@ pub struct ServerConfig {
     priv mask: bool = true,
     /// Extra normalized secret names from `--secret-name` (G2).
     priv secret_names: Vec<str> = [],
+    /// Ingest drop & tail-aware trace sampling policy (H20).
+    priv filter: acore.IngestFilter = acore.IngestFilter {},
 }
 
 /// Most addresses to listen on (C15).
@@ -151,6 +153,22 @@ pub fn ServerConfig.with_secret_name(c: ServerConfig, name: str) -> ServerConfig
         fail BadSetting { message: "more than $MAX_SECRET_NAMES custom secret names" }
     }
     more.secret_names.push(word)
+    more
+}
+
+/// Drops log batches whose maximum severity is below `level` (H20).
+pub fn ServerConfig.with_min_log_severity(c: ServerConfig, level: u64) -> ServerConfig fails { BadSetting } {
+    if level > 21 { fail BadSetting { message: "minimum log severity $level is outside 0..=21" } }
+    let more = c.clone()
+    more.filter.min_log_severity = level
+    more
+}
+
+/// Deterministically samples healthy fast trace batches at `pct`% (1..=100) (H20).
+pub fn ServerConfig.with_trace_sample_pct(c: ServerConfig, pct: u64) -> ServerConfig fails { BadSetting } {
+    if pct < 1 || pct > 100 { fail BadSetting { message: "--sample-traces $pct is outside 1..=100" } }
+    let more = c.clone()
+    more.filter.trace_sample_pct = pct
     more
 }
 

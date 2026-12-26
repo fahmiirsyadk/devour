@@ -1,0 +1,37 @@
+/// Pure, deterministic ingest drop & tail-aware trace sampling decisions (SPEC H20).
+namespace acore
+
+/// Spans at or above this duration (500 ms) are always kept even when sampling traces.
+pub const SLOW_KEEP_NS: u64 = 500_000_000
+
+/// Ingest filtering policy applied before a batch enters the queue (SPEC H20).
+@derive(Copy, std.Eq, std.Show)
+pub struct IngestFilter {
+    /// Minimum log severity to store (0 = keep all; 9 = info, 13 = warn, 17 = error, 21 = fatal).
+    pub min_log_severity: u64 = 0,
+    /// Percentage (1..=100) of healthy, fast trace batches to keep. Errors & slow traces are always kept.
+    pub trace_sample_pct: u64 = 100,
+}
+
+/// Decides whether a batch should be kept (`true`) or dropped (`false`) before queuing.
+/// `key` is a deterministic 64-bit hash (e.g. first trace hash or batch digest).
+@overflow(wrap)
+pub fn IngestFilter.keep(f: IngestFilter, signal: Signal, note: Note, key: u64) -> bool {
+    match signal {
+        .Logs => {
+            if f.min_log_severity == 0 { return true }
+            note.level >= f.min_log_severity
+        }
+        .Traces => {
+            if f.trace_sample_pct >= 100 { return true }
+            // Tail-aware: always keep errors (level >= 17) and slow spans (>= 500 ms).
+            if note.level >= 17 || note.longest_ns >= SLOW_KEEP_NS { return true }
+            // Mix bits with splitmix64 finalizer so sequential keys distribute uniformly.
+            let z = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9
+            let z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+            let bucket = (z ^ (z >> 31)) % 100
+            bucket < f.trace_sample_pct
+        }
+        .Metrics => true,
+    }
+}

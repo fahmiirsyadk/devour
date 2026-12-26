@@ -414,6 +414,9 @@ priv fn store(request: Accepted, move body: std.bytes.Bytes, config: ServerConfi
     }
     mask(request.signal, encoding, mut content, mut spots)
     let note = note_of(request.signal, encoding, content)
+    let sample_key: u64 = content.len()
+    for i in 0..std.num.min(traces.len(), 8) { sample_key = (sample_key << 8) ^ traces[i].to_u64() }
+    if note is .Some(n) && !config.filter.keep(request.signal, n, sample_key) { return left_out_or_ok(left_out)? }
     let batch = acore.Batch {
         received_at: wall_now(),
         signal: request.signal,

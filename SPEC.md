@@ -378,6 +378,11 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   `/proc/meminfo`, and `/proc/loadavg` at that interval and stores `host_cpu_utilization_ratio`,
   `host_memory_used_bytes`, `host_memory_total_bytes`, and `host_load1` as metrics under service `host`, without
   needing `node_exporter`. Stops cleanly on shutdown.
+- **H20** Optional ingest filtering before queuing: `--drop-logs-below <severity>` (`debug`, `info`, `warn`,
+  `error`, `fatal`) drops log batches whose maximum severity is below the threshold; `--sample-traces <1..=100>`
+  (default 100) deterministically samples healthy fast trace batches at that percentage while always keeping
+  batches containing error spans or spans >= 500 ms. Filtered batches are acknowledged with 200 OK without
+  consuming queue or disk space.
 
 The most memory that ingest uses for telemetry is set by C19, and `devour serve` prints it at the start. Of it, three
 bodies (C7) for each server thread, two for the writer and 16 KiB for each connection are set aside. The rest is shared

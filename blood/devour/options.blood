@@ -18,6 +18,8 @@ OPTIONS:
   --secrets <policy>          mask (default): passwords, tokens and the like are replaced
                               by * before they are stored; keep: store all as it comes
   --secret-name <word>        extra attribute/key suffix to mask (repeatable, up to 64)
+  --drop-logs-below <level>   drop log batches below debug, info, warn, error, or fatal
+  --sample-traces <percent>   sample healthy fast traces (1 to 100, default 100; errors & >=500ms always kept)
   --overflow <policy>         reject (default) or drop_oldest
   --memory <MiB>              most memory for telemetry that arrives or waits to be stored,
                               default 64; beyond it senders are told to try again
@@ -102,6 +104,8 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
     let uptime: Option<str> = .None
     let keep = false
     let secret_names: Vec<str> = []
+    let min_log_severity: u64 = 0
+    let sample_traces: u64 = 100
     let wanted: Option<u64> = .None
     let i: u64 = 0
     while i < args.len {
@@ -126,6 +130,11 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
                 _ => fail BadOption { message: "--secrets $value: use mask or keep" },
             }
             "--secret-name" => secret_names.push(value),
+            "--drop-logs-below" => min_log_severity = match std.text.ascii_lower_str(value) {
+                "debug" => 5, "info" => 9, "warn" => 13, "error" => 17, "fatal" => 21,
+                _ => fail BadOption { message: "--drop-logs-below $value: use debug, info, warn, error or fatal" },
+            }
+            "--sample-traces" => sample_traces = number(name, value)?,
             "--overflow" => overflow = try { acore.OverflowPolicy.parse(value)? } catch { e => fail BadOption { message: "$name: ${e.message()}" } },
             "--memory" => {
                 let mib = number(name, value)?
@@ -162,6 +171,16 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
     if keep { server = server.keeping_secrets() }
     for name in secret_names {
         server = try { server.with_secret_name(name)? } catch {
+            aingest.BadSetting { message } => fail BadOption { message }
+        }
+    }
+    if min_log_severity > 0 {
+        server = try { server.with_min_log_severity(min_log_severity)? } catch {
+            aingest.BadSetting { message } => fail BadOption { message }
+        }
+    }
+    if sample_traces != 100 {
+        server = try { server.with_trace_sample_pct(sample_traces)? } catch {
             aingest.BadSetting { message } => fail BadOption { message }
         }
     }
