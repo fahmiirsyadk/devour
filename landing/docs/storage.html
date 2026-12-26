@@ -31,6 +31,12 @@ cp -r devour-data devour-data-backup</pre>
 <pre>devour logs --data-dir devour-data-backup --limit 5</pre>
 <p>Copying the folder while the server runs is not supported yet, so stop the server first.</p>
 
+<h3 id="storage-archive">Cold archive to S3 / R2</h3>
+<p>Closed day files (any UTC day before today) are no longer written to and can be uploaded to S3 or R2 for cheap long-term retention while <code>devour serve</code> keeps running:</p>
+<pre>yesterday=$(date -u -d yesterday +%F)
+rclone copyto "devour-data/telemetry-${yesterday}.db" "s3:my-bucket/devour/telemetry-${yesterday}.db"</pre>
+<p>To inspect an archived day later, download the file into any folder and pass <code>--data-dir</code> to any Devour command.</p>
+
 <h3 id="storage-crash">Stopping and crashes</h3>
 <p>Ctrl-C and <code>SIGTERM</code> make the server store what it has already accepted, and stop within 10 seconds. It prints how many batches it stored and how many it lost. The exit code is <code>1</code> if something was lost.</p>
 <p>If the process is killed or the power fails, these rules apply:</p>

@@ -11,7 +11,7 @@
 <tr><th>Kind</th><th>What it checks</th><th>Up when</th></tr>
 </thead>
 <tbody>
-<tr><td><code>url</code></td><td>One <code>GET</code> request to the address</td><td>The status is <code>expect_status</code>, or from 200 to 399 when that is not set</td></tr>
+<tr><td><code>url</code></td><td>One <code>GET</code> request to the address (TLS 1.3 only for HTTPS)</td><td>The status is <code>expect_status</code>, or from 200 to 399 when that is not set</td></tr>
 <tr><td><code>tcp</code></td><td>A connection to <code>host:port</code></td><td>The connection opens in time. Nothing is sent.</td></tr>
 <tr><td><code>dns</code></td><td>The name, with the resolver of this computer</td><td>The name has an address, and <code>expect_address</code> is one of them</td></tr>
 <tr><td><code>certificate</code></td><td>The TLS certificate of a host</td><td>The handshake works, the chain and name are valid, and the certificate lasts <code>days_left</code> days or more</td></tr>

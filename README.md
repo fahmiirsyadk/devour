@@ -63,4 +63,4 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed unde
 
 ## Limitations
 
-Devour is built for single-machine deployments on Linux and macOS (no clustering, PromQL/LogQL, or built-in TLS) and is written in pre-alpha Blood. See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for the full list.
+Devour is built for single-machine deployments on Linux and macOS (no clustering, PromQL/LogQL, or built-in TLS) and is written in pre-alpha Blood. **HTTPS uptime checks and SMTP notifications currently support TLS 1.3 only** (a healthy TLS 1.2-only site will report as down with `TLS failed (only TLS 1.3 is supported)`). See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for the full list.

@@ -152,6 +152,16 @@ before it *that hold data*. It counts days with data rather than calendar days, 
 delete everything. If data must be gone after an exact number of calendar days, for example for privacy, this
 is not enough on a server that is rarely used.
 
+### Cold archive to S3 / R2
+
+Because Devour writes one self-contained `telemetry-YYYY-MM-DD.db` file per UTC day, closed days (any day before
+today) are static and can be archived cheaply to S3 or R2 from cron without stopping `devour serve`:
+
+```bash
+yesterday=$(date -u -d yesterday +%F)
+rclone copyto "devour-data/telemetry-${yesterday}.db" "s3:my-bucket/devour/telemetry-${yesterday}.db"
+```
+
 Passwords, tokens and card numbers that Devour recognizes are overwritten with `*` before they are stored.
 Use repeatable `--secret-name <word>` (up to 64 custom names) to mask additional attribute or key suffixes.
 `--secrets keep` turns secret masking off.
