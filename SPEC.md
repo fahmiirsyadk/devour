@@ -218,6 +218,10 @@ hold for alerts too.
   pause began, the pause does not hold, so that a wrong clock cannot silence Devour for longer (E2). `--resume`
   and `--resume-all` end it. `devour uptime`, the terminal and MCP
   say what is paused and until when.
+- **N10** Recurring UTC quiet hours (`"quiet_hours": [{"from": "HH:MM", "until": "HH:MM"}]`, up to 16 windows in
+  `uptime.json`) hold back all notices during each active window with the same semantics as N8. Overnight windows
+  (`from > until`, e.g. `22:00` to `06:00`) wrap across midnight UTC; equal `from` and `until` or invalid times
+  are refused at startup.
 
 ## 5. Ingest and storage
 

@@ -1,0 +1,61 @@
+/// Recurring daily UTC quiet-hour windows (SPEC N10). Pure: time is an argument (R2).
+namespace acore
+
+pub const MAX_QUIET_HOURS: u64 = 16
+priv const MS_PER_MIN: u64 = 60_000
+
+/// One daily UTC quiet window `[start_min, end_min)`. When `start_min > end_min`, it wraps across midnight.
+@derive(Copy, std.Eq, std.Show)
+pub struct QuietWindow {
+    priv start_min: u64,
+    priv end_min: u64,
+}
+
+/// Parses `"HH:MM"` in 24-hour UTC (`00:00` to `23:59`).
+priv fn parse_hhmm(text: str) -> Option<u64> {
+    if text.len() != 5 || text.byte(2) != ':' { return .None }
+    let hh = try { std.num.parse_u64(text[0..2])? } catch { _ => return .None }
+    let mm = try { std.num.parse_u64(text[3..5])? } catch { _ => return .None }
+    if hh >= 24 || mm >= 60 { return .None }
+    .Some(hh * 60 + mm)
+}
+
+/// Validates and constructs a quiet window. Equal start and end are refused (R4).
+pub fn QuietWindow.parse(from: str, until: str) -> Option<QuietWindow> {
+    let .Some(start_min) = parse_hhmm(from) else { return .None }
+    let .Some(end_min) = parse_hhmm(until) else { return .None }
+    if start_min == end_min { return .None }
+    .Some(QuietWindow { start_min, end_min })
+}
+
+/// If `now` falls inside this quiet window, returns the active `Pause` covering the current occurrence.
+pub fn QuietWindow.active_pause(q: QuietWindow, now: Millis) -> Option<Pause> {
+    let day_start = (now.ms / MS_PER_DAY) * MS_PER_DAY
+    let min_of_day = (now.ms % MS_PER_DAY) / MS_PER_MIN
+    if q.start_min < q.end_min {
+        if min_of_day >= q.start_min && min_of_day < q.end_min {
+            return .Some(Pause {
+                check: .None,
+                from: Millis { ms: day_start + q.start_min * MS_PER_MIN },
+                until: Millis { ms: day_start + q.end_min * MS_PER_MIN },
+            })
+        }
+        return .None
+    }
+    // Overnight wrap-around (e.g. 22:00..06:00).
+    if min_of_day >= q.start_min {
+        return .Some(Pause {
+            check: .None,
+            from: Millis { ms: day_start + q.start_min * MS_PER_MIN },
+            until: Millis { ms: day_start + MS_PER_DAY + q.end_min * MS_PER_MIN },
+        })
+    }
+    if min_of_day < q.end_min {
+        return .Some(Pause {
+            check: .None,
+            from: Millis { ms: day_start.saturating_sub(MS_PER_DAY) + q.start_min * MS_PER_MIN },
+            until: Millis { ms: day_start + q.end_min * MS_PER_MIN },
+        })
+    }
+    .None
+}

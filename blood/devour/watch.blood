@@ -245,6 +245,7 @@ priv fn Watch.follow_pauses(w: Watch, config: awatch.Config, data_dir: str) need
         }
         let now = wall_now()
         let holding = [p.clone() for p in found if now.ms >= p.from.ms && now.ms < p.until.ms]
+        for q in config.quiet_hours { if q.active_pause(now) is .Some(p) { holding.push(p) } }
         let names = std.text.show(holding)
         if names == before { continue }
         before = names

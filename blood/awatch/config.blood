@@ -11,7 +11,15 @@ priv struct FileJson {
     priv scrape: Vec<ScrapeJson> = [],
     priv webhook: Option<WebhookJson> = .None,
     priv notify: Vec<NotifyJson> = [],
+    priv quiet_hours: Vec<QuietJson> = [],
     priv allow_private_addresses: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct QuietJson {
+    priv from: str,
+    priv until: str,
 }
 
 @derive(std.Json)
@@ -165,6 +173,7 @@ pub struct Config {
     pub alerts: Vec<Alert>,
     pub sources: Vec<Source>,
     pub destinations: Vec<Destination>,
+    pub quiet_hours: Vec<acore.QuietWindow> = [],
     pub allow_private: bool,
 }
 
@@ -222,7 +231,13 @@ pub fn Config.parse(data: [u8]) -> Config fails { BadConfig } {
         for other in destinations { if other.name == made.name { fail n.mistake("another destination has this name") } }
         destinations.push(made)
     }
-    Config { checks, targets, alerts, sources, destinations, allow_private: file.allow_private_addresses }
+    if file.quiet_hours.len() > acore.MAX_QUIET_HOURS { fail BadConfig { message: "${file.quiet_hours.len()} quiet_hours, at most ${acore.MAX_QUIET_HOURS} are possible" } }
+    let quiet_hours: Vec<acore.QuietWindow> = []
+    for q in file.quiet_hours {
+        let .Some(w) = acore.QuietWindow.parse(q.from, q.until) else { fail BadConfig { message: "quiet_hours: from and until must be distinct UTC HH:MM times (00:00 to 23:59)" } }
+        quiet_hours.push(w)
+    }
+    Config { checks, targets, alerts, sources, destinations, quiet_hours, allow_private: file.allow_private_addresses }
 }
 
 priv fn NotifyJson.title(n: NotifyJson) -> str { n.name.clone() ?? n.r#type.clone() }

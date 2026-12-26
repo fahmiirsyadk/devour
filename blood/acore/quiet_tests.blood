@@ -1,0 +1,27 @@
+/// Tests for recurring UTC quiet hours (SPEC N10).
+namespace acore
+
+test "N10: QuietWindow validates HH:MM and handles same-day and overnight UTC windows" {
+    assert QuietWindow.parse("24:00", "01:00").is_none()
+    assert QuietWindow.parse("09:60", "10:00").is_none()
+    assert QuietWindow.parse("09:00", "09:00").is_none()
+    assert QuietWindow.parse("9:00", "10:00").is_none()
+
+    // Same-day window: 09:00..17:00 UTC.
+    let .Some(day_w) = QuietWindow.parse("09:00", "17:00") else { assert false; return }
+    let base: u64 = 10 * 86_400_000
+    assert day_w.active_pause(Millis { ms: base + 8 * 3_600_000 + 59 * 60_000 }).is_none()
+    let .Some(p1) = day_w.active_pause(Millis { ms: base + 9 * 3_600_000 }) else { assert false; return }
+    assert p1.from.ms == base + 9 * 3_600_000 && p1.until.ms == base + 17 * 3_600_000
+    assert p1.holds("api", Millis { ms: base + 12 * 3_600_000 })
+    assert day_w.active_pause(Millis { ms: base + 17 * 3_600_000 }).is_none()
+
+    // Overnight window: 22:00..06:00 UTC.
+    let .Some(night_w) = QuietWindow.parse("22:00", "06:00") else { assert false; return }
+    assert night_w.active_pause(Millis { ms: base + 21 * 3_600_000 }).is_none()
+    let .Some(p2) = night_w.active_pause(Millis { ms: base + 23 * 3_600_000 }) else { assert false; return }
+    assert p2.from.ms == base + 22 * 3_600_000 && p2.until.ms == base + 86_400_000 + 6 * 3_600_000
+    let .Some(p3) = night_w.active_pause(Millis { ms: base + 86_400_000 + 2 * 3_600_000 }) else { assert false; return }
+    assert p3.from.ms == p2.from.ms && p3.until.ms == p2.until.ms
+    assert night_w.active_pause(Millis { ms: base + 86_400_000 + 6 * 3_600_000 }).is_none()
+}
