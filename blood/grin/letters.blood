@@ -1,0 +1,219 @@
+/// Letters as a solid thing, for the video: bone that is stuck in the throat, held by cords of
+/// flesh, with blood that runs down it. And blood on its own, as a falling drop.
+namespace grin
+
+/// What the letters are and where they hang. `field` tells for each point of a flat picture how
+/// far it is from the edge of the ink (below 0 is inside). `place` holds: its width and height in
+/// points, the size of a point, x, y and z in front of the camera, yaw, pitch, how far the blood has
+/// run, how high the top of the ink is, how many cords there are, and for each cord its two ends.
+const CORDS: u64 = 11
+
+/// Makes such a field out of a picture of ink. `work` has two floats for each point.
+@export("grin_field")
+pub fn grin_field(mut field: [f32], mut work: [f32], ink: [u8], w: u32, h: u32) { measure(mut field, mut work, ink, w, h) }
+
+fn measure(mut field: [f32], mut work: [f32], ink: [u8], w: u32, h: u32) {
+    let wide = w.to_i32()
+    let high = h.to_i32()
+    let all = w.to_u64() * h.to_u64()
+    if field.len < all || work.len < all * 2 || ink.len < all { return }
+    // First only up and down, then sideways over those.
+    for y in 0..high {
+        for x in 0..wide {
+            let at = (y * wide + x).to_u64()
+            let to_ink = 22.0f32
+            let to_none = 22.0f32
+            for d in -21..=21i32 {
+                let o = y + d
+                let there = if o < 0 || o >= high { false } else { ink[(o * wide + x).to_u64()] > 127 }
+                let far = std.f32.abs(d.to_f32())
+                if there { to_ink = std.f32.min(to_ink, far) } else { to_none = std.f32.min(to_none, far) }
+            }
+            work[at * 2] = to_ink
+            work[at * 2 + 1] = to_none
+        }
+    }
+    for y in 0..high {
+        for x in 0..wide {
+            let at = (y * wide + x).to_u64()
+            let inside = ink[at] > 127
+            let best = 484.0f32
+            for d in -21..=21i32 {
+                let o = x + d
+                if o < 0 || o >= wide { continue }
+                let i = (y * wide + o).to_u64() * 2
+                let far = if inside { work[i + 1] } else { work[i] }
+                best = std.f32.min(best, far * far + (d * d).to_f32())
+            }
+            let r = std.f32.sqrt(best) - 0.5
+            field[at] = if inside { 0.0 - r } else { r }
+        }
+    }
+}
+
+/// A point in front of the camera, as the letters see it.
+fn onto(q: V, place: [f32]) -> V {
+    let p = v(q.x - place[3], q.y - place[4], q.z - place[5])
+    let cy = std.f32.cos(place[6])
+    let sy = std.f32.sin(place[6])
+    let cp = std.f32.cos(place[7])
+    let sp = std.f32.sin(place[7])
+    let x = p.x * cy - p.z * sy
+    let z = p.x * sy + p.z * cy
+    v(x, p.y * cp - z * sp, p.y * sp + z * cp)
+}
+
+/// How thick the blood is on the face of the letters, 0 to 1.
+fn poured(x: f32, y: f32, top: f32, flow: f32) -> f32 {
+    let s = top - y
+    let best = clamp01(1.0 - (s - 0.030 - 0.045 * flow * noise(x * 9.0 + 40.0, 3.0)) / 0.018)
+    let cell = std.f32.floor(x * 11.0).to_i32()
+    for n in cell - 1..=cell + 1 {
+        let kind = hash(n, 41)
+        if kind < 0.25 { continue }
+        let mid = (n.to_f32() + 0.5 + 0.5 * (hash(n, 17) - 0.5)) / 11.0 + 0.006 * std.f32.sin(y * 31.0 + n.to_f32())
+        let long = (0.08 + 0.42 * hash(n, 4) * hash(n, 4)) * flow * (0.6 + 0.4 * kind)
+        let wide = 0.013 + 0.010 * hash(n, 8) + 0.008 * hump((s - long + 0.01) / 0.026)
+        let dx = x - mid
+        let ds = std.f32.max(0.0, s - long)
+        best = std.f32.max(best, 1.0 - (dx * dx + ds * ds) / (wide * wide))
+    }
+    clamp01(best)
+}
+
+/// The letters alone: 3 is bone.
+fn letters(q: V, field: [f32], place: [f32]) -> f32 {
+    let p = onto(q, place)
+    let u = p.x / place[2] + place[0] * 0.5
+    let s = place[1] * 0.5 - p.y / place[2]
+    let ox = std.f32.max(0.0, std.f32.max(2.0 - u, u - place[0] + 3.0)) * place[2]
+    let oy = std.f32.max(0.0, std.f32.max(2.0 - s, s - place[1] + 3.0)) * place[2]
+    let oz = std.f32.max(0.0, std.f32.abs(p.z) - 0.13)
+    let box = std.f32.sqrt(ox * ox + oy * oy + oz * oz)
+    if box > 0.0 { return box + 0.012 }
+    let fx = std.f32.floor(u)
+    let fy = std.f32.floor(s)
+    let at = fy.to_u64() * place[0].to_u64() + fx.to_u64()
+    let below = at + place[0].to_u64()
+    let flat = mix(mix(field[at], field[at + 1], u - fx), mix(field[below], field[below + 1], u - fx), s - fy) * place[2]
+    // The strokes are cut like a chisel cuts: highest along their middle.
+    // The small line under the number is thin and nearly flat, so that it stays readable.
+    let small = s > place[1] * 0.68
+    let thick = (if small { 0.016f32 } else { 0.050 }) + (if small { 0.22f32 } else { 0.85 }) * std.f32.min(0.036, std.f32.max(0.0, 0.0 - flat))
+    if p.z < 0.0 { thick += 0.013 * poured(p.x, p.y, place[9], place[8]) }
+    let a = flat
+    let b = std.f32.abs(p.z) - thick
+    let ax = std.f32.max(0.0, a)
+    let bx = std.f32.max(0.0, b)
+    (std.f32.sqrt(ax * ax + bx * bx) + std.f32.min(0.0, std.f32.max(a, b))) * 0.72
+}
+
+/// The cords that hold them.
+fn cords(q: V, place: [f32], time: f32) -> f32 {
+    let dz = std.f32.abs(q.z - place[5]) - 0.42
+    if dz > 0.10 { return dz }
+    let best = 9.0
+    let n = place[10].to_u64()
+    for i in 0..n {
+        let k = CORDS + i * 6
+        let a = v(place[k], place[k + 1], place[k + 2])
+        let b = v(place[k + 3], place[k + 4], place[k + 5])
+        let ab = sub(b, a)
+        let t = clamp01(dot(sub(q, a), ab) / dot(ab, ab))
+        let sag = 0.030 * std.f32.sin(t * 6.3 + i.to_f32() * 1.9 + 0.5 * std.f32.sin(time * 2.0 + i.to_f32())) * std.f32.sin(t * 3.14159)
+        let c = v(a.x + ab.x * t + sag, a.y + ab.y * t + sag, a.z + ab.z * t)
+        let r = 0.019 + 0.060 * t * t + 0.020 * hump(t / 0.10) + 0.004 * std.f32.sin(t * 24.0 - time * 6.0)
+        best = meld(best, length(sub(q, c)) - r, 0.05)
+    }
+    best * 0.85
+}
+
+/// Where the camera stands.
+@derive(Copy)
+struct Stand { eye: V, side: V, above: V, to: V }
+
+fn seen_from(c: Stand, p: V) -> V { let d = sub(p, c.eye); v(dot(d, c.side), dot(d, c.above), dot(d, c.to)) }
+
+/// The throat gets wider around what it swallows. `z` is in front of the camera.
+fn bulge(z: f32, place: [f32]) -> f32 {
+    if place.len < CORDS { return 1.0 }
+    let d = z - place[5]
+    1.0 + 0.68 * smooth(-1.7, -0.7, d) * smooth(1.3, 0.2, d)
+}
+
+/// The throat with the letters in it: 1 is flesh, 2 a fang, 3 bone, 6 a cord.
+fn stuck(p: V, time: f32, c: Stand, field: [f32], place: [f32]) -> Near {
+    if place.len < CORDS { return gullet(p, time) }
+    let q = seen_from(c, p)
+    let k = bulge(p.z - c.eye.z, place)
+    let best = gullet(v(bend_x(p.z) + (p.x - bend_x(p.z)) / k, bend_y(p.z) + (p.y - bend_y(p.z)) / k, p.z), time)
+    if std.f32.abs(q.z - place[5]) > 0.9 { return Near { d: std.f32.min(best.d, std.f32.abs(q.z - place[5]) - 0.45), mat: best.mat } }
+    let bone = letters(q, field, place)
+    let cord = cords(q, place, time)
+    if best.mat == 1.0 { let both = meld(best.d, cord, 0.10); best = Near { d: both, mat: if cord < best.d { 6.0 } else { 1.0 } } } else if cord < best.d { best = Near { d: cord, mat: 6.0 } }
+    if bone < best.d { Near { d: bone, mat: 3.0 } } else { best }
+}
+
+/// How much of the lamp reaches this point past the letters.
+fn past(q: V, lamp: V, field: [f32], place: [f32]) -> f32 {
+    let to = sub(lamp, q)
+    let far = length(to)
+    let l = unit(to)
+    let t = 0.05
+    let least = 1.0
+    for _ in 0u64..14 {
+        let d = letters(v(q.x + l.x * t, q.y + l.y * t, q.z + l.z * t), field, place)
+        if d < 0.004 { return 0.0 }
+        least = std.f32.min(least, d / t * 9.0)
+        t += std.f32.max(0.02, d)
+        if t > far { break }
+    }
+    clamp01(least)
+}
+
+/// The same fall, with the letters.
+@export("grin_word")
+pub fn grin_word(mut out: [u8], mut buf: [f32], field: [f32], place: [f32], w: u32, h: u32, time: f32, depth: f32, light: f32) { swallow(mut out, mut buf, field, place, w, h, time, depth, light) }
+
+// ---- a drop ------------------------------------------------------------------
+
+/// How wide a drop is at `y`, 1 at its tip to -1 at the bottom.
+fn drop_wide(y: f32, long: f32) -> f32 {
+    let s = std.f32.max(0.0, 1.0 - y * y)
+    std.f32.sqrt(s) * std.f32.pow(clamp01((1.0 - y) * 0.5), long) * 0.86
+}
+
+/// A round drop of blood: the lamp and a window shine on it, and light comes out at its far side.
+/// `long` is how much it is drawn out, about 0.3 to 1.2.
+@export("grin_drop")
+pub fn grin_drop(mut out: [u8], w: u32, h: u32, time: f32, long: f32) { bead(mut out, w, h, time, long) }
+
+fn bead(mut out: [u8], w: u32, h: u32, time: f32, long: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 { return }
+    let lamp = unit(v(-0.52, 0.58, 0.62))
+    let step = std.f32.floor(time * 7.0).to_i32()
+    for py in 0..high {
+        for px in 0..wide {
+            let at = py * wide + px
+            out[at * 4 + 3] = 0
+            let y = 1.0 - 2.0 * (py.to_f32() + 0.5) / high.to_f32()
+            let x = (px.to_f32() + 0.5 - wide.to_f32() * 0.5) * 2.0 / high.to_f32()
+            let r = drop_wide(y, long) + 0.012 * std.f32.sin(time * 17.0 + y * 4.0) * (1.0 - y * y)
+            if std.f32.abs(x) >= r { continue }
+            let z = std.f32.sqrt(r * r - x * x)
+            let bend = (drop_wide(y + 0.01, long) - drop_wide(y - 0.01, long)) / 0.02
+            let n = unit(v(x, 0.0 - r * bend, z))
+            let lit = std.f32.max(0.0, dot(n, lamp))
+            let through = smooth(0.35, 0.95, 0.0 - (n.x * lamp.x + n.y * lamp.y)) * smooth(0.02, 0.35, n.z)
+            let shine = std.f32.pow(std.f32.max(0.0, dot(n, unit(v(-0.29, 0.32, 0.90)))), 46.0)
+            flesh_red(mut out, at, 0.08 + 0.62 * lit * lit + 0.75 * through, shine, grain(px, py, step))
+        }
+    }
+}
+
+/// One point of wet blood. It has a dark body of its own, so that it is never a hole.
+fn flesh_red(mut out: [u8], at: u64, tone: f32, shine: f32, rule: f32) {
+    if shine > 0.35 + 0.4 * rule { put(mut out, at, 248, 244, 239) } else if tone > rule { put(mut out, at, 227, 33, 63) } else if tone * 2.6 + 0.12 > rule { put(mut out, at, 126, 15, 34) } else { put(mut out, at, 44, 7, 14) }
+}

@@ -1,0 +1,161 @@
+namespace awatch.tests
+
+/// The settings with these destinations.
+priv fn told(list: str) -> str { "{\"checks\":[{\"name\":\"a\",\"url\":\"https://a.example\"}],\"notify\":[$list]}" }
+
+priv fn first(one: str) -> awatch.Destination fails { awatch.BadConfig } { parsed(told(one))?.destinations[0].clone() }
+
+priv fn mail(fields: str) -> awatch.Mail fails { awatch.BadConfig } {
+    let d = first("{\"type\":\"email\",\"server\":\"mail.example:587\",\"from\":\"devour@a.example\",\"to\":[\"x@b.example\",\"y@b.example\"]$fields}")?
+    if d.kind is .Email(m) { return m.clone() }
+    fail awatch.BadConfig { message: "no mail" }
+}
+
+test "C18 U6: every mistake is refused, and no message holds a secret" {
+    let telegram = "\"type\":\"telegram\",\"token\":\"s3cret\",\"chat\":\"-100\""
+    let email = "\"type\":\"email\",\"server\":\"s3cret.example:465\",\"from\":\"a@b.example\",\"to\":[\"c@d.example\"]"
+    let bad: Vec<str> = [
+        "{\"type\":\"pigeon\"}", "{}", "{\"type\":\"json\"}", "{\"type\":\"slack\",\"url\":\"http://s3cret.example\"}", "{\"type\":\"teams\",\"url\":\"https://s3cret.example\",\"token\":\"x\"}",
+        "{\"type\":\"telegram\",\"token\":\"s3cret\"}", "{\"type\":\"telegram\",\"chat\":\"1\"}", "{\"type\":\"telegram\",\"token\":\"s3cret/x\",\"chat\":\"1\"}", "{$telegram,\"key\":\"s3cret\"}",
+        "{\"type\":\"pagerduty\"}", "{\"type\":\"pagerduty\",\"key\":\"s3 cret\"}", "{$telegram},{$telegram}", "{$telegram,\"name\":\" s3cret\"}", "{$telegram,\"nmae\":\"x\"}",
+        "{\"type\":\"email\"}", "{$email,\"url\":\"https://s3cret.example\"}", "{$email,\"user\":\"u\"}", "{$email,\"password\":\"s3cret\"}", "{$email,\"tls\":\"off\"}", "{$email,\"tls\":\"yes\"}",
+        "{\"type\":\"email\",\"server\":\"s3cret.example\",\"from\":\"a@b.example\",\"to\":[\"c@d.example\"]}", "{\"type\":\"email\",\"server\":\"m.example:25\",\"from\":\"a@b.example\"}",
+        "{\"type\":\"email\",\"server\":\"m.example:25\",\"from\":\"a@b.example\\r\\nRCPT TO:<s3cret@x>\",\"to\":[\"c@d.example\"]}", "{\"type\":\"email\",\"server\":\"m.example:25\",\"from\":\"a@b.example\",\"to\":[\"s3cret\"]}",
+        "{\"type\":\"email\",\"server\":\"m.example:25\",\"from\":\"a@b.example\",\"to\":[\"<s3cret@d.example>\"]}",
+    ]
+    for one in bad {
+        let why = problem(told(one))
+        assert why != "" && !why.contains("s3cret")
+    }
+    let eleven = ""
+    for i in 0u64..11 { if i > 0 { eleven.push(",") }; eleven.push("{$telegram,\"name\":\"t$i\"}") }
+    assert problem(told(eleven)).contains("at most 10")
+    // Without TLS a password would be readable, also where private addresses are allowed.
+    let open = told("{$email,\"tls\":\"off\",\"user\":\"u\",\"password\":\"s3cret\"}").replace("\"notify\"", "\"allow_private_addresses\":true,\"notify\"")
+    assert problem(open).contains("password") && !problem(open).contains("s3cret")
+    assert problem(open.replace(",\"user\":\"u\",\"password\":\"s3cret\"", "")) == ""
+}
+
+test "C18: names, and how TLS begins" {
+    let c = parsed(told("{\"type\":\"telegram\",\"token\":\"1:x\",\"chat\":\"-100\"},{\"type\":\"teams\",\"name\":\"night\",\"url\":\"https://t.example\"}"))?
+    assert [d.title() for d in c.destinations] == ["telegram", "night"]
+    assert mail("")?.cover == awatch.Cover.Start && mail(",\"tls\":\"implicit\"")?.cover == awatch.Cover.Whole
+    let d = first("{\"type\":\"email\",\"server\":\"mail.example:465\",\"from\":\"a@b.example\",\"to\":[\"c@d.example\"]}")?
+    assert d.kind is .Email(m) && m.cover == awatch.Cover.Whole && m.port == 465
+}
+
+test "N4 N6: what Telegram, PagerDuty and Teams get" {
+    let name = "shop \"1\" @everyone *x*"
+    let t = tree(first("{\"type\":\"telegram\",\"token\":\"1:x\",\"chat\":\"-100\"}")?.body(down(name)))?
+    assert field(t, "chat_id") == "-100" && !field(t, "text").contains("@everyone") && field(t, "text").contains("@\u{2060}everyone") && field(t, "parse_mode") == ""
+    let p = first("{\"type\":\"pagerduty\",\"key\":\"k1\"}")?
+    let long = "€".repeat(100)
+    let (a, z) = (tree(p.body(down(long)))?, tree(p.body(back(long)))?)
+    assert field(a, "event_action") == "trigger" && field(z, "event_action") == "resolve" && field(a, "routing_key") == "k1"
+    assert field(a, "dedup_key") == field(z, "dedup_key") && field(a, "dedup_key").len() <= 255 && field(a, "dedup_key").ends_with("@1797897600123")
+    assert p.body(down(name)).contains("\"severity\":\"critical\"") && !p.body(back(name)).contains("payload")
+    let m = first("{\"type\":\"teams\",\"url\":\"https://t.example\"}")?.body(down(name))
+    assert field(tree(m)?, "type") == "message" && m.contains("\"type\":\"TextRun\",\"text\":\"DOWN: shop") && !m.contains("TextBlock\",\"text")
+}
+
+priv fn tree(text: str) -> std.json.Value fails { awatch.BadConfig } {
+    try { std.json.decode_value_bytes(std.bytes.of_str(text), 64)? } catch { _ => fail awatch.BadConfig { message: "not JSON: $text" } }
+}
+
+/// A text, or nothing.
+priv fn field(v: std.json.Value, name: str) -> str {
+    let found: Option<std.json.Value> = try v.get(name)
+    if found is .Some(x) && x is .Str { value } { value.clone() } else { "" }
+}
+
+test "N6: each goes to its own address, and only 2xx counts" {
+    for (one, url) in [("{\"type\":\"telegram\",\"token\":\"1:x\",\"chat\":\"-100\"}", "https://api.telegram.org/bot1:x/sendMessage"), ("{\"type\":\"pagerduty\",\"key\":\"k\"}", "https://events.pagerduty.com/v2/enqueue"),
+        ("{\"type\":\"telegram\",\"token\":\"1:x\",\"chat\":\"-100\",\"url\":\"https://own.example/\"}", "https://own.example/bot1:x/sendMessage")] {
+        provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            for status in [202u16, 400] {
+                http.ClientStubCtrl.set_default_reply(.Some(.Ok { status }))
+                assert first(one)?.send(down("a"), acore.Millis { ms: 0 }).is_none() == (status == 202)
+            }
+            for r in http.ClientStubCtrl.requests() { assert r.url == url }
+        }
+    }
+}
+
+/// Plays a whole conversation. `replies` are what the server says, in order.
+priv fn play(m: awatch.Mail, replies: Vec<str>) -> (Vec<str>, awatch.Turn) fails { awatch.BadConfig } {
+    let l = awatch.Letter.new(m.clone(), "Subject: x\r\n\r\nbody\r\n")
+    let said: Vec<str> = []
+    let input = std.bytes.Bytes.new()
+    for r in replies {
+        input.push_str(r)
+        let .Some((code, lines)) = awatch.take_reply(mut input)? else { fail awatch.BadConfig { message: "half an answer" } }
+        match l.answer(code, lines) {
+            .Say(text) => said.push(text)
+            .StartTls => { said.push("(TLS)"); said.push(l.secured()) }
+            other => return (said, other)
+        }
+    }
+    (said, .Failed("no end"))
+}
+
+test "N7: a whole letter, with STARTTLS, a login and two recipients" {
+    let (said, end) = play(mail(",\"user\":\"u\",\"password\":\"p\"")?, ["220 hi\r\n", "250-mail.example\r\n250-STARTTLS\r\n250 AUTH PLAIN\r\n", "220 go\r\n", "250-mail.example\r\n250 AUTH LOGIN PLAIN\r\n", "235 ok\r\n", "250 ok\r\n", "250 ok\r\n", "251 ok\r\n", "354 go\r\n", "250 taken\r\n"])?
+    assert end == awatch.Turn.Sent
+    assert said == ["EHLO devour\r\n", "STARTTLS\r\n", "(TLS)", "EHLO devour\r\n", "AUTH PLAIN AHUAcA==\r\n", "MAIL FROM:<devour@a.example>\r\n", "RCPT TO:<x@b.example>\r\n", "RCPT TO:<y@b.example>\r\n", "DATA\r\n", "Subject: x\r\n\r\nbody\r\n.\r\n"]
+}
+
+test "N7: without STARTTLS nothing is said, and every refusal ends it" {
+    let m = mail(",\"user\":\"u\",\"password\":\"p\"")?
+    let (said, end) = play(m, ["220 hi\r\n", "250-mail.example\r\n250 AUTH PLAIN\r\n"])?
+    assert said == ["EHLO devour\r\n"] && end == awatch.Turn.Failed("the mail server does not offer STARTTLS")
+    let good: Vec<str> = ["220 hi\r\n", "250-m\r\n250-STARTTLS\r\n250 AUTH PLAIN\r\n", "220 go\r\n", "250-m\r\n250 AUTH PLAIN\r\n", "235 ok\r\n", "250 ok\r\n", "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 taken\r\n"]
+    for i in 0..good.len() {
+        let some = [good[k].clone() for k in 0..i]
+        some.push("554 5.7.1 s3cret\r\n")
+        let (said, end) = play(m, some)?
+        assert end is .Failed(why) && why.contains("554") && !why.contains("s3cret")
+        if i < 4 { for s in said { assert !s.starts_with("AUTH") } }
+        if i < 9 { for s in said { assert !s.contains("body") } }
+    }
+}
+
+test "N7: answers in any pieces, and what is no answer" {
+    let whole = "250-one\r\n250-\r\n250 three\r\n220 next\r\n"
+    for cut in 0..whole.len() + 1 {
+        let input = std.bytes.Bytes.new()
+        let got: Vec<(u32, Vec<str>)> = []
+        for part in [whole[0..cut].clone(), whole[cut..whole.len()].clone()] {
+            input.push_str(part)
+            while awatch.take_reply(mut input)? is .Some(r) { got.push(r) }
+        }
+        assert got == [(250, ["one", "", "three"]), (220, ["next"])] && input.len() == 0
+    }
+    for bad in ["HTTP/1.1 400\r\n", "99 x\r\n", "\r\n", "2500 x\r\n", "é20 x\r\n"] {
+        let input = std.bytes.Bytes.new()
+        input.push_str(bad)
+        assert (try awatch.take_reply(mut input)).is_err()
+    }
+    let input = std.bytes.Bytes.new()
+    for _ in 0u64..70_000 { input.push_byte('2') }
+    assert (try awatch.take_reply(mut input)).is_err()
+}
+
+priv fn id_of(t: str) -> str { let at = try { t.find("Message-ID: ")? } catch { _ => 0 }; t[at..at + 60].clone() }
+
+test "N1 N4 N7: no name can add a header, and a repeat has the same id" {
+    let m = mail("")?
+    let odd = down("shop\r\nBcc: x@evil.example\r\n\r\n.\r\n")
+    let text = m.letter(odd, acore.Millis { ms: 1_797_897_600_123 })
+    let end = try { text.find("\r\n\r\n")? } catch { _ => 0 }
+    assert end > 0
+    let head = text[0..end].clone()
+    assert head.contains("From: Devour <devour@a.example>\r\nTo: <x@b.example>,\r\n <y@b.example>\r\n") && head.contains("Date: Tue, 22 Dec 2026 00:00:00 +0000\r\n") && !head.contains("evil")
+    for line in text.split("\r\n") { assert line.len() <= 200 && line != "." }
+    for i in 0..text.len() { assert text.byte(i) < 0x80 }
+    assert id_of(text) == id_of(m.letter(odd, acore.Millis { ms: 1_797_999_600_123 }))
+    // The body says what every destination says.
+    let packed = ""
+    let rest = text[end + 4..text.len()].clone()
+    for line in rest.split("\r\n") { packed.push(line.clone()) }
+    assert std.text.from_utf8_lossy(std.enc.base64_decode_vec(packed, .Standard)?) == "${awatch.sentence(odd, odd.check)}\n"
+}

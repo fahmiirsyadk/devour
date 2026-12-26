@@ -1,0 +1,232 @@
+namespace astore
+
+/// Stores one batch for every day, each in its own partition with its own logs.
+priv fn fill(mut store: SqliteStore, from: u32, to: u32) needs { std.sys.Fs } fails { StoreError } {
+    for n in from..to { put(mut store, [item(n.to_u64(), b"x")])? }
+}
+
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+    out.sort()
+    out
+}
+
+/// Logs without their database: the next database of that name would read them.
+priv fn orphans(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = names(dir)?
+    let count: u64 = 0
+    for name in all {
+        for end in BESIDE {
+            if name.ends_with(end) && !all.contains(name[0..name.len() - end.len()].clone()) { count += 1 }
+        }
+    }
+    count
+}
+
+test "R4 R7: only the files of an old day go, whatever else is in the directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-old")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let store = SqliteStore.open(dir)?
+        defer SqliteStore.close(move store)
+        fill(mut store, 1, 6)?
+        for end in BESIDE { std.sys.write_text("${part_path(dir, 1)}$end", "left by a crash")? }
+        let foreign = ["notes.txt", "telemetry-1970-01-02.db.bak", "telemetry-1970-1-2.db", "telemetry-1970-01-02.db-walnut", "telemetry-1970-01-02"]
+        for name in foreign { std.sys.write_text(std.path.join(dir, name), "mine")? }
+        assert store.expired(acore.Day { n: 5 }, 3)? == [acore.Day { n: 1 }, acore.Day { n: 2 }]
+        for day in store.expired(acore.Day { n: 5 }, 3)? { store.delete_day(day)? }
+        assert stored_days(dir)? == [acore.Day { n: 5 }, acore.Day { n: 4 }, acore.Day { n: 3 }]
+        assert is_gone(dir, acore.Day { n: 1 }) && !is_gone(dir, acore.Day { n: 3 })
+        assert orphans(dir)? == 0
+        for name in foreign { assert std.sys.Fs.read_text(std.path.join(dir, name))? == "mine" }
+        for n in 3u32..6 { assert bodies(dir, n)?.len() == 1 }
+        store.delete_day(acore.Day { n: 1 })? // again: nothing to do
+        // Left by a late reader; the logs may belong to somebody.
+        for name in ["telemetry-1970-01-02.db-shm", "telemetry-1970-01-03.db-wal", "telemetry-2070-01-01.db-shm"] { std.sys.write_text(std.path.join(dir, name), "x")? }
+        let before = names(dir)?
+        store.sweep(acore.Day { n: 5 })?
+        assert names(dir)? == [name.clone() for name in before if name != "telemetry-1970-01-02.db-shm"]
+    }
+}
+
+test "R7: the open partition is never deleted, also with a wrong clock" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-open")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        fill(mut store, 1, 4)?
+        assert store.expired(acore.Day { n: 9_999 }, 1)? == [acore.Day { n: 1 }, acore.Day { n: 2 }]
+        store.delete_day(acore.Day { n: 3 })?
+        assert bodies(tmp.path(), 3)?.len() == 1
+        put(mut store, [item(3, b"y")])?
+        assert bodies(tmp.path(), 3)?.len() == 2
+    }
+}
+
+test "R4 R8: a directory with the name of a partition stays and is an error; a link goes, its target stays" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-odd")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let store = SqliteStore.open(dir)?
+        defer SqliteStore.close(move store)
+        std.sys.Fs.create_dir_mode(part_path(dir, 1), 0o777)?
+        let target = std.path.join(dir, "precious")
+        std.sys.write_text(target, "keep")?
+        std.sys.Fs.symlink(target, part_path(dir, 2))?
+        assert (try store.delete_day(acore.Day { n: 1 })) is .Err(.Io(_))
+        assert std.sys.Fs.exists(part_path(dir, 1))?
+        store.delete_day(acore.Day { n: 2 })?
+        assert is_gone(dir, acore.Day { n: 2 })
+        assert std.sys.Fs.read_text(target)? == "keep"
+    }
+}
+
+test "D6: a reader that is open keeps reading a day that is deleted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-read")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        put(mut store, [item(1, b"a"), item(1, b"b")])?
+        fill(mut store, 2, 3)?
+        let reader = Reader.open(tmp.path(), acore.Day { n: 1 })?
+        defer reader.close()
+        let .Some(last) = reader.previous(.Traces, std.i64.MAX, .None)? else { std.test.fail_msg("nothing stored"); return }
+        store.delete_day(acore.Day { n: 1 })?
+        assert reader.previous(.Traces, last.id, .None)? is .Some(first) && first.body == std.slice.to_vec(b"a")
+        match move (try Reader.open(tmp.path(), acore.Day { n: 1 })) {
+            .Ok(r) => { r.close(); std.test.fail_msg("opened a deleted day") }
+            .Err(_) => ()
+        }
+        assert is_gone(tmp.path(), acore.Day { n: 1 })
+        // Looking for it did not make an empty one.
+        assert orphans(tmp.path())? == 0
+    }
+}
+
+/// Days 1 to 3 with logs beside them, as after a crash of the server.
+priv fn three_days() needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
+    let store = SqliteStore.open("/data")?
+    defer SqliteStore.close(move store)
+    fill(mut store, 1, 4)?
+}
+
+priv fn with_logs() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for n in 1u32..3 {
+        for end in BESIDE {
+            std.sys.Fs.write("${part_path("/data", n)}$end", [1, 2, 3])?
+        }
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/data"))?
+}
+
+/// The same work in the wrong order, to show that the test below sees it (R7).
+priv fn delete_wrongly(dir: str, day: acore.Day) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, partition_file_name(day))
+    let _ = remove_if_there(path)?
+    for end in BESIDE { let _ = remove_if_there("$path$end")? }
+}
+
+/// Loses power at step `cut` of deleting days 1 and 2. Returns whether there was
+/// such a step, and how many logs were left without their database.
+priv fn cut_once(right: bool, cut: u64, before: bool, seed: u64) -> (bool, u64) needs { std.sys.Fs, std.sys.Random, std.sim.Disk, std.test.Asserts } fails { StoreError, std.sys.IoError, bsqlite.Error } {
+    three_days()?
+    with_logs()?
+    let store = SqliteStore.open("/data")?
+    defer SqliteStore.close(move store)
+    let _ = std.sim.Disk.run(.Cut { at: cut, before })?
+    for n in 1u32..3 {
+        let day = acore.Day { n }
+        if right { let _ = try store.delete_day(day) } else { let _ = try delete_wrongly("/data", day) }
+    }
+    let hit = std.sim.Disk.run(.CutState)? is .Cut { hit: h, .. } && h
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    let left = orphans("/data")?
+    if right {
+        // What stays is whole, and the rest is found and finished.
+        if bodies("/data", 3)?.len() != 1 { std.test.fail_msg("day 3 is damaged at step $cut") }
+        for day in store.expired(acore.Day { n: 3 }, 1)? { store.delete_day(day)? }
+        let rest = names("/data")?
+        for name in rest { if !name.starts_with("telemetry-1970-01-04.db") { std.test.fail_msg("$name is left after step $cut") } }
+    }
+    (hit, left)
+}
+
+test "R7: power loss at every step leaves no log without its database, and the rest goes next time" {
+    let steps: u64 = 0
+    loop {
+        let any = false
+        for before in [true, false] {
+            for seed in 0u64..CRASH_SEEDS {
+                provide { std.sim.SimDisk() } {
+                    provide { std.sys.SimFs, std.sys.Random.Live } {
+                        let (hit, left) = cut_once(true, steps + 1, before, seed)?
+                        any = any || hit
+                        assert left == 0
+                    }
+                }
+            }
+        }
+        if !any { break }
+        steps += 1
+    }
+    assert steps == 10 // for each day three logs, a sync and the partition
+}
+
+test "R7: that check sees the wrong order" {
+    let found: u64 = 0
+    for cut in 1u64..9 {
+        for seed in 0u64..CRASH_SEEDS {
+            provide { std.sim.SimDisk() } {
+                provide { std.sys.SimFs, std.sys.Random.Live } {
+                    let (_, left) = cut_once(false, cut, false, seed)?
+                    found += left
+                }
+            }
+        }
+    }
+    assert found > 0
+}
+
+/// Deletes day 1 with one fault, and then again without. Returns whether the
+/// fault was reported.
+priv fn fail_once(f: std.sim.SimFsFaults) -> bool needs { std.sys.Fs, std.sys.Random, std.sim.Disk, std.test.Asserts } fails { StoreError, std.sys.IoError, bsqlite.Error } {
+    three_days()?
+    with_logs()?
+    let store = SqliteStore.open("/data")?
+    defer SqliteStore.close(move store)
+    std.sim.Disk.faults(f)
+    let failed = (try store.delete_day(acore.Day { n: 1 })) is .Err(_)
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    if failed && store.expired(acore.Day { n: 3 }, 2)? != [acore.Day { n: 1 }] { std.test.fail_msg("a failed day is not found again") }
+    store.delete_day(acore.Day { n: 1 })?
+    store.sweep(acore.Day { n: 3 })?
+    if !is_gone("/data", acore.Day { n: 1 }) || orphans("/data")? != 0 { std.test.fail_msg("something of day 1 is left") }
+    if bodies("/data", 3)?.len() != 1 { std.test.fail_msg("day 3 is damaged") }
+    failed
+}
+
+test "R8: an error at any step is reported, and the next attempt finishes" {
+    // The disk counts from its start, also what makes the three days. So go on
+    // until the faults have passed the deletion.
+    for on_sync in [true, false] {
+        let failures: u64 = 0
+        let since: u64 = 0
+        let at: u64 = 1
+        while at < 20_000 && since < 40 {
+            provide { std.sim.SimDisk() } {
+                provide { std.sys.SimFs, std.sys.Random.Live } {
+                    let f = std.sim.SimFsFaults { eio_at: if on_sync { at } else { 0 }, space: 0, meta_eio_at: if on_sync { 0 } else { at } }
+                    if fail_once(f)? { failures += 1; since = 0 } else if failures > 0 { since += 1 }
+                }
+            }
+            at += 1
+        }
+        // One sync; a look and a removal for each of the four files, and a look at
+        // the directory and its opening for the sync.
+        assert failures == (if on_sync { 1u64 } else { 10u64 })
+    }
+}

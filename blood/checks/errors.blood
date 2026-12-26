@@ -1,0 +1,135 @@
+/// Groups of errors and the alerts on requests and errors of the finished program, with a
+/// webhook and `kill -9` (SPEC K1-K6, W9, W10).
+namespace checks
+
+/// A request to `pay` that failed because of this, or went well.
+priv fn paid(ms: u64, trace: u64, failed: str) -> str {
+    let id = "${std.text.repeat("0", 32)}$trace"
+    let event = if failed == "" { "" } else { ",\"events\":[{\"name\":\"exception\",\"attributes\":[${attribute("exception.type", "BankTimeout")},${attribute("exception.message", failed)}]}]" }
+    spans("pay", ["{\"traceId\":\"${id[id.len() - 32..id.len()]}\",\"spanId\":\"00f067aa0ba902b7\",\"name\":\"charge\",\"kind\":2,\"startTimeUnixNano\":\"1000000000\",\"endTimeUnixNano\":\"${1_000_000_000 + ms * 1_000_000}\",\"status\":{\"code\":${if failed == "" { "1" } else { "2" }}}$event}"])
+}
+
+priv fn groups(program: str, folder: str, more: Vec<str>) -> Vec<std.json.Value> needs { std.sys.Process } fails { Failed } {
+    let args: Vec<str> = ["errors", "--json", "--data-dir", folder.clone()]
+    for a in more { args.push(a.clone()) }
+    items_at(parsed(run(program, args, .None)?.out)?, "groups")
+}
+
+/// Waits until the group of this kind has the count and the state.
+priv fn group_is(program: str, folder: str, kind: str, count: u64, state: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    // K6: five seconds.
+    let limit = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let all = groups(program, folder, ["--all"])?
+        for g in all { if text_at(g, "kind") == kind && text_at(g, "count") == "$count" && text_at(g, "state") == state { return text_at(g, "id") } }
+        must(std.sys.Clock.now() < limit, "K6: no $kind with $count that is $state: ${cut(std.text.show(all))}")?
+        pause(50)
+    }
+    ""
+}
+
+priv fn mark(program: str, folder: str, option: str, id: str, want: str) needs { std.sys.Process } fails { Failed } {
+    let r = run(program, ["errors", option.clone(), id[0..8].clone(), "--data-dir", folder.clone()], .None)?
+    must(r.code == 0 && r.out.contains(want), "K5: $option: ${r.out}${r.err}")?
+}
+
+priv fn life(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let (folder, file) = ("$root/errors", "$root/errors.json")
+    std.sys.Fs.write(file, std.bytes.of_str("{\"alerts\":[{\"name\":\"new errors\",\"errors\":\"new\",\"within_seconds\":10,\"every_seconds\":1},{\"name\":\"slow\",\"requests\":\"p95_ms\",\"above\":500,\"at_least\":5,\"within_seconds\":10,\"every_seconds\":1}],\"webhook\":{\"url\":\"http://127.0.0.1:$port/\"},\"allow_private_addresses\":true}")) ?? ()
+    let more: Vec<str> = ["--uptime", file.clone()]
+    must(groups(program, folder, [])?.is_empty(), "K1: errors before there is a folder")?
+    let sent: u64 = 0
+    let id = ""
+    // Killed again and again while it counts (K3).
+    for round in 0u64..4 {
+        let s = Server.start_with(program, folder, more)?
+        {
+            errdefer s.kill()
+            for _ in 0..25 { sent += 1; s.send("/v1/traces", paid(20, sent, "no answer after $sent ms, s3cret"))?; s.send("/v1/traces", paid(20, 10_000 + sent, ""))? }
+            s.send("/v1/logs", logs("mail", [log(wall_ns(), 17, "queue ${round * 7} is full", ""), log(wall_ns(), 9, "fine", "")]))?
+            pause(1_200 + round.to_i64() * 400)
+        }
+        s.kill()
+    }
+    let s = Server.start_with(program, folder, more)?
+    {
+        errdefer s.kill()
+        id = group_is(program, folder, "BankTimeout", sent, "new")?
+        let all = groups(program, folder, [])?
+        must(all.len() == 2, "K2: ${all.len()} groups: ${cut(std.text.show(all))}")?
+        for g in all { if text_at(g, "source") == "log" { must(text_at(g, "count") == "4" && text_at(g, "service") == "mail" && text_at(g, "message") == "queue 0 is full", "K1: ${std.text.show(g)}")? } }
+        // The kind and the service, but not the message (W7, W10).
+        let first = hook_has(hook, 1, 3_000)?[0].clone()
+        must(text_at(parsed(first)?, "check") == "new errors" && first.contains("BankTimeout in pay") && !first.contains("s3cret"), "W10: $first")?
+        // Nothing new for a while.
+        let got = hook_has(hook, 2, 14_000)?
+        must(text_at(parsed(got[1])?, "event") == "resolved", "W10: ${got[1]}")?
+        mark(program, folder, "--resolve", id, "resolved")?
+        let _ = group_is(program, folder, "BankTimeout", sent, "resolved")?
+        must(groups(program, folder, [])?.len() == 1, "K5: a resolved one is still shown")?
+        s.send("/v1/traces", paid(20, 77_777, "no answer after 5 ms, s3cret"))?
+        let _ = group_is(program, folder, "BankTimeout", sent + 1, "back")?
+        let got = hook_has(hook, 3, 4_000)?
+        must(got[2].contains("1 new error in 10s: BankTimeout in pay"), "W10: ${got[2]}")?
+        mark(program, folder, "--ignore", id, "ignored")?
+        must(text_at(parsed(hook_has(hook, 4, 4_000)?[3])?, "event") == "resolved", "W10: an ignored one still tells")?
+        let one = parsed(run(program, ["errors", id.clone(), "--json", "--data-dir", folder.clone()], .None)?.out)?
+        must(text_at(one, "last_trace_id").ends_with("77777") && items_at(one, "hours").len() >= 1, "K4: ${std.text.show(one)}")?
+        mark(program, folder, "--reopen", id, "open again")?
+        // W9
+        for i in 0u64..6 { s.send("/v1/traces", paid(900, 80_000 + i, ""))? }
+        let got = hook_has(hook, 5, 4_000)?
+        must(text_at(parsed(got[4])?, "check") == "slow" && got[4].contains(" ms above 500 ms (pay, last 10s)"), "W9: ${got[4]}")?
+        // Silence does not mean that it is fast again (W3); fast requests do.
+        pause(12_000)
+        must(hook_count(hook) == 5, "W3: resolved by silence")?
+        for i in 0u64..6 { s.send("/v1/traces", paid(20, 90_000 + i, ""))? }
+        must(text_at(parsed(hook_has(hook, 6, 4_000)?[5])?, "event") == "resolved", "W9: not resolved")?
+    }
+    s.end()?
+    // The same in the terminal and for agents.
+    let t = Term.start(program, ["tui", "--data-dir", folder.clone()], 140, 40, [("NO_MOTION", "1")])?
+    {
+        errdefer t.kill()
+        let _ = t.sees("DEVOUR")?
+        t.keys("6")
+        let _ = t.until("the errors") { l => line_with(l, "BankTimeout: no answer").contains("${sent + 1} new") && any_has(l, "This error") }?
+        t.keys("/bank\r")
+        let _ = t.until("nothing with a small letter") { l => !any_has(l, "BankTimeout: no") }?
+        t.keys("\u{1b}")
+        let _ = t.sees("BankTimeout: no answer")?
+        t.keys("/Bank\r")
+        let _ = t.until("only this one") { l => any_has(l, "BankTimeout: no answer") && !any_has(l, "queue 0") }?
+        t.keys("\r")
+        let _ = t.sees("Enter: whole trace")?
+        t.keys("\r")
+        let _ = t.sees("1 spans")?
+    }
+    t.kill()
+    let mcp = Agent.start(program, folder, false)?
+    {
+        errdefer mcp.kill()
+        let e = parsed(mcp.good("list_error_groups", "{\"service\":\"pay\"}")?)?
+        must(all_at(e, "groups", "id") == [id.clone()], "list_error_groups")?
+    }
+    mcp.kill()
+    let wrong: Vec<(Vec<str>, i64)> = [(["errors", "zz"], 2), (["errors", "--limit", "0"], 2), (["errors", "--resolve"], 2), (["errors", "ffffffffffffffff", "--data-dir", folder.clone()], 1)]
+    for (args, code) in wrong {
+        must(run(program, [a.clone() for a in args], .None)?.code == code, "wrong: ${std.text.show(args)}")?
+    }
+}
+
+pub fn check_errors(program: str, root: str) -> bool needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let hook = std.sync.Mutex.new(Hook {})
+    let port = std.sync.Channel.new<u16>(1)
+    let result = scope {
+        let listening = fork { listen(hook, port) }
+        let result = try life(program, root, hook, port.recv() ?? 0)
+        hook.with { mut h => h.over = true }
+        listening.join_ok()
+        result
+    }
+    let _ = std.sync.Mutex.into_inner(move hook)
+    std.sync.Channel.release(move port)
+    told("errors in groups, and alerts on requests", result)
+}

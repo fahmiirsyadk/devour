@@ -1,0 +1,346 @@
+/// What is known about all uptime checks (SPEC section 4, U4-U7, N1-N3, N5, N8, N9, E5). Pure:
+/// memory is the truth, the caller stores copies of it and sends the notices.
+namespace acore
+
+/// Most checks (SPEC C12) and most notices that wait to be sent (N3).
+pub const MAX_CHECKS: u64 = 50
+pub const MAX_NOTICES: u64 = 1_000
+/// Hours that could not be stored and are kept for another attempt. With a storage
+/// that fails for longer, the oldest counts are lost.
+pub const MAX_UNSAVED_HOURS: u64 = 48
+
+const MS_PER_HOUR: u64 = 3_600_000
+
+/// Exact counts of one check in one UTC hour (U4).
+@derive(Copy, std.Eq, std.Show, std.Hash)
+pub struct HourCount {
+    /// Hours since 1970.
+    pub hour: u64,
+    pub up: u64 = 0,
+    pub failed: u64 = 0,
+    /// Time to answer, only of what was up.
+    pub took_sum_ms: u64 = 0,
+    pub took_max_ms: u64 = 0,
+}
+
+@derive(std.Eq, std.Show, std.Hash)
+pub struct Incident {
+    pub check: str,
+    pub since: Millis,
+    /// `None` while it is open.
+    pub until: Option<Millis>,
+    /// Why the check failed when it opened.
+    pub reason: str,
+    /// Whether `check` names an alert (W8).
+    pub alert: bool = false,
+}
+
+/// Notices about one check, or about all, are held back until then (N8).
+@derive(std.Eq, std.Show, std.Hash)
+pub struct Pause {
+    /// `None`: everything.
+    pub check: Option<str>,
+    pub from: Millis,
+    pub until: Millis,
+}
+
+/// A clock from before its beginning is wrong, and then it does not hold (N9).
+pub fn Pause.holds(p: Pause, check: str, now: Millis) -> bool {
+    if now.ms < p.from.ms || now.ms >= p.until.ms { return false }
+    p.is_about(check)
+}
+
+priv fn Pause.is_about(p: Pause, check: str) -> bool { if p.check is .Some(name) { name == check } else { true } }
+
+/// One thing to tell people. Together, `check` and `since` name the incident (N1).
+@derive(std.Eq, std.Show, std.Hash)
+pub struct Notice {
+    pub check: str,
+    pub since: Millis,
+    /// `None`: it went down. Otherwise when it recovered.
+    pub until: Option<Millis>,
+    pub reason: str,
+    /// Whether `check` names an alert (W8).
+    pub alert: bool = false,
+    /// The destination it waits for. The one of `webhook` has no name.
+    pub to: str = "",
+    /// Held back from its beginning until now (N8), so surely nobody heard of it.
+    pub held: bool = false,
+}
+
+/// When it happened.
+pub fn Notice.at(n: Notice) -> Millis { n.until ?? n.since }
+
+/// The last thing that is known of a check, as it is stored.
+@derive(std.Eq, std.Show, std.Hash)
+pub struct LastSeen {
+    pub check: str,
+    pub every_ms: u64,
+    pub at: Millis,
+    pub up: bool,
+    /// Empty when up.
+    pub reason: str,
+    pub took_ms: u64,
+    /// Whether `check` names an alert (W8).
+    pub alert: bool = false,
+}
+
+/// What a prober found.
+pub struct Observation {
+    /// Which check: its place in the list given to `UptimeBook.new`.
+    pub index: u64,
+    pub at: Millis,
+    pub took_ms: u64,
+    /// `None` when up.
+    pub failure: Option<str>,
+    /// It is up only as far as is known, which closes no incident (W3).
+    pub unsure: bool = false,
+}
+
+/// What was stored before a restart, for one check.
+pub struct Remembered {
+    pub check: str,
+    pub last_at: Millis,
+    pub open: Option<Incident>,
+    /// The counts of the hour of `last_at`.
+    pub hour: Option<HourCount>,
+    /// Whether `check` names an alert (W8).
+    pub alert: bool = false,
+}
+
+@derive(std.Eq, std.Hash)
+struct Watched {
+    monitor: Monitor,
+    last_at: Option<Millis>,
+    last: Option<LastSeen>,
+    current: Option<HourCount>,
+    /// Full hours that are not stored yet, oldest first.
+    unsaved: Vec<HourCount>,
+    dirty: bool,
+}
+
+@derive(std.Eq, std.Hash)
+pub struct UptimeBook {
+    priv checks: Vec<Watched>,
+    /// Opened or closed since the last `saved`.
+    priv incidents: Vec<Incident>,
+    /// Not sent yet, oldest first.
+    priv notices: Vec<Notice>,
+    /// Who is told (N5).
+    priv destinations: Vec<str>,
+    priv pauses: Vec<Pause>,
+    priv notices_changed: bool,
+    priv dropped: u64,
+}
+
+/// Everything that has to be stored. Storing it twice changes nothing (U7).
+pub struct Unsaved {
+    pub last: Vec<LastSeen>,
+    pub hours: Vec<(str, HourCount)>,
+    pub incidents: Vec<Incident>,
+    /// All notices that wait. Others that are stored were sent.
+    pub notices: Option<Vec<Notice>>,
+}
+
+pub fn Unsaved.is_empty(u: Unsaved) -> bool {
+    u.last.is_empty() && u.hours.is_empty() && u.incidents.is_empty() && u.notices.is_none()
+}
+
+/// `remembered` and `notices` come from the storage. Incidents of checks that are
+/// not in `configs` any more are closed without a notice, at the time of their last
+/// observation (E5).
+pub fn UptimeBook.new(move configs: Vec<CheckConfig>, move remembered: Vec<Remembered>, move notices: Vec<Notice>) -> UptimeBook {
+    let checks: Vec<Watched> = []
+    let known: Vec<(str, bool)> = []
+    for cfg in move configs {
+        let name = cfg.name().to_owned()
+        let monitor: Option<Monitor> = .None
+        let last_at: Option<Millis> = .None
+        let current: Option<HourCount> = .None
+        for r in remembered {
+            // An alert that has the name of an old check is another thing.
+            if r.check != name || r.alert != cfg.is_alert() { continue }
+            current = r.hour
+            if r.open is .Some(i) {
+                monitor = .Some(Monitor.resume(cfg.clone(), i.since, r.last_at))
+                last_at = .Some(r.last_at)
+            }
+        }
+        known.push((name, cfg.is_alert()))
+        checks.push(Watched {
+            monitor: monitor ?? Monitor.new(cfg),
+            last_at, last: .None, current, unsaved: [], dirty: false,
+        })
+    }
+    let incidents: Vec<Incident> = []
+    for r in remembered {
+        if r.open is .Some(i) && !known.contains((r.check.clone(), r.alert)) {
+            incidents.push(Incident { check: i.check.clone(), since: i.since, until: .Some(r.last_at), reason: i.reason.clone(), alert: i.alert })
+        }
+    }
+    UptimeBook { checks, incidents, notices, destinations: [""], pauses: [], notices_changed: false, dropped: 0 }
+}
+
+/// Everything is told to these from now on. What waits for others is dropped (N5).
+pub fn UptimeBook.tell_to(mut b: UptimeBook, move names: Vec<str>) {
+    let kept: Vec<Notice> = []
+    for n in move std.mem.replace<Vec<Notice>>(mut b.notices, []) { if names.contains(n.to) { kept.push(n) } else { b.notices_changed = true } }
+    b.notices = kept
+    b.destinations = names
+}
+
+/// These hold from now on, and no others (N8).
+pub fn UptimeBook.pause(mut b: UptimeBook, move pauses: Vec<Pause>, now: Millis) {
+    b.pauses = pauses
+    b.release(now)
+}
+
+/// Lets go what is not held back any more. Call it before `unsaved`: that it may be sent has to
+/// be stored before it is, or a restart would take it for something that nobody heard of.
+pub fn UptimeBook.release(mut b: UptimeBook, now: Millis) {
+    for i in 0..b.notices.len() {
+        if b.notices[i].held && !b.is_held(b.notices[i].check, now) { b.notices[i].held = false; b.notices_changed = true }
+    }
+}
+
+priv fn UptimeBook.is_held(b: UptimeBook, check: str, now: Millis) -> bool {
+    for p in b.pauses { if p.holds(check, now) { return true } }
+    false
+}
+
+/// Takes one observation in. Time never goes back or stands still: an earlier one
+/// counts as made just after the last (U2), so no two incidents of a check begin at
+/// the same time. Returns what there is to tell, if anything; it is in the queue of
+/// notices already.
+pub fn UptimeBook.observe(mut b: UptimeBook, o: Observation) -> Option<Notice> {
+    if o.unsure && o.failure.is_none() && b.state(o.index) is .Down { .. } { return .None }
+    let at = o.at
+    if b.checks[o.index].last_at is .Some(l) { if at.ms <= l.ms { at = Millis { ms: l.ms + 1 } } }
+    b.checks[o.index].last_at = .Some(at)
+    let check = b.checks[o.index].monitor.config().name().to_owned()
+    let alert = b.checks[o.index].monitor.config().is_alert()
+    let up = o.failure.is_none()
+    let reason = if o.failure is .Some(text) { text.clone() } else { "" }
+    let note = try { b.checks[o.index].monitor.observe(at, if up { .Up } else { .Failed })? } catch { _ => .None } // never stale, see above
+    // An alert has no uptime.
+    if !alert { b.checks[o.index].count(at, up, o.took_ms) }
+    b.checks[o.index].last = .Some(LastSeen {
+        check: check.clone(), every_ms: b.checks[o.index].monitor.config().interval_ms(), at, up, reason: reason.clone(), took_ms: o.took_ms, alert,
+    })
+    b.checks[o.index].dirty = true
+    let told: Option<Notice> = match note {
+        .None => .None
+        .Some(.Down { at: since, .. }) => .Some(Notice { check, since, until: .None, reason, alert })
+        .Some(.Recovered { at: until, down_since, .. }) => .Some(Notice { check, since: down_since, until: .Some(until), reason: "", alert })
+    }
+    if told is .Some(n) {
+        b.remember(Incident { check: n.check.clone(), since: n.since, until: n.until, reason: n.reason.clone(), alert })
+        b.tell_all(n)
+    }
+    told
+}
+
+priv fn Watched.count(mut w: Watched, at: Millis, up: bool, took_ms: u64) {
+    let hour = at.ms / MS_PER_HOUR
+    let c = w.current ?? HourCount { hour }
+    if c.hour != hour {
+        if w.unsaved.len() >= MAX_UNSAVED_HOURS { let _ = try w.unsaved.remove(0) }
+        w.unsaved.push(c)
+        c = HourCount { hour }
+    }
+    if up {
+        c.up += 1
+        c.took_sum_ms = c.took_sum_ms.saturating_add(took_ms)
+        c.took_max_ms = std.num.max(c.took_max_ms, took_ms)
+    } else {
+        c.failed += 1
+    }
+    w.current = .Some(c)
+}
+
+/// Only grows while nothing can be stored, and then the oldest go.
+priv fn UptimeBook.remember(mut b: UptimeBook, move i: Incident) {
+    if b.incidents.len() >= MAX_NOTICES { let _ = try b.incidents.remove(0) }
+    b.incidents.push(i)
+}
+
+/// An incident that was held back from its beginning to its end is not told (N8).
+priv fn UptimeBook.tell_all(mut b: UptimeBook, n: Notice) {
+    let held = b.is_held(n.check, n.at())
+    for to in b.destinations.clone() {
+        if held && n.until.is_some() && b.forget(n, to) { continue }
+        b.tell(Notice { to: to.clone(), held, ..n.clone() })
+    }
+}
+
+/// Removes the beginning of this incident, if it was held back until now.
+priv fn UptimeBook.forget(mut b: UptimeBook, n: Notice, to: str) -> bool {
+    for i in 0..b.notices.len() {
+        let w = b.notices[i].clone()
+        if !w.held || w.to != to || w.check != n.check || w.since != n.since { continue }
+        let _ = try b.notices.remove(i)
+        b.notices_changed = true
+        return true
+    }
+    false
+}
+
+priv fn UptimeBook.tell(mut b: UptimeBook, move n: Notice) {
+    let (waiting, oldest): (u64, Option<u64>) = (0, .None)
+    for i in 0..b.notices.len() { if b.notices[i].to == n.to { waiting += 1; if oldest.is_none() { oldest = .Some(i) } } }
+    if waiting >= MAX_NOTICES && oldest is .Some(i) {
+        let _ = try b.notices.remove(i)
+        b.dropped += 1
+    }
+    b.notices.push(n)
+    b.notices_changed = true
+}
+
+/// The oldest notice for this destination that is not held back. They go one at a time, in
+/// order for each check (N1).
+pub fn UptimeBook.next_for(b: UptimeBook, to: str, now: Millis) -> Option<Notice> {
+    for i in 0..b.notices.len() {
+        let n = b.notices[i].clone()
+        if n.to != to || n.held || b.is_held(n.check, now) { continue }
+        return .Some(n)
+    }
+    .None
+}
+
+/// `n` was sent, or given up (N2). Something else may be first by now (N3).
+pub fn UptimeBook.settle(mut b: UptimeBook, n: Notice) {
+    for i in 0..b.notices.len() {
+        if b.notices[i] == n {
+            let _ = try b.notices.remove(i)
+            b.notices_changed = true
+            return
+        }
+    }
+}
+
+/// Notices that were dropped because too many waited (N3), since the last call.
+pub fn UptimeBook.take_dropped(mut b: UptimeBook) -> u64 { std.mem.replace(mut b.dropped, 0) }
+
+pub fn UptimeBook.unsaved(b: UptimeBook) -> Unsaved {
+    let out = Unsaved { last: [], hours: [], incidents: b.incidents.clone(), notices: if b.notices_changed { .Some(b.notices.clone()) } else { .None } }
+    for w in b.checks {
+        if !w.dirty { continue }
+        let name = w.monitor.config().name().to_owned()
+        if w.last is .Some(l) { out.last.push(l.clone()) }
+        for h in w.unsaved { out.hours.push((name.clone(), h)) }
+        if w.current is .Some(h) { out.hours.push((name, h)) }
+    }
+    out
+}
+
+/// What `unsaved` returned is stored. Nothing may happen in between.
+pub fn UptimeBook.saved(mut b: UptimeBook) {
+    b.incidents = []
+    b.notices_changed = false
+    for i in 0..b.checks.len() {
+        b.checks[i].unsaved = []
+        b.checks[i].dirty = false
+    }
+}
+
+pub fn UptimeBook.state(b: UptimeBook, index: u64) -> State { b.checks[index].monitor.state() }

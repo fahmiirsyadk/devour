@@ -1,0 +1,135 @@
+/// Sends notices to where people look (SPEC N1, N2, N4, N6).
+namespace awatch
+
+/// Longest time for one attempt over HTTP (L3).
+priv const SEND_MS: u64 = 10_000
+/// First and longest pause between attempts, and when to give up (N2).
+pub const FIRST_PAUSE_MS: u64 = 1_000
+pub const LONGEST_PAUSE_MS: u64 = 60_000
+pub const GIVE_UP_MS: u64 = 86_400_000
+pub const TRY_AT_LEAST_MS: u64 = 3_600_000
+
+/// One attempt. `None` when the destination took it, otherwise why not.
+pub fn Destination.send(d: Destination, n: acore.Notice, now: acore.Millis) -> Option<str> needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if d.kind is .Email(mail) { return mail.send(n, now) }
+    let request = http.ClientRequest.post(d.url)
+        .with_timeout(http.ClientTimeout { connect_ms: SEND_MS, headers_ms: SEND_MS, total_ms: SEND_MS, idle_ms: SEND_MS })
+        .with_json_body(d.body(n))
+    let request = request.with_header("user-agent", AGENT) ?? { return .Some("internal: header") }
+    match move (try http.Client.open(request)) {
+        .Ok(answer) => {
+            let status = answer.status
+            answer.close_quiet()
+            if status >= 200 && status < 300 { .None } else { .Some("status $status") }
+        }
+        .Err(e) => .Some(why(e))
+    }
+}
+
+/// What is posted to its URL.
+pub fn Destination.body(d: Destination, n: acore.Notice) -> str {
+    let out = std.bytes.Bytes.new()
+    match d.kind {
+        .Json => {
+            out.push_str("{\"event\":")
+            std.json.push_str(mut out, match (n.alert, n.until.is_none()) { (false, true) => "down", (false, false) => "recovered", (true, true) => "alert", (true, false) => "resolved" })
+            put_text(mut out, ",\"id\":", notice_id(n))
+            put_text(mut out, ",\"check\":", n.check)
+            put_text(mut out, ",\"since\":", time_text(n.since))
+            if n.until is .Some(t) { put_text(mut out, ",\"until\":", time_text(t)) }
+            put_text(mut out, ",\"reason\":", n.reason)
+            put_text(mut out, ",\"text\":", sentence(n, n.check))
+            out.push_str("}")
+        }
+        .Slack => {
+            // Slack gives a meaning only to these three, once they are escaped.
+            let name = n.check.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            put_text(mut out, "{\"text\":", sentence(n, name))
+            out.push_str("}")
+        }
+        .Discord => {
+            put_text(mut out, "{\"content\":", sentence(n, n.check))
+            out.push_str(",\"allowed_mentions\":{\"parse\":[]}}")
+        }
+        // A card shows a RichTextBlock as it is; a TextBlock would format it.
+        .Teams => {
+            out.push_str("{\"type\":\"message\",\"attachments\":[{\"contentType\":\"application/vnd.microsoft.card.adaptive\",\"content\":{\"type\":\"AdaptiveCard\",\"version\":\"1.4\",\"body\":[{\"type\":\"RichTextBlock\",\"inlines\":[{\"type\":\"TextRun\"")
+            put_text(mut out, ",\"text\":", sentence(n, n.check))
+            out.push_str("}]}]}}]}")
+        }
+        // Without parse_mode nothing is formatted, and a name after @ is broken up so that it calls nobody.
+        .Telegram { chat } => {
+            put_text(mut out, "{\"chat_id\":", chat)
+            put_text(mut out, ",\"text\":", sentence(n, n.check).replace("@", "@\u{2060}"))
+            out.push_str(",\"link_preview_options\":{\"is_disabled\":true}}")
+        }
+        .PagerDuty { key } => {
+            put_text(mut out, "{\"routing_key\":", key)
+            put_text(mut out, ",\"event_action\":", if n.until.is_none() { "trigger" } else { "resolve" })
+            put_text(mut out, ",\"dedup_key\":", notice_key(n))
+            if n.until.is_none() {
+                put_text(mut out, ",\"payload\":{\"summary\":", sentence(n, n.check))
+                put_text(mut out, ",\"source\":", n.check)
+                put_text(mut out, ",\"timestamp\":", time_text(n.since))
+                put_text(mut out, ",\"severity\":", if n.alert { "error" } else { "critical" })
+                out.push_str("}")
+            }
+            out.push_str("}")
+        }
+        .Email(_) => ()
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, before: str, value: str) {
+    out.push_str(before)
+    std.json.push_str(mut out, value)
+}
+
+/// The same for both notices of an incident, and when one is sent again (N1).
+pub fn notice_id(n: acore.Notice) -> str { "${n.check}@${n.since.ms}" }
+
+/// The same with a limited length, for those that need one.
+priv fn notice_key(n: acore.Notice) -> str {
+    let end = std.num.min(n.check.len(), 200)
+    while !n.check.is_char_boundary(end) { end -= 1 }
+    "${n.check[0..end]}@${n.since.ms}"
+}
+
+/// One line for people.
+pub fn sentence(n: acore.Notice, name: str) -> str {
+    if n.alert {
+        return match n.until {
+            .None => "ALERT: $name (${n.reason}) since ${time_text(n.since)}",
+            .Some(t) => "RESOLVED: $name after ${long(t.ms.saturating_sub(n.since.ms))}, since ${time_text(n.since)}",
+        }
+    }
+    match n.until {
+        .None => "DOWN: $name (${n.reason}) since ${time_text(n.since)}",
+        .Some(t) => "RECOVERED: $name after ${long(t.ms.saturating_sub(n.since.ms))}, down since ${time_text(n.since)}",
+    }
+}
+
+priv fn two(n: u64) -> str { "${n / 10 % 10}${n % 10}" }
+
+/// UTC, always with three digits of milliseconds.
+pub fn time_text(t: acore.Millis) -> str {
+    let s = t.ms / 1_000
+    "${acore.day_of(t).iso()}T${two(s / 3_600 % 24)}:${two(s / 60 % 60)}:${two(s % 60)}.${t.ms / 100 % 10}${t.ms / 10 % 10}${t.ms % 10}Z"
+}
+
+/// `2d 3h`, `3h 5m`, `5m 7s` or `7s`.
+pub fn long(ms: u64) -> str {
+    let s = ms / 1_000
+    if s >= 86_400 { return "${s / 86_400}d ${s % 86_400 / 3_600}h" }
+    if s >= 3_600 { return "${s / 3_600}h ${s % 3_600 / 60}m" }
+    if s >= 60 { return "${s / 60}m ${s % 60}s" }
+    "${s}s"
+}
+
+/// The pause after the `failures`th failed attempt: 1 s, doubling, at most 60 s.
+pub fn pause_ms(failures: u32) -> u64 {
+    let pause = FIRST_PAUSE_MS
+    for _ in 1..std.num.min(failures, 7) { pause = pause * 2 }
+    std.num.min(pause, LONGEST_PAUSE_MS)
+}

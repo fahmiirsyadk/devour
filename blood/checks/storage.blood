@@ -1,0 +1,298 @@
+/// What `devour serve` stores, against everything that can happen to a program and its disk:
+/// SIGKILL, a disk that hangs, fails or is full, and old days that are deleted while others read
+/// (SPEC S1-S4, S7, I7, E3, E4, L1, L2, L4, R4-R6, D6). Needs strace and user namespaces.
+///
+/// The files are read by `bsqlite`, which also wrote them. Where the `sqlite3` program is
+/// installed, it judges them too.
+namespace checks
+
+/// Reads and unpacks the next stored log batch after `after`, updating `after`.
+fn next_log_body(mut r: astore.Reader, mut after: i64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Failed } {
+    let next = try { r.next(.Logs, after)? } catch { e => fail Failed { message: e.message() } }
+    let .Some(b) = next else { return .None }
+    after = b.id
+    let .Some((_, packing)) = b.format else { fail Failed { message: "an unknown format" } }
+    let body = acore.unpack(packing, b.body, 67_108_864) ?? { fail Failed { message: "a damaged body" } }
+    .Some(move body)
+}
+
+/// The number in the text of every stored log, in the order in which it was stored.
+priv fn stored_numbers(folder: str) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Failed } {
+    let out: Vec<u64> = []
+    let days = try { astore.stored_days(folder)? } catch { e => fail Failed { message: e.message() } }
+    for i in 0..days.len() {
+        let day = days[days.len() - 1 - i]
+        let path = "$folder/${astore.partition_file_name(day)}"
+        sound(path)?
+        let r = try { astore.Reader.open(folder, day)? } catch { e => fail Failed { message: e.message() } }
+        defer r.close()
+        let after: i64 = 0
+        while next_log_body(mut r, mut after)? is .Some(body) {
+            let text = std.text.from_utf8_lossy(body)
+            let at = text.find("number ") ?? { fail Failed { message: "another body: ${cut(text)}" } }
+            let digits = ""
+            for c in text[at + 7..text.len()].chars() { if c >= '0' && c <= '9' { std.text.push_char(mut digits, c) } else { break } }
+            must(text == numbered(number(digits) ?? 0), "S7: not as it was sent: ${cut(text)}")?
+            out.push(number(digits) ?? 0)
+        }
+    }
+    out
+}
+
+/// By real SQLite, if there is one.
+priv fn sound(path: str) needs { std.sys.Process } fails { Failed } {
+    let r = try run("sqlite3", ["-readonly", path.clone(), "PRAGMA integrity_check"], .None)
+    if r is .Ok(x) && x.code == 0 { must(x.out.trim() == "ok", "S4: ${cut(x.out)}")? }
+}
+
+/// One log; long enough that it is compressed.
+priv fn numbered(n: u64) -> str { logs("x", [log(1, 9, "number $n ${std.text.repeat("${(n * 7_919) % 1_000} ", 80)}", "")]) }
+
+/// Sends `count` logs from `from` on over one connection. Gives how many were answered with 200.
+priv fn send_from(url: str, from: u64, count: u64) -> u64 needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    let w = Wire.open(url)?
+    defer w.close()
+    let good: u64 = 0
+    for n in from..from + count {
+        w.send(request("POST /v1/logs", "content-type: application/json\r\n", std.bytes.of_str(numbered(n))))
+        if w.answer(true)?.status == 200 { good += 1 }
+    }
+    good
+}
+
+/// I7, S3, S4: killed again and again, every answered batch that was stored is there once and in
+/// order, and nothing is there that was not sent.
+priv fn killed(program: str, folder: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let sent: u64 = 0
+    let lost: u64 = 0
+    for round in 0u64..25 {
+        let s = Server.start_with(program, folder, ["--batch", "4"])?
+        let (url, pid) = (s.url.clone(), s.child.pid())
+        // Killed while more is coming, each time a little later.
+        let done = scope {
+            let killing = fork { pause(5 + round.to_i64() * 7); std.sys.Process.kill(pid, 9) ?? () }
+            let n: u64 = 0
+            while n < 100_000 && (send_from(url, sent + n, 1) ?? 0) == 1 { n += 1 }
+            killing.join_ok()
+            n
+        }
+        s.kill()
+        let there = stored_numbers(folder)?
+        let last: Option<u64> = .None
+        for n in there { must(last is .None || last is .Some(l) && n > l, "S3 S4: $n again or out of order")?; last = .Some(n) }
+        // The last one may be stored although its answer did not come through.
+        must(last is .None || last is .Some(l) && l <= sent + done, "a log that nobody sent")?
+        // What was answered a second ago is on the disk (L1); only the last moment can be lost.
+        let kept: u64 = 0
+        for n in there { if n >= sent { kept += 1 } }
+        lost += done.saturating_sub(kept)
+        sent += done + 1
+    }
+    must(sent > 200, "too little was sent: $sent")?
+    // Stored without being asked, without waiting for a shutdown (L1).
+    let s = Server.start(program, folder)?
+    {
+        errdefer s.kill()
+        must(send_from(s.url, sent, 50)? == 50, "after the kills")?
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        loop {
+            pause(200)
+            let now = stored_numbers(folder)?
+            let all = true
+            for n in sent..sent + 50 { if !now.contains(n) { all = false; break } }
+            if all || std.sys.Clock.now() >= deadline { break }
+        }
+    }
+    s.kill()
+    let there = stored_numbers(folder)?
+    for n in sent..sent + 50 { must(there.contains(n), "L1: $n is lost before shutdown")? }
+}
+
+/// S7, H9: from many clients with four threads, each one's in order.
+priv fn many_threads(program: str, folder: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let s = Server.start_with(program, folder, ["--threads", "4", "--queue", "1000"])?
+    let url = s.url.clone()
+    let sent = scope {
+        let a = fork { send_from(url, 1_000, 60) ?? 0 }
+        let b = fork { send_from(url, 2_000, 60) ?? 0 }
+        let c = fork { send_from(url, 3_000, 60) ?? 0 }
+        let d = fork { send_from(url, 4_000, 60) ?? 0 }
+        a.join_ok() + b.join_ok() + c.join_ok() + d.join_ok()
+    }
+    let r = s.end_with()?
+    must(sent == 240 && r.out.contains("stored 240 batches, lost 0"), "S7: $sent: ${r.out}")?
+    let there = stored_numbers(folder)?
+    must(there.len() == 240, "S7: ${there.len()} there")?
+    for client in 1u64..5 {
+        let next = client * 1_000
+        for n in there { if n / 1_000 == client { must(n == next, "S3: $n and not $next")?; next += 1 } }
+        must(next == client * 1_000 + 60, "S3: client $client")?
+    }
+    // One runnable thread is enough for all tasks.
+    let c = Child.start("env", ["BLOOD_THREADS=1", program.clone(), "serve", "--listen", "127.0.0.1:0", "--data-dir", "$folder-one"])?
+    {
+        errdefer c.kill()
+        let line = c.line()?
+        must(send_from(line["listening on ".len()..line.len()].clone(), 0, 5)? == 5, "one thread")?
+        pause(800)
+        must(stored_numbers("$folder-one")?.len() == 5, "L1: one thread")?
+    }
+    c.signal(15)
+    must(c.end()?.code == 0, "one thread: its end")?
+}
+
+/// E3, L2, L4: a disk that fails, and one that hangs.
+priv fn bad_disk(program: str, folder: str) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let s = Server.start_with(program, folder, ["--queue", "2", "--batch", "1"])?
+    {
+        errdefer s.kill()
+        let _ = try std.os.remove_all(folder)
+        std.sys.Fs.write(folder, b"not a directory".to_vec()) ?? ()
+        let good = send_from(s.url, 0, 6)?
+        must(good >= 1 && good < 6, "H8: $good of 6 taken without a disk")?
+        pause(1_200)
+    }
+    let Server { child, .. } = move s
+    let start = std.sys.Clock.now()
+    child.signal(15)
+    let r = child.end()?
+    must(r.code == 1 && r.out.contains("stored 0 batches, lost ") && r.err.contains("storage: retrying: ") && std.sys.Clock.now() - start < 11_000_000_000, "E3: ${r.code}: ${cut(r.out)} ${cut(r.err)}")?
+
+    // Every sync takes a minute.
+    let c = Child.start("strace", ["-f", "-qq", "-o", "/dev/null", "-e", "trace=fdatasync,fsync", "-e", "inject=fdatasync,fsync:delay_enter=60000000:when=4+", program.clone(), "serve", "--listen", "127.0.0.1:0", "--data-dir", "$folder-slow", "--write-timeout-ms", "500"])?
+    let pid: u64 = 0
+    let said = ""
+    {
+        errdefer c.kill()
+        let line = c.line()?
+        let url = line["listening on ".len()..line.len()].clone()
+        pid = number(run("pgrep", ["-P", "${c.pid()}"], .None)?.out.trim()) ?? 0
+        must(pid > 0, "no program below strace")?
+        errdefer { std.sys.Process.kill(pid, 9) ?? () }
+        must(send_from(url, 0, 3)? == 3, "before it hangs")?
+        pause(1_500)
+        must(send_from(url, 3, 1)? == 1, "L4: the server waits for the disk")?
+        std.sys.Process.kill(pid, 15) ?? ()
+        let start = std.sys.Clock.now()
+        while !said.starts_with("stored ") { said = c.line()? }
+        must(std.sys.Clock.now() - start < 11_000_000_000 && !said.contains("lost 0"), "L2: $said")?
+    }
+    std.sys.Process.kill(pid, 9) ?? ()
+    c.kill()
+}
+
+/// Copies of today's partition for the days before it. Gives their names, the newest first.
+priv fn old_days(program: str, folder: str, count: u64) -> Vec<str> needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    if (astore.stored_days(folder) ?? []).is_empty() {
+        let s = Server.start(program, folder)?
+        { errdefer s.kill(); must(send_from(s.url, 7, 1)? == 1, "the first day")? }
+        s.end()?
+    }
+    let days = astore.stored_days(folder) ?? []
+    must(days.len() > 0, "no partition")?
+    let data = std.sys.Fs.read("$folder/${astore.partition_file_name(days[0])}") ?? { fail Failed { message: "no partition" } }
+    let out: Vec<str> = []
+    for n in 1..count + 1 {
+        let name = astore.partition_file_name(acore.Day { n: days[0].n - n.to_u32() })
+        std.sys.Fs.write("$folder/$name.new", data.clone()) ?? { fail Failed { message: "cannot write $name" } }
+        std.sys.Fs.rename("$folder/$name.new", "$folder/$name") ?? { fail Failed { message: "cannot rename $name" } }
+        out.push(name)
+    }
+    out
+}
+
+/// R4-R6, D6
+priv fn deleted(program: str, folder: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let names = old_days(program, folder, 6)?
+    let others = ["telemetry-2001-01-01.db.bak", "config.json"]
+    for name in others { std.sys.Fs.write("$folder/$name", [1u8]) ?? () }
+    Server.start(program, folder)?.end()?
+    must((astore.stored_days(folder) ?? []).len() == 7, "R6: something is deleted without being asked")?
+    let s = Server.start_with(program, folder, ["--retention-days", "3"])?
+    {
+        errdefer s.kill()
+        let limit = std.sys.Clock.now() + 10_000_000_000
+        while (astore.stored_days(folder) ?? []).len() > 3 { must(std.sys.Clock.now() < limit, "R5: old days stay")?; pause(20) }
+    }
+    let r = s.end_with()?
+    must(r.err.contains("retention: 4 old days deleted"), "R5: ${r.err}")?
+    for i in 0..names.len() { must((std.sys.Fs.exists("$folder/${names[i]}") ?? false) == (i < 2), "R5: ${names[i]}")? }
+    for name in others { must(std.sys.Fs.exists("$folder/$name") ?? false, "R4: $name is gone")? }
+    // Days that vanish while others read them are no error.
+    let over = std.sync.WaitFlag.new()
+    let result = scope {
+        let a = fork { reads_on(program, folder, over) }
+        let b = fork { reads_on(program, folder, over) }
+        let result = try deletes_on(program, folder)
+        over.notify_all()
+        let (a, b) = (a.join_ok(), b.join_ok())
+        if a != "" { fail_with(a) } else if b != "" { fail_with(b) } else { result }
+    }
+    std.sync.WaitFlag.close(move over)
+    result?
+}
+
+priv fn fail_with(why: str) -> Result<(), Failed> { .Err(Failed { message: why.clone() }) }
+
+priv fn reads_on(program: str, folder: str, over: std.sync.WaitFlag) -> str needs { std.sys.Process } {
+    while !over.is_set() {
+        match (try run(program, ["logs", "--json", "--limit", "10000", "--data-dir", folder.clone()], .None)) {
+            .Ok(r) => if r.code != 0 { return "D6: ${cut(r.err)}" }
+            .Err(e) => return e.message.clone()
+        }
+    }
+    ""
+}
+
+priv fn deletes_on(program: str, folder: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    for _ in 0..4 {
+        let _ = old_days(program, folder, 59)?
+        let s = Server.start_with(program, folder, ["--retention-days", "1"])?
+        {
+            errdefer s.kill()
+            let limit = std.sys.Clock.now() + 10_000_000_000
+            while (astore.stored_days(folder) ?? []).len() > 1 { must(std.sys.Clock.now() < limit, "R5: old days stay")?; pause(10) }
+        }
+        s.end()?
+    }
+}
+
+/// E3, L5, on a disk of 12 MB that `check_storage` made for it: old days make room for today.
+pub fn full_disk(program: str, folder: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } { told("a full disk", try on_full_disk(program, folder)) }
+
+priv fn on_full_disk(program: str, folder: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let names = old_days(program, folder, 4)?
+    for name in names { std.sys.Fs.write("$folder/$name-wal", Vec.filled<u8>(1_000_000, 0u8)) ?? () }
+    let _ = try run("sh", ["-c", "cat /dev/zero > \"$0/filler\"", folder.clone()], .None)
+    let s = Server.start_with(program, folder, ["--retention-days", "9"])?
+    { errdefer s.kill(); let _ = send_from(s.url, 100, 3)?; pause(1_000) }
+    let Server { child, .. } = move s
+    child.signal(15)
+    let r = child.end()?
+    must(r.code == 1 && r.err.contains("storage: retrying: "), "E3: ${r.code}: ${cut(r.err)}")?
+    let s = Server.start_with(program, folder, ["--retention-days", "2"])?
+    {
+        errdefer s.kill()
+        must(send_from(s.url, 200, 3)? == 3, "L5: not taken")?
+        let limit = std.sys.Clock.now() + 10_000_000_000
+        while (astore.stored_days(folder) ?? []).len() > 2 && std.sys.Clock.now() < limit { pause(10) }
+    }
+    let r = s.end_with()?
+    must(r.out.contains("stored 3 batches, lost 0") && r.err.contains("3 old days"), "L5: ${cut(r.out)} ${cut(r.err)}")?
+}
+
+priv fn full(program: str, own: str, folder: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    std.sys.Fs.make_dir_all(folder) ?? ()
+    let r = run("unshare", ["-Urm", "sh", "-c", "mount -t tmpfs -o size=12m t \"$2\" && exec \"$1\" full-disk \"$0\" \"$2\"", program.clone(), own.clone(), folder.clone()], .None)?
+    must(r.code == 0, "needs unprivileged user namespaces: ${cut(r.err)}")?
+}
+
+/// `own` is this program, which has to run again on the small disk.
+pub fn check_storage(program: str, root: str, own: str) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let a = told("killed again and again", try killed(program, "$root/killed"))
+    let b = told("many threads, and one", try many_threads(program, "$root/threads"))
+    let c = told("a disk that fails, and one that hangs", try bad_disk(program, "$root/bad"))
+    let d = told("old days deleted while others read", try deleted(program, "$root/days"))
+    let e = told("a full disk", try full(program, own, "$root/full"))
+    a && b && c && d && e
+}

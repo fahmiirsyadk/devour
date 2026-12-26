@@ -1,0 +1,355 @@
+/// `devour uptime`: how the checks and alerts stand (SPEC U5, W8), and pausing its notices (N8).
+namespace devour
+
+pub const UPTIME_HELP: str = "Show the uptime checks, the alerts and the last incidents.
+
+USAGE: devour uptime [options]
+
+OPTIONS:
+  --incidents <number>   0 to 1000, default 10
+  --pause <name>         send no notices about this check or alert, for the time of --for
+  --pause-all            send no notices at all, for the time of --for
+  --for <time>           how long: 30m, 2h or 7d; 1m to 30d
+  --resume <name>        send them again
+  --resume-all           end every pause
+  --data-dir <directory> default devour-data
+  --json                 one JSON document instead of text
+
+It can be used while `devour serve` runs. The percentages count the checks that were
+made; time in which Devour did not run is not known and not counted. The exit code
+is 3 if a check is down or an alert fires, and 1 if the data could not be read.
+
+During a pause everything is still checked and shown. What began and ended in it is never
+told; what is still wrong when it ends is told then.
+
+To check URLs, start `devour serve --uptime <file>` with a file like this:
+
+  {
+    \"checks\": [
+      {
+        \"name\": \"shop\",
+        \"url\": \"https://shop.example/health\",
+        \"every_seconds\": 60,
+        \"timeout_ms\": 10000,
+        \"fail_after\": 3,
+        \"recover_after\": 1,
+        \"expect_status\": 200
+      },
+      { \"name\": \"database\", \"tcp\": \"db.example:5432\" },
+      { \"name\": \"name\", \"dns\": \"shop.example\", \"expect_address\": \"203.0.113.7\" },
+      { \"name\": \"certificate\", \"certificate\": \"shop.example\", \"days_left\": 14 },
+      { \"name\": \"nightly backup\", \"heartbeat\": \"backup\", \"every_seconds\": 86400, \"grace_seconds\": 1800 }
+    ],
+    \"alerts\": [
+      { \"name\": \"payment errors\", \"service\": \"pay\", \"severity\": \"error\", \"at_least\": 10 },
+      { \"name\": \"long queue\", \"metric\": \"queue.size\", \"above\": 100, \"fail_after\": 3 },
+      { \"name\": \"slow shop\", \"service\": \"shop\", \"environment\": \"production\", \"requests\": \"p95_ms\", \"above\": 500 },
+      { \"name\": \"failures\", \"requests\": \"failed_percent\", \"above\": 5 },
+      { \"name\": \"new errors\", \"errors\": \"new\" }
+    ],
+    \"scrape\": [
+      { \"name\": \"node\", \"url\": \"http://db.example:9100/metrics\", \"every_seconds\": 15, \"labels\": { \"env\": \"live\" } }
+    ],
+    \"notify\": [
+      { \"type\": \"slack\", \"url\": \"https://hooks.example/abc\" },
+      { \"type\": \"telegram\", \"token\": \"<from BotFather>\", \"chat\": \"-1001234567890\" },
+      { \"type\": \"pagerduty\", \"key\": \"<integration key>\" },
+      { \"type\": \"email\", \"server\": \"smtp.example:587\", \"user\": \"devour\", \"password\": \"<password>\",
+        \"from\": \"devour@shop.example\", \"to\": [\"ops@shop.example\"] }
+    ],
+    \"allow_private_addresses\": false
+  }
+
+A check has a name and one of url, tcp, dns, certificate and heartbeat; the rest can be left
+out. For a url without expect_status, 200 to 399 is up.
+Only TLS 1.3 is supported, and for a url only IPv4: a server without them shows as down.
+
+A heartbeat is down when the job does not report in every_seconds + grace_seconds (300):
+
+  curl -fsS -X POST http://127.0.0.1:4318/heartbeat/backup
+
+End the path with /fail to report a failure. With an ingest key, add
+-H \"authorization: Bearer <key>\".
+
+An alert looks at stored data. On logs: at_least so many in the last within_seconds (300),
+with the severity or higher, from the service, with the text of contains. An alert of any kind
+can have an environment, and then looks only at data of that one. On a metric: above
+or below a number, for any of its series; a sum that only grows counts per second, and a
+histogram is its average. Without data an alert stays as it is, or fires with
+alert_without_data. On requests: p50_ms, p95_ms, p99_ms, failed_percent or per_second, above
+or below a number, for the service or for any of them, if there were at_least (10) in that
+time. On errors: new ones, and those that came back (see `devour errors --help`). It looks every_seconds (10), fires after fail_after (1) and is
+resolved after recover_after (1) looks in a row.
+
+scrape fetches pages of metrics in the text format of Prometheus and stores them, with `up`
+(1 or 0) for each target. `bearer` is a key to send. A target on this computer or in a private
+network needs allow_private_addresses. See the numbers with `devour metrics`.
+
+notify lists who is told, up to 10. The types json, slack, discord and teams need a url. An email
+is only sent over TLS: from the start with port 465, otherwise with STARTTLS; \"tls\" can be
+implicit, starttls, or off for a server in a private network without a password. Give a \"name\"
+to each if there are two of one type. The older \"webhook\": { \"url\": .., \"format\": .. } still works.
+
+There can be any of checks, alerts and scrape. Keep the file private: it holds secrets.
+"
+
+/// How a check stands. After three missed turns nothing is known any more.
+priv fn standing(l: acore.LastSeen, down: bool, now: acore.Millis) -> str {
+    if now.ms > l.at.ms.saturating_add(l.every_ms.saturating_mul(3)).saturating_add(60_000) { return "unknown" }
+    if l.alert { return if down { "firing" } else if l.up { "ok" } else { "pending" } }
+    if down { "down" } else if l.up { "up" } else { "failing" }
+}
+
+priv struct Sum { priv up: u64 = 0, priv failed: u64 = 0, priv took: u64 = 0 }
+
+priv fn sum_of(hours: Vec<acore.HourCount>) -> Sum {
+    let s = Sum {}
+    for h in hours { s.up += h.up; s.failed += h.failed; s.took = s.took.saturating_add(h.took_sum_ms) }
+    s
+}
+
+/// With two digits, rounded down: 100% means that nothing failed (U5).
+pub fn percent(up: u64, failed: u64) -> str {
+    let all = up + failed
+    if all == 0 { return "-" }
+    let parts = up * 10_000 / all
+    "${parts / 100}.${parts / 10 % 10}${parts % 10}%"
+}
+
+priv fn padded(s: str, width: u64) -> str {
+    let out = s.clone()
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    for _ in n..std.num.max(width, n) { out.push(" ") }
+    out
+}
+
+/// One check as it stands now.
+priv struct CheckRow {
+    priv last: acore.LastSeen,
+    priv state: str,
+    priv open: Option<acore.Incident>,
+    /// Its notices are held back until then (N8).
+    priv paused: Option<acore.Millis>,
+    /// The last 24 hours, and the last 30 days.
+    priv day: Sum,
+    priv month: Sum,
+}
+
+/// `incidents` must have every one that is open.
+priv fn check_rows(mut reader: astore.UptimeReader, incidents: Vec<acore.Incident>, now: acore.Millis) -> Vec<CheckRow> needs { std.sys.Fs } fails { astore.StoreError } {
+    let hour = now.ms / 3_600_000
+    let out: Vec<CheckRow> = []
+    let pauses = reader.pauses()?
+    for last in reader.seen()? {
+        let open: Option<acore.Incident> = .None
+        for x in incidents { if x.check == last.check && x.alert == last.alert && x.until.is_none() { open = .Some(x.clone()) } }
+        let day = sum_of(reader.hours(last.check, hour.saturating_sub(23), hour)?)
+        let month = sum_of(reader.hours(last.check, hour.saturating_sub(719), hour)?)
+        out.push(CheckRow { last: last.clone(), state: standing(last, open.is_some(), now), open, paused: paused_until(pauses, last.check, now), day, month })
+    }
+    out
+}
+
+/// The alerts are apart: the first are the checks.
+priv fn apart(rows: Vec<CheckRow>) -> (Vec<CheckRow>, Vec<CheckRow>) { ([r.clone() for r in rows if !r.last.alert], [r.clone() for r in rows if r.last.alert]) }
+
+/// Whether people should look.
+pub fn is_trouble(state: str) -> bool { state == "down" || state == "firing" }
+
+priv fn uptime_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let data_dir = "devour-data"
+    let limit: u64 = 10
+    // What to pause or resume; an empty name is everything.
+    let pause: Option<str> = .None
+    let resume: Option<str> = .None
+    let long: Option<u64> = .None
+    let i: u64 = 0
+    while i < args.len {
+        let name = args[i].clone()
+        i += 1
+        if name == "--help" { say(UPTIME_HELP.trim_end()); return 0 }
+        if name == "--json" { continue }
+        if name == "--pause-all" { pause = .Some(""); continue }
+        if name == "--resume-all" { resume = .Some(""); continue }
+        let known = name == "--data-dir" || name == "--incidents" || name == "--pause" || name == "--resume" || name == "--for"
+        if !known || i == args.len {
+            std.sys.Stdio.eprintln("devour uptime: ${if known { "$name needs a value" } else { "unknown option $name" }}\nRun `devour uptime --help`.")
+            return 2
+        }
+        let value = args[i].clone()
+        i += 1
+        if name == "--data-dir" { data_dir = value; continue }
+        if (name == "--pause" || name == "--resume") && value == "" { std.sys.Stdio.eprintln("devour uptime: $name needs the name of a check or an alert"); return 2 }
+        if name == "--pause" { pause = .Some(value); continue }
+        if name == "--resume" { resume = .Some(value); continue }
+        if name == "--for" {
+            long = length_ms(value)
+            if long is .Some(ms) && ms >= SHORTEST_PAUSE_MS && ms <= LONGEST_PAUSE_FOR_MS { continue }
+            std.sys.Stdio.eprintln("devour uptime: --for $value is not a time from 1m to 30d, such as 30m, 2h or 7d")
+            return 2
+        }
+        limit = std.num.parse_u64(value) ?? 1_001
+        if limit > 1_000 { std.sys.Stdio.eprintln("devour uptime: --incidents $value is outside 0..=1000"); return 2 }
+    }
+    if pause.is_some() && resume.is_some() { std.sys.Stdio.eprintln("devour uptime: pause and resume do not go together"); return 2 }
+    if pause.is_some() != long.is_some() { std.sys.Stdio.eprintln("devour uptime: ${if long.is_some() { "--for needs --pause or --pause-all" } else { "a pause needs --for, such as --for 2h" }}"); return 2 }
+    if pause.is_some() || resume.is_some() { return try { change_pauses(data_dir, pause, resume, long ?? 0)? } catch { e => { std.sys.Stdio.eprintln("devour uptime: ${e.message()}"); 1 } } }
+    try { show_uptime(data_dir, limit, json)? } catch { e => { std.sys.Stdio.eprintln("devour uptime: ${e.message()}"); 1 } }
+}
+
+/// Limits of a pause (N9).
+priv const SHORTEST_PAUSE_MS: u64 = 60_000
+priv const LONGEST_PAUSE_FOR_MS: u64 = 30 * 86_400_000
+
+/// `30m`, `2h` or `7d`.
+priv fn length_ms(text: str) -> Option<u64> {
+    if text.len() < 2 { return .None }
+    let unit: u64 = match text.byte(text.len() - 1) { 'm' => 60_000, 'h' => 3_600_000, 'd' => 86_400_000, _ => return .None }
+    let n = std.num.parse_u64(text[0..text.len() - 1]) ?? { return .None }
+    .Some(n.saturating_mul(unit))
+}
+
+/// N8. An empty name is everything.
+priv fn change_pauses(data_dir: str, pause: Option<str>, resume: Option<str>, long: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { astore.StoreError } {
+    if !(try { std.sys.Fs.exists(std.path.join(data_dir, astore.UPTIME_FILE))? } catch { _ => false }) {
+        std.sys.Stdio.eprintln("no check or alert ever ran here; see `devour uptime --help`")
+        return 1
+    }
+    let name = pause.clone() ?? resume.clone() ?? ""
+    let which: Option<str> = if name == "" { .None } else { .Some(name.clone()) }
+    if pause.is_some() {
+        let now = wall_now()
+        let until = acore.Millis { ms: now.ms + long }
+        if !astore.pause_notices(data_dir, which, now, until)? { std.sys.Stdio.eprintln("no check or alert is called ${plain(name)}; see `devour uptime`"); return 1 }
+        say("no notices about ${if name == "" { "anything" } else { plain(name) }} until ${awatch.time_text(until)}")
+        return 0
+    }
+    if !astore.resume_notices(data_dir, which)? { std.sys.Stdio.eprintln(if name == "" { "nothing is paused" } else { "there is no pause of ${plain(name)}" }); return 1 }
+    say(if name == "" { "notices are sent again" } else { "notices about ${plain(name)} are sent again" })
+    0
+}
+
+/// When the pause of this check ends, if one holds now.
+priv fn paused_until(pauses: Vec<acore.Pause>, check: str, now: acore.Millis) -> Option<acore.Millis> {
+    let last: Option<acore.Millis> = .None
+    for p in pauses { if p.holds(check, now) && (last.is_none() || last is .Some(t) && t.ms < p.until.ms) { last = .Some(p.until) } }
+    last
+}
+
+priv fn show_uptime(data_dir: str, limit: u64, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { astore.StoreError } {
+    if json {
+        let (out, any_down) = uptime_document(data_dir, true, .Some(limit))?
+        out.push_byte(0x0a)
+        if (try std.sys.Stdio.write_out(out)).is_err() { return 1 }
+        return if any_down { 3 } else { 0 }
+    }
+    let reader = match move astore.UptimeReader.open(data_dir)? {
+        .Some(r) => move r
+        .None => { std.sys.Stdio.eprintln("no check or alert ever ran here; see `devour uptime --help`"); return 0 }
+    }
+    defer reader.close()
+    let now = wall_now()
+    // Enough to find every incident that is open: there is one at most for a check.
+    let incidents = reader.incidents(1_000)?
+    let (rows, alerts) = apart(check_rows(mut reader, incidents, now)?)
+    let waiting = reader.waiting()?
+    let out = std.bytes.Bytes.new()
+    let any_down = false
+    let widest: u64 = 5
+    for r in rows { let n: u64 = 0; for _ in plain(r.last.check).chars() { n += 1 }; widest = std.num.max(widest, n) }
+    if !rows.is_empty() { out.push_str("${padded("CHECK", widest)}  STATE    24 HOURS  30 DAYS   ANSWER    LAST CHECK\n") }
+    for r in rows {
+        let l = r.last.clone()
+        if is_trouble(r.state) { any_down = true }
+        let answer = if l.up { "${l.took_ms} ms" } else { "-" }
+        out.push_str("${padded(plain(l.check), widest)}  ${padded(r.state, 7)}  ${padded(percent(r.day.up, r.day.failed), 8)}  ${padded(percent(r.month.up, r.month.failed), 8)}  ${padded(answer, 8)}  ${awatch.time_text(l.at)}")
+        if r.state != "up" && l.reason != "" { out.push_str("  ${plain(l.reason)}") }
+        out.push_str(pause_text(r.paused))
+        out.push_byte(0x0a)
+    }
+    if !alerts.is_empty() {
+        if !rows.is_empty() { out.push_byte(0x0a) }
+        for r in alerts { let n: u64 = 0; for _ in plain(r.last.check).chars() { n += 1 }; widest = std.num.max(widest, n) }
+        out.push_str("${padded("ALERT", widest)}  STATE    LAST LOOK\n")
+        for r in alerts {
+            if is_trouble(r.state) { any_down = true }
+            let reason = if !r.last.up && r.last.reason != "" { "  ${plain(r.last.reason)}" } else { "" }
+            out.push_str("${padded(plain(r.last.check), widest)}  ${padded(r.state, 7)}  ${awatch.time_text(r.last.at)}$reason${pause_text(r.paused)}\n")
+        }
+    }
+    if limit > 0 && !incidents.is_empty() { out.push_str("\nINCIDENTS\n") }
+    for n in 0..std.num.min(limit, incidents.len()) {
+        let x = incidents[n].clone()
+        let length = if x.until is .Some(t) { "for ${awatch.long(t.ms.saturating_sub(x.since.ms))}" } else { "still open" }
+        out.push_str("${awatch.time_text(x.since)}  ${plain(x.check)}: ${plain(x.reason)}, $length\n")
+    }
+    if waiting > 0 { out.push_str("\n$waiting notices wait to be sent\n") }
+    if (try std.sys.Stdio.write_out(out)).is_err() { return 1 }
+    if any_down { 3 } else { 0 }
+}
+
+priv fn ms_or_null(t: Option<acore.Millis>) -> str { if t is .Some(m) { "${m.ms}" } else { "null" } }
+
+priv fn pause_text(paused: Option<acore.Millis>) -> str { if paused is .Some(t) { "  (paused until ${awatch.time_text(t)})" } else { "" } }
+
+/// The same as JSON, for `--json` and for agents, and whether a check is down or an alert
+/// fires. Without `checks` only the incidents, at most `incidents_of`; without a number only the checks.
+priv fn uptime_document(data_dir: str, checks: bool, incidents_of: Option<u64>) -> (std.bytes.Bytes, bool) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let out = std.bytes.Bytes.new()
+    let reader = match move astore.UptimeReader.open(data_dir)? {
+        .Some(r) => move r
+        .None => {
+            out.push_str("{${if checks { "\"checks\":[],\"alerts\":[]," } else { "" }}${if incidents_of.is_some() { "\"incidents\":[]," } else { "" }}\"notices_waiting\":0}")
+            return (out, false)
+        }
+    }
+    defer reader.close()
+    let now = wall_now()
+    let any_down = false
+    // Enough to find every incident that is open: there is one at most for a check.
+    let incidents = reader.incidents(1_000)?
+    out.push_byte('{')
+    if checks {
+        out.push_str("\"checks\":[")
+        let (rows, alerts) = apart(check_rows(mut reader, incidents, now)?)
+        for r in alerts { if is_trouble(r.state) { any_down = true } }
+        for n in 0..rows.len() {
+            let r = rows[n].clone()
+            let l = r.last.clone()
+            if is_trouble(r.state) { any_down = true }
+            if n > 0 { out.push_byte(',') }
+            out.push_byte('{')
+            put_field(mut out, "check", l.check)
+            put_field(mut out, "state", r.state)
+            put_field(mut out, "reason", l.reason)
+            out.push_str("\"last_check_ms\":${l.at.ms},\"answer_ms\":${if l.up { "${l.took_ms}" } else { "null" }},\"down_since_ms\":${if r.open is .Some(x) { "${x.since.ms}" } else { "null" }},")
+            out.push_str("\"last_24_hours\":{\"up\":${r.day.up},\"failed\":${r.day.failed}},\"last_30_days\":{\"up\":${r.month.up},\"failed\":${r.month.failed}},\"paused_until_ms\":${ms_or_null(r.paused)}}")
+        }
+        out.push_str("],\"alerts\":[")
+        for n in 0..alerts.len() {
+            let r = alerts[n].clone()
+            if n > 0 { out.push_byte(',') }
+            out.push_byte('{')
+            put_field(mut out, "alert", r.last.check)
+            put_field(mut out, "state", r.state)
+            put_field(mut out, "reason", r.last.reason)
+            out.push_str("\"last_look_ms\":${r.last.at.ms},\"firing_since_ms\":${if r.open is .Some(x) { "${x.since.ms}" } else { "null" }},\"paused_until_ms\":${ms_or_null(r.paused)}}")
+        }
+        out.push_str("],")
+    }
+    if incidents_of is .Some(limit) {
+        out.push_str("\"incidents\":[")
+        for n in 0..std.num.min(limit, incidents.len()) {
+            let x = incidents[n].clone()
+            if n > 0 { out.push_byte(',') }
+            out.push_byte('{')
+            put_field(mut out, if x.alert { "alert" } else { "check" }, x.check)
+            put_field(mut out, "reason", x.reason)
+            out.push_str("\"since_ms\":${x.since.ms},\"until_ms\":${if x.until is .Some(t) { "${t.ms}" } else { "null" }}}")
+        }
+        out.push_str("],")
+    }
+    out.push_str("\"notices_waiting\":${reader.waiting()?}}")
+    (out, any_down)
+}

@@ -1,0 +1,104 @@
+namespace acore.tests
+
+test "W1 W6: a window counts the same as going through all logs, also when the clock jumps" {
+    for seed in 0u64..300 {
+        let r = std.rand.seeded(seed)
+        let within = 10_000 + r.below(30) * 1_000
+        let w = acore.LogWindow.new(within)
+        let all: Vec<(u64, u64)> = []
+        let now: u64 = 1_000_000
+        let seen_late = false
+        for _ in 0u64..400 {
+            now += r.below(900)
+            // Only forwards: what a jump back forgets is another test.
+            if r.below(3) == 0 {
+                let n = r.below(4)
+                let back = if r.below(8) == 0 { r.below(5_000) } else { 0 }
+                w.add(at(now - back), n)
+                all.push((now - back, n))
+            }
+            let want: u64 = 0
+            for (ms, n) in all { if ms / 1_000 >= (now - within) / 1_000 { want += n } else { seen_late = true } }
+            assert w.count(at(now)) == want
+        }
+        assert seen_late
+    }
+    let w = acore.LogWindow.new(3_600_000)
+    for ms in 0u64..20_000 { w.add(at(ms * 1_000), 1); let _ = w.count(at(ms * 1_000)) }
+    assert w.count(at(19_999_000)) == 3_601
+    // The clock goes back an hour: nothing traps, and nothing is lost early.
+    w.add(at(16_000_000), 5)
+    assert w.count(at(16_000_000)) >= 5
+}
+
+test "W1 W3 W5: logs are judged by what is sure" {
+    assert acore.judge_logs(0, 1, false) == .Fine && acore.judge_logs(9, 10, false) == .Fine && acore.judge_logs(10, 10, false) == .Broken
+    assert acore.judge_logs(9, 10, true) == .Unknown && acore.judge_logs(10, 10, true) == .Broken
+}
+
+test "W2 W3: one series over the limit is enough, and silence says nothing" {
+    let over = acore.Limit.Above(5.0)
+    assert acore.judge_values([1.0, 9.0, 7.0], over, false, false) == (.Broken, .Some(1)) && acore.judge_values([1.0, 5.0], over, false, false) == (.Fine, .None)
+    let under = acore.Limit.Below(5.0)
+    assert acore.judge_values([6.0, 4.0, 1.0], under, false, false) == (.Broken, .Some(2)) && acore.judge_values([5.0], under, false, false) == (.Fine, .None)
+    assert acore.judge_values([], over, false, false) == (.Unknown, .None) && acore.judge_values([], over, true, false) == (.Broken, .None)
+    for without in [true, false] { assert acore.judge_values([9.0], over, without, true) == (.Unknown, .None) && acore.judge_values([], over, without, true) == (.Unknown, .None) }
+}
+
+test "W3 W8 E5: what is unsure closes nothing, and an alert is no check of the same name" {
+    let cfg = acore.CheckConfig.new("a", 10_000, 1, 1, 1)?.as_alert()
+    let b = acore.UptimeBook.new([cfg.clone()], [], [])
+    let fine = saw(0, 2_000, true)
+    fine.unsure = true
+    let bad = saw(0, 1_000, false)
+    bad.unsure = true // broken is broken
+    let .Some(first) = b.observe(bad) else { std.test.fail_msg("no notice"); return }
+    assert first.alert && b.observe(fine).is_none() && b.state(0) is .Down { .. }
+    let u = b.unsaved()
+    assert u.hours.is_empty() && u.last.len() == 1 && u.last[0].alert && u.incidents.len() == 1 && u.incidents[0].alert
+    let old = acore.Remembered { check: "a", last_at: at(1_000), open: .Some(u.incidents[0].clone()), hour: .None, alert: true }
+    // The same alert goes on.
+    let again = acore.UptimeBook.new([cfg], [old.clone()], [])
+    assert again.observe(saw(0, 5_000, false)).is_none() && again.observe(saw(0, 6_000, true)) is .Some(n) && n.alert && n.since.ms == 1_000
+    // A check with its name does not, and the old incident is closed quietly.
+    let check = acore.UptimeBook.new([uptime_cfg("a", 1, 1)?], [old], [])
+    let closed = check.unsaved().incidents
+    assert closed.len() == 1 && closed[0].alert && closed[0].until == .Some(at(1_000)) && check.next_for("", at(0)).is_none()
+    assert check.observe(saw(0, 7_000, false)) is .Some(n) && !n.alert
+}
+
+test "W9: requests in a window, against counting all of them by hand" {
+    for seed in 0u64..40 {
+        let r = std.rand.seeded(seed)
+        let within = [10_000u64, 60_000, 300_000, 3_600_000][r.below(4)]
+        let w = acore.RequestWindow.new(within)
+        let part = std.num.max(within / 60, 1_000)
+        let all: Vec<(u64, bool, u64)> = []
+        let now: u64 = 10_000_000
+        for _ in 0..60 {
+            now += r.below(within / 10)
+            let took = Vec.filled<u64>(acore.BUCKETS, 0u64)
+            let (n, failed) = (r.below(4), 0u64)
+            for _ in 0..n {
+                let ns = r.below(3_000_000_000)
+                let bad = r.below(3) == 0
+                took[acore.bucket_of(ns)] += 1
+                if bad { failed += 1 }
+                all.push((now, bad, ns))
+            }
+            w.add(acore.Millis { ms: now }, n, failed, took)
+            let oldest = (now - within) / part
+            let (count, wrong) = (0u64, 0u64)
+            let counts = Vec.filled<u64>(acore.BUCKETS, 0u64)
+            for (at, bad, ns) in all { if at / part >= oldest { count += 1; if bad { wrong += 1 }; counts[acore.bucket_of(ns)] += 1 } }
+            assert w.value(acore.Millis { ms: now }, .PerSecond, 5) == .Some(count.to_f64() * 1_000.0 / within.to_f64())
+            let share = w.value(acore.Millis { ms: now }, .FailedPercent, 5)
+            let p95 = w.value(acore.Millis { ms: now }, .P95, 5)
+            if count < 5 { assert share.is_none() && p95.is_none() } else {
+                assert share == .Some(wrong.to_f64() * 100.0 / count.to_f64())
+                assert acore.took_at_most(counts, 0.95) is .Some(ns) && p95 == .Some(ns.to_f64() / 1_000_000.0)
+            }
+        }
+        assert w.value(acore.Millis { ms: now + 2 * within }, .PerSecond, 1) == .Some(0.0) && w.is_empty()
+    }
+}

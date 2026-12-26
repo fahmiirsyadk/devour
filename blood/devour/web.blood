@@ -1,0 +1,427 @@
+/// `devour web`: read-only HTTP JSON API over what is stored (SPEC B1-B4, B6, B7).
+namespace devour
+
+priv const WEB_HELP: str = "Serve a read-only HTTP JSON API for logs, traces, metrics, uptime and alerts.
+
+USAGE: devour web [options]
+
+OPTIONS:
+  --port <number>        default 4319; 0 takes a free one
+  --data-dir <directory> default devour-data
+  --threads <number>     worker threads, 1 to 8, default 4
+  --api-key-hash <hex>   require Authorization: Bearer <key> (SHA-256 hex from `devour key`)
+  --cors-origin <origin> allow one exact http(s):// origin for custom frontends (requires --api-key-hash)
+
+Endpoints: GET /api/{services,service,deploys,errors,lens,story,logs,spans,series,uptime,state}
+
+It can be used while `devour serve` runs. It listens on 127.0.0.1 only and has no login:
+whoever can use this computer can read everything. From another computer, use SSH or a
+reverse proxy with authentication:
+
+  ssh -L 4319:127.0.0.1:4319 <server>
+"
+
+priv const WEB_LIMIT: u64 = 200
+priv const WEB_MAX_LIMIT: u64 = 1_000
+priv const WEB_MAX_BYTES: u64 = 4_194_304
+priv const WEB_MAX_CONNS: u64 = 64
+priv const WEB_DEFAULT_THREADS: u64 = 4
+priv const WEB_MAX_THREADS: u64 = 8
+/// Longer than in the terminal, because the page can go on showing what it has (B4).
+priv const WEB_SEARCH_NS: u64 = 3_000_000_000
+/// Points of each series in the list of metrics; one alone has `HISTORY`.
+priv const FEW_POINTS: u64 = 60
+
+/// API-only: no HTML, scripts or frames (B3).
+priv const POLICY: str = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+/// Settings of `devour web` (SPEC B1, B2).
+pub struct WebConfig {
+    pub data_dir: str,
+    pub key: Option<aingest.KeyHash> = .None,
+    pub cors_origin: Option<str> = .None,
+}
+
+priv enum ApiApp {
+    Web(WebConfig),
+    Mcp(McpHttpConfig),
+}
+
+/// The answers. It needs no state: every request reads anew.
+priv layer Api(app: ApiApp): http.App needs { std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        match app {
+            .Web(config) => {
+                b.add(.Get, "/api/{what}", 0)?
+                if config.cors_origin.is_some() { b.add(.Options, "/api/{what}", 1)? }
+            }
+            .Mcp(_) => b.add(.Post, "/mcp", 0)?
+        }
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        match app {
+            .Web(config) => guarded(req, config)
+            .Mcp(config) => handle_mcp_http(req, config)
+        }
+    }
+}
+
+priv fn bearer_matches(auth: str, expected: aingest.KeyHash) -> bool {
+    let text = auth.trim().clone()
+    if text.len() <= 7 { return false }
+    if std.text.ascii_lower_str(text[0..7].clone()) != "bearer " { return false }
+    let token = text[7..text.len()].trim()
+    !token.is_empty() && aingest.KeyHash.of(std.bytes.of_str(token)).same(expected)
+}
+
+priv fn valid_origin(origin: str) -> bool {
+    if origin.is_empty() || origin == "*" { return false }
+    let lower = std.text.ascii_lower_str(origin)
+    let start: u64 = if lower.starts_with("https://") { 8 } else if lower.starts_with("http://") { 7 } else { return false }
+    if origin.len() == start { return false }
+    for i in start..origin.len() {
+        let b = origin.byte(i)
+        if b <= 0x20 || b == 0x7f || b == '/' || b == '?' || b == '#' || b == '*' { return false }
+    }
+    true
+}
+
+priv fn guarded(req: http.Request, config: WebConfig) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let origin = req.header("origin")
+    let cors_match = config.cors_origin is .Some(allowed) && origin is .Some(got) && got == allowed
+    let answer = if !is_local(req.header("host") ?? "") { refused(403, "open this API as http://localhost or http://127.0.0.1") }
+        else if http.unmatched_response(req) is .Some(other) { other.clone() }
+        else if req.route_id == 1 {
+            if !cors_match { refused(403, "origin not allowed") }
+            else {
+                http.Response.bytes(204, [])
+                    .with_header("access-control-allow-methods", "GET, HEAD, OPTIONS")
+                    .with_header("access-control-allow-headers", "Authorization")
+                    .with_header("access-control-max-age", "600")
+            }
+        } else if !cors_match && (req.header("sec-fetch-site") is .Some(from)) && from != "same-origin" && from != "none" {
+            refused(403, "not for other sites")
+        } else if config.key is .Some(expected) && !bearer_matches(req.header("authorization") ?? "", expected) {
+            refused(401, "missing or wrong api key").with_header("www-authenticate", "Bearer")
+        } else {
+            answer_to(req, config.data_dir)
+        }
+    let corp = if cors_match { "cross-origin" } else { "same-origin" }
+    for (name, value) in [("content-security-policy", POLICY), ("x-content-type-options", "nosniff"), ("referrer-policy", "no-referrer"), ("cross-origin-resource-policy", corp), ("cache-control", "no-store")] {
+        answer = answer.with_header(name, value)
+    }
+    if cors_match && config.cors_origin is .Some(allowed) {
+        answer = answer.with_header("access-control-allow-origin", allowed).with_header("vary", "Origin")
+    }
+    answer
+}
+
+/// The names of this computer, with any port (B2).
+priv fn is_local(host: str) -> bool {
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        if host == name { return true }
+        if host.len() > name.len() + 1 && host.starts_with("$name:") {
+            let digits = true
+            for i in name.len() + 1..host.len() { if host.byte(i) < '0' || host.byte(i) > '9' { digits = false } }
+            if digits { return true }
+        }
+    }
+    false
+}
+
+priv fn refused(status: u16, why: str) -> http.Response {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":")
+    std.json.push_str(mut out, why)
+    out.push_byte('}')
+    json(status, move out)
+}
+
+priv fn json(status: u16, move body: std.bytes.Bytes) -> http.Response { http.Response.bytes(status, body.into_vec()).with_content_type("application/json") }
+
+priv fn answer_to(req: http.Request, data_dir: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let query = std.text.from_utf8_lossy(req.query())
+    let made = try { web_document(req.param(0) ?? "", query, data_dir)? } catch {
+        BadOption { message } => return refused(400, message)
+        e => return refused(500, e.message())
+    }
+    if made is .Some(body) { json(200, body.clone()) } else { refused(404, "unknown path") }
+}
+
+/// The JSON for `/api/<what>?<query>`, or `None` when there is no such thing.
+priv fn web_document(what: str, query: str, data_dir: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
+    match what {
+        "logs" => {
+            let o = web_options(query, .Logs, data_dir, true)?
+            .Some(if without_data(data_dir)? { nothing("logs") } else { logs_document(o)?.0 })
+        }
+        "spans" => {
+            let o = web_options(query, .Spans, data_dir, true)?
+            .Some(if without_data(data_dir)? { nothing("spans") } else { spans_document(o)?.0 })
+        }
+        "series" => {
+            let o = web_options(query, .Metrics, data_dir, true)?
+            .Some(if without_data(data_dir)? { nothing("series") } else { series_document(o, if o.filter.name.is_some() { HISTORY } else { FEW_POINTS })? })
+        }
+        "services" => .Some(services_document(web_options(query, .Services, data_dir, false)?, true)?)
+        "service" => {
+            let o = web_options(query, .Services, data_dir, true)?
+            if o.filter.service.is_none() { fail BadOption { message: "service is needed" } }
+            .Some(detail_document(o)?.0)
+        }
+        "deploys" => .Some(deploys_document(web_options(query, .Services, data_dir, true)?)?)
+        "errors" => .Some(web_errors(query, data_dir)?)
+        "lens" => .Some(lens_document(web_options(query, .Services, data_dir, false)?)?)
+        "story" => {
+            let (rest, from, to) = marked(query)?
+            .Some(story_document(web_options(rest, .Services, data_dir, false)?, from, to)?)
+        }
+        "uptime" => { no_options(query)?; .Some(uptime_document(data_dir, true, .Some(100))?.0) }
+        "state" => { no_options(query)?; .Some(state_document(data_dir)?) }
+        _ => .None
+    }
+}
+
+/// The folder may not even be there yet (B7).
+priv fn without_data(data_dir: str) -> bool needs { std.sys.Fs } fails { astore.StoreError } { stored_or_none(data_dir)?.is_empty() }
+priv fn nothing(name: str) -> std.bytes.Bytes { document(name, Shown { items: std.bytes.Bytes.new(), left_out: 0 }, false, .None, 0, false) }
+
+priv fn no_options(query: str) fails { BadOption } { if query != "" { fail BadOption { message: "there are no parameters here" } } }
+
+/// `from` and `to` in milliseconds, and the other parameters.
+priv fn marked(query: str) -> (str, acore.Millis, acore.Millis) fails { BadOption } {
+    let rest = ""
+    let ends: [Option<u64>; 2] = [.None, .None]
+    for part in query.split("&") {
+        let split = part.split("=")
+        let i: u64 = if split[0] == "from" { 0 } else if split[0] == "to" { 1 } else { if rest != "" { rest.push("&") }; rest.push(part); continue }
+        if ends[i].is_some() { fail BadOption { message: "${split[0]} is given twice" } }
+        if split.len() == 2 { ends[i] = try std.num.parse_u64(split[1]) }
+        if ends[i].is_none() { fail BadOption { message: "${split[0]} needs milliseconds since 1970" } }
+    }
+    let (.Some(from), .Some(to)) = (ends[0], ends[1]) else { fail BadOption { message: "from and to are needed" } }
+    (rest, acore.Millis { ms: from }, acore.Millis { ms: to })
+}
+
+/// The parameters are the options of the commands, with the same rules, but only those that
+/// say what to look for.
+priv fn web_options(query: str, what: What, data_dir: str, allow_limit: bool) -> ReadOptions needs { std.sys.Clock } fails { BadOption } {
+    let pairs = try { http.parse_query_pairs(query)? } catch { _ => fail BadOption { message: "damaged parameters" } }
+    let options: Vec<str> = []
+    let limited = false
+    for (key, value) in pairs {
+        let fits = match key { "service" | "env" | "since" | "until" => true, "limit" => allow_limit, "contains" | "day" => what != .Services, "trace" | "where" => what == .Logs || what == .Spans, "severity" => what == .Logs, "errors" | "slower_than_ms" => what == .Spans, "name" => what == .Metrics, _ => false }
+        if !fits { fail BadOption { message: "unknown parameter $key" } }
+        let option = "--${key.replace("_", "-")}"
+        for n in 0..options.len() { if n % 2 == 0 && options[n] == option { fail BadOption { message: "$key is given twice" } } }
+        if key == "limit" { limited = true }
+        options.push(option)
+        options.push(value.clone())
+    }
+    let o = try { parse_read(options, what, wall_now())? } catch { e => fail BadOption { message: e.message.replace("--", "") } }
+    if !limited { o.limit = if what == .Metrics { WEB_MAX_LIMIT } else { WEB_LIMIT } }
+    if o.limit > WEB_MAX_LIMIT { fail BadOption { message: "limit ${o.limit} is outside 1..=$WEB_MAX_LIMIT" } }
+    o.data_dir = data_dir.clone()
+    o.until = .Some(std.sys.Clock.now() + WEB_SEARCH_NS)
+    o.max_bytes = WEB_MAX_BYTES
+    o
+}
+
+/// JSON for `/api/errors`, with the same rules as `devour errors --json`.
+priv fn web_errors(query: str, data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
+    let pairs = try { http.parse_query_pairs(query)? } catch { _ => fail BadOption { message: "damaged parameters" } }
+    let options: Vec<str> = []
+    let seen: Vec<str> = []
+    let limited = false
+    for (key, value) in pairs {
+        let fits = match key { "service" | "env" | "since" | "limit" | "all" => true, _ => false }
+        if !fits { fail BadOption { message: "unknown parameter $key" } }
+        for s in seen { if s == key { fail BadOption { message: "$key is given twice" } } }
+        seen.push(key.clone())
+        if key == "all" {
+            if value == "yes" { options.push("--all") } else if value != "no" { fail BadOption { message: "all must be yes or no" } }
+            continue
+        }
+        if key == "limit" { limited = true }
+        options.push("--$key")
+        options.push(value.clone())
+    }
+    let now = wall_now()
+    let o = try { parse_errors(options, now)? } catch { e => fail BadOption { message: e.message.replace("--", "") } }
+    if !limited { o.limit = WEB_LIMIT }
+    if o.limit > WEB_MAX_LIMIT { fail BadOption { message: "limit ${o.limit} is outside 1..=$WEB_MAX_LIMIT" } }
+    let since = o.since ?? acore.Millis { ms: now.ms.saturating_sub(86_400_000) }
+    errors_document(data_dir, since, o.service, o.environment, o.all, o.limit)?
+}
+
+/// Changes when anything new is stored, and which days there are, newest first.
+priv fn state_document(data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let days = stored_or_none(data_dir)?
+    let newest: i64 = 0
+    if !days.is_empty() {
+        let reader = astore.Reader.open(data_dir, days[0])?
+        defer reader.close()
+        newest = reader.newest_id()?
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"newest\":\"${if days.is_empty() { "" } else { "${days[0].iso()}/$newest" }}\",\"days\":[")
+    for i in 0..days.len() { if i > 0 { out.push_byte(',') }; out.push_str("\"${days[i].iso()}\"") }
+    out.push_str("],\"now_ms\":${wall_now().ms}}")
+    out
+}
+
+/// Each series with what a chart of it shows (T11).
+priv fn series_document(o: ReadOptions, points: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let found = find_series(o, points)?
+    let out = std.bytes.Bytes.new()
+    let (used, left_out) = (0u64, 0u64)
+    out.push_str("{\"series\":[")
+    let first = true
+    for s in found.entries {
+        let one = std.bytes.Bytes.new()
+        put_series(mut one, s)
+        if one.len() + 1 > o.max_bytes - used { left_out += 1; continue }
+        used += one.len() + 1
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_bytes(one)
+    }
+    out.push_str("],\"more\":${found.more || left_out > 0},\"unreadable_batches\":${found.damaged}${if found.stopped { ",\"stopped_early\":true" } else { "" }}}")
+    out
+}
+
+priv fn put_series(mut out: std.bytes.Bytes, s: Series) {
+    let e = s.newest.clone()
+    out.push_byte('{')
+    put_field(mut out, "name", e.name)
+    put_field(mut out, "service", e.service)
+    put_field(mut out, "unit", e.unit)
+    put_field(mut out, "description", e.description)
+    put_field(mut out, "type", e.kind.text())
+    put_field(mut out, "shows", s.plotted())
+    // In milliseconds: that is exact in JavaScript, and enough for a chart.
+    out.push_str("\"points\":[")
+    let plot = s.plot()
+    for i in 0..plot.len() {
+        let (at, v) = plot[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("[${at / 1_000_000},")
+        if v is .Some(x) { put_attribute_value(mut out, aingest.float_value(x)) } else { out.push_str("null") }
+        out.push_byte(']')
+    }
+    out.push_str("],")
+    put_attributes(mut out, e.attributes)
+}
+
+priv fn web_command(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let (data_dir, port, threads) = ("devour-data", 4_319u64, WEB_DEFAULT_THREADS)
+    let key: Option<aingest.KeyHash> = .None
+    let cors_origin: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len {
+        let name = args[i].clone()
+        if name == "--help" { say(WEB_HELP.trim_end()); return 0 }
+        let known = name == "--data-dir" || name == "--port" || name == "--threads" || name == "--api-key-hash" || name == "--cors-origin"
+        if !known || i + 1 == args.len {
+            std.sys.Stdio.eprintln("devour web: ${if known { "$name needs a value" } else { "unknown option $name" }}\nRun `devour web --help`.")
+            return 2
+        }
+        let val = args[i + 1].clone()
+        if name == "--port" {
+            port = std.num.parse_u64(val) ?? 65_536
+            if port > 65_535 { std.sys.Stdio.eprintln("devour web: --port $val is outside 0..=65535"); return 2 }
+        } else if name == "--threads" {
+            threads = std.num.parse_u64(val) ?? 0
+            if threads < 1 || threads > WEB_MAX_THREADS { std.sys.Stdio.eprintln("devour web: --threads $val is outside 1..=$WEB_MAX_THREADS"); return 2 }
+        } else if name == "--data-dir" {
+            data_dir = val
+        } else if name == "--api-key-hash" {
+            key = .Some(try { aingest.KeyHash.parse(val)? } catch { e => { std.sys.Stdio.eprintln("devour web: --api-key-hash: ${e.message}"); return 2 } })
+        } else {
+            if !valid_origin(val) { std.sys.Stdio.eprintln("devour web: --cors-origin must be one exact http:// or https:// origin (never *)"); return 2 }
+            cors_origin = .Some(val)
+        }
+        i += 2
+    }
+    if cors_origin.is_some() && key.is_none() {
+        std.sys.Stdio.eprintln("devour web: --cors-origin requires --api-key-hash")
+        return 2
+    }
+    let config = WebConfig { data_dir, key, cors_origin }
+    try { serve_http_app(.Web(config), port.to_u16(), threads, "")?; 0 } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("devour web: $path: ${std.sys.IoKind.message(kind)}"); 1 }
+    }
+}
+
+priv fn web_options_for(threads: u64, index: u64) -> http.ServeOptions {
+    let share = WEB_MAX_CONNS / threads + (if index < WEB_MAX_CONNS % threads { 1 } else { 0 })
+    http.ServeOptions { max_conns: std.num.max(share, 1), drain_ms: 1_000, tick_ms: .Some(50) }
+}
+
+priv fn run_http_worker(app: ApiApp, handover: std.sync.Channel<i32>, options: http.ServeOptions, stop: std.sync.WaitFlag) -> Option<std.sys.IoError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = match (try handover.recv()) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    let listener = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move listener)
+    let failed = try {
+        provide { Api(app) } {
+            http.serve_on(listener, options, { _ => if stop.is_set() { .Stop } else { .Continue } })?
+        }
+        .None
+    } catch {
+        std.sys.IoError { path, kind } => .Some(std.sys.IoError { path, kind })
+        _ => .None
+    }
+    stop.notify_all()
+    failed
+}
+
+priv fn serve_http_rest(app: ApiApp, handover: std.sync.Channel<i32>, primary: std.os.Fd, signals: std.sys.SignalWatcher, threads: u64, remaining: u64, stop: std.sync.WaitFlag) -> Option<std.sys.IoError> needs { std.sys.Host, std.tasks.Tasks } {
+    if remaining > 0 {
+        let options = web_options_for(threads, remaining)
+        scope {
+            let worker = fork { run_http_worker(app, handover, options, stop) }
+            let first = serve_http_rest(app, handover, primary, signals, threads, remaining - 1, stop)
+            stop.notify_all()
+            let second = worker.join_ok()
+            if first.is_some() { first } else { second }
+        }
+    } else {
+        let options = web_options_for(threads, 0)
+        let failed: Option<std.sys.IoError> = try {
+            provide { Api(app) } {
+                http.serve_on_signals(primary, signals, options, { _ => if stop.is_set() { .Stop } else { .Continue } })?
+            }
+            .None
+        } catch {
+            std.sys.IoError { path, kind } => .Some(std.sys.IoError { path, kind })
+            _ => .None
+        }
+        stop.notify_all()
+        failed
+    }
+}
+
+priv fn serve_http_app(app: ApiApp, port: u16, threads: u64, suffix: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let primary = if threads == 1 { http.listen(port)? } else { http.listen_reuseport(port)? }
+    defer std.sys.Net.close_quiet(move primary)
+    let bound_port = std.sys.Net.local_port(primary)?
+    let handover = std.sync.Channel.new<i32>(std.num.max(threads, 1))
+    defer {
+        while handover.try_recv() is .Ok(raw) { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+        std.sync.Channel.release(move handover)
+    }
+    for _ in 1..threads {
+        let fd = http.listen_reuseport(bound_port)?
+        let raw = std.os.into_raw(move fd)
+        if handover.try_send(raw).is_err() { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+    }
+    say("open http://127.0.0.1:$bound_port$suffix")
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    if serve_http_rest(app, handover, primary, signals, threads, threads - 1, stop) is .Some(err) { fail err }
+}

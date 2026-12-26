@@ -1,0 +1,270 @@
+namespace acore.uptime_model
+
+/// Every order in which one check, one destination, the disk and a dying process can meet
+/// (SPEC I1-I4, U4, U7, N1, N8, E5). Unlike `ingest_model_tests`, the steps run the real
+/// `UptimeBook`; only what is around it is a model: the loop of `devour/watch.blood`, the
+/// disk, the network and the destination.
+///
+/// The checks visit every reachable state of small sizes only. One check and one
+/// destination: that says nothing about two that share a queue.
+const DAY: u64 = 86_400_000
+/// Between two observations. Everything else happens in the middle.
+const TURN: u64 = 10_000
+
+/// How much may happen.
+@derive(Copy, std.Eq, std.Show)
+pub struct Size {
+    fails: u32 = 1,
+    recovers: u32 = 1,
+    seen: u8 = 4,
+    crashes: u8 = 1,
+    lost_answers: u8 = 1,
+    pauses: u8 = 1,
+}
+
+/// A planted mistake, for the non-vacuity checks (AGENTS.md R7).
+@derive(Copy, std.Eq, std.Show)
+pub enum Mistake { None, ForgetsOpen, ForgetsNotices, SettlesTooEarly, SendsBeforeStoring, SendsWhilePaused, SettlesNever, CountsAgain, ForgetsHeld, MissesResume }
+
+/// An incident as an independent reader of the observations sees it.
+@derive(std.Eq, std.Hash)
+pub struct Fact {
+    since: u64,
+    until: Option<u64>,
+    /// Held back from its beginning on, without a gap.
+    quiet: bool,
+}
+
+/// What the observations say, without the book.
+@derive(std.Eq, std.Hash)
+pub struct Truth { facts: Vec<Fact>, run: u32, last_up: bool, up: u8, failed: u8 }
+
+@derive(std.Eq, std.Hash)
+pub struct Disk { last: Option<u64>, open: Option<acore.Incident>, closed: Vec<acore.Incident>, hour: Option<acore.HourCount>, notices: Vec<acore.Notice>, truth: Truth }
+
+/// A notice on its way.
+@derive(std.Eq, std.Hash)
+pub struct Flight { notice: acore.Notice, arrived: bool }
+
+@derive(std.Eq, std.Hash)
+pub struct World {
+    book: acore.UptimeBook,
+    disk: Disk,
+    truth: Truth,
+    /// Something happened that is not stored yet.
+    dirty: bool,
+    flight: Option<Flight>,
+    /// What the destination got: when the incident began, and whether it is the `Down`.
+    got: Vec<(u64, bool)>,
+    /// Since when.
+    paused: Option<u64>,
+    /// The end of a pause is not stored yet. Pauses are looked at once a second, so the next
+    /// one begins later than that, unless the disk hangs (docs/LIMITATIONS.md).
+    resumed: bool,
+    sent_while_paused: bool,
+    seen: u8,
+    crashes: u8,
+    lost_answers: u8,
+    pauses: u8,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Act { SeeUp, SeeFailed, Store, Send, Arrive, LoseAnswer, Settle, Pause, Resume, Crash }
+
+pub struct UptimeModel { size: Size, bug: Mistake, config: acore.CheckConfig }
+
+priv fn model(size: Size, bug: Mistake) -> UptimeModel fails { acore.ConfigError } {
+    UptimeModel { size, bug, config: acore.CheckConfig.new("a", 60_000, 5_000, size.fails, size.recovers)? }
+}
+
+priv fn UptimeModel.book(m: UptimeModel, d: Disk, paused: Option<u64>) -> acore.UptimeBook {
+    let known: Vec<acore.Remembered> = []
+    if d.last is .Some(ms) {
+        let hour = d.hour
+        if m.bug == .CountsAgain && hour is .Some(h) { hour = .Some(acore.HourCount { up: h.up + 1, ..h }) }
+        known.push(acore.Remembered { check: "a", last_at: acore.Millis { ms }, open: if m.bug == .ForgetsOpen { .None } else { d.open.clone() }, hour })
+    }
+    let b = acore.UptimeBook.new([m.config.clone()], known, if m.bug == .ForgetsNotices { [] } else { [acore.Notice { held: n.held && m.bug != .ForgetsHeld, ..n.clone() } for n in d.notices] })
+    b.pause(pauses(paused), acore.Millis { ms: paused ?? 0 })
+    b
+}
+
+priv fn pauses(since: Option<u64>) -> Vec<acore.Pause> {
+    if since is .Some(ms) { [acore.Pause { check: .None, from: acore.Millis { ms }, until: acore.Millis { ms: DAY } }] } else { [] }
+}
+
+priv fn World.now(w: World, m: UptimeModel) -> acore.Millis {
+    acore.Millis { ms: if m.bug == .SendsWhilePaused { DAY } else { w.seen.to_u64() * TURN + TURN / 2 } }
+}
+
+priv fn see(m: UptimeModel, mut w: World, up: bool) {
+    w.seen += 1
+    let at = w.seen.to_u64() * TURN
+    let _ = w.book.observe(acore.Observation { index: 0, at: acore.Millis { ms: at }, took_ms: 0, failure: if up { .None } else { .Some("no") } })
+    if up { w.truth.up += 1 } else { w.truth.failed += 1 }
+    w.truth.run = if up == w.truth.last_up { std.num.min(w.truth.run + 1, 9) } else { 1 }
+    w.truth.last_up = up
+    let last = w.truth.facts.len()
+    let open = last > 0 && w.truth.facts[last - 1].until.is_none()
+    if open && up && w.truth.run >= m.size.recovers { w.truth.facts[last - 1].until = .Some(at) }
+    if !open && !up && w.truth.run >= m.size.fails { w.truth.facts.push(Fact { since: at, until: .None, quiet: w.paused.is_some() }) }
+    w.dirty = true
+}
+
+/// As `devour/watch.blood` stores it: all of it, or nothing.
+priv fn store(mut w: World) {
+    let u = w.book.unsaved()
+    for l in u.last { w.disk.last = .Some(l.at.ms) }
+    for (_, h) in u.hours { w.disk.hour = .Some(h) }
+    for i in u.incidents { if i.until.is_none() { w.disk.open = .Some(i.clone()) } else { w.disk.open = .None; w.disk.closed.push(i.clone()) } }
+    if u.notices is .Some(n) { w.disk.notices = n.clone() }
+    w.disk.truth = w.truth.clone()
+    w.book.saved()
+    w.dirty = false
+    w.resumed = false
+}
+
+/// What was not stored never happened; a run that was not finished starts again (E5).
+priv fn crash(m: UptimeModel, mut w: World) {
+    w.crashes += 1
+    w.flight = .None
+    w.truth = w.disk.truth.clone()
+    // That a pause ended is not forgotten: people ended it, not this process.
+    for i in 0..w.truth.facts.len() { if w.truth.facts[i].until.is_none() && !(w.paused is .Some(from) && from <= w.truth.facts[i].since) { w.truth.facts[i].quiet = false } }
+    w.truth.run = 0
+    w.book = m.book(w.disk, w.paused)
+    w.dirty = false
+    w.resumed = false
+}
+
+impl verify.Named<Act> for UptimeModel {
+    fn action_name(_m: Self, a: Act) -> str { std.text.show(a) }
+}
+
+impl verify.Model<World, Act> for UptimeModel {
+    fn init(m: Self, mut out: Vec<World>) {
+        let truth = Truth { facts: [], run: 0, last_up: true, up: 0, failed: 0 }
+        let disk = Disk { last: .None, open: .None, closed: [], hour: .None, notices: [], truth: truth.clone() }
+        out.push(World {
+            book: m.book(disk, .None), disk, truth, dirty: false, flight: .None, got: [], paused: .None, resumed: false, sent_while_paused: false,
+            seen: 0, crashes: 0, lost_answers: 0, pauses: 0,
+        })
+    }
+
+    fn actions(m: Self, w: World, mut out: Vec<Act>) {
+        if w.seen < m.size.seen { out.push(.SeeUp); out.push(.SeeFailed) }
+        if w.dirty { out.push(.Store) }
+        if w.flight is .Some(f) {
+            if f.arrived { out.push(.Settle); if w.lost_answers < m.size.lost_answers { out.push(.LoseAnswer) } } else { out.push(.Arrive); if m.bug == .SettlesTooEarly { out.push(.Settle) } }
+        } else if !w.dirty || m.bug == .SendsBeforeStoring {
+            let book = w.book.clone()
+            if book.next_for("", w.now(m)).is_some() { out.push(.Send) }
+        }
+        if w.paused.is_some() { out.push(.Resume) } else if w.pauses < m.size.pauses && !w.resumed { out.push(.Pause) }
+        if w.crashes < m.size.crashes { out.push(.Crash) }
+    }
+
+    fn step(m: Self, from: World, a: Act) -> Option<World> {
+        let w = from.clone()
+        match a {
+            .SeeUp => see(m, mut w, true)
+            .SeeFailed => see(m, mut w, false)
+            .Store => store(mut w)
+            .Send => {
+                let n = w.book.next_for("", w.now(m))?
+                if w.paused.is_some() { w.sent_while_paused = true }
+                w.flight = .Some(Flight { notice: n, arrived: false })
+            }
+            .Arrive => {
+                let f = w.flight.clone()?
+                w.got.push((f.notice.since.ms, f.notice.until.is_none()))
+                w.flight = .Some(Flight { notice: f.notice.clone(), arrived: true })
+            }
+            // It is sent again.
+            .LoseAnswer => { let f = w.flight.clone()?; w.lost_answers += 1; w.flight = .Some(Flight { notice: f.notice.clone(), arrived: false }) }
+            .Settle => {
+                let f = w.flight.clone()?
+                if m.bug != .SettlesNever { w.book.settle(f.notice); w.dirty = true }
+                w.flight = .None
+            }
+            .Pause => { w.paused = .Some(w.seen.to_u64() * TURN + TURN / 2); w.pauses += 1; w.book.pause(pauses(w.paused), w.now(m)); w.dirty = true }
+            .Resume => { w.paused = .None; w.resumed = true; if m.bug != .MissesResume { w.book.pause([], w.now(m)) }; w.dirty = true; for i in 0..w.truth.facts.len() { if w.truth.facts[i].until.is_none() { w.truth.facts[i].quiet = false } } }
+            .Crash => crash(m, mut w)
+        }
+        .Some(w)
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        // N1: in order, each `Down` before its `Recovered`; and a repeat only where there is an excuse.
+        let (repeats, ordered): (u8, bool) = (0, true)
+        for i in 0..w.got.len() {
+            let (since, down) = w.got[i]
+            if i > 0 && w.got[i - 1] == w.got[i] { repeats += 1; continue }
+            if down { if i > 0 && (w.got[i - 1].1 || w.got[i - 1].0 >= since) { ordered = false } } else if i == 0 || w.got[i - 1] != (since, true) { ordered = false }
+        }
+        rule(mut broken, "in_order", ordered)
+        rule(mut broken, "twice_only_with_excuse", repeats <= w.crashes + w.lost_answers)
+        // I2: nothing is told that did not happen.
+        let true_ones = true
+        for (since, down) in w.got { if !(w.truth.facts.any { f => f.since == since && (down || f.until.is_some()) }) { true_ones = false } }
+        rule(mut broken, "nothing_invented", true_ones)
+        // N8
+        rule(mut broken, "silent_while_paused", !w.sent_while_paused)
+        rule(mut broken, "over_in_a_pause_is_never_told", !w.truth.facts.any { f => f.quiet && f.until.is_some() && w.got.contains((f.since, true)) })
+        // I1, I3, I4: the book and the reader of the observations agree.
+        let last = w.truth.facts.len()
+        let open: Option<u64> = if last > 0 && w.truth.facts[last - 1].until.is_none() { .Some(w.truth.facts[last - 1].since) } else { .None }
+        let says: Option<u64> = if w.book.state(0) is .Down { since, .. } { .Some(since.ms) } else { .None }
+        rule(mut broken, "same_incident", open == says)
+        if w.dirty { return }
+        // U4, U7, E5
+        let hour = w.disk.hour ?? acore.HourCount { hour: 0 }
+        rule(mut broken, "counted_once", hour.up == w.truth.up.to_u64() && hour.failed == w.truth.failed.to_u64())
+        let stored: Option<u64> = if w.disk.open is .Some(i) { .Some(i.since.ms) } else { .None }
+        rule(mut broken, "stored_incident", stored == open)
+        // N1: with nothing left to do, everything that had to be told was told.
+        let book = w.book.clone()
+        if w.paused.is_some() || w.flight.is_some() || book.next_for("", acore.Millis { ms: DAY }).is_some() { return }
+        rule(mut broken, "nothing_lost", w.truth.facts.all { f => (f.quiet && f.until.is_some()) || (w.got.contains((f.since, true)) && (f.until.is_none() || w.got.contains((f.since, false)))) })
+    }
+}
+
+priv fn rule(mut broken: Vec<verify.FailureId>, name: str, holds: bool) {
+    if !holds { broken.push(verify.FailureId.invariant(name, .Custom("safety"))) }
+}
+
+/// The sizes that are walked. Each has more of something than the first.
+priv fn sizes() -> Vec<Size> {
+    [Size {}, Size { seen: 5, pauses: 0 }, Size { seen: 3, crashes: 2 }, Size { seen: 3, pauses: 2 }, Size { fails: 2, recovers: 2, seen: 5, lost_answers: 0 }]
+}
+
+test "non-vacuity: each rule catches a planted mistake" {
+    let rows: Vec<(Mistake, str)> = [
+        (.ForgetsOpen, "same_incident"), (.ForgetsNotices, "nothing_lost"), (.SettlesTooEarly, "nothing_lost"), (.SendsBeforeStoring, "nothing_invented"),
+        (.SendsWhilePaused, "silent_while_paused"), (.SettlesNever, "twice_only_with_excuse"), (.CountsAgain, "counted_once"),
+        (.ForgetsHeld, "over_in_a_pause_is_never_told"), (.MissesResume, "nothing_lost"),
+    ]
+    for (bug, want) in rows {
+        let way = way_to_it(model(Size { seen: 3 }, bug)?)
+        std.test.assert_msg(way.starts_with("$want:"), "$bug: $way, not $want")
+    }
+}
+
+test "I1-I4 U4 U7 N1 N8 E5: every order of events, with the real book" {
+    for size in sizes() {
+        let way = way_to_it(model(size, .None)?)
+        std.test.assert_msg(way == "", "$way with $size")
+    }
+    // So that nobody makes the walk small without seeing it.
+    let states = verify.spec<UptimeModel, World, Act>(model(Size {}, .None)?).explore(.{ name: "uptime" }).states_len()
+    std.test.assert_msg(states == 69_522, "$states states")
+}
+
+/// The shortest way to what is wrong, to read when a walk fails.
+priv fn way_to_it(move m: UptimeModel) -> str {
+    match verify.spec<UptimeModel, World, Act>(move m).try_explore(.{ name: "uptime" }).verdict {
+        .Violated { id, witness, .. } => "${id.op}: ${if witness is .Trace { steps, .. } { std.text.show(steps) } else { "" }}"
+        .Proved { .. } => "",
+        _ => "not finished",
+    }
+}

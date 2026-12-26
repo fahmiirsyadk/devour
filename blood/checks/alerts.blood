@@ -1,0 +1,177 @@
+/// Alerts of the finished program, with a real webhook, `kill -9` and restarts (SPEC W1-W8).
+namespace checks
+
+/// A webhook on this computer. It answers with `status` and keeps what it got.
+/// Others ask it for `page`.
+struct Hook { got: Vec<str> = [], status: u16 = 200, page: str = "", location: str = "", over: bool = false }
+
+/// Opens a non-blocking loopback listener and sends its port on `port` (or 0 on failure).
+fn open_local(port: std.sync.Channel<u16>) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let address = std.sys.SocketAddr.parse("127.0.0.1:0") ?? { return .None }
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {}) ?? { let _ = port.try_send(0); return .None }
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let _ = port.try_send(std.sys.Net.local_port(listener) ?? 0)
+    .Some(move listener)
+}
+
+fn listen(hook: std.sync.Mutex<Hook>, port: std.sync.Channel<u16>) needs { std.sys.Net, std.sys.Clock } {
+    let .Some(listener) = move open_local(port) else { return }
+    defer std.sys.Net.close_quiet(move listener)
+    while !(hook.with { mut h => h.over }) {
+        let accepted = try std.sys.Net.accept(listener)
+        match move accepted {
+            .Ok(fd) => {
+                let said = answer(fd, hook.with { mut h => h.status }, hook.with { mut h => h.page.clone() }, hook.with { mut h => h.location.clone() })
+                if said != "" { hook.with { mut h => h.got.push(said) } }
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => pause(5)
+        }
+    }
+}
+
+/// Reads one request and gives its body.
+priv fn answer(fd: std.os.Fd, status: u16, page: str, location: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let input = std.bytes.Bytes.new()
+    let limit = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < limit {
+        let got = std.sys.Net.recv_upto(fd, mut input, 65_536) ?? 0
+        let text = std.text.from_utf8_lossy(input.view_of())
+        let head = try text.find("\r\n\r\n")
+        if head is .Ok(end) {
+            let length: u64 = 0
+            let top = text[0..end].clone()
+            for line in top.split("\r\n") {
+                let low = std.text.ascii_lower_str(line)
+                if low.starts_with("content-length:") { length = number(low["content-length:".len()..low.len()].trim()) ?? 0 }
+            }
+            if text.len() >= end + 4 + length {
+                let to = if location != "" { "location: $location\r\n" } else { "" }
+                std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status x\r\n${to}content-length: ${page.len()}\r\nconnection: close\r\n\r\n$page")) ?? ()
+                return text[end + 4..end + 4 + length].clone()
+            }
+        }
+        if got == 0 { pause(2) }
+    }
+    ""
+}
+
+fn hook_count(hook: std.sync.Mutex<Hook>) -> u64 { hook.with { mut h => h.got.len() } }
+
+/// Waits until the webhook got `n` notices, up to `ms`.
+fn hook_has(hook: std.sync.Mutex<Hook>, n: u64, ms: u64) -> Vec<str> needs { std.sys.Clock } fails { Failed } {
+    let limit = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let got = hook.with { mut h => h.got.clone() }
+        if got.len() >= n { return got }
+        must(std.sys.Clock.now() < limit, "the webhook got ${got.len()} notices and not $n: ${std.text.show(got)}")?
+        pause(20)
+    }
+    []
+}
+
+priv fn settings(port: u16, format: str) -> str {
+    "{\"alerts\":[{\"name\":\"payment errors\",\"service\":\"pay\",\"severity\":\"error\",\"at_least\":3,\"within_seconds\":10,\"every_seconds\":1},{\"name\":\"long queue\",\"metric\":\"queue.size\",\"above\":100,\"within_seconds\":20,\"every_seconds\":1}],\"webhook\":{\"url\":\"http://127.0.0.1:$port/s3cret\",\"format\":\"$format\"},\"allow_private_addresses\":true}"
+}
+
+/// The alert with this name in `devour uptime --json`.
+priv fn standing_of(program: str, folder: str, name: str) -> std.json.Value needs { std.sys.Process } fails { Failed } {
+    let r = run(program, ["uptime", "--json", "--data-dir", folder.clone()], .None)?
+    let v = parsed(r.out)?
+    let firing = false
+    for a in items_at(v, "alerts") { if text_at(a, "state") == "firing" { firing = true } }
+    must(r.code == (if firing { 3 } else { 0 }) && items_at(v, "checks").is_empty(), "W8: exit code ${r.code}: ${cut(r.out)}")?
+    for a in items_at(v, "alerts") { if text_at(a, "alert") == name { return a.clone() } }
+    .Null
+}
+
+priv fn story(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let folder = "$root/alerts"
+    let file = "$root/alerts.json"
+    std.sys.Fs.write(file, std.bytes.of_str(settings(port, "json"))) ?? ()
+    let more: Vec<str> = ["--uptime", file.clone()]
+    // Two logs are stored, and then the server is killed: they count after the restart (W4).
+    let s = Server.start_with(program, folder, more)?
+    { errdefer s.kill(); s.send("/v1/logs", logs("pay", [log(wall_ns(), 17, "declined s3cret", ""), log(1, 21, "declined", "")]))?; s.send("/v1/logs", logs("shop", [log(wall_ns(), 21, "x", "") for _ in 0..9]))?; pause(1_300) }
+    s.kill()
+    must(hook_count(hook) == 0, "W1: too early")?
+    let s = Server.start_with(program, folder, more)?
+    {
+        errdefer s.kill()
+        pause(1_200)
+        must(hook_count(hook) == 0, "W1: too early after the restart")?
+        let start = std.sys.Clock.now()
+        s.send("/v1/logs", logs("pay", [log(wall_ns(), 17, "declined s3cret", "")]))?
+        let got = hook_has(hook, 1, 5_000)?
+        let took = (std.sys.Clock.now() - start) / 1_000_000
+        must(took < 2_500, "L6: it took $took ms")?
+        let n = parsed(got[0])?
+        must(text_at(n, "event") == "alert" && text_at(n, "check") == "payment errors" && text_at(n, "reason") == "3 logs in 10s, limit 3" && text_at(n, "text").starts_with("ALERT: payment errors (3 logs"), "W7 W8: ${got[0]}")?
+        must(text_at(standing_of(program, folder, "payment errors")?, "state") == "firing", "W8: it does not fire in `devour uptime`")?
+        let t = Term.start(program, ["tui", "--data-dir", folder.clone()], 100, 20, [("NO_MOTION", "1")])?
+        {
+            errdefer t.kill()
+            let _ = t.sees("DEVOUR")?
+            t.keys("4")
+            let _ = t.until("the alert in the terminal") { l => line_with(l, "payment errors").contains("firing") && any_has(l, "LAST INCIDENTS") }?
+        }
+        t.kill()
+    }
+    // Killed while it fires: no second notice, and none that it is over (E5, W3).
+    s.kill()
+    let s = Server.start_with(program, folder, more)?
+    {
+        errdefer s.kill()
+        pause(2_000)
+        must(hook_count(hook) == 1, "E5: told again after a restart")?
+        let got = hook_has(hook, 2, 15_000)?
+        must(text_at(parsed(got[1])?, "event") == "resolved" && text_at(parsed(got[1])?, "id") == text_at(parsed(got[0])?, "id"), "W8: ${got[1]}")?
+        // A metric, and a webhook that fails at first (N2).
+        hook.with { mut h => h.status = 500 }
+        s.send("/v1/metrics", metrics("shop", [metric("queue.size", "{job}", .None, [(wall_ns(), 250)])]))?
+        let got = hook_has(hook, 3, 5_000)?
+        must(text_at(parsed(got[2])?, "reason") == "250 job above 100 (shop method=GET)", "W2: ${got[2]}")?
+        hook.with { mut h => h.status = 200 }
+        must(hook_has(hook, 4, 5_000)?[3] == got[2], "N2: another notice when sent again")?
+        s.send("/v1/metrics", metrics("shop", [metric("queue.size", "{job}", .None, [(wall_ns(), 5)])]))?
+        must(text_at(parsed(hook_has(hook, 5, 5_000)?[4])?, "event") == "resolved", "W2: not resolved")?
+        let mcp = Agent.start(program, folder, false)?
+        {
+            errdefer mcp.kill()
+            let incidents = parsed(mcp.good("list_incidents", "{}")?)?
+            must(all_at(incidents, "incidents", "alert") == ["long queue", "payment errors"], "W8: ${cut(std.text.show(incidents))}")?
+        }
+        mcp.end()?
+    }
+    s.end()?
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.starts_with("uptime.db") { must(!std.text.from_utf8_lossy(std.sys.Fs.read("$folder/${e.name}") ?? []).contains("s3cret"), "U6 W7: a secret in ${e.name}")? }
+    }
+    let bodies = hook.with { mut h => h.got.clone() }
+    for body in bodies { must(!body.contains("s3cret") && !body.contains("declined"), "W7: the text of a log was sent: $body")? }
+}
+
+priv fn wrong_settings(program: str, root: str) needs { std.sys.Process, std.sys.Fs } fails { Failed } {
+    let file = "$root/wrong.json"
+    std.sys.Fs.write(file, b"{\"alerts\":[{\"name\":\"a\",\"at_least\":1,\"abov\":2}]}") ?? ()
+    let r = run(program, ["serve", "--listen", "127.0.0.1:0", "--data-dir", "$root/never", "--uptime", file], .None)?
+    must(r.code == 2 && r.err.contains("abov") && !(std.sys.Fs.exists("$root/never") ?? true), "C13: ${r.code} ${r.err}")?
+}
+
+pub fn check_alerts(program: str, root: str) -> bool needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let hook = std.sync.Mutex.new(Hook {})
+    let port = std.sync.Channel.new<u16>(1)
+    let result = scope {
+        let listening = fork { listen(hook, port) }
+        let result = try story(program, root, hook, port.recv() ?? 0)
+        hook.with { mut h => h.over = true }
+        listening.join_ok()
+        result
+    }
+    let _ = std.sync.Mutex.into_inner(move hook)
+    std.sync.Channel.release(move port)
+    let a = told("alerts, a webhook, kill -9 and restarts", result)
+    let b = told("wrong settings", try wrong_settings(program, root))
+    a && b
+}

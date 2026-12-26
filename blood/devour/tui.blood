@@ -1,0 +1,1041 @@
+/// `devour tui`: what is stored, live in a terminal (SPEC T1-T11). Read-only.
+///
+/// `Tui` holds what is shown and `Tui.paint` draws it into a grid of cells, both without
+/// a terminal, so tests can look at every screen. `tui_session` connects them to a real one.
+namespace devour
+
+pub const TUI_HELP: str = "Show logs, spans, metrics, uptime and services live in the terminal. Read-only.
+
+USAGE: devour tui [options]
+
+OPTIONS:
+  --data-dir <directory> default devour-data
+  --no-mouse             leave the mouse to the terminal
+
+KEYS:
+  1 to 6       logs, spans, metrics, uptime, services, errors in groups
+  Tab          between the list and the services
+  m            compare the services by p95, failures, requests or error logs
+  up down      choose an entry (also j k, PageUp, PageDown, Home, End)
+  Enter        everything about the entry; Enter again: its whole trace.
+               For a metric, a chart of the last hour; for a service, its
+               operations and calls
+  /            search in the text    e  only errors    Esc  back
+  l  t         the least level, and how far back
+  v            the next environment, and then all of them again
+  f            in an entry: only entries that have this field
+  Space        stop, and go on      q  quit
+  Mouse        click, click again to open, and scroll. Hold Shift to select text
+
+It can be used while `devour serve` runs. New data appears while the last line is chosen.
+"
+
+/// Entries in a list, and spans or logs in a trace.
+priv const LIST_MAX: u64 = 500
+priv const TRACE_MAX: u64 = 1_000
+/// Series in the metrics view, and points of each, enough for one every 15 seconds.
+priv const METRICS_MAX: u64 = 1_000
+priv const HISTORY: u64 = 240
+/// How often to look for new data, and how long one search may take (T3, T4). While data
+/// flows it looks more often, but works at most about a ninth of the time.
+priv const LOOK_NS: u64 = 500_000_000
+priv const FLOW_NS: u64 = 100_000_000
+priv const SLOWEST_LOOK_NS: u64 = 800_000_000
+priv const SEARCH_NS: u64 = 700_000_000
+/// Between two pictures of the mouth.
+priv const PICTURE_NS: u64 = 70_000_000
+/// Smaller screens only get a sentence (T9).
+priv const LEAST_COLS: u64 = 40
+priv const LEAST_ROWS: u64 = 8
+
+@derive(Copy, std.Eq, std.Show)
+pub enum View { Logs, Spans, Metrics, Uptime, Services, Errors }
+
+/// How a line looks. Errors also have a word, for screens without colour (T8).
+@derive(Copy, std.Eq)
+pub enum Ink { Usual, Soft, Bold, Bad }
+
+/// One entry of a list, ready to show: no text in it can control the terminal (T5).
+pub struct Row {
+    pub time: str,
+    pub mark: str,
+    pub bad: bool,
+    pub service: str,
+    pub text: str,
+    pub trace_id: str,
+    /// Names and values, for the page of the entry.
+    pub fields: Vec<(str, str)>,
+    /// The attributes as they were sent; they are the last ones of `fields`.
+    pub attributes: Vec<(str, str)> = [],
+}
+
+/// A span in its trace.
+priv struct Bar { priv depth: u64, priv start_ns: u64, priv took_ns: u64, priv row: Row }
+
+pub struct Trace { priv id: str, priv bars: Vec<Bar>, priv logs: Vec<Row>, priv more: bool }
+
+/// A page over the list: one entry, or one trace.
+priv struct Page {
+    priv row: Option<Row> = .None,
+    priv trace: Option<Trace> = .None,
+    /// The key of a series, which is looked up anew for every picture (T11).
+    priv metric: Option<str> = .None,
+    /// The name of a service, of which `Tui.detail` is shown (T19).
+    priv service: Option<str> = .None,
+    priv cursor: u64 = 0,
+}
+
+/// What the caller has to do after an event.
+pub enum Act { Nothing, Quit, Reload, OpenTrace { id: str } }
+
+pub struct Tui {
+    pub view: View = .Logs,
+    pub errors: bool = false,
+    pub search: str = "",
+    /// The search while it is typed.
+    pub typing: Option<str> = .None,
+    pub rows: Vec<Row> = [],
+    pub cursor: u64 = 0,
+    priv top: u64 = 0,
+    priv pages: Vec<Page> = [],
+    priv help: bool = false,
+    /// By name, for the metrics view.
+    pub metrics: Vec<Series> = [],
+    /// How the services did in the last 15 minutes.
+    pub services: Option<Services> = .None,
+    /// Only this service, in the lists.
+    pub service: Option<str> = .None,
+    /// Only this environment, in all views but uptime (T17).
+    pub environment: Option<str> = .None,
+    /// The key for the next one was pressed.
+    pub turn_environment: bool = false,
+    /// When new versions began, in the time of the charts (T18).
+    pub deploys: Vec<acore.Deploy> = [],
+    /// Only with this attribute.
+    pub attribute: Option<(str, str)> = .None,
+    /// Logs of this level or higher.
+    pub level: u64 = 0,
+    /// How far back: a place in `RANGES`.
+    pub range: u64 = 0,
+    /// Stopped by hand: nothing new is shown.
+    pub held: bool = false,
+    /// What the services are compared by.
+    pub measure: Measure = .P95,
+    /// The keys go to the lanes of the services.
+    pub beside: bool = false,
+    /// Requests by time and length, and what is different about the last part of the time.
+    pub lens: Option<Lens> = .None,
+    pub lately: Option<Story> = .None,
+    /// The service that is open, for what it was counted, and when it is counted again (T19).
+    pub detail: Option<Opened> = .None,
+    priv detail_for: str = "",
+    priv detail_at: u64 = 0,
+    /// When the services are counted again.
+    priv count_at: u64 = 0,
+    /// The lines of the uptime view.
+    pub uptime: Vec<(str, Ink)> = [],
+    /// Older data exists, or not all was searched.
+    pub more: bool = false,
+    pub stopped: bool = false,
+    /// New data came while an older entry is chosen.
+    pub waiting: bool = false,
+    pub problem: str = "",
+    /// The mouth is shown first, and `clock` is how many seconds it has moved (T10).
+    pub intro: bool = false,
+    pub clock: f32 = 0.0,
+    /// Nothing may move.
+    pub still: bool = false,
+    priv mouth: Mouth = Mouth {},
+    priv cols: u64 = 80,
+    priv height: u64 = 24,
+}
+
+pub fn Tui.new(cols: u64, rows: u64) -> Tui { Tui { cols, height: rows } }
+
+pub fn Tui.resize(mut t: Tui, cols: u64, rows: u64) { t.cols = cols; t.height = rows }
+
+/// New data is shown as it comes only while the last entry is chosen (T3).
+pub fn Tui.follows(t: Tui) -> bool { !t.held && (t.view == .Metrics || t.view == .Services || (t.pages.is_empty() && t.cursor + 1 >= t.rows.len())) }
+
+/// How many lines the list has.
+fn Tui.len(t: Tui) -> u64 { if t.view == .Services { if t.services is .Some(s) { s.rows.len() } else { 0 } } else if t.view == .Metrics { t.metrics.len() } else { t.rows.len() } }
+
+/// The chosen service stays chosen.
+pub fn Tui.show_services(mut t: Tui, move s: Services) {
+    let chosen = t.chosen_service()
+    t.cursor = std.num.min(t.cursor, s.rows.len().saturating_sub(1))
+    for i in 0..s.rows.len() { if chosen is .Some(c) && s.rows[i].total.service == c { t.cursor = i } }
+    t.services = .Some(s)
+    t.waiting = false
+}
+
+priv fn Tui.chosen_service(t: Tui) -> Option<str> { if t.services is .Some(s) && t.cursor < s.rows.len() { .Some(s.rows[t.cursor].total.service.clone()) } else { .None } }
+
+/// The chosen series stays chosen, wherever it is now.
+pub fn Tui.show_metrics(mut t: Tui, move all: Vec<Series>) {
+    let chosen = if t.cursor < t.metrics.len() { series_key(t.metrics[t.cursor].newest) } else { "" }
+    t.metrics = move all
+    t.waiting = false
+    t.cursor = std.num.min(t.cursor, t.metrics.len().saturating_sub(1))
+    for i in 0..t.metrics.len() { if series_key(t.metrics[i].newest) == chosen { t.cursor = i } }
+}
+
+/// Lines between the head and the foot.
+fn Tui.room(t: Tui) -> u64 { t.layout().rows }
+
+pub fn Tui.show_rows(mut t: Tui, move rows: Vec<Row>) {
+    t.rows = move rows
+    t.cursor = t.len().saturating_sub(1)
+    t.waiting = false
+}
+
+pub fn Tui.show_trace(mut t: Tui, move trace: Trace) { t.pages.push(Page { trace: .Some(move trace) }) }
+
+// ---- keys -------------------------------------------------------------------
+
+priv fn is_key(code: u32, letter: u8) -> bool { code == letter.to_u32() }
+
+pub fn Tui.on_key(mut t: Tui, code: u32, ctrl: bool) -> Act {
+    t.intro = false
+    if ctrl { return if is_key(code, 'c') || is_key(code, 'd') { .Quit } else { .Nothing } }
+    if t.typing is .Some(text) {
+        let now = text.clone()
+        return t.typed(now, code)
+    }
+    if t.help { t.help = false; return .Nothing }
+    if is_key(code, 'q') { return .Quit }
+    if is_key(code, '?') { t.help = true; return .Nothing }
+    if t.wide_key(code) is .Some(act) { return act }
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_BACKSPACE || code == terminal.KEY_LEFT {
+        if !t.pages.is_empty() { let _ = try t.pages.pop(); return .Nothing }
+        if code == terminal.KEY_ESCAPE && t.search != "" { t.search = ""; return .Reload }
+        if code == terminal.KEY_ESCAPE && t.attribute.is_some() { t.attribute = .None; return .Reload }
+        if code == terminal.KEY_ESCAPE && t.environment.is_some() { t.environment = .None; t.count_at = 0; return .Reload }
+        if code == terminal.KEY_ESCAPE && t.service.is_some() { t.service = .None; return .Reload }
+        return .Nothing
+    }
+    if code == terminal.KEY_ENTER || code == terminal.KEY_RIGHT { return t.open() }
+    if t.moved(code) { return .Nothing }
+    let view: Option<View> = if is_key(code, '1') { .Some(.Logs) } else if is_key(code, '2') { .Some(.Spans) } else if is_key(code, '3') { .Some(.Metrics) } else if is_key(code, '4') { .Some(.Uptime) } else if is_key(code, '5') { .Some(.Services) } else if is_key(code, '6') { .Some(.Errors) } else { .None }
+    if view is .Some(v) {
+        t.pages.clear()
+        if v == t.view { return .Nothing }
+        t.view = v
+        t.rows = []
+        t.metrics = []
+        t.cursor = 0
+        t.top = 0
+        return .Reload
+    }
+    if !t.pages.is_empty() { return if is_key(code, 'f') { t.only_this() } else { .Nothing } }
+    if t.view == .Uptime || t.view == .Services { return .Nothing }
+    if is_key(code, '/') { t.typing = .Some(t.search.clone()); return .Nothing }
+    if is_key(code, 'e') && t.view != .Metrics && t.view != .Errors { t.errors = !t.errors; t.level = if t.errors { 17 } else { 0 }; return .Reload }
+    .Nothing
+}
+
+priv fn Tui.typed(mut t: Tui, text: str, code: u32) -> Act {
+    if code == terminal.KEY_ESCAPE { t.typing = .None; return .Nothing }
+    if code == terminal.KEY_ENTER {
+        t.typing = .None
+        if t.search == text { return .Nothing }
+        t.search = text.clone()
+        return .Reload
+    }
+    let next = text.clone()
+    if code == terminal.KEY_BACKSPACE {
+        let chars = [c for c in text.chars()]
+        next = ""
+        for i in 0..chars.len().saturating_sub(1) { std.text.push_char(mut next, chars[i]) }
+    } else if code >= 0x20 && code < 0xe000 && code != 0x7f && next.len() < 200 {
+        std.text.push_char(mut next, std.text.Char(code))
+    }
+    t.typing = .Some(next)
+    .Nothing
+}
+
+/// Moves in what is on top. Gives whether `code` was a key for that.
+fn Tui.moved(mut t: Tui, code: u32) -> bool {
+    let page = std.num.max(t.room(), 2) - 1
+    let (back, forth): (u64, u64) = if code == terminal.KEY_UP || is_key(code, 'k') { (1, 0) }
+        else if code == terminal.KEY_DOWN || is_key(code, 'j') { (0, 1) }
+        else if code == terminal.KEY_PAGE_UP { (page, 0) }
+        else if code == terminal.KEY_PAGE_DOWN { (0, page) }
+        else if code == terminal.KEY_HOME || is_key(code, 'g') { (std.u32.MAX.to_u64(), 0) }
+        else if code == terminal.KEY_END || is_key(code, 'G') { (0, std.u32.MAX.to_u64()) }
+        else { return false }
+    let n = t.pages.len()
+    if n == 0 {
+        t.cursor = std.num.min((t.cursor + forth).saturating_sub(back), t.len().saturating_sub(1))
+    } else {
+        let last = t.top_len().saturating_sub(1)
+        t.pages[n - 1].cursor = std.num.min((t.pages[n - 1].cursor + forth).saturating_sub(back), last)
+    }
+    true
+}
+
+/// How many lines one can move over.
+priv fn page_len(p: Page, cols: u64) -> u64 {
+    if p.trace is .Some(t) { return t.bars.len() + t.logs.len() }
+    if p.row is .Some(r) { return entry_lines(r, cols).len() }
+    0
+}
+
+fn Tui.open(mut t: Tui) -> Act {
+    let n = t.pages.len()
+    if n == 0 && t.view == .Services {
+        let .Some(name) = t.chosen_service() else { return .Nothing }
+        t.pages.push(Page { service: .Some(name) })
+        return .Reload
+    }
+    if n == 0 && t.view == .Metrics {
+        if t.cursor < t.metrics.len() { t.pages.push(Page { metric: .Some(series_key(t.metrics[t.cursor].newest)) }) }
+        return .Nothing
+    }
+    if n == 0 {
+        if t.view != .Uptime && t.cursor < t.rows.len() { t.pages.push(Page { row: .Some(t.rows[t.cursor].clone()) }) }
+        return .Nothing
+    }
+    if t.pages[n - 1].service.is_some() { return t.open_group() }
+    if t.pages[n - 1].row is .Some(r) {
+        // From an entry of a trace there is no need to open the same trace once more.
+        if r.trace_id == "" || n > 1 { return .Nothing }
+        return .OpenTrace { id: r.trace_id.clone() }
+    }
+    if t.pages[n - 1].trace is .Some(trace) {
+        let at = t.pages[n - 1].cursor
+        if at < trace.bars.len() { t.pages.push(Page { row: .Some(trace.bars[at].row.clone()) }) }
+        else if at - trace.bars.len() < trace.logs.len() { t.pages.push(Page { row: .Some(trace.logs[at - trace.bars.len()].clone()) }) }
+    }
+    .Nothing
+}
+
+// ---- drawing ----------------------------------------------------------------
+
+/// The red of Devour, and else only the colours of the terminal itself, so that it fits light
+/// and dark ones.
+priv fn style(ink: Ink, chosen: bool) -> terminal.Style {
+    // The chosen line is one even bar.
+    let ink = if chosen && ink == .Soft { Ink.Usual } else { ink }
+    let (color, attr) = match ink {
+        .Usual => (terminal.Color.Default, terminal.ATTR_NONE),
+        .Soft => (terminal.Color.Default, terminal.ATTR_DIM),
+        .Bold => (terminal.Color.Default, terminal.ATTR_BOLD),
+        .Bad => (terminal.rgb(227, 33, 63), terminal.ATTR_NONE),
+    }
+    terminal.style_full(color, terminal.Color.Default, if chosen { terminal.attr_with(attr, terminal.ATTR_REVERSE) } else { attr })
+}
+
+/// Writes within `x..end`.
+priv fn put(mut g: terminal.Grid, x: u64, y: u64, end: u64, text: str, s: terminal.Style) { let _ = put_to(mut g, x, y, end, text, s) }
+
+/// The same, and gives where it stopped.
+priv fn put_to(mut g: terminal.Grid, x: u64, y: u64, end: u64, text: str, s: terminal.Style) -> u64 {
+    if x >= end { return x }
+    terminal.put_str_clipped(mut g, x, y, end - x, text, s)
+}
+
+pub fn Tui.paint(mut t: Tui, mut g: terminal.Grid) {
+    terminal.clear(mut g)
+    if g.cols < LEAST_COLS || g.rows < LEAST_ROWS {
+        if g.rows > 0 { put(mut g, 0, 0, g.cols, "devour: needs $LEAST_COLS x $LEAST_ROWS", style(.Usual, false)) }
+        return
+    }
+    if t.intro {
+        terminal.hide_cursor(mut g)
+        t.paint_mouth(mut g, 1, g.rows - 2)
+        return
+    }
+    t.paint_head(mut g)
+    if t.help { paint_help(mut g) }
+    else if t.pages.len() > 0 { t.paint_top_page(mut g) }
+    else if t.layout().lanes > 0 { t.paint_panels(mut g) }
+    else if t.view == .Metrics { t.paint_metrics(mut g) }
+    else if t.view == .Uptime { t.paint_uptime(mut g) }
+    else if t.view == .Services { t.paint_services(mut g) }
+    else { t.paint_list(mut g) }
+    t.paint_foot(mut g)
+}
+
+priv fn Tui.paint_head(t: Tui, mut g: terminal.Grid) {
+    put(mut g, 1, 0, g.cols, "DEVOUR", style(.Bold, false))
+    let x: u64 = 0
+    for i in 0..TABS.len {
+        let (view, name) = TABS[i].clone()
+        let (at, _) = tab_place(i, g.cols)
+        // Only the word is underlined, not its number.
+        let word = name.trim()
+        put(mut g, at, 0, g.cols, word[0..2], style(.Soft, false))
+        x = std.num.max(put_to(mut g, at + 2, 0, g.cols, word[2..word.len()], if view == t.view { picked() } else { style(.Soft, false) }), std.num.min(at + 2, g.cols))
+    }
+    let state = if t.view == .Uptime { "" } else {
+        let parts = ""
+        for w in t.filters() { parts.push("$w   ") }
+        if t.search != "" && t.view != .Services { parts.push("/${t.search}   ") }
+        // Over the list, a page needs no word about it.
+        parts.push(if !t.pages.is_empty() { "" } else if t.held { "stopped: Space" } else if t.follows() { "live" } else if t.waiting { "paused, new data: End" } else { "paused" })
+        parts.trim_end()
+    }
+    let width = state.str_width()
+    if width == 0 { return }
+    // On a narrow screen it goes on the empty line below, and the end of it counts most.
+    let y: u64 = if x + width + 1 < g.cols { 0 } else { 1 }
+    if y == 1 && !t.pages.is_empty() { return }
+    put(mut g, g.cols.saturating_sub(width + 1), y, g.cols, state, style(.Soft, false))
+}
+
+priv fn Tui.paint_foot(t: Tui, mut g: terminal.Grid) {
+    let y = g.rows - 1
+    if t.typing is .Some(text) {
+        let x = put_to(mut g, 1, y, g.cols - 1, "/$text", style(.Bold, false))
+        terminal.set_cursor(mut g, std.num.min(x, g.cols - 1), y, true)
+        return
+    }
+    terminal.hide_cursor(mut g)
+    if t.problem != "" { put(mut g, 1, y, g.cols - 1, "cannot read: ${t.problem}", style(.Bad, false)); return }
+    let keys = if t.help { "any key: back" }
+        else if t.pages.len() > 0 {
+            if t.pages.len() == 1 && t.pages[0].row is .Some(r) && r.trace_id != "" { "Enter: whole trace   f: only this   Esc: back   q: quit" }
+            else if t.pages[t.pages.len() - 1].row.is_some() { "f: only this   Esc: back   q: quit" }
+            else if t.pages[t.pages.len() - 1].service.is_some() { "Enter: its spans   t: time   v: environment   Esc: back   q: quit" }
+            else if t.pages[t.pages.len() - 1].trace.is_some() { "Enter: open   Esc: back   q: quit" }
+            else { "Esc: back   q: quit" }
+        } else if t.view == .Uptime { "?: keys   q: quit" }
+        else if t.view == .Services { "Enter: in detail   m: compare by   ?: keys   q: quit" }
+        else if t.view == .Metrics { "Enter: chart   /: search   ?: keys   q: quit" }
+        else if t.layout().lanes > 0 { "Enter: open   Tab: services   m: compare by   /: search   e l t: errors, level, time   ?: keys   q: quit" }
+        else { "Enter: open   /: search   e: errors   ?: keys   q: quit" }
+    let x = put_to(mut g, 1, y, g.cols - 1, keys, style(.Soft, false))
+    if t.pages.is_empty() && !t.help && t.view != .Uptime {
+        let count = if t.stopped { "${t.len()} found, not all searched" } else if t.more { "newest ${t.len()}" } else { "${t.len()}" }
+        let width = count.str_width()
+        if x + width + 2 < g.cols { put(mut g, g.cols - width - 1, y, g.cols, count, style(.Soft, false)) }
+    }
+}
+
+/// The first line to show, so that `cursor` is within `room` lines.
+priv fn scrolled(top: u64, cursor: u64, room: u64, len: u64) -> u64 {
+    // The list may be shorter than it was.
+    let top = std.num.min(top, len.saturating_sub(room))
+    if cursor < top { return cursor }
+    std.num.max(top, (cursor + 1).saturating_sub(room))
+}
+
+priv fn paint_row(mut g: terminal.Grid, y: u64, r: Row, chosen: bool) {
+    let end = g.cols
+    if chosen { terminal.clear_rect(mut g, terminal.rect(0, y, end, 1), style(.Usual, true)) }
+    let x = put_to(mut g, 1, y, end, r.time, style(.Soft, chosen)) + 1
+    x = std.num.max(x, 14)
+    put(mut g, x, y, std.num.min(end, x + 9), r.mark, style(if r.bad { .Bad } else { .Soft }, chosen))
+    x += 10
+    if end >= 70 {
+        put(mut g, x, y, std.num.min(end, x + 13), r.service, style(.Soft, chosen))
+        x += 14
+    }
+    put(mut g, x, y, end, r.text, style(if r.bad { .Bad } else { .Usual }, chosen))
+}
+
+fn Tui.paint_list(mut t: Tui, mut g: terminal.Grid) {
+    let room = t.room()
+    if t.rows.is_empty() {
+        if t.waits() {
+            t.paint_mouth(mut g, 2, room.saturating_sub(3))
+            put_middle(mut g, g.rows - 3, "Nothing stored yet. Send data to `devour serve`.", style(.Soft, false))
+            return
+        }
+        let text = if t.stopped { "Nothing found yet, and not all was searched." } else { "Nothing found." }
+        put(mut g, 1, 2, g.cols, text, style(.Soft, false))
+        return
+    }
+    t.top = scrolled(t.top, t.cursor, room, t.rows.len())
+    for i in 0..std.num.min(room, t.rows.len() - t.top) { paint_row(mut g, 2 + i, t.rows[t.top + i], t.top + i == t.cursor) }
+}
+
+/// There is no data at all, and the mouth is on the screen (T10).
+priv fn Tui.waits(t: Tui) -> bool {
+    t.filters().is_empty() && t.rows.is_empty() && t.pages.is_empty() && !t.help && t.view != .Uptime && t.view != .Metrics && !t.stopped && t.search == "" && !t.errors
+}
+
+/// The page on top.
+priv fn Tui.paint_top_page(mut t: Tui, mut g: terminal.Grid) {
+    let p = t.pages[t.pages.len() - 1].clone()
+    if p.service is .Some(name) { t.paint_detail_page(mut g, name, p.cursor); return }
+    let .Some(key) = p.metric else { paint_page(p, mut g); return }
+    for s in t.metrics { if series_key(s.newest) == key { paint_chart_page(s, mut g); return } }
+    put(mut g, 1, 2, g.cols, "This metric reported nothing in the last hour.", style(.Soft, false))
+}
+
+/// Whether the picture changes by itself.
+pub fn Tui.moves(t: Tui) -> bool { t.intro || (t.waits() && !t.still) }
+
+priv fn put_middle(mut g: terminal.Grid, y: u64, text: str, s: terminal.Style) {
+    put(mut g, g.cols.saturating_sub(text.str_width()) / 2, y, g.cols, text, s)
+}
+
+// ---- the mouth --------------------------------------------------------------
+
+/// What the renderer needs, kept from one picture to the next.
+priv struct Mouth { priv out: Vec<u8> = [], priv buf: Vec<f32> = [] }
+
+/// How the mouth stands: how wide it is open, how awake, how hard it bites, and where to
+/// it is turned.
+priv struct Stand { priv open: f32, priv wake: f32, priv hit: f32, priv yaw: f32 }
+
+/// Seconds of the first show.
+pub const INTRO_S: f32 = 1.9
+
+priv fn eased(x: f32) -> f32 { let k = 1.0 - std.f32.max(0.0, std.f32.min(1.0, x)); 1.0 - k * k * k }
+
+/// It wakes up closed, opens, looks from one side to the other, and bites.
+priv fn standing_at(s: f32, bite_at: f32) -> Stand {
+    let yaw = 0.42 * std.f32.sin((s - 0.75) * 2.0)
+    let wake = eased(s / 0.45)
+    if s >= bite_at + 0.1 {
+        let after = s - bite_at - 0.1
+        return Stand { open: 0.85 * eased((after - 0.7) / 0.5), wake, hit: std.f32.max(0.0, 1.0 - after), yaw }
+    }
+    let shut = std.f32.max(0.0, (s - bite_at) / 0.1)
+    Stand { open: 0.85 * eased((s - 0.35) / 0.4) * (1.0 - shut * shut), wake, hit: 0.0, yaw }
+}
+
+/// Draws the mouth in the middle of `rows` lines from `y`, with eight dots in each cell.
+priv fn Tui.paint_mouth(mut t: Tui, mut g: terminal.Grid, y: u64, rows: u64) {
+    if rows < 5 { return }
+    let high = std.num.min(rows, 34)
+    let wide = std.num.min(g.cols - 2, high * 16 / 5)
+    let (w, h) = (wide * 2, high * 4)
+    if t.mouth.out.len() != w * h * 4 { t.mouth = Mouth { out: Vec.filled<u8>(w * h * 4, 0u8), buf: Vec.filled<f32>(w * h * 7, 0.0f32) } }
+    // While it waits it does the same again every seven seconds, but is awake already.
+    let round = t.clock - std.f32.floor(t.clock / 7.0) * 7.0
+    let stand = if t.still { Stand { open: 0.85, wake: 1.0, hit: 0.0, yaw: 0.25 } }
+        else if t.intro { standing_at(t.clock, 1.3) }
+        else { let s = standing_at(round + 1.0, 6.4); Stand { open: s.open, wake: 1.0, hit: s.hit, yaw: 0.42 * std.f32.sin(t.clock * 0.9) } }
+    let bars: [f32; 16] = [-1.0f32; 16]
+    // Something to eat, but only if there is something.
+    if t.intro { for i in 0u64..4 { bars[i * 4] = (t.clock - 0.35 * i.to_f32()) / 1.1; bars[i * 4 + 1] = 0.3 - 0.2 * i.to_f32(); bars[i * 4 + 2] = 0.3 + 0.08 * i.to_f32(); bars[i * 4 + 3] = t.clock + i.to_f32() } }
+    grin.frame(mut t.mouth.out, mut t.mouth.buf, bars, w.to_u32(), h.to_u32(), if t.still { 3.0 } else { t.clock }, stand.yaw, 0.05, stand.open, stand.wake, stand.hit, stand.yaw, 0.0, eased((stand.open - 0.3) / 0.45))
+    let left = (g.cols - wide) / 2
+    let top = y + (rows - high) / 2
+    for row in 0..high {
+        for col in 0..wide {
+            let (dots, red) = dots_of(t.mouth.out, w, col, row)
+            if dots == 0 { continue }
+            terminal.put_char(mut g, left + col, top + row, std.text.Char(0x2800 + dots), style(if red { .Bad } else { .Usual }, false))
+        }
+    }
+}
+
+/// One of the eight dots of a braille letter.
+priv fn dot(dx: u64, dy: u64) -> u32 { 1u32 << (if dy == 3 { 6 + dx.to_u32() } else { dy.to_u32() + 3 * dx.to_u32() }) }
+
+/// The braille pattern of one cell of the picture, and whether it is mostly red.
+priv fn dots_of(picture: [u8], w: u64, col: u64, row: u64) -> (u32, bool) {
+    let dots: u32 = 0
+    let (lit, red) = (0u64, 0u64)
+    for dy in 0u64..4 {
+        for dx in 0u64..2 {
+            let i = ((row * 4 + dy) * w + col * 2 + dx) * 4
+            // Dimmer ones are the glow behind it, which needs a finer screen.
+            if picture[i + 3] == 0 || picture[i] < 110 { continue }
+            dots = dots | dot(dx, dy)
+            lit += 1
+            if picture[i + 1] < 100 { red += 1 }
+        }
+    }
+    (dots, red * 2 > lit)
+}
+
+/// A line for each service, the chosen one as a bar (D12).
+priv fn Tui.paint_services(mut t: Tui, mut g: terminal.Grid) {
+    let some = if t.services is .Some(s) { !s.rows.is_empty() } else { false }
+    if !some { put(mut g, 1, 2, g.cols, "Nothing was received in the last 15 minutes.", style(.Soft, false)); return }
+    let .Some(s) = t.services.clone() else { return }
+    let room = t.room().saturating_sub(1)
+    let pitch = t.pitch()
+    t.top = scrolled(t.top, t.cursor, std.num.max(room / pitch, 1), s.rows.len())
+    // As many columns as fit, the first ones first.
+    let cells: u64 = 7
+    while cells > 1 && 14 + cells * 11 > g.cols { cells -= 1 }
+    let lanes = if 20 + cells * 11 + 24 <= g.cols { g.cols - 20 - cells * 11 } else { 0 }
+    let names = g.cols - cells * 11 - lanes
+    put(mut g, 1, 2, names, "SERVICE", style(.Soft, false))
+    if lanes > 0 { put_tabs(mut g, names + 2, 2, names + lanes, t.measure) }
+    let (longest, best) = race([lane_of(s, r, t.measure) for r in s.rows], t.measure)
+    for k in 0..cells { right(mut g, names + lanes + (k + 1) * 11, 2, SERVICE_HEAD[k], style(.Soft, false)) }
+    for i in 0..std.num.min(room / pitch, s.rows.len() - t.top) {
+        let r = s.rows[t.top + i].clone()
+        let y = 3 + i * pitch
+        let chosen = t.top + i == t.cursor
+        if chosen { terminal.clear_rect(mut g, terminal.rect(0, y, g.cols, 1), style(.Usual, true)) }
+        let end = put_to(mut g, 1, y, names, if r.total.service == "" { "(no name)" } else { plain(r.total.service) }, style(.Usual, chosen))
+        if r.version != "" && end + 3 < names { put(mut g, end + 1, y, names - 1, plain(r.version), style(.Soft, chosen)) }
+        let texts = s.cells(r)
+        for k in 0..cells {
+            let bad = (k == 1 && r.total.failed > 0) || (k == 6 && r.error_logs() > 0)
+            right(mut g, names + lanes + (k + 1) * 11, y, texts[k], style(if bad { .Bad } else { .Usual }, chosen))
+        }
+        if lanes > 0 { put_lane(mut g, names, y, names + lanes, lane_of(s, r, t.measure).value, longest, best, i, chosen) }
+    }
+}
+
+/// Lines for each service: with an empty one between them when there is room.
+fn Tui.pitch(t: Tui) -> u64 { if t.len() * 2 <= t.room().saturating_sub(1) { 2 } else { 1 } }
+
+priv fn right(mut g: terminal.Grid, end: u64, y: u64, text: str, look: terminal.Style) { put(mut g, end.saturating_sub(text.str_width()), y, end, text, look) }
+
+priv fn Tui.paint_uptime(t: Tui, mut g: terminal.Grid) {
+    if t.uptime.is_empty() { put(mut g, 1, 2, g.cols, "No URL is checked, and there is no alert. See `devour uptime --help`.", style(.Soft, false)) }
+    for i in 0..std.num.min(t.room(), t.uptime.len()) { let (text, ink) = t.uptime[i].clone(); put(mut g, 1, 2 + i, g.cols, text, style(ink, false)) }
+}
+
+/// Everything about an entry, cut into lines of the screen.
+priv fn entry_lines(r: Row, cols: u64) -> Vec<(str, Ink)> {
+    let width = std.num.max(cols, LEAST_COLS) - 2
+    let out: Vec<(str, Ink)> = []
+    for (name, value) in r.fields {
+        out.push((name.clone(), .Soft))
+        let line = ""
+        let used: u64 = 0
+        for c in value.chars() {
+            let piece = ""
+            std.text.push_char(mut piece, c)
+            let w = piece.str_width()
+            if used + w > width - 2 { out.push(("  $line", .Usual)); line = ""; used = 0 }
+            line.push(piece)
+            used += w
+        }
+        out.push(("  $line", .Usual))
+    }
+    out
+}
+
+priv fn paint_page(p: Page, mut g: terminal.Grid) {
+    let room = g.rows - 3
+    if p.row is .Some(r) {
+        let lines = entry_lines(r, g.cols)
+        let top = scrolled(0, p.cursor, room, lines.len())
+        for i in 0..std.num.min(room, lines.len() - top) {
+            let (text, ink) = lines[top + i].clone()
+            let chosen = top + i == p.cursor
+            if chosen { terminal.clear_rect(mut g, terminal.rect(0, 2 + i, g.cols, 1), style(.Usual, true)) }
+            put(mut g, 1, 2 + i, g.cols, text, style(ink, chosen))
+        }
+        return
+    }
+    let .Some(t) = p.trace else { return }
+    put(mut g, 1, 1, g.cols, "trace ${t.id}   ${t.bars.len()} spans, ${t.logs.len()} logs${if t.more { ", not all shown" } else { "" }}", style(.Soft, false))
+    let len = t.bars.len() + t.logs.len()
+    if len == 0 { put(mut g, 1, 3, g.cols, "Nothing of this trace is stored any more.", style(.Soft, false)); return }
+    let top = scrolled(0, p.cursor, room, len)
+    let (begin, end) = span_of(t.bars)
+    for i in 0..std.num.min(room, len - top) {
+        let at = top + i
+        if at < t.bars.len() { paint_bar(mut g, 2 + i, t.bars[at], begin, end, at == p.cursor) }
+        else { paint_row(mut g, 2 + i, t.logs[at - t.bars.len()], at == p.cursor) }
+    }
+}
+
+/// From the first beginning to the last end.
+priv fn span_of(bars: Vec<Bar>) -> (u64, u64) {
+    let (begin, end) = (std.u64.MAX, 0u64)
+    for b in bars { begin = std.num.min(begin, b.start_ns); end = std.num.max(end, b.start_ns.saturating_add(b.took_ns)) }
+    (begin, end)
+}
+
+priv fn paint_bar(mut g: terminal.Grid, y: u64, b: Bar, begin: u64, end: u64, chosen: bool) {
+    let cols = g.cols
+    if chosen { terminal.clear_rect(mut g, terminal.rect(0, y, cols, 1), style(.Usual, true)) }
+    // Name, how long, and when: about half of the screen for the bars.
+    let names = std.num.min(cols * 45 / 100, 60)
+    let x = 1 + std.num.min(b.depth * 2, names / 2)
+    x = put_to(mut g, x, y, names, if b.row.bad { "! ${b.row.text}" } else { b.row.text }, style(if b.row.bad { .Bad } else { .Usual }, chosen)) + 1
+    put(mut g, x, y, names, b.row.service, style(.Soft, chosen))
+    let took = took_text(b.took_ns)
+    let right = names + 11
+    put(mut g, right.saturating_sub(took.str_width() + 1), y, right, took, style(.Soft, chosen))
+    let wide = cols.saturating_sub(right + 1)
+    let all = std.num.max(end.saturating_sub(begin), 1)
+    if wide == 0 { return }
+    let from = scale(b.start_ns.saturating_sub(begin), all, wide - 1)
+    let size = std.num.max(scale(b.took_ns, all, wide), 1)
+    let look = style(if b.row.bad { .Bad } else { .Usual }, chosen)
+    // A trail as long as the span took; the shortest ones are a dot that can be seen.
+    if size < 2 { put(mut g, right + from, y, cols, "⠶", look) } else { put_trail(mut g, right + from, y, std.num.min(right + from + size, cols), size * 2, b.start_ns % 97, look) }
+}
+
+/// `n / all * wide`, without overflow.
+priv fn scale(n: u64, all: u64, wide: u64) -> u64 { (n.to_f64() / all.to_f64() * wide.to_f64()).to_u64() }
+
+/// Three or four digits: `870 us`, `12.4 ms`, `3.20 s`.
+pub fn took_text(ns: u64) -> str {
+    let us = ns / 1_000
+    if us < 1_000 { "$us us" }
+    else if us < 100_000 { "${us / 1_000}.${us / 100 % 10} ms" }
+    else if us < 1_000_000 { "${us / 1_000} ms" }
+    else { "${us / 1_000_000}.${us / 100_000 % 10}${us / 10_000 % 10} s" }
+}
+
+priv fn paint_help(mut g: terminal.Grid) {
+    let y: u64 = 2
+    let from = TUI_HELP.find("KEYS:") ?? 0
+    for line in TUI_HELP[from..TUI_HELP.len()].split("\n") {
+        if y + 1 >= g.rows { break }
+        put(mut g, 1, y, g.cols, line, style(.Usual, false))
+        y += 1
+    }
+}
+
+// ---- reading ----------------------------------------------------------------
+
+/// The time of day in UTC, to the millisecond. The page of an entry has all of it.
+priv fn clock_text(ns: u64) -> str {
+    let all = time_text(ns)
+    if all.len() < 24 { all } else { all[11..23].clone() }
+}
+
+priv fn pairs_of(attributes: Vec<aingest.Attribute>) -> Vec<(str, str)> { [(plain(a.key), plain(a.value.text)) for a in attributes] }
+
+/// Leaves out what is empty.
+priv fn filled(all: Vec<(str, str)>, more: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [(name.clone(), value.clone()) for (name, value) in all if value != ""]
+    for (name, value) in more { out.push((name.clone(), value.clone())) }
+    out
+}
+
+priv fn log_row(e: aingest.LogEntry) -> Row {
+    let text = plain(e.body.text)
+    Row {
+        time: clock_text(e.at_ns()), mark: level_text(e.severity), bad: e.severity >= 17, service: plain(e.service),
+        text: if text == "" { plain(e.event) } else { text.clone() }, trace_id: e.trace_id.clone(),
+        fields: filled([
+            ("message", text), ("time", time_text(e.at_ns())), ("level", level_text(e.severity)), ("service", plain(e.service)), ("version", plain(e.version)), ("environment", plain(e.environment)),
+            ("event", plain(e.event)), ("trace", e.trace_id.clone()), ("span", e.span_id.clone()),
+        ], pairs_of(e.attributes)),
+        attributes: [(a.key.clone(), a.value.text.clone()) for a in e.attributes],
+    }
+}
+
+priv fn span_row(e: aingest.SpanEntry) -> Row {
+    let bad = e.status == 2
+    let took = took_text(e.took_ns())
+    Row {
+        time: clock_text(e.start_ns), mark: if bad { "! $took" } else { took.clone() }, bad, service: plain(e.service), text: plain(e.name), trace_id: e.trace_id.clone(),
+        fields: filled([
+            ("name", plain(e.name)), ("began", time_text(e.start_ns)), ("took", took), ("service", plain(e.service)), ("version", plain(e.version)), ("environment", plain(e.environment)),
+            ("status", if bad { "ERROR ${plain(e.status_message)}" } else { plain(e.status_message) }),
+            ("trace", e.trace_id.clone()), ("span", e.span_id.clone()), ("parent", e.parent_id.clone()),
+        ], pairs_of(e.attributes)),
+        attributes: [(a.key.clone(), a.value.text.clone()) for a in e.attributes],
+    }
+}
+
+/// A group of errors; its page has the last trace (K1).
+priv fn error_row(g: acore.ErrorGroup, since: acore.Millis) -> Row {
+    let state = g.state(since)
+    let done = state == "resolved" || state == "ignored"
+    Row {
+        time: awatch.time_text(g.last)[11..19].clone(), mark: "${short_number(g.count.to_f64())} $state", bad: !done, service: plain(g.service), text: plain(g.title()), trace_id: g.trace_id.clone(),
+        fields: filled([
+            ("message", plain(g.message)), ("kind", plain(g.kind)), ("state", state.clone()), ("count", "${g.count}, ${g.total} in all"), ("service", plain(g.service)), ("environment", plain(g.environment)),
+            ("from", if g.source == "log" { "logs" } else { "spans" }), ("first", awatch.time_text(g.first)), ("last", awatch.time_text(g.last)), ("trace", g.trace_id.clone()), ("id", g.id.clone()),
+        ], []),
+    }
+}
+
+/// Every span after its parent, and one whose parent is not there at the top.
+priv fn tree_of(spans: Vec<aingest.SpanEntry>) -> Vec<Bar> {
+    let done: Vec<bool> = [false for _ in spans]
+    let out: Vec<Bar> = []
+    for pass in 0u64..2 {
+        for i in 0..spans.len() {
+            // What is left for the second pass are circles.
+            let has_parent = spans[i].parent_id != "" && spans[i].parent_id != spans[i].span_id && spans.any { s => s.span_id == spans[i].parent_id }
+            if done[i] || (pass == 0 && has_parent) { continue }
+            let open: Vec<(u64, u64)> = [(i, 0)]
+            while !open.is_empty() {
+                let (at, depth) = open.pop() ?? (0, 0)
+                if done[at] { continue }
+                done[at] = true
+                let e = spans[at].clone()
+                out.push(Bar { depth, start_ns: e.start_ns, took_ns: e.took_ns(), row: span_row(e) })
+                if e.span_id == "" { continue }
+                for k in 0..spans.len() {
+                    // Backwards, because the last one in is the first one out.
+                    let child = spans.len() - 1 - k
+                    if !done[child] && spans[child].parent_id == e.span_id { open.push((child, depth + 1)) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Up to where was looked for new data: a day, and an id in it.
+priv struct Looked { priv day: i64 = std.i64.MIN, priv id: i64 = 0 }
+
+/// Whether any of `signal` came since the last look. Reads almost nothing when not.
+priv fn anything_new(data_dir: str, signal: acore.Signal, mut looked: Looked) -> bool needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let days = stored_or_none(data_dir)?
+    if days.is_empty() { return false }
+    let day = days[0]
+    let reader = astore.Reader.open(data_dir, day)?
+    defer reader.close()
+    let newest = reader.newest_id()?
+    if looked.day != day.n.to_i64() { looked = Looked { day: day.n.to_i64(), id: newest }; return true }
+    if newest <= looked.id { return false }
+    let came = reader.has_since(signal, looked.id)?
+    looked.id = newest
+    came
+}
+
+/// Without the folder there is no data yet (T7).
+priv fn stored_or_none(data_dir: str) -> Vec<acore.Day> needs { std.sys.Fs } fails { astore.StoreError } {
+    if !(std.sys.Fs.exists(data_dir) ?? true) { return [] }
+    astore.stored_days(data_dir)?
+}
+
+priv fn read_options(data_dir: str, limit: u64) -> ReadOptions needs { std.sys.Clock } {
+    let o = ReadOptions {}
+    o.data_dir = data_dir.clone()
+    o.limit = limit
+    o.until = .Some(std.sys.Clock.now() + SEARCH_NS)
+    o
+}
+
+priv fn load_list(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    if stored_or_none(data_dir)?.is_empty() { t.show_rows([]); t.show_metrics([]); t.services = .None; t.more = false; t.stopped = false; return }
+    let o = read_options(data_dir, LIST_MAX)
+    if t.turn_environment {
+        let all: Vec<str> = []
+        for r in find_services(ReadOptions { data_dir: data_dir.clone(), since: t.since_range(), until: o.until })?.rows { for e in r.environments { if !all.contains(e) { all.push(e.clone()) } } }
+        t.next_environment(all)
+    }
+    o.filter.environment = t.environment.clone()
+    if t.view == .Services { o.since = t.since_range(); let s = find_services(o)?; t.stopped = s.stopped; t.more = false; t.show_services(s); load_detail(mut t, o)?; return }
+    if t.search != "" { o.filter.contains = .Some(t.search.clone()); o.filter.search_attributes = true }
+    if t.layout().lanes > 0 { load_beside(mut t, o)? }
+    o.filter.service = t.service.clone()
+    o.since = t.since_range()
+    if t.view == .Errors {
+        // The last seen is below, as in the other lists.
+        let since = o.since ?? acore.Millis { ms: wall_now().ms.saturating_sub(86_400_000) }
+        let rows: Vec<Row> = []
+        for g in find_errors(data_dir, since, t.service, t.environment, false)? { if t.search == "" || g.title().contains(t.search) { rows.push(error_row(g, since)) } }
+        t.more = false
+        t.stopped = false
+        t.show_rows([rows[rows.len() - 1 - i].clone() for i in 0..rows.len()])
+        return
+    }
+    if t.view != .Metrics { o.filter.attribute = t.attribute.clone() }
+    if t.view == .Metrics {
+        o.limit = METRICS_MAX
+        let found = find_series(o, HISTORY)?
+        t.more = found.more
+        t.stopped = found.stopped
+        t.show_metrics(found.entries)
+    } else if t.view == .Logs {
+        o.filter.severity = t.level
+        let found = find_logs(o)?
+        t.more = found.more
+        t.stopped = found.stopped
+        t.show_rows([log_row(e) for e in found.entries])
+    } else {
+        o.filter.errors = t.errors
+        let found = find_spans(o)?
+        t.more = found.more
+        t.stopped = found.stopped
+        t.show_rows([span_row(e) for e in found.entries])
+    }
+}
+
+priv fn load_trace(data_dir: str, id: str) -> Trace needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let o = read_options(data_dir, TRACE_MAX)
+    o.filter.trace_id = .Some(id.clone())
+    let spans = find_spans(o)?
+    let logs = find_logs(o)?
+    Trace { id: id.clone(), bars: tree_of(spans.entries), logs: [log_row(e) for e in logs.entries], more: spans.more || logs.more }
+}
+
+priv fn load_uptime(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    t.uptime = []
+    if !(std.sys.Fs.exists(data_dir) ?? true) { return }
+    let reader = match move astore.UptimeReader.open(data_dir)? { .Some(r) => move r, .None => return }
+    defer reader.close()
+    let incidents = reader.incidents(1_000)?
+    let (checks, alerts) = apart(check_rows(mut reader, incidents, wall_now())?)
+    if !alerts.is_empty() {
+        t.uptime.push(("STATE    ALERT", .Soft))
+        for r in alerts {
+            let reason = if !r.last.up && r.last.reason != "" { "  ${plain(r.last.reason)}" } else { "" }
+            t.uptime.push(("${padded(r.state, 7)}  ${plain(r.last.check)}$reason${pause_text(r.paused)}", if is_trouble(r.state) { .Bad } else { .Usual }))
+        }
+        if !checks.is_empty() { t.uptime.push(("", .Usual)) }
+    }
+    if !checks.is_empty() { t.uptime.push(("STATE    24 HOURS  30 DAYS   ANSWER    CHECK", .Soft)) }
+    for r in checks {
+        let reason = if r.state != "up" && r.last.reason != "" { "  ${plain(r.last.reason)}" } else { "" }
+        let answer = if r.last.up { "${r.last.took_ms} ms" } else { "-" }
+        t.uptime.push(("${padded(r.state, 7)}  ${padded(percent(r.day.up, r.day.failed), 8)}  ${padded(percent(r.month.up, r.month.failed), 8)}  ${padded(answer, 8)}  ${plain(r.last.check)}$reason${pause_text(r.paused)}", if r.state == "down" { .Bad } else { .Usual }))
+    }
+    if !incidents.is_empty() { t.uptime.push(("", .Usual)); t.uptime.push((if alerts.is_empty() { "LAST OUTAGES" } else { "LAST INCIDENTS" }, .Soft)) }
+    for x in incidents {
+        let length = if x.until is .Some(u) { "for ${awatch.long(u.ms.saturating_sub(x.since.ms))}" } else { "still open" }
+        t.uptime.push(("${awatch.time_text(x.since)}  ${plain(x.check)}: ${plain(x.reason)}, $length", if x.until.is_none() { .Bad } else { .Usual }))
+    }
+}
+
+/// Looks for new data. `force` reads the list again also when nothing came. Gives whether
+/// the screen changed.
+priv fn refresh(mut t: Tui, data_dir: str, mut looked: Looked, force: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let had_problem = t.problem != ""
+    try {
+        if t.view == .Uptime { load_uptime(mut t, data_dir)?; t.problem = ""; return true }
+        // The time moves on also when nothing comes.
+        let came = t.view == .Services || t.view == .Errors || anything_new(data_dir, match t.view { .Logs => .Logs, .Metrics => .Metrics, _ => .Traces }, mut looked)?
+        t.problem = ""
+        if !came && !force && !(t.waiting && t.follows()) { return had_problem }
+        if !force && !t.follows() {
+            let told = t.waiting
+            t.waiting = true
+            return !told || had_problem
+        }
+        load_list(mut t, data_dir)?
+        true
+    } catch { e => {
+        // What came may not have been shown, so look at all again.
+        looked = Looked {}
+        let text = plain(e.message())
+        let changed = t.problem != text
+        t.problem = text
+        changed
+    } }
+}
+
+// ---- the terminal -----------------------------------------------------------
+
+/// T8: whether to draw at all.
+priv fn wants_drawing() -> bool needs { std.sys.Env } {
+    let set = [std.sys.Env.var(name) ?? "" for name in ["CI", "CLAUDECODE", "DEVOUR_PLAIN"]]
+    for v in set { if v != "" { return false } }
+    (std.sys.Env.var("TERM") ?? "") != "dumb"
+}
+
+priv fn tui_session(data_dir: str, mouse: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let refused = "devour tui needs a terminal. Use `devour logs`, `devour spans` or `devour uptime` instead."
+    if !wants_drawing() { std.sys.Stdio.eprintln(refused); return 2 }
+    let caps = terminal.caps_from_env()
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse })
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln(refused)
+        return 2
+    }
+    let size = host.size()
+    let (cols, rows) = (std.num.max(size.ws_col.to_u64(), 1), std.num.max(size.ws_row.to_u64(), 1))
+    let t = Tui.new(cols, rows)
+    t.still = (std.sys.Env.var("NO_MOTION") ?? "") != "" || (std.sys.Env.var("REDUCE_MOTION") ?? "") != ""
+    t.intro = !t.still && cols >= LEAST_COLS && rows >= LEAST_ROWS
+    let begin = std.sys.Clock.now()
+    let next_picture: u64 = 0
+    let grid = terminal.new_grid(cols, rows)
+    let encoder = terminal.new_encoder(true)
+    terminal.encoder_follow(mut encoder, terminal.look_from_caps(caps, ui.tokens.Theme.Dark))
+    let out = std.bytes.Bytes.with_capacity(terminal.frame_capacity(cols, rows))
+    let input = std.bytes.Bytes.with_capacity(512)
+    let keys = terminal.input_stream()
+    let looked = Looked {}
+    let next_look: u64 = 0
+    let force = true
+    let changed = true
+    let code: u8 = 0
+    while true {
+        if force || std.sys.Clock.now() >= next_look {
+            let start = std.sys.Clock.now()
+            let came = refresh(mut t, data_dir, mut looked, force)
+            if came { changed = true }
+            force = false
+            let end = std.sys.Clock.now()
+            let flows = came && t.view != .Uptime && t.problem == "" && t.follows()
+            next_look = end + (if flows { std.num.min(std.num.max((end - start) * 8, FLOW_NS), SLOWEST_LOOK_NS) } else { LOOK_NS })
+        }
+        let now = std.sys.Clock.now()
+        if t.moves() && now >= next_picture {
+            t.clock = (now - begin).to_f32() / 1_000_000_000.0
+            next_picture = now + PICTURE_NS
+            changed = true
+            if t.clock > INTRO_S { t.intro = false }
+        }
+        if changed {
+            t.paint(mut grid)
+            out.clear()
+            let _ = terminal.diff(mut grid, mut encoder, mut out)
+            if out.len() > 0 && !host.write(out) { code = 1; break }
+            changed = false
+        }
+        terminal.compact_input(mut keys, mut input)
+        let half = keys.deadline
+        host.sync_input_deadline(half)
+        let read: [u8; 256] = [0; 256]
+        let until = if t.moves() { std.num.min(next_look, next_picture) } else { next_look }
+        let got = host.read(if half != 0 && half < until { half } else { until }, mut read)
+        // The terminal is gone.
+        if got < 0 { code = 1; break }
+        if got > 0 { input.push_bytes(read[0..got.to_u64()]) }
+        let quit = false
+        while !quit {
+            let event = if host.last_read_was_report() { terminal.decode_host_report(mut keys, input, host.now()) } else { terminal.decode(mut keys, input, host.now()) }
+            match event {
+                .None => break,
+                .Resize { cols, rows, .. } => {
+                    if cols == 0 || rows == 0 { continue }
+                    terminal.resize(mut grid, cols.to_u64(), rows.to_u64())
+                    terminal.redraw(mut grid, mut encoder)
+                    t.resize(cols.to_u64(), rows.to_u64())
+                    changed = true
+                }
+                .Mouse { kind, button, col, row, .. } => {
+                    if kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_DRAG { continue }
+                    changed = true
+                    match t.on_mouse(kind, button, col.to_u64(), row.to_u64()) {
+                        .Reload => force = true,
+                        .OpenTrace { id } => { try { t.show_trace(load_trace(data_dir, id)?) } catch { e => t.problem = plain(e.message()) } }
+                        _ => (),
+                    }
+                }
+                .Key { code: key, mods, kind, .. } => {
+                    if kind == terminal.KEY_RELEASE { continue }
+                    changed = true
+                    match t.on_key(key, mods & terminal.MOD_CTRL != 0) {
+                        .Quit => quit = true,
+                        .Reload => { force = true; t.count_at = 0 }
+                        .OpenTrace { id } => {
+                            try { t.show_trace(load_trace(data_dir, id)?) } catch { e => t.problem = plain(e.message()) }
+                        }
+                        .Nothing => (),
+                    }
+                }
+                _ => (),
+            }
+        }
+        if quit { break }
+    }
+    let closed = terminal.Host.close(move host)
+    if code == 0 && closed != 0 { 1 } else { code }
+}
+
+priv fn tui_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let mouse = true
+    let data_dir = "devour-data"
+    let i: u64 = 0
+    while i < args.len {
+        if args[i] == "--help" { say(TUI_HELP.trim_end()); return 0 }
+        if args[i] == "--no-mouse" { mouse = false; i += 1; continue }
+        if args[i] != "--data-dir" || i + 1 == args.len {
+            std.sys.Stdio.eprintln("devour tui: ${if args[i] == "--data-dir" { "--data-dir needs a value" } else { "unknown option ${args[i]}" }}\nRun `devour tui --help`.")
+            return 2
+        }
+        data_dir = args[i + 1].clone()
+        i += 2
+    }
+    tui_session(data_dir, mouse)
+}

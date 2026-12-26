@@ -1,0 +1,59 @@
+namespace checks
+
+priv const HELP: str = "Checks a finished devour program from outside.
+
+USAGE: checks <what> <program>
+
+WHAT:
+  alerts alerts on logs and metrics, with a webhook and `kill -9`
+  notices pauses, and destinations: JSON, Telegram, and mail over TLS
+  errors errors in groups, and alerts on requests and errors
+  ingest gRPC, Prometheus remote write and Loki push, sent by curl
+  mcp    `devour mcp`, as agents use it
+  search searches and services, against going through everything
+  web    `devour web`, over sockets
+  reach  ports, names, certificates and heartbeats, against real servers (needs openssl)
+  server `devour serve`, over raw connections
+  storage SIGKILL, bad and full disks, and deleting old days (needs strace)
+  update `devour update` and the installer, with releases served from here (needs curl)
+  uptime sites that go down, with a webhook and `kill -9`
+  power  `atools.store_writer`, killed and traced: checks power <writer> (needs strace)
+  tui    `devour tui`, in a real terminal
+  alert-load   what alerts cost while logs pour in
+  shop   a made-up shop, to look at: checks shop <program> <new folder> <seconds>
+  demo   records `devour tui` for the landing page: checks demo <program> <file>
+"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, pty.PtySys } {
+        let args = std.os.args()
+        if args.len() < 2 { std.sys.Stdio.eprintln(HELP.trim_end()); return 2 }
+        let program = std.sys.Fs.resolve(args[1]) ?? { std.sys.Stdio.eprintln("no program ${args[1]}"); return 2 }
+        let root = std.os.temp_dir("/tmp", "devour-checks") ?? { std.sys.Stdio.eprintln("no temporary folder"); return 2 }
+        defer { let _ = try std.os.remove_all(root) }
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true, ..http.ClientFetchConfig.default() }) } {
+            let good = match args[0] {
+                "alerts" => check_alerts(program, root),
+                "errors" => check_errors(program, root),
+                "ingest" => check_ingest(program, root),
+                "mcp" => check_mcp(program, root),
+                "notices" => check_notices(program, root),
+                "search" => check_search(program, root),
+                "web" => check_web(program, root),
+                "shop" => args.len() > 3 && run_shop(program, root, args[2], number(args[3]) ?? 60),
+                "reach" => check_reach(program, root),
+                "alert-load" => alert_load(program, root),
+                "server" => check_server(program, root),
+                "update" => check_update(program, root),
+                "uptime" => check_uptime(program, root),
+                "power" => check_power(program, root),
+                "storage" => check_storage(program, root, std.sys.Fs.resolve("/proc/self/exe") ?? ""),
+                "full-disk" => args.len() > 2 && full_disk(program, args[2]),
+                "tui" => check_tui(program, root),
+                "demo" => args.len() > 2 && record_demo(program, root, args[2]),
+                _ => { std.sys.Stdio.eprintln(HELP.trim_end()); false }
+            }
+            if good { 0 } else { 1 }
+        }
+    }
+}

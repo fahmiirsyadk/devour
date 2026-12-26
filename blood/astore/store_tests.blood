@@ -1,0 +1,606 @@
+namespace astore
+
+// Tests on real files. Failures of the disk are in fault_tests.blood; real
+// SQLite and SIGKILL are in ../crash.
+
+priv const DAY_MS: u64 = 86_400_000
+
+priv fn item(day: u64, body: [u8]) -> acore.Batch {
+    acore.Batch { received_at: acore.Millis { ms: day * DAY_MS + 5 }, signal: .Traces, encoding: .Protobuf, body: std.slice.to_vec(body) }
+}
+
+priv fn part_path(dir: str, day: u32) -> str { std.path.join(dir, partition_file_name(acore.Day { n: day })) }
+
+/// All rows of a query on a fresh connection that cannot write.
+priv fn rows(path: str, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    db.query(sql)?
+}
+
+/// The bodies in one partition, in stored order.
+priv fn bodies(dir: str, day: u32) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = rows(part_path(dir, day), "SELECT body FROM batch ORDER BY id")?
+    let out: Vec<Vec<u8>> = []
+    for i in 0..found.len() {
+        if found.cell(i, 0) is .Some(v) && v is .Blob(b) { out.push(b.clone()) } else { fail bsqlite.Error.Mismatch }
+    }
+    out
+}
+
+/// Runs SQL on a partition as some other program would.
+priv fn other_program(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+/// Writes a copy of `items`, and checks that `write` leaves the batches as they
+/// were, also when it fails: a retry brings the same ones (S4).
+priv fn put(mut store: SqliteStore, items: [acore.Batch]) needs { std.sys.Fs } fails { StoreError } {
+    let mine = std.slice.to_vec(items)
+    let result = try store.write(mut mine)
+    assert mine.len() == items.len
+    for i in 0..items.len { assert mine[i].body == items[i].body }
+    result?
+}
+
+/// Every file in `dir`: name and contents.
+priv fn snapshot(dir: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    for e in std.sys.Fs.list(dir)? {
+        out.push((e.name.clone(), std.sys.Fs.read(std.path.join(dir, e.name))?))
+    }
+    out
+}
+
+test "S2: the settings that sync every commit are on" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-sync")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        put(mut store, [item(1, b"a")])?
+        let part = take_partition(mut store, acore.Day { n: 1 })?
+        defer close_partition(.Some(move part))
+        let mode = read(mut part.db, part.path, "PRAGMA journal_mode")?
+        assert mode is .Text(t) && std.bytes.cmp(t, b"wal") is .Equal
+        assert read(mut part.db, part.path, "PRAGMA synchronous")? is .Int(2)
+        let full = read(mut part.db, part.path, "PRAGMA fullfsync")?
+        assert full is .Int(n) && (n == 1) == std.os.macos()
+        assert read(mut part.db, part.path, "PRAGMA page_size")? is .Int(size) && size == PAGE_SIZE
+    }
+}
+
+test "S3 S5: order is kept and one writer batch is never split over days" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-days")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        put(mut store, [item(1, b"a"), item(2, b"b")])?
+        put(mut store, [item(2, b"c")])?
+        put(mut store, [])?
+        put(mut store, [item(1, b"d")])?
+        assert bodies(tmp.path(), 1)? == [std.bytes.of_str("a"), std.bytes.of_str("b"), std.bytes.of_str("d")]
+        assert bodies(tmp.path(), 2)? == [std.bytes.of_str("c")]
+    }
+}
+
+test "S4: a retry after an unclear commit stores nothing twice" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        let items = [item(1, b"a"), item(1, b"b")]
+        put(mut store, items)?
+        store.next_seq = 1 // as if `write` had failed after its commit
+        put(mut store, items)?
+        put(mut store, [item(1, b"c")])?
+        let want = [std.bytes.of_str("a"), std.bytes.of_str("b"), std.bytes.of_str("c")]
+        assert bodies(tmp.path(), 1)? == want
+
+        store.next_seq = 1
+        assert (try put(mut store, [item(1, b"x")])) is .Err(.RetryMismatch { seq: 1 })
+        // Nothing of a mismatched writer batch stays, also not its new rows.
+        store.next_seq = 3
+        assert (try put(mut store, [item(1, b"c"), item(1, b"new"), item(1, b"new")])) is .Ok(_)
+        store.next_seq = 5
+        assert (try put(mut store, [item(1, b"new"), item(1, b"more")])) is .Ok(_)
+        store.next_seq = 6
+        assert (try put(mut store, [item(1, b"other"), item(1, b"never")])) is .Err(.RetryMismatch { seq: 6 })
+        assert bodies(tmp.path(), 1)?.len() == 6
+    }
+}
+
+test "S4 E1: a restart counts again under a new run id" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-restart")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for body in ["a", "b"] {
+            let store = SqliteStore.open(tmp.path())?
+            defer SqliteStore.close(move store)
+            put(mut store, [item(1, std.bytes.of_str(body))])?
+        }
+        assert bodies(tmp.path(), 1)? == [std.bytes.of_str("a"), std.bytes.of_str("b")]
+        let ids = rows(part_path(tmp.path(), 1), "SELECT count(DISTINCT run), min(length(run)), max(seq) FROM batch")?
+        assert ids.cell(0, 0) is .Some(n) && n is .Int(2)
+        assert ids.cell(0, 1) is .Some(n) && n is .Int(16)
+        assert ids.cell(0, 2) is .Some(n) && n is .Int(1)
+    }
+}
+
+test "I7: every byte value, an empty body and a long body come back as they were" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-bytes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let all: Vec<u8> = []
+        for n in 0u32..256 { all.push(n.to_u8()) }
+        let long: Vec<u8> = []
+        for i in 0u64..300_001 { long.push((i * 31 % 251).to_u8()) }
+        let want = [move all, [], [0u8], std.bytes.of_str("it's \"SQL\" ?1; --"), move long]
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        let items = [item(1, b) for b in want]
+        put(mut store, items)?
+        assert bodies(tmp.path(), 1)? == want
+        store.next_seq = 1
+        put(mut store, items)? // the comparison in a retry reads them right too
+        assert bodies(tmp.path(), 1)? == want
+        let kinds = rows(part_path(tmp.path(), 1), "SELECT count(*) FROM batch WHERE typeof(body) = 'blob' AND typeof(run) = 'blob'")?
+        assert is_int(kinds, 5)
+    }
+}
+
+test "S4 C7: the longest body can be stored, a longer one is refused at once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-large")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        let longest = [item(1, b"a"), item(1, Vec.filled<u8>(MAX_BODY, 7u8))]
+        put(mut store, longest)?
+        store.next_seq = 1
+        put(mut store, longest)? // a retry can compare it
+        let longer = [item(1, b"b"), item(1, Vec.filled<u8>(MAX_BODY + 1, 7u8))]
+        assert (try put(mut store, longer)) is .Err(.TooLarge { seq: 4, .. })
+        let sizes = rows(part_path(tmp.path(), 1), "SELECT sum(length(body)) FROM batch")?
+        assert is_int(sizes, MAX_BODY.to_i64() + 1)
+    }
+}
+
+test "S5: signal, encoding and time have their fixed codes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-codes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        let at = acore.Millis { ms: 7 }
+        put(mut store, [
+            acore.Batch { received_at: at, signal: .Traces, encoding: .Protobuf, body: [] },
+            acore.Batch { received_at: at, signal: .Logs, encoding: .Json, body: [] },
+            acore.Batch { received_at: acore.Millis { ms: std.u64.MAX }, signal: .Metrics, encoding: .Json, body: [] },
+            acore.Batch { received_at: at, signal: .Traces, encoding: .Protobuf, body: [], packing: .Deflate },
+            acore.Batch { received_at: at, signal: .Logs, encoding: .Json, body: [], packing: .Deflate },
+        ])?
+        let found = rows(part_path(tmp.path(), 0), "SELECT signal * 10 + encoding, received_ms, seq FROM batch ORDER BY id")?
+        let want: [(i64, i64); 5] = [(11, 7), (22, 7), (32, std.i64.MAX), (13, 7), (24, 7)]
+        assert found.len() == 5
+        for i in 0u64..5 {
+            assert found.cell(i, 0) is .Some(v) && v is .Int(n) && n == want[i].0
+            assert found.cell(i, 1) is .Some(v) && v is .Int(n) && n == want[i].1
+            assert found.cell(i, 2) is .Some(v) && v is .Int(n) && n == i.to_i64() + 1
+        }
+    }
+}
+
+test "S6: an unknown schema is refused and no file is changed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-schema")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        let day: u64 = 1
+        for (sql, want) in [
+            ("CREATE TABLE t (x); PRAGMA user_version = 8;", 8i64),
+            ("CREATE TABLE someone_elses (x);", 0),
+            ("PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1); PRAGMA user_version = 7;", 7),
+            ("PRAGMA user_version = -1;", -1),
+        ] {
+            other_program(part_path(tmp.path(), day.to_u32()), sql)?
+            let before = snapshot(tmp.path())?
+            match (try put(mut store, [item(day, b"a")])) {
+                .Err(.UnknownSchema { version, .. }) => assert version == want
+                _ => std.test.fail_msg("not refused: $sql")
+            }
+            assert snapshot(tmp.path())? == before
+            day += 1
+        }
+        // The store still works for a day of its own.
+        put(mut store, [item(day, b"a")])?
+        assert bodies(tmp.path(), day.to_u32())?.len() == 1
+    }
+}
+
+test "S8 S9: older partitions are taken over, and their rows stay as they are" {
+    for version in [1u64, 2] {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("devour-old")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = part_path(tmp.path(), 1)
+            other_program(path, "$SCHEMA PRAGMA user_version = $version;")?
+            other_program(path, "INSERT INTO batch (run, seq, received_ms, signal, encoding, body) VALUES (x'aa', 1, 5, 1, 1, x'0102'), (x'aa', 2, 5, 2, 2, x'7b7d')")?
+            let store = SqliteStore.open(tmp.path())?
+            defer SqliteStore.close(move store)
+            let wanted = acore.trace_hash(Vec.filled<u8>(16, 5u8)) ?? 0
+            let packed = acore.Batch { received_at: acore.Millis { ms: DAY_MS }, signal: .Traces, encoding: .Protobuf, body: Vec.filled<u8>(5_000, 7u8), traces: acore.trace_filter([wanted]) }
+            let packer = acore.Packer.new()
+            packer.pack(mut packed)
+            {
+                // Before the first write, the old file can be searched as it is.
+                let r = Reader.open(tmp.path(), acore.Day { n: 1 })?
+                defer r.close()
+                assert ids_with(mut r, .Traces, .Some(wanted))? == [1]
+            }
+            put(mut store, [packed])?
+            let all = bodies(tmp.path(), 1)?
+            assert all.len() == 3 && all[0] == [1u8, 2] && all[1] == [0x7bu8, 0x7d]
+            assert acore.unpack(.Deflate, all[2], 5_000)? == Vec.filled<u8>(5_000, 7u8)
+            let old = rows(path, "SELECT sum(id * 7 + seq * 5 + encoding) FROM batch WHERE run = x'aa'")?
+            assert is_int(old, 7 + 5 + 1 + 14 + 10 + 2)
+            let r = Reader.open(tmp.path(), acore.Day { n: 1 })?
+            defer r.close()
+            // The old batch has no filter, so it is always read.
+            assert ids_with(mut r, .Traces, .Some(wanted))? == [3, 1] && ids_with(mut r, .Traces, .Some(wanted + 1))? == [1]
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            assert read(mut db, path, "PRAGMA user_version")? is .Int(6)
+        }
+    }
+}
+
+/// The batches that a search for this trace reads, newest first.
+priv fn ids_with(mut r: Reader, signal: acore.Signal, trace: Option<u64>) -> Vec<i64> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<i64> = []
+    let before = std.i64.MAX
+    while r.previous(signal, before, trace)? is .Some(b) { out.push(b.id); before = b.id }
+    out
+}
+
+/// The same forwards, from after the batch `after`.
+priv fn ids_after(mut r: Reader, signal: acore.Signal, after: i64) -> Vec<i64> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<i64> = []
+    let at = after
+    while r.next(signal, at)? is .Some(b) { out.push(b.id); at = b.id }
+    out
+}
+
+test "W4: where to begin reading, by when it was received" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-since")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        let times = [10u64, 10, 20, 30, 30, 30, 40]
+        let all: Vec<acore.Batch> = [acore.Batch { received_at: acore.Millis { ms: DAY_MS + t }, signal: .Logs, encoding: .Protobuf, body: [1] } for t in times]
+        put(mut store, all)?
+        let r = Reader.open(tmp.path(), acore.Day { n: 1 })?
+        defer r.close()
+        for t in 0u64..50 {
+            let older: i64 = 0
+            for x in times { if x < t { older += 1 } }
+            assert r.before(acore.Millis { ms: DAY_MS + t })? == older
+        }
+    }
+}
+
+test "S10: a partition of version 3 is read as it is, and gets the rows for metrics when it is written" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-v3")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = part_path(tmp.path(), 1)
+        // As version 3 wrote it: batches 1 and 2 are older than the filters, 3 to 8 have
+        // one unless they are metrics.
+        other_program(path, "$SCHEMA $FILTER_TABLE PRAGMA user_version = 3;")?
+        for (id, signal) in [(1u64, 1u64), (2, 3), (3, 1), (4, 3), (5, 2), (6, 3), (7, 3), (8, 1)] {
+            other_program(path, "INSERT INTO batch (id, run, seq, received_ms, signal, encoding, body) VALUES ($id, x'aa', $id, 5, $signal, 1, x'01')")?
+            if id > 2 && signal != 3 { other_program(path, "INSERT INTO trace_filter (id, signal, bits) VALUES ($id, $signal, x'')")? }
+        }
+        for written in [false, true] {
+            if written {
+                let store = SqliteStore.open(tmp.path())?
+                defer SqliteStore.close(move store)
+                put(mut store, [acore.Batch { received_at: acore.Millis { ms: DAY_MS }, signal: .Metrics, encoding: .Protobuf, body: [1] }])?
+            }
+            let r = Reader.open(tmp.path(), acore.Day { n: 1 })?
+            defer r.close()
+            assert ids_with(mut r, .Metrics, .None)? == (if written { [9i64, 7, 6, 4, 2] } else { [7i64, 6, 4, 2] })
+            assert ids_with(mut r, .Traces, .None)? == [8, 3, 1] && ids_with(mut r, .Logs, .None)? == [5]
+            for signal in [acore.Signal.Logs, .Traces, .Metrics] {
+                let all = ids_with(mut r, signal, .None)?
+                for after in 0i64..10 {
+                    let want: Vec<i64> = [id for id in all if id > after]
+                    want.sort()
+                    assert ids_after(mut r, signal, after)? == want
+                }
+            }
+            assert r.has_since(.Metrics, 6)? && r.has_since(.Metrics, 7)? == written && !r.has_since(.Metrics, 9)?
+            assert r.has_since(.Metrics, 1)? && r.has_since(.Traces, 7)? && !r.has_since(.Logs, 5)?
+        }
+        let count = rows(path, "SELECT count(*) FROM trace_filter")?
+        assert is_int(count, 7)
+    }
+}
+
+test "S11: a search with notes leaves out only what cannot fit, also in an upgraded partition" {
+    provide { std.sys.Host } {
+        for seed in 0u64..6 {
+            let tmp = std.r#test.TempDir.with_prefix("devour-notes")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let r = std.rand.seeded(seed)
+            let path = part_path(tmp.path(), 1)
+            // As version 4 wrote it: rows for all in the filter table, and no notes.
+            other_program(path, "$SCHEMA $FILTER_TABLE PRAGMA user_version = 4;")?
+            for id in 1u64..=7 {
+                let signal = 1 + r.below(3)
+                other_program(path, "INSERT INTO batch (id, run, seq, received_ms, signal, encoding, body) VALUES ($id, x'aa', $id, 5, $signal, 1, x'01'); INSERT INTO trace_filter (id, signal, bits) VALUES ($id, $signal, x'')")?
+            }
+            let names: [str; 3] = ["shop", "pay", "mail"]
+            // What each new batch has: its kind, level, longest, service and whether anybody noted it.
+            let made: Vec<(acore.Signal, u64, u64, str, bool)> = []
+            let store = SqliteStore.open(tmp.path())?
+            defer SqliteStore.close(move store)
+            for _ in 0..80 {
+                let some: Vec<acore.Batch> = []
+                for _ in 0..1 + r.below(30) {
+                    let signal: acore.Signal = [acore.Signal.Traces, .Logs, .Metrics][r.below(3)]
+                    let (level, longest, service, noted) = ([0u64, 9, 17, 21][r.below(4)], r.below(1_000), names[r.below(3)].clone(), r.below(20) > 0)
+                    let m = acore.NoteMaker.new()
+                    m.from(service, "", "")
+                    m.log(level)
+                    m.span(longest, false, true)
+                    some.push(acore.Batch { received_at: acore.Millis { ms: DAY_MS + 9 }, signal, encoding: .Protobuf, body: [1], note: if noted { .Some(m.done()) } else { .None } })
+                    made.push((signal, level, longest, service, noted))
+                }
+                put(mut store, some)?
+            }
+            let reader = Reader.open(tmp.path(), acore.Day { n: 1 })?
+            defer reader.close()
+            assert reader.some_unnoted(0)? && !reader.some_unnoted(7)?
+            let skipped: u64 = 0
+            for _ in 0..60 {
+                let signal: acore.Signal = [acore.Signal.Traces, .Logs, .Metrics][r.below(3)]
+                let want = acore.Want { level: [0u64, 13, 17][r.below(3)], longest_ns: [0u64, 500, 990][r.below(3)], service: if r.below(2) == 0 { .None } else { .Some(names[r.below(3)].clone()) } }
+                let got: Vec<i64> = []
+                let before = std.i64.MAX
+                while reader.previous_with(signal, before, .None, want)? is .Some(b) { got.push(b.id); before = b.id }
+                let expected: Vec<i64> = []
+                for n in 0..made.len() {
+                    let i = made.len() - 1 - n
+                    let (s, level, longest, service, noted) = made[i].clone()
+                    if s != signal { continue }
+                    if !noted || (level >= want.level && longest >= want.longest_ns && (want.service is .None || want.service == .Some(service))) { expected.push(i.to_i64() + 8) } else { skipped += 1 }
+                }
+                // The old ones are always read.
+                for id in ids_with(mut reader, signal, .None)? { if id <= 7 { expected.push(id) } }
+                assert got == expected
+            }
+            assert skipped > 1_000
+            let after: i64 = 0
+            let notes: u64 = 0
+            loop { let some = reader.notes_after(after)?; if some.is_empty() { break }; for x in some { assert x.id > after && x.signal == .Some(made[(x.id - 8).to_u64()].0); after = x.id; notes += 1 } }
+            assert notes == made.len()
+        }
+    }
+}
+
+test "S9: a search with filters reads every batch that has the trace, and few others" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-filter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        // 1,300 batches, so that the filters are read in several goes. Trace `t` is in
+        // the batches 7 t and 11 t; every hundredth batch has an unknown filter.
+        let batches: Vec<acore.Batch> = []
+        for n in 1u64..=1_300 {
+            let inside: Vec<u64> = []
+            for t in 1u64..=200 { if n == 7 * t || n == 11 * t { inside.push(hash_no(t)) } }
+            let signal: acore.Signal = match n % 5 { 0 => .Logs, 1 => .Metrics, _ => .Traces }
+            batches.push(acore.Batch { received_at: acore.Millis { ms: DAY_MS + n }, signal, encoding: .Protobuf, body: [1], traces: if n % 100 == 0 { acore.unknown_filter() } else { acore.trace_filter(move inside) } })
+        }
+        for from in 0u64..13 { store.write(mut batches[from * 100..(from + 1) * 100])? }
+        let r = Reader.open(tmp.path(), acore.Day { n: 1 })?
+        defer r.close()
+        let extra: u64 = 0
+        for t in 1u64..=200 {
+            for signal in [acore.Signal.Traces, .Logs] {
+                let kind: u64 = if signal is .Logs { 0 } else { 2 }
+                let got = ids_with(mut r, signal, .Some(hash_no(t)))?
+                for i in 1..got.len() { assert got[i] < got[i - 1] }
+                for n in [7 * t, 11 * t] {
+                    let fits = if kind == 0 { n % 5 == 0 } else { n % 5 >= 2 }
+                    if n <= 1_300 && fits && !got.contains(n.to_i64()) { std.test.fail_msg("trace $t: batch $n was left out") }
+                }
+                for id in got { if id % 100 != 0 && id != (7 * t).to_i64() && id != (11 * t).to_i64() { extra += 1 } }
+            }
+        }
+        assert extra < 200 // of more than 200,000 looks
+        assert ids_with(mut r, .Traces, .None)?.len() == 780
+        assert ids_with(mut r, .Logs, .None)? == [1_300 - 5 * i for i in 0i64..260]
+        assert ids_with(mut r, .Metrics, .None)?.len() == 260
+        // What came after: 1,300 is a log, 1,296 are metrics.
+        assert r.newest_id()? == 1_300
+        for (after, traces, logs) in [(0i64, true, true), (1_294, true, true), (1_299, false, true), (1_300, false, false)] {
+            assert r.has_since(.Traces, after)? == traces && r.has_since(.Logs, after)? == logs
+        }
+    }
+}
+
+priv fn hash_no(t: u64) -> u64 {
+    let id = Vec.filled<u8>(16, 3u8)
+    id[0] = (t & 0xff).to_u8()
+    id[9] = (t >> 8).to_u8()
+    acore.trace_hash(id) ?? 0
+}
+
+test "S4 L4: a partition that cannot be opened fails, and works once it can" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-blocked")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        let path = part_path(tmp.path(), 1)
+        std.sys.Fs.create_dir_mode(path, 0o777)?
+        assert (try put(mut store, [item(1, b"a")])) is .Err(.Sqlite { error: .Io, .. })
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.write(path, std.bytes.of_str("this is not a database, but it is long enough to have a header. It is more than one hundred bytes."))?
+        assert (try put(mut store, [item(1, b"a")])) is .Err(.Sqlite { .. })
+        std.sys.Fs.remove(path)?
+        put(mut store, [item(1, b"a")])?
+        assert bodies(tmp.path(), 1)?.len() == 1
+    }
+}
+
+test "S6: an empty file left by a crash is a new partition" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-empty")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.write(part_path(tmp.path(), 1), [])?
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        put(mut store, [item(1, b"a")])?
+        assert bodies(tmp.path(), 1)?.len() == 1
+    }
+}
+
+test "S4 L2: a locked partition fails in time and recovers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-locked")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        put(mut store, [item(1, b"a")])?
+        for round in 0u64..2 {
+            let other = bsqlite.Database.open_rw(part_path(tmp.path(), 1))?
+            defer bsqlite.Database.close(move other)
+            let _ = other.exec("BEGIN IMMEDIATE")?
+            // The second round starts without an open partition.
+            if round == 1 { close_partition(std.mem.replace(mut store.part, .None)) }
+            let start = std.sys.Clock.now()
+            assert (try put(mut store, [item(1, b"b")])) is .Err(.Sqlite { error: .Busy, .. })
+            let waited = (std.sys.Clock.now() - start).to_i64()
+            assert waited >= BUSY_TIMEOUT_NS / 2 && waited < BUSY_TIMEOUT_NS * 5
+            let _ = other.exec("ROLLBACK")?
+            put(mut store, [item(1, b"b")])?
+        }
+        assert bodies(tmp.path(), 1)? == [std.bytes.of_str("a"), std.bytes.of_str("b"), std.bytes.of_str("b")]
+    }
+}
+
+test "L4: days, failures and restarts leave no open file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-leaks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.create_dir_mode(part_path(tmp.path(), 0), 0o777)?
+        let files = std.sys.Fs.list("/proc/self/fd")?.len()
+        for _ in 0..3 {
+            let store = SqliteStore.open(tmp.path())?
+            defer SqliteStore.close(move store)
+            for day in 1u64..11 {
+                put(mut store, [item(day, b"a")])?
+                assert std.sys.Fs.list("/proc/self/fd")?.len() > files // the list does see them
+                assert (try put(mut store, [item(0, b"a")])) is .Err(_)
+                assert std.sys.Fs.list("/proc/self/fd")?.len() == files
+            }
+        }
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == files
+    }
+}
+
+test "the log is used again, so it stays small however much is written" {
+    // Guards against bsqlite failing to reuse the WAL after a PASSIVE checkpoint
+    // (anomalyco/blood#1945). The store relies on the automatic one, which empties it.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-log")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        let items = [item(1, Vec.filled<u8>(2_000_000, 7u8))]
+        let longest: u64 = 0
+        for _ in 0..40 {
+            put(mut store, items)?
+            longest = std.num.max(longest, std.sys.Fs.stat("${part_path(tmp.path(), 1)}-wal")?.len)
+        }
+        // 80 MB went through it; it is emptied after 1,000 pages of 16 KiB.
+        assert longest > 0 && longest < 24_000_000
+    }
+}
+
+test "S13: a partition of version 5 keeps its notes, and a search in an environment reads all of its batches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-five")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = part_path(tmp.path(), 1)
+        other_program(path, "$SCHEMA $FILTER_TABLE $NOTE_TABLE PRAGMA user_version = 5;")?
+        // Whole, `shop` with 1 span, and `pay` with 1 span.
+        for (id, tallies) in [(1u64, "010473686f700100000000000000"), (2, "01037061790100000000000000")] {
+            other_program(path, "INSERT INTO batch (id, run, seq, received_ms, signal, encoding, body) VALUES ($id, x'aa', $id, 5, 1, 1, x'01'); INSERT INTO trace_filter (id, signal, bits) VALUES ($id, 1, x''); INSERT INTO batch_note (id, received_ms, signal, level, longest_ns, tallies) VALUES ($id, 5, 1, 0, 0, x'$tallies');")?
+        }
+        let ids = [Want5 { service: .Some("shop"), environment: .Some("live"), old: [1] }, Want5 { service: .None, environment: .Some("live"), old: [2, 1] }]
+        for w in ids { assert found_with(tmp.path(), w)? == w.old }
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        let some: Vec<acore.Batch> = []
+        for e in ["live", "test"] {
+            let m = acore.NoteMaker.new()
+            m.from("shop", e, "1")
+            m.span(1, false, true)
+            some.push(acore.Batch { received_at: acore.Millis { ms: DAY_MS + 9 }, signal: .Traces, encoding: .Protobuf, body: [1], note: .Some(m.done()) })
+        }
+        put(mut store, some)?
+        assert found_with(tmp.path(), ids[0])? == [3, 1] && found_with(tmp.path(), ids[1])? == [3, 2, 1]
+    }
+}
+
+priv struct Want5 { priv service: Option<str>, priv environment: Option<str>, priv old: Vec<i64> }
+
+priv fn found_with(dir: str, w: Want5) -> Vec<i64> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let reader = Reader.open(dir, acore.Day { n: 1 })?
+    defer reader.close()
+    let got: Vec<i64> = []
+    let before = std.i64.MAX
+    while reader.previous_with(.Traces, before, .None, acore.Want { service: w.service.clone(), environment: w.environment.clone() })? is .Some(b) { got.push(b.id); before = b.id }
+    got
+}
+
+test "D17: going through a day reads each note and each filter once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-once")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // More than are read in one go.
+        let batches: u64 = 1_300
+        {
+            let store = SqliteStore.open(tmp.path())?
+            defer SqliteStore.close(move store)
+            let some: Vec<acore.Batch> = []
+            for k in 0..batches {
+                let m = acore.NoteMaker.new()
+                m.from(if k % 3 == 0 { "shop" } else { "pay" }, "", "")
+                m.span(5, false, true)
+                some.push(acore.Batch { received_at: acore.Millis { ms: DAY_MS + 9 }, signal: .Traces, encoding: .Protobuf, body: [1], note: .Some(m.done()), traces: acore.trace_filter([k % 7 * 1_000_003 * 1_000_003 + 77]) })
+            }
+            put(mut store, some)?
+        }
+        let rows: Vec<(Option<u64>, Option<str>, u64)> = [(.None, .Some("shop"), 434), (.None, .Some("pay"), 866), (.None, .Some("nobody"), 0), (.Some(3 * 1_000_003 * 1_000_003 + 77), .None, 186)]
+        for (trace, service, want) in rows {
+            let reader = Reader.open(tmp.path(), acore.Day { n: 1 })?
+            defer reader.close()
+            let (before, found) = (std.i64.MAX, 0u64)
+            while reader.previous_with(.Traces, before, trace, acore.Want { service: service.clone() })? is .Some(b) { before = b.id; found += 1 }
+            std.test.assert_msg(found == want, "$found found, not $want")
+            std.test.assert_msg(reader.looked_at <= batches, "${reader.looked_at} looks at $batches notes")
+        }
+    }
+}

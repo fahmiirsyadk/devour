@@ -1,0 +1,18 @@
+namespace devour.tests
+
+test "V1: versions are compared as numbers" {
+    let cases = [("0.1.0", "0.1.0", false), ("0.1.1", "0.1.0", true), ("0.10.0", "0.9.9", true), ("1.0.0", "0.99.99", true), ("0.9.9", "0.10.0", false)]
+    for (a, b, want) in cases {
+        let (.Some(x), .Some(y)) = (devour.version_of(a), devour.version_of(b)) else { assert false; return }
+        assert devour.is_newer(x, y) == want
+    }
+    for bad in ["", "1", "1.2", "1.2.3.4", "v1.2.3", "1.2.3-beta", "01.2.3", "1..3", "9999999999.0.0"] { assert devour.version_of(bad) is .None }
+    assert devour.version_of(devour.VERSION).is_some()
+}
+
+test "V2: only one whole checksum counts, and only of that name" {
+    let (a, b) = (std.text.repeat("a1", 32), std.text.repeat("B2", 32))
+    assert devour.digest_in("$a  x\n$b *devour\n", "devour") == .Some(std.text.ascii_lower_str(b))
+    for bad in ["", "$a  devour.old\n", "$a  devour\n$a  devour\n", "${a[1..]}  devour\n", "zz${a[2..]}  devour\n", "$a devour more\n"] { assert devour.digest_in(bad, "devour") is .None }
+    for (url, want) in [("https://x.y/z", true), ("http://127.0.0.1:80", true), ("http://x.y", false), ("http://127.0.0.1.x.y:80", false), ("file:///x", false)] { assert devour.is_allowed(url) == want }
+}

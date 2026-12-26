@@ -1,0 +1,55 @@
+<section id="storage">
+<h2>Storage</h2>
+<p>Devour stores everything in SQLite files, in one folder. There is no other database, and nothing else to run.</p>
+
+<h3 id="storage-files">Where the data is</h3>
+<p>The folder is <code>devour-data</code>, in the folder where you start <code>devour serve</code>. Use <code>--data-dir</code> to choose another one. The folder holds these files:</p>
+<table>
+<thead>
+<tr><th>File</th><th>What it holds</th></tr>
+</thead>
+<tbody>
+<tr><td><code>telemetry-2026-12-24.db</code></td><td>The logs, spans and metrics received on that UTC day. One file for each day.</td></tr>
+<tr><td><code>uptime.db</code></td><td>The state of the checks and alerts, their incidents, and the counts per hour.</td></tr>
+<tr><td><code>errors.db</code></td><td>The error groups, and their states.</td></tr>
+</tbody>
+</table>
+<p>While the server runs, SQLite also keeps <code>-wal</code> and <code>-shm</code> files next to each database. Do not delete them while the server runs.</p>
+<p>The data is stored in compressed batches. A day file holds the data of the batches that came in on that UTC day.</p>
+
+<h3 id="storage-retention">Keep only some days: <code>--retention-days</code></h3>
+<p>By default Devour deletes nothing. To delete old days, start the server with <code>--retention-days</code>:</p>
+<pre>devour serve --retention-days 30</pre>
+<p>Devour keeps today, and the newest 29 days before today that have data. Older day files are deleted. The count is of days that have data, not of calendar days. This protects the data if the clock on the computer jumps. Deletion runs when the server starts, and again when a new day starts.</p>
+<p>Only the day files are deleted. The files <code>uptime.db</code> and <code>errors.db</code>, and every other file in the folder, stay. A day that is being written is never deleted.</p>
+
+<h3 id="storage-backup">Backup</h3>
+<p>Stop the server, copy the whole folder, and start the server again:</p>
+<pre>devour serve        # press Ctrl-C to stop it
+cp -r devour-data devour-data-backup</pre>
+<p>To check the copy, read from it:</p>
+<pre>devour logs --data-dir devour-data-backup --limit 5</pre>
+<p>Copying the folder while the server runs is not supported yet, so stop the server first.</p>
+
+<h3 id="storage-crash">Stopping and crashes</h3>
+<p>Ctrl-C and <code>SIGTERM</code> make the server store what it has already accepted, and stop within 10 seconds. It prints how many batches it stored and how many it lost. The exit code is <code>1</code> if something was lost.</p>
+<p>If the process is killed or the power fails, these rules apply:</p>
+<ul>
+<li>A batch that was written and committed to the disk is kept.</li>
+<li>A batch that the server answered with <code>200</code>, but that was still waiting in memory, can be lost.</li>
+<li>A heartbeat that arrived in the last second before a crash can be lost.</li>
+</ul>
+
+<h3 id="storage-secrets">Secrets are masked</h3>
+<p>Before data is stored, Devour replaces values that look like secrets with <code>*</code>. What it recognizes is never written to disk. Devour masks:</p>
+<ul>
+<li>values of attributes whose name ends in a word such as <code>password</code>, <code>token</code>, <code>secret</code>, <code>api key</code>, <code>authorization</code>, <code>cookie</code> or <code>cvv</code></li>
+<li>a value after such a name in a text, such as <code>password=…</code> or <code>"token":"…"</code></li>
+<li>the value after <code>Bearer</code> or <code>Basic</code>, and a password in a URL</li>
+<li>tokens with a known prefix, such as those of AWS, GitHub, Slack and Stripe, and JWTs and private keys</li>
+<li>card numbers that pass the Luhn check. The prefix of a token and the last four digits of a card stay visible.</li>
+</ul>
+<p>For example, the log text <code>login with password=s3cret ok</code> is stored and shown as <code>login with password=****** ok</code>. Masking is a safety net, not a guarantee. A secret with an unknown name or format is not masked. Values that are sent as numbers, and not as text, are not masked. Data that was stored before a version that masks is not changed.</p>
+<p>To store everything as it comes in, start the server with <code>--secrets keep</code>. Use it only when you are sure that the data has no secrets.</p>
+<pre>devour serve --secrets keep</pre>
+</section>

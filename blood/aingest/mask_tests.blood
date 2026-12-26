@@ -1,0 +1,164 @@
+/// SPEC G1-G7.
+namespace aingest
+
+priv fn hidden(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    let spots: Vec<Spot> = []
+    find_in_text(b, 0, n, [], mut spots)
+    cover_all(mut b, spots, STAR)
+    std.bytes.to_str(b) ?? "not UTF-8"
+}
+
+test "G2: names of secrets, in any spelling" {
+    let wrong: Vec<str> = []
+    for name in ["password", "db.password", "DB_PASSWORD", "userPassword", "dbpassword", "client_secret", "clientSecret", "token", "access-token", "accessToken",
+        "x-api-key", "X_API_KEY", "apiKey", "aws.secret_access_key", "private_key", "http.request.header.authorization", "set-cookie", "credentials", "cvv", "card_cvc", "user.ssn", "Pwd", "ssh_passphrase"] {
+        let b = std.bytes.of_str(name)
+        if name_of(b, 0, b.len()) is .Plain { wrong.push(name.clone()) }
+    }
+    for name in ["", "pw", "service.name", "gen_ai.usage.input_tokens", "gen_ai.token.type", "k8s.secret.name", "password_reset", "http.url", "monkey", "key", "session.id", "cwdpwd", "classn", "author", "passwords.count", "token_"] {
+        let b = std.bytes.of_str(name)
+        if !(name_of(b, 0, b.len()) is .Plain) { wrong.push(name.clone()) }
+    }
+    assert wrong == []
+}
+
+test "G3: secrets in text" {
+    let wrong: Vec<str> = []
+    for (given, want) in [
+        ("login password=hunter2 ok", "login password=******* ok"),
+        ("password: hunter2, user: bob", "password: *******, user: bob"),
+        ("{\"password\": \"a b\\\"c\", \"n\": 1}", "{\"password\": \"******\", \"n\": 1}"),
+        ("{\\\"token\\\":\\\"abc\\\",\\\"n\\\":1}", "{\\\"token\\\":\\\"***\\\",\\\"n\\\":1}"),
+        ("GET /x?api_key=abc&page=2", "GET /x?api_key=***&page=2"),
+        ("PWD='x y' run", "PWD='***' run"),
+        ("password => s3, a", "password => **, a"),
+        ("token: 5f4dcc3b5aa765d6", "token: ****************"),
+        ("Authorization: Bearer abc.def, x\nHost: y", "Authorization: *****************\nHost: y"),
+        ("cookie: a=b; c=d", "cookie: ********"),
+        ("sent Bearer abcdef123456 to", "sent Bearer ************ to"),
+        ("token=Bearer abc x", "token=Bearer *** x"),
+        ("postgres://bob:p%40ss@db:5432/x", "postgres://bob:******@db:5432/x"),
+        ("redis://:pw@cache", "redis://:**@cache"),
+        ("key AKIAIOSFODNN7EXAMPLE.", "key AKIA****************."),
+        ("ghp_0123456789abcdefghijABCDEFGHIJ012345", "ghp_************************************"),
+        ("use sk-proj-abc_123-DEF456ghi789", "use sk-*************************"),
+        ("sk_live_abcdef123456", "sk_live_************"),
+        ("xoxb-123456789012-abc", "xoxb-****************"),
+        ("j eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc-_1 k", "j eyJ**************************************** k"),
+        ("-----BEGIN RSA PRIVATE KEY-----\nMIIE\nabc\n-----END RSA PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----**********-----END RSA PRIVATE KEY-----"),
+        ("-----BEGIN PRIVATE KEY-----MII", "-----BEGIN PRIVATE KEY-----***"),
+        ("paid with 4111 1111 1111 1111.", "paid with **** **** **** 1111."),
+        ("paid with 378282246310005", "paid with ***********0005"),
+        ("password=", "password="),
+        ("é password=é!", "é password=***"),
+    ] {
+        let got = hidden(given)
+        if got != want { wrong.push(got) }
+        if hidden(want) != want { wrong.push("twice: $want") }
+    }
+    assert wrong == []
+}
+
+test "G7: usual text stays" {
+    let wrong: Vec<str> = []
+    for text in [
+        "", "=", ":", "@", "-", "_", " ", "unexpected token: comma", "invalid token: expected identifier", "GET https://a.example:8080/x@y?z=1", "bob@example.com",
+        "2026-12-24T05:06:07.123456789Z", "order 4111111111111112", "id 1234567890123456789012", "x4111111111111111", "trace 4111111111111111a", "1766534400000000",
+        "task-0123456789abcdef0123", "basic auth is on", "the bearer of news 1", "SELECT * FROM users WHERE id = $1", "eyJ is short", "AKIA is a prefix", "sk-learn is a library",
+        "git@github.com:a/b.git", "10.0.0.1:4318", "5.4111111111111111", "-----BEGIN CERTIFICATE-----\nMII", "a:b@c", "550e8400-e29b-41d4-a716-446655440000",
+    ] {
+        if hidden(text) != text { wrong.push(hidden(text)) }
+    }
+    assert wrong == []
+}
+
+priv fn masked_json(value: str) -> str {
+    let body = std.bytes.of_str("{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[$value]}]}]}")
+    check(.Logs, .Json, body) ?? { return "refused before" }
+    let size = body.len()
+    let spots = Spots.new(true)
+    mask(.Logs, .Json, mut body, mut spots)
+    check(.Logs, .Json, body) ?? { return "refused after" }
+    if body.len() != size { return "another length" }
+    let text = std.bytes.to_str(body) ?? { return "not UTF-8" }
+    text[46..text.len() - 6].clone()
+}
+
+test "G2 G4 G5: JSON, with escapes, nesting, any order, and odd spaces" {
+    let wrong: Vec<str> = []
+    for (given, want) in [
+        (r#"{"attributes":[{"key":"password","value":{"stringValue":"a\"b\\"}}]}"#, r#"{"attributes":[{"key":"password","value":{"stringValue":"******"}}]}"#),
+        (r#"{"attributes":[{"value":{"stringValue":"x"},"key":"p\u0061ssword"}]}"#, r#"{"attributes":[{"value":{"stringValue":"*"},"key":"p\u0061ssword"}]}"#),
+        (r#"{ "attributes" : [ { "key" : "token" , "value" : { "intValue" : "77" } } , { "key" : "a" , "value" : { "stringValue" : "pwd=x" } } ] }"#,
+         r#"{ "attributes" : [ { "key" : "token" , "value" : { "intValue" : "77" } } , { "key" : "a" , "value" : { "stringValue" : "pwd=*" } } ] }"#),
+        (r#"{"attributes":[{"key":"cookie","value":{"arrayValue":{"values":[{"stringValue":"a"},{"kvlistValue":{"values":[{"key":"k","value":{"bytesValue":"aGk="}}]}}]}}}]}"#,
+         r#"{"attributes":[{"key":"cookie","value":{"arrayValue":{"values":[{"stringValue":"*"},{"kvlistValue":{"values":[{"key":"k","value":{"bytesValue":"AAA="}}]}}]}}}]}"#),
+        (r#"{"attributes":[{"key":"pwd","value":{"bytesValue":"a\u0047\/\u003d"}}]}"#, r#"{"attributes":[{"key":"pwd","value":{"bytesValue":"A\u0041\/\u003d"}}]}"#),
+        (r#"{"body":{"kvlistValue":{"values":[{"key":"secret","value":{"stringValue":"s"}},{"key":"b","value":{"stringValue":"s"}}]}}}"#,
+         r#"{"body":{"kvlistValue":{"values":[{"key":"secret","value":{"stringValue":"*"}},{"key":"b","value":{"stringValue":"s"}}]}}}"#),
+        (r#"{"body":{"stringValue":"{\"password\":\"x\",\"u\":\"https:\/\/a:b@c\"} \u00e9"},"severityText":"token=abc"}"#,
+         r#"{"body":{"stringValue":"{\"password\":\"*\",\"u\":\"https:\/\/a:*@c\"} \u00e9"},"severityText":"token=***"}"#),
+        (r#"{"body":{"stringValue":"password=a\u002bb\u00e9"},"other":{"password=":[1,"password=x",{}]},"body":null}"#,
+         r#"{"body":{"stringValue":"password=**************"},"other":{"password=":[1,"password=x",{}]},"body":null}"#),
+    ] {
+        let got = masked_json(given)
+        if got != want { wrong.push(got) }
+    }
+    assert wrong == []
+}
+
+test "G2 G5: protobuf, with the key before its value, after it, and no key" {
+    // KeyValue { key: "pwd", value: { stringValue: "ab" } }, in both orders, and bytes.
+    let pwd = "\x0a\x03pwd"
+    let value = "\x12\x04\x0a\x02ab"
+    for (pair, want) in [
+        ("$pwd$value", "$pwd\x12\x04\x0a\x02**"),
+        ("$value$pwd", "\x12\x04\x0a\x02**$pwd"),
+        ("$value$value$pwd", "\x12\x04\x0a\x02**\x12\x04\x0a\x02**$pwd"),
+        ("$value", "$value"),
+        ("$pwd\x12\x05\x3a\x03xyz", "$pwd\x12\x05\x3a\x03\x00\x00\x00"),
+    ] {
+        // resourceSpans { resource { attributes } }
+        let n = pair.len().to_u8()
+        let body: Vec<u8> = [0x0a, n + 4, 0x0a, n + 2, 0x0a, n]
+        let head = body.len()
+        for i in 0..pair.len() { body.push(pair.byte(i)) }
+        let spots = Spots.new(true)
+        let _ = check_and_note(.Traces, .Protobuf, body, mut spots)?
+        mask(.Traces, .Protobuf, mut body, mut spots)
+        for i in 0..want.len() { assert body[head + i] == want.byte(i) }
+    }
+}
+
+test "G2: custom secret names mask JSON, protobuf, text, and refuse bad settings" {
+    let base = ServerConfig.new(std.sys.SocketAddr.parse("127.0.0.1:4318")?, .None, 4096, 8, 1000)?
+    let with_custom = base.with_secret_name("Tax-Id")?.with_secret_name("session_cookie_val")?
+    assert with_custom.secret_names() == ["taxid", "sessioncookieval"]
+    // Duplicates are idempotent; invalid names and --secrets keep are refused.
+    assert with_custom.with_secret_name("tax.id")?.secret_names().len() == 2
+    for bad in ["", "ab", "a-b", "bad space", "bad=1", std.text.repeat("a", 65)] {
+        assert try { let _ = base.with_secret_name(bad)?; false } catch { BadSetting { .. } => true }
+    }
+    assert try { let _ = base.keeping_secrets().with_secret_name("taxid")?; false } catch { BadSetting { .. } => true }
+    // JSON attribute & free text
+    let extra = with_custom.secret_names()
+    let json = std.bytes.of_str("{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\"user tax_id=123456 ok\"},\"attributes\":[{\"key\":\"user.tax-id\",\"value\":{\"stringValue\":\"999-00\"}}]}]}]}]}")
+    let jspots = Spots.with_names(true, extra)
+    let _ = check_and_note(.Logs, .Json, json, mut jspots)?
+    mask(.Logs, .Json, mut json, mut jspots)
+    let jout = std.bytes.to_str(json) ?? ""
+    assert jout.contains("tax_id=****** ok") && jout.contains("\"stringValue\":\"******\"")
+    // Protobuf attribute
+    let pair = "\x0a\x06tax_id\x12\x05\x0a\x03abc"
+    let n = pair.len().to_u8()
+    let pbody: Vec<u8> = [0x0a, n + 4, 0x0a, n + 2, 0x0a, n]
+    let head = pbody.len()
+    for i in 0..pair.len() { pbody.push(pair.byte(i)) }
+    let pspots = Spots.with_names(true, extra)
+    let _ = check_and_note(.Traces, .Protobuf, pbody, mut pspots)?
+    mask(.Traces, .Protobuf, mut pbody, mut pspots)
+    let want = "\x0a\x06tax_id\x12\x05\x0a\x03***"
+    for i in 0..want.len() { assert pbody[head + i] == want.byte(i) }
+}

@@ -1,0 +1,352 @@
+namespace acore.tests
+
+priv fn cfg(fails: u32, recovers: u32) -> acore.CheckConfig fails { acore.ConfigError } {
+    acore.CheckConfig.new("api", 30_000, 5_000, fails, recovers)?
+}
+
+priv fn at(ms: u64) -> acore.Millis { acore.Millis { ms } }
+
+test "opens after the threshold and recovers once" {
+    let m = acore.Monitor.new(cfg(3, 2)?)
+    // Down comes with the third failure, Recovered with the second success.
+    let seq: Vec<acore.Outcome> = [.Failed, .Failed, .Failed, .Failed, .Up, .Up, .Up]
+    let notes: Vec<acore.Notification> = []
+    for i in 0..seq.len() {
+        if m.observe(at(i * 1_000), seq[i])? is .Some(note) { notes.push(note.clone()) }
+    }
+    assert notes.len() == 2
+    assert notes[0] == acore.Notification.Down { check: "api", at: at(2_000) }
+    assert notes[1] == acore.Notification.Recovered { check: "api", at: at(5_000), down_since: at(2_000) }
+    assert m.state() == acore.State.Healthy
+}
+
+test "a suspect check clears without a notification" {
+    let m = acore.Monitor.new(cfg(3, 1)?)
+    assert m.observe(at(0), .Failed)?.is_none()
+    assert m.observe(at(1), .Failed)?.is_none()
+    assert m.state() == acore.State.Suspect { consecutive_failures: 2 }
+    assert m.observe(at(2), .Up)?.is_none()
+    assert m.state() == acore.State.Healthy
+}
+
+test "I5: a stale observation is refused and changes nothing" {
+    let m = acore.Monitor.new(cfg(1, 1)?)
+    let _ = m.observe(at(10), .Up)?
+    let refused = try m.observe(at(9), .Failed)
+    let .Err(e) = refused else { assert false; return }
+    assert e == acore.StaleObservation { at: at(9), last_at: at(10) }
+    assert m.state() == acore.State.Healthy
+    // The same time again is not older, so it counts.
+    assert m.observe(at(10), .Failed)?.is_some()
+}
+
+/// The 12 kinds of step the simulation must reach.
+@derive(Copy, std.Eq, std.Show)
+pub enum Edge {
+    UnknownToHealthy, UnknownToSuspect, UnknownToDown,
+    HealthyToSuspect, HealthyToDown,
+    SuspectToHealthy, SuspectToSuspect, SuspectToDown,
+    DownStaysDown, DownRecovering, DownToHealthy,
+    StaleRejected,
+}
+
+priv fn all_edges() -> Vec<Edge> {
+    [
+        .UnknownToHealthy, .UnknownToSuspect, .UnknownToDown,
+        .HealthyToSuspect, .HealthyToDown,
+        .SuspectToHealthy, .SuspectToSuspect, .SuspectToDown,
+        .DownStaysDown, .DownRecovering, .DownToHealthy,
+        .StaleRejected,
+    ]
+}
+
+/// The edge from one state to another, or none (Healthy stays Healthy).
+priv fn edge(from: acore.State, to: acore.State) -> Option<Edge> {
+    match from {
+        .Unknown => match to {
+            .Healthy => .Some(Edge.UnknownToHealthy),
+            .Suspect { .. } => .Some(Edge.UnknownToSuspect),
+            .Down { .. } => .Some(Edge.UnknownToDown),
+            .Unknown => .None,
+        },
+        .Healthy => match to {
+            .Suspect { .. } => .Some(Edge.HealthyToSuspect),
+            .Down { .. } => .Some(Edge.HealthyToDown),
+            .Unknown | .Healthy => .None,
+        },
+        .Suspect { .. } => match to {
+            .Healthy => .Some(Edge.SuspectToHealthy),
+            .Suspect { .. } => .Some(Edge.SuspectToSuspect),
+            .Down { .. } => .Some(Edge.SuspectToDown),
+            .Unknown => .None,
+        },
+        .Down { consecutive_successes: before, .. } => match to {
+            .Down { consecutive_successes: after, .. } =>
+                if before == 0 && after == 0 { .Some(Edge.DownStaysDown) } else { .Some(Edge.DownRecovering) },
+            .Healthy => .Some(Edge.DownToHealthy),
+            .Unknown | .Suspect { .. } => .None,
+        },
+    }
+}
+
+/// Checks the notifications of one check against I1-I4. It counts for itself
+/// and shares no code with the state machine on purpose (AGENTS.md R6).
+pub struct Checker {
+    fail_threshold: u32,
+    recover_threshold: u32,
+    open_since: Option<u64> = .None,
+    failures_in_row: u32 = 0,
+    successes_in_row: u32 = 0,
+}
+
+priv fn Checker.see(mut c: Checker, now: u64, outcome: acore.Outcome, note: Option<acore.Notification>) fails { Broken } {
+    if outcome == acore.Outcome.Failed {
+        c.failures_in_row += 1
+        c.successes_in_row = 0
+    } else {
+        c.successes_in_row += 1
+        c.failures_in_row = 0
+    }
+    match note {
+        .Some(acore.Notification.Down { at: said, .. }) => {
+            if c.open_since.is_some() { fail Broken { why: "I1: Down while an incident is open" } }
+            if c.failures_in_row != c.fail_threshold {
+                fail Broken { why: "I3: Down after ${c.failures_in_row} failures, threshold ${c.fail_threshold}" }
+            }
+            if said.ms != now { fail Broken { why: "Down carries the wrong time" } }
+            c.open_since = .Some(now)
+        }
+        .Some(acore.Notification.Recovered { at: said, down_since, .. }) => {
+            let .Some(since) = c.open_since else {
+                fail Broken { why: "I2: Recovered without an open incident" }
+            }
+            if down_since.ms != since { fail Broken { why: "I2: Recovered names the wrong incident" } }
+            if c.successes_in_row != c.recover_threshold {
+                fail Broken { why: "I4: Recovered after ${c.successes_in_row} successes, threshold ${c.recover_threshold}" }
+            }
+            if said.ms != now { fail Broken { why: "Recovered carries the wrong time" } }
+            c.open_since = .None
+        }
+        .None => {
+            if c.open_since.is_none() && c.failures_in_row == c.fail_threshold {
+                fail Broken { why: "I3: threshold reached but no Down" }
+            }
+            if c.open_since.is_some() && c.successes_in_row == c.recover_threshold {
+                fail Broken { why: "I4: threshold reached but no Recovered" }
+            }
+        }
+    }
+}
+
+/// What the simulation drives: the real monitor, or one with a planted bug.
+pub trait MachineUnderTest {
+    fn feed(mut m: Self, now: acore.Millis, outcome: acore.Outcome) -> Option<acore.Notification>
+        fails { acore.StaleObservation };
+    fn now_in(m: Self) -> acore.State;
+}
+
+impl MachineUnderTest for acore.Monitor {
+    fn feed(mut m: Self, now: acore.Millis, outcome: acore.Outcome) -> Option<acore.Notification>
+        fails { acore.StaleObservation } { m.observe(now, outcome)? }
+    fn now_in(m: Self) -> acore.State { m.state() }
+}
+
+priv fn add_edge(mut seen: Vec<Edge>, e: Edge) {
+    if !seen.contains(e) { seen.push(e) }
+}
+
+/// Feeds one observation in order, and checks the answer.
+priv fn feed_checked<M: MachineUnderTest>(
+    mut m: M, mut checker: Checker, now: u64, outcome: acore.Outcome, mut seen: Vec<Edge>,
+) fails { Broken } {
+    let before = MachineUnderTest.now_in(m)
+    let note = try { MachineUnderTest.feed(mut m, at(now), outcome)? } catch {
+        acore.StaleObservation { .. } => fail Broken { why: "I5: an observation in order was refused" },
+    }
+    if edge(before, MachineUnderTest.now_in(m)) is .Some(e) { add_edge(mut seen, e) }
+    checker.see(now, outcome, note)?
+}
+
+/// Feeds an old observation, which must be refused without any change (I5).
+priv fn feed_stale<M: MachineUnderTest>(mut m: M, old: u64, mut seen: Vec<Edge>) fails { Broken } {
+    let before = MachineUnderTest.now_in(m)
+    let accepted = (try MachineUnderTest.feed(mut m, at(old), .Failed)) is .Ok(_)
+    if accepted || MachineUnderTest.now_in(m) != before {
+        fail Broken { why: "I5: a stale observation was used" }
+    }
+    add_edge(mut seen, .StaleRejected)
+}
+
+/// The thresholds of a run, 1 to 4 each, picked by the seed.
+priv fn thresholds(mut rng: Rng) -> (u32, u32) {
+    let fails = 1 + rng.below(4).to_u32()
+    let recovers = 1 + rng.below(4).to_u32()
+    (fails, recovers)
+}
+
+/// One seeded run: long outages, flapping, jitter, and now and then a late
+/// observation. `rng` has already picked the thresholds.
+priv fn simulate<M: MachineUnderTest>(
+    mut m: M, mut rng: Rng, seed: u64, limits: (u32, u32), steps: u64, mut seen: Vec<Edge>,
+) fails { Broken } {
+    let checker = Checker { fail_threshold: limits.0, recover_threshold: limits.1 }
+    let now = 1_700_000_000_000u64
+    let p_fail = rng.below(100)
+    for i in 0..steps {
+        if rng.below(10) == 0 { p_fail = rng.below(100) }
+        now += 30_000 + rng.below(2_000)
+        let stale = i > 0 && rng.below(25) == 0
+        let outcome: acore.Outcome = if rng.below(100) < p_fail { .Failed } else { .Up }
+        try {
+            if stale { feed_stale(mut m, now - 120_000, mut seen)? }
+            feed_checked(mut m, mut checker, now, outcome, mut seen)?
+        } catch {
+            Broken { why } => fail Broken { why: "seed ${seed} step ${i}: ${why}" },
+        }
+    }
+}
+
+priv fn run_monitor(seed: u64, steps: u64, mut seen: Vec<Edge>) fails { Broken, acore.ConfigError } {
+    let rng = Rng.new(seed)
+    let limits = thresholds(mut rng)
+    let m = acore.Monitor.new(cfg(limits.0, limits.1)?)
+    simulate(mut m, mut rng, seed, limits, steps, mut seen)?
+}
+
+test "I1-I5: 2000 seeds of 400 steps, and all 12 transitions are reached" {
+    let seen: Vec<Edge> = []
+    for seed in 0u64..2_000 { run_monitor(seed, 400, mut seen)? }
+    for e in all_edges() {
+        let reached = seen.contains(e)
+        std.test.assert_msg(reached, "coverage: ${e} never reached")
+    }
+    assert seen.len() == 12
+}
+
+/// Reproduce one seed: `blood test --release -k "one incident seed" --seed N`.
+test "one incident seed" (seed: u64) {
+    let seen: Vec<Edge> = []
+    run_monitor(seed, 400, mut seen)?
+}
+
+test "the same seed gives the same run" {
+    let a = Rng.new(42)
+    let b = Rng.new(42)
+    for _ in 0..300 { assert a.next() == b.next() }
+    let first: Vec<Edge> = []
+    let second: Vec<Edge> = []
+    run_monitor(42, 300, mut first)?
+    run_monitor(42, 300, mut second)?
+    assert first == second
+}
+
+/// Every order of `len` outcomes for thresholds 1 to 3, with a stale
+/// observation after each one.
+test "I1-I5: every order of 9 outcomes, thresholds 1 to 3" {
+    let seen: Vec<Edge> = []
+    for fails in 1u32..=3 {
+        for recovers in 1u32..=3 {
+            for order in 0u64..512 {
+                let m = acore.Monitor.new(cfg(fails, recovers)?)
+                let checker = Checker { fail_threshold: fails, recover_threshold: recovers }
+                for t in 0u64..9 {
+                    let outcome: acore.Outcome = if (order >> t) & 1 == 1 { .Failed } else { .Up }
+                    feed_checked(mut m, mut checker, (t + 1) * 1_000, outcome, mut seen)?
+                    feed_stale(mut m, (t + 1) * 1_000 - 1, mut seen)?
+                }
+            }
+        }
+    }
+    assert seen.len() == 12
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MonitorBug {
+    /// Opens one failure early.
+    EarlyDown,
+    /// Opens one failure late.
+    LateDown,
+    /// Says Down again on each failure while open.
+    RepeatsDown,
+    /// Closes one success early.
+    EarlyRecovered,
+    /// Never says Recovered.
+    SilentRecovery,
+    /// Names the recovery time as the start of the incident.
+    WrongIncident,
+    /// Uses observations that are too old.
+    UsesStale,
+}
+
+/// The real monitor with one planted bug around it.
+pub struct BrokenMonitor { inner: acore.Monitor, bug: MonitorBug, newest: u64 = 0 }
+
+impl MachineUnderTest for BrokenMonitor {
+    fn feed(mut m: Self, now: acore.Millis, outcome: acore.Outcome) -> Option<acore.Notification>
+        fails { acore.StaleObservation } {
+        let time = now
+        if m.bug == MonitorBug.UsesStale && now.ms < m.newest { time = at(m.newest) }
+        if now.ms > m.newest { m.newest = now.ms }
+        let was_down = m.inner.state() is .Down { .. }
+        let note = m.inner.observe(time, outcome)?
+        if m.bug == MonitorBug.RepeatsDown && was_down && outcome == acore.Outcome.Failed {
+            return .Some(acore.Notification.Down { check: "api", at: now })
+        }
+        if note is .Some(acore.Notification.Recovered { .. }) {
+            if m.bug == MonitorBug.SilentRecovery { return .None }
+            if m.bug == MonitorBug.WrongIncident {
+                return .Some(acore.Notification.Recovered { check: "api", at: now, down_since: now })
+            }
+        }
+        note
+    }
+    fn now_in(m: Self) -> acore.State { m.inner.state() }
+}
+
+/// What the checks say about a monitor with `bug`, if any seed shows it.
+priv fn first_complaint(bug: MonitorBug) -> str fails { acore.ConfigError } {
+    for seed in 0u64..50 {
+        let rng = Rng.new(seed)
+        // The checks expect 3 failures and 3 successes.
+        let limits = (3u32, 3u32)
+        let config = match bug {
+            .EarlyDown => cfg(2, 3)?,
+            .LateDown => cfg(4, 3)?,
+            .EarlyRecovered => cfg(3, 2)?,
+            _ => cfg(3, 3)?,
+        }
+        let m = BrokenMonitor { inner: acore.Monitor.new(move config), bug }
+        let seen: Vec<Edge> = []
+        try { simulate(mut m, mut rng, seed, limits, 200, mut seen)? } catch { Broken { why } => return why }
+    }
+    "nothing"
+}
+
+test "non-vacuity: the simulation catches every planted bug, by the right rule" {
+    let expected: Vec<(MonitorBug, str)> = [
+        (.EarlyDown, "I3: Down after 2"),
+        (.LateDown, "I3: threshold reached but no Down"),
+        (.RepeatsDown, "I1:"),
+        (.EarlyRecovered, "I4: Recovered after 2"),
+        (.SilentRecovery, "I4: threshold reached but no Recovered"),
+        (.WrongIncident, "I2: Recovered names the wrong incident"),
+        (.UsesStale, "I5:"),
+    ]
+    for pair in expected {
+        let said = first_complaint(pair.0)?
+        std.test.assert_msg(said.contains(pair.1), "${pair.0}: wanted `${pair.1}`, got `${said}`")
+    }
+}
+
+test "non-vacuity: the checker refuses Recovered without an incident" {
+    let c = Checker { fail_threshold: 2, recover_threshold: 1 }
+    let note = acore.Notification.Recovered { check: "api", at: at(1), down_since: at(0) }
+    let said = try { c.see(1, .Up, .Some(note))?; "" } catch { Broken { why } => why }
+    assert said.starts_with("I2: Recovered without")
+}
+
+test "non-vacuity: a short simulation does not reach every transition" {
+    let seen: Vec<Edge> = []
+    run_monitor(0, 5, mut seen)?
+    assert seen.len() < 12
+}

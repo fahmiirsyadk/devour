@@ -1,0 +1,28 @@
+/// When a job that reports by itself is late (SPEC U11, U12). Pure; times are of a clock
+/// that never jumps, in milliseconds.
+namespace acore
+
+/// Shortest and longest time between two reports, and the longest grace (C14).
+pub const MIN_BEAT_MS: u64 = 60_000
+pub const MAX_BEAT_MS: u64 = 40 * 86_400_000
+pub const MAX_GRACE_MS: u64 = 7 * 86_400_000
+
+pub struct Pulse { priv every_ms: u64, priv grace_ms: u64, priv due: u64 }
+
+/// `since_last`: how long ago the last turn was judged, before a restart.
+pub fn Pulse.new(every_ms: u64, grace_ms: u64, now: u64, since_last: Option<u64>) -> Pulse {
+    let all = every_ms + grace_ms
+    // A turn that ended while nobody listened may have been reported.
+    let left = if since_last is .Some(s) && s < all { all - s } else { all }
+    Pulse { every_ms, grace_ms, due: now + left }
+}
+
+/// The job reported, well or badly.
+pub fn Pulse.beat(mut p: Pulse, now: u64) { p.due = now + p.every_ms + p.grace_ms }
+
+/// True once for each turn without a report.
+pub fn Pulse.late(mut p: Pulse, now: u64) -> bool {
+    if now < p.due { return false }
+    p.due += ((now - p.due) / p.every_ms + 1) * p.every_ms
+    true
+}

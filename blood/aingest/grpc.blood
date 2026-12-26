@@ -1,0 +1,323 @@
+/// OTLP over gRPC (SPEC H11, H12), without the socket: what `request.blood` is for
+/// HTTP/1.1. `http.H2Conn` reads and writes the frames of HTTP/2; the calls, their
+/// limits and their time are kept here.
+namespace aingest
+
+/// Calls that one connection may have open, and what the client may send of each
+/// before it needs new credit. Small bodies get fewer calls (`calls_for`).
+priv const MAX_CALLS: u64 = 16
+priv const WINDOW: u64 = 262_144
+
+/// How long a connection stays without calls, once one with the right key was made.
+priv const QUIET_MS: u64 = 300_000
+
+/// Before each message: whether it is compressed, and its length.
+priv const PREFIX: u64 = 5
+
+/// A connection that speaks HTTP/2.
+priv struct Grpc {
+    priv h2: http.H2Conn,
+    /// The oldest first.
+    priv calls: Vec<Call> = [],
+    /// A call was accepted, so this is not just anyone.
+    priv known: bool = false,
+    /// Reserved bytes that are not needed any more (H18).
+    priv spare: u64 = 0,
+}
+
+/// An accepted call whose message is still arriving.
+priv struct Call {
+    priv id: u32,
+    priv signal: acore.Signal,
+    /// Compressed messages are gzip.
+    priv gzip: bool,
+    priv prefix: Vec<u8> = [],
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Bytes reserved for `body` (H18).
+    priv reserved: u64 = 0,
+    /// Bytes for which the client did not get new credit yet.
+    priv held: u64 = 0,
+    /// Set when it is the oldest one.
+    priv until_ms: u64,
+}
+
+/// Whether the client begins with the preface of HTTP/2. `None`: too early to tell.
+priv fn speaks_http2(rx: [u8]) -> Option<bool> {
+    let preface = std.bytes.of_str(http.H2_PREFACE)
+    let n = std.num.min<u64>(rx.len(), preface.len())
+    if n == 0 || !rx[0..n].eq(preface[0..n]) { return .Some(false) }
+    if n == preface.len() { .Some(true) } else { .None }
+}
+
+/// The first credit of all calls together is not more than one body (H12).
+priv fn calls_for(max_body: u64) -> u64 { std.num.max<u64>(1, std.num.min<u64>(MAX_CALLS, max_body / WINDOW)) }
+
+priv fn begin_grpc(mut peer: Peer, config: ServerConfig, now: http.Now) {
+    let settings = http.H2Config {
+        mode: .Streaming,
+        max_streams: calls_for(config.max_body).to_u32(),
+        initial_stream_window: WINDOW.to_u32(),
+        connection_window: (4 * WINDOW).to_u32(),
+    }
+    let h2 = http.H2Conn.open(.Server, settings, mut peer.conn.tx)
+    peer.grpc.push(Grpc { h2: move h2 })
+    let _ = now
+}
+
+/// Handles everything in `peer.conn.rx`; `H2Conn` keeps an unfinished frame itself.
+priv fn grpc_arrived(mut peer: Peer, config: ServerConfig, stopping: bool, now: http.Now) needs { Intake, std.sys.Clock } {
+    let rx = std.mem.replace<std.bytes.Bytes>(mut peer.conn.rx, std.bytes.Bytes.new())
+    let tx = std.mem.replace<std.bytes.Bytes>(mut peer.conn.tx, std.bytes.Bytes.new())
+    let at = peer.conn.at
+    let alive = true
+    while alive {
+        let event = match (try peer.grpc[0].h2.receive_stream(rx, mut at, mut tx)) {
+            .Ok(e) => e,
+            .Err(e) => {
+                // Stream 0 is the connection. `H2Conn` has written why.
+                if e.stream == 0 { alive = false } else { peer.grpc[0].forget(e.stream, now.ms + config.client_timeout_ms) }
+                continue
+            }
+        }
+        match move event {
+            .None => break,
+            .Some(.Headers { stream, headers, end_stream }) => peer.grpc[0].begin(stream, headers, end_stream, config, stopping, now, mut tx),
+            .Some(.Data { stream, bytes, end_stream }) => peer.grpc[0].arrived(stream, bytes, end_stream, config, stopping, now, mut tx),
+            .Some(.Trailers { stream, .. }) => peer.grpc[0].arrived(stream, [], true, config, stopping, now, mut tx),
+            .Some(.Reset { stream, .. }) => peer.grpc[0].forget(stream, now.ms + config.client_timeout_ms),
+            .Some(.GoAway { .. }) | .Some(.Informational { .. }) => (),
+        }
+    }
+    if alive { peer.grpc[0].give_credit(config, mut tx) } else { forget_all(mut peer.grpc[0]) }
+    rx.clear()
+    peer.conn.rx = move rx
+    peer.conn.at = 0
+    peer.conn.scan = 0
+    peer.conn.tx = move tx
+    if !alive {
+        send_and(mut peer, config, false, now.ms)
+    } else {
+        wait_for_more(mut peer, config, now.ms)
+    }
+}
+
+/// Sends what is waiting, and then reads on or closes.
+priv fn send_and(mut peer: Peer, config: ServerConfig, keep: bool, now_ms: u64) {
+    if peer.conn.tx.len() > peer.conn.sent {
+        peer.conn.set_phase(.Writing { keep, until_ms: now_ms + config.client_timeout_ms })
+    } else if !keep {
+        peer.conn.hung_up()
+    }
+}
+
+priv fn wait_for_more(mut peer: Peer, config: ServerConfig, now_ms: u64) {
+    if peer.conn.tx.len() > peer.conn.sent { return send_and(mut peer, config, true, now_ms) }
+    let until = if peer.grpc[0].calls.len() > 0 {
+        peer.grpc[0].calls[0].until_ms
+    } else if peer.grpc[0].known { now_ms + QUIET_MS } else { now_ms + config.client_timeout_ms }
+    peer.conn.set_phase(.Reading { until_ms: until })
+}
+
+/// Tells the client to make its next calls on another connection.
+priv fn say_goodbye(mut peer: Peer, config: ServerConfig, now_ms: u64) {
+    peer.grpc[0].h2.drain(mut peer.conn.tx)
+    if peer.conn.phase() is .Reading { .. } { wait_for_more(mut peer, config, now_ms) }
+}
+
+/// H12: the oldest call took too long, there were no calls, or the client does not read.
+priv fn grpc_time_is_over(mut peer: Peer, config: ServerConfig, now: http.Now) {
+    if !(peer.conn.phase() is .Reading { .. }) { return peer.conn.hung_up() }
+    if peer.grpc[0].calls.len() == 0 {
+        peer.grpc[0].h2.drain(mut peer.conn.tx)
+        return send_and(mut peer, config, false, now.ms)
+    }
+    let id = peer.grpc[0].calls[0].id
+    peer.grpc[0].refuse(id, Refused { status: 408, message: "body took too long" }, mut peer.conn.tx)
+    peer.grpc[0].forget(id, now.ms + config.client_timeout_ms)
+    peer.grpc[0].give_credit(config, mut peer.conn.tx)
+    wait_for_more(mut peer, config, now.ms)
+}
+
+priv fn Grpc.find(g: Grpc, id: u32) -> Option<u64> {
+    for i in 0..g.calls.len() { if g.calls[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The next one becomes the oldest, and its time begins (H12).
+priv fn Grpc.forget(mut g: Grpc, id: u32, until_ms: u64) {
+    let .Some(i) = g.find(id) else { return }
+    g.spare += g.calls[i].reserved
+    let _ = try g.calls.remove(i)
+    if i == 0 && g.calls.len() > 0 { g.calls[0].until_ms = until_ms }
+}
+
+priv fn forget_all(mut g: Grpc) {
+    for i in 0..g.calls.len() { g.spare += g.calls[i].reserved }
+    g.calls.clear()
+}
+
+priv fn field_of(headers: Vec<http.H2Field>, name: str) -> [u8] from { headers } {
+    for i in 0..headers.len() { if headers[i].named(name) { return headers[i].value.view_of() } }
+    b""
+}
+
+priv fn signal_of(path: [u8]) -> Option<acore.Signal> {
+    if path.eq(b"/opentelemetry.proto.collector.trace.v1.TraceService/Export") { return .Some(.Traces) }
+    if path.eq(b"/opentelemetry.proto.collector.logs.v1.LogsService/Export") { return .Some(.Logs) }
+    if path.eq(b"/opentelemetry.proto.collector.metrics.v1.MetricsService/Export") { return .Some(.Metrics) }
+    .None
+}
+
+/// Everything that can be refused before the message arrives.
+priv fn call_of(id: u32, headers: Vec<http.H2Field>, config: ServerConfig) -> Call fails { Refused } {
+    if !field_of(headers, ":method").eq(b"POST") { fail Refused { status: 405, message: "use POST" } }
+    let .Some(signal) = signal_of(field_of(headers, ":path")) else { fail Refused { status: 404, message: "unknown service or method" } }
+    if !has_key(field_of(headers, "authorization"), config.key) { fail Refused { status: 401, message: "wrong or missing key" } }
+    let gzip = match http.h2.grpc_encoding(field_of(headers, "grpc-encoding")) {
+        .Gzip => true,
+        .Identity => false,
+        .Unsupported => field_of(headers, "grpc-encoding").len() > 0 && { fail Refused { status: 415, message: "use gzip or no compression" } },
+    }
+    Call { id, signal, gzip, until_ms: 0 }
+}
+
+priv fn Grpc.begin(mut g: Grpc, id: u32, headers: Vec<http.H2Field>, end: bool, config: ServerConfig, stopping: bool, now: http.Now, mut tx: std.bytes.Bytes) needs { Intake, std.sys.Clock } {
+    if http.h2.grpc_content_type(field_of(headers, "content-type"), .AllowBaseSemiOws) is .Unsupported {
+        // Not gRPC at all, so this must be an answer of HTTP.
+        let _ = try g.h2.send_headers(id, [http.H2Field.new(":status", "415")], true, mut tx)
+        g.h2.reset(id, .NoError, mut tx)
+        return
+    }
+    match (try call_of(id, headers, config)) {
+        .Ok(c) => {
+            let call = c.clone()
+            call.until_ms = now.ms + config.client_timeout_ms
+            g.known = true
+            g.calls.push(move call)
+            if end { g.finish(id, config, stopping, now, mut tx) }
+        }
+        .Err(refused) => g.refuse(id, refused, mut tx),
+    }
+}
+
+priv fn Grpc.arrived(mut g: Grpc, id: u32, bytes: [u8], end: bool, config: ServerConfig, stopping: bool, now: http.Now, mut tx: std.bytes.Bytes) needs { Intake, std.sys.Clock } {
+    let .Some(i) = g.find(id) else { return }
+    g.calls[i].held += bytes.len()
+    let from: u64 = 0
+    while from < bytes.len() && g.calls[i].prefix.len() < PREFIX {
+        g.calls[i].prefix.push(bytes[from])
+        from += 1
+    }
+    let more = bytes[from..bytes.len()]
+    // H4. Also when a second message follows the first one.
+    if announced(g.calls[i]) > config.max_body || g.calls[i].body.len() + more.len() > config.max_body {
+        g.refuse(id, too_large(config), mut tx)
+        g.forget(id, now.ms + config.client_timeout_ms)
+        return
+    }
+    let need = room_for(g.calls[i].body, more.len(), config.max_body)
+    if need > g.calls[i].reserved {
+        if !Intake.reserve(need - g.calls[i].reserved) {
+            g.refuse(id, too_many_at_once(), mut tx)
+            g.forget(id, now.ms + config.client_timeout_ms)
+            return
+        }
+        g.calls[i].reserved = need
+    }
+    make_room(mut g.calls[i].body, more.len(), config.max_body)
+    g.calls[i].body.push_bytes(more)
+    if end { g.finish(id, config, stopping, now, mut tx) }
+}
+
+/// The length that the client gave, or 0 when that did not arrive yet.
+priv fn announced(c: Call) -> u64 {
+    if c.prefix.len() < PREFIX { return 0 }
+    let n: u64 = 0
+    for i in 1..PREFIX { n = (n << 8) | c.prefix[i].to_u64() }
+    n
+}
+
+/// The message is complete, or as complete as it will get.
+priv fn Grpc.finish(mut g: Grpc, id: u32, config: ServerConfig, stopping: bool, now: http.Now, mut tx: std.bytes.Bytes) needs { Intake, std.sys.Clock } {
+    let .Some(i) = g.find(id) else { return }
+    let body = std.mem.replace<std.bytes.Bytes>(mut g.calls[i].body, std.bytes.Bytes.new())
+    let result = try {
+        let c = g.calls[i]
+        if c.prefix.len() < PREFIX || announced(c) != body.len() || c.prefix[0] > 1 { fail Refused { status: 400, message: "not exactly one message" } }
+        if c.prefix[0] == 1 && !c.gzip { fail Refused { status: 400, message: "compressed without saying how" } }
+        let request = Accepted { signal: c.signal, encoding: .Protobuf, gzip: c.prefix[0] == 1, keep: true }
+        store(request, move body, config, stopping)?
+    }
+    g.forget(id, now.ms + config.client_timeout_ms)
+    match result {
+        .Ok(_) => g.accept(id, mut tx),
+        .Err(refused) => g.refuse(id, refused, mut tx),
+    }
+}
+
+/// An empty message, which means that all was taken.
+priv fn Grpc.accept(mut g: Grpc, id: u32, mut tx: std.bytes.Bytes) {
+    let sent = try {
+        if !g.h2.send_grpc_ok(id, [], mut tx)? {
+            g.h2.send_headers(id, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "application/grpc")], false, mut tx)?
+            g.h2.send_data(id, [0, 0, 0, 0, 0], false, mut tx)?
+            g.h2.send_trailers(id, [http.H2Field.new("grpc-status", "0")], mut tx)?
+        }
+    }
+    if sent.is_err() { g.h2.reset(id, .Internal, mut tx) }
+}
+
+/// https://opentelemetry.io/docs/specs/otlp/#failures says which codes are tried again.
+priv fn grpc_code(status: u16) -> str {
+    match status {
+        400 => "3",
+        408 => "4",
+        413 => "8",
+        401 => "16",
+        429 | 503 => "14",
+        // Another path, method or compression.
+        _ => "12",
+    }
+}
+
+priv fn Grpc.refuse(mut g: Grpc, id: u32, refused: Refused, mut tx: std.bytes.Bytes) {
+    let headers: Vec<http.H2Field> = [
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("grpc-status", grpc_code(refused.status)),
+        http.H2Field.new("grpc-message", percent(refused.message)),
+    ]
+    if refused.status == 415 { headers.push(http.H2Field.new("grpc-accept-encoding", "identity,gzip")) }
+    let _ = try g.h2.send_headers(id, move headers, true, mut tx)
+    // The client need not send the rest. Does nothing when it already did.
+    g.h2.reset(id, .NoError, mut tx)
+}
+
+/// Percent encoding as gRPC wants it.
+priv fn percent(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        if b >= 0x20 && b < 0x7f && b != '%' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            for half in [b >> 4, b & 15] { out.push_byte(if half < 10 { '0' + half } else { 'A' + half - 10 }) }
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// H12: the oldest call always gets what it needs to go on, and the others together never
+/// hold more than one body. So the memory has a limit, and nothing can block for ever.
+priv fn Grpc.give_credit(mut g: Grpc, config: ServerConfig, mut tx: std.bytes.Bytes) {
+    let others: u64 = 0
+    for i in 1..std.num.max<u64>(1, g.calls.len()) { others += g.calls[i].body.len() }
+    for i in 0..g.calls.len() {
+        if g.calls[i].held == 0 || (i > 0 && others + (g.calls.len() - 1) * WINDOW > config.max_body) { continue }
+        let (id, n) = (g.calls[i].id, g.calls[i].held)
+        // Half a window at a time is enough.
+        if n < WINDOW / 2 { continue }
+        g.calls[i].held = 0
+        let _ = try g.h2.release_stream_capacity(id, n, mut tx)
+    }
+}

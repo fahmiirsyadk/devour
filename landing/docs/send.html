@@ -1,0 +1,101 @@
+<section id="send">
+<h2>Send data</h2>
+<p>Devour receives data in the formats that most tools already send. You point each tool at Devour, and you do not change the application. Start the server first with <code>devour serve</code>. Its defaults are:</p>
+<table>
+<thead>
+<tr><th>Protocol</th><th>Address</th><th>Paths</th></tr>
+</thead>
+<tbody>
+<tr><td>OTLP over HTTP</td><td><code>http://127.0.0.1:4318</code></td><td><code>/v1/logs</code>, <code>/v1/traces</code>, <code>/v1/metrics</code></td></tr>
+<tr><td>OTLP over gRPC</td><td><code>127.0.0.1:4317</code></td><td>the OTLP gRPC services</td></tr>
+<tr><td>Prometheus remote write</td><td><code>http://127.0.0.1:4318</code></td><td><code>/api/v1/write</code></td></tr>
+<tr><td>Loki push</td><td><code>http://127.0.0.1:4318</code></td><td><code>/loki/api/v1/push</code></td></tr>
+</tbody>
+</table>
+
+<h3 id="send-sdk">OpenTelemetry SDKs</h3>
+<p>Most OpenTelemetry SDKs read the address from the environment variable <code>OTEL_EXPORTER_OTLP_ENDPOINT</code>. On the same computer, the default address already works. To set it yourself:</p>
+<pre>export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318</pre>
+<p>For gRPC, use port 4317 instead, and set the protocol that your SDK expects.</p>
+
+<h3 id="send-collector">OpenTelemetry Collector</h3>
+<p>The Collector can receive from your applications and forward everything to Devour over gRPC. This file receives on ports 4327 and 4328, so it does not clash with Devour, and it sends to Devour on port 4317:</p>
+<pre>receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4327
+      http:
+        endpoint: 127.0.0.1:4328
+exporters:
+  otlp:
+    endpoint: 127.0.0.1:4317
+    tls:
+      insecure: true
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [otlp]
+    metrics:
+      receivers: [otlp]
+      exporters: [otlp]
+    logs:
+      receivers: [otlp]
+      exporters: [otlp]</pre>
+<p>The <code>tls: insecure</code> line is needed because Devour has no TLS. The Collector is the only client verified with Devour so far.</p>
+
+<h3 id="send-prometheus">Prometheus remote write</h3>
+<p>Add this to <code>prometheus.yml</code>:</p>
+<pre>remote_write:
+  - url: http://127.0.0.1:4318/api/v1/write</pre>
+<p>Devour does not accept native histograms or remote write 2.0. Compatibility with a real Prometheus server is not verified yet.</p>
+
+<h3 id="send-loki">Loki push: Alloy, Promtail and Fluent Bit</h3>
+<p>Alloy, Promtail and Fluent Bit can send logs in the Loki push format. Use this address:</p>
+<pre>http://127.0.0.1:4318/loki/api/v1/push</pre>
+<p>A label named <code>level</code> sets the severity of the log. You can test the endpoint with <code>curl</code>:</p>
+<pre>curl -i -X POST http://127.0.0.1:4318/loki/api/v1/push \
+  -H "Content-Type: application/json" \
+  --data "{\"streams\":[{\"stream\":{\"service_name\":\"worker\",\"level\":\"error\"},\"values\":[[\"$(date +%s%N)\",\"loki line from worker\"]]}]}"</pre>
+<p>The server answers <code>204 No Content</code>. Read the log back with <code>devour logs --service worker</code>. It shows the line as <code>ERROR</code>. Compatibility with Alloy, Promtail and Fluent Bit is not verified yet.</p>
+
+<h3 id="send-scrape">Read <code>/metrics</code> pages with scrape</h3>
+<p>If a program already has a <code>/metrics</code> page in the Prometheus text format, Devour can read it for you. Add a <code>scrape</code> list to the file that you pass to <code>devour serve --uptime</code>:</p>
+<pre>{
+  "scrape": [
+    { "name": "node", "url": "http://127.0.0.1:9100/metrics",
+      "every_seconds": 15, "labels": { "env": "live" } }
+  ],
+  "allow_private_addresses": true
+}</pre>
+<p>Devour stores the metrics and one <code>up</code> value for each target: <code>1</code> when the page was read, and <code>0</code> when it was not. Redirects are not followed, so a page that answers with a redirect shows <code>up 0</code>. Use the exact address of the page. Read the values with <code>devour metrics --name up --points yes</code>.</p>
+
+<h3 id="send-remote">From another computer</h3>
+<p>By default Devour listens only on the same computer. To accept data from another computer, do these steps:</p>
+<ol>
+<li>Create a key and its hash on the server: <code>devour key</code>. It prints a key and a hash. The key is a secret; the hash is not.</li>
+<li>Start the server with the hash, and with an address that the other computer can reach:</li>
+</ol>
+<pre>devour serve --listen 192.168.1.20:4318 --ingest-key-hash &lt;hash&gt;</pre>
+<p>3. On the other computer, give the key to the application:</p>
+<pre>export OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer%20&lt;key&gt;"</pre>
+<p>Without the right key, the server answers <code>401</code>. Devour does not have TLS yet. Put a reverse proxy with TLS in front of it before you send data over a network you do not trust. The flag <code>--listen</code> can be given up to four times.</p>
+
+<h3 id="send-answers">What the server answers</h3>
+<table>
+<thead>
+<tr><th>Answer</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>200</code></td><td>The data was accepted and will be stored.</td></tr>
+<tr><td><code>400</code></td><td>The body does not match the OTLP format. Nothing is stored.</td></tr>
+<tr><td><code>401</code></td><td>The key is missing or wrong.</td></tr>
+<tr><td><code>404</code></td><td>The path is not known.</td></tr>
+<tr><td><code>413</code></td><td>The body is larger than <code>--max-body</code>.</td></tr>
+<tr><td><code>415</code></td><td>The content type or compression is not supported.</td></tr>
+<tr><td><code>429</code> or <code>503</code></td><td>Too much is arriving or waiting, or the server is stopping. The answer has <code>Retry-After</code>. Senders should try again.</td></tr>
+</tbody>
+</table>
+<p>Devour accepts data at least once. If a sender retries after a lost answer, the same batch can be stored twice.</p>
+</section>

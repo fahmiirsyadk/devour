@@ -1,0 +1,524 @@
+/// `devour logs` and `devour spans`: show what is stored (SPEC D1-D6).
+namespace devour
+
+pub const LOGS_HELP: str = "Show stored logs, the last received ones, in order of time.
+
+USAGE: devour logs [options]
+
+OPTIONS:
+  --contains <text>      only logs with this text in the message
+  --severity <level>     this level or higher: trace, debug, info, warn, error, fatal
+"
+
+pub const SPANS_HELP: str = "Show stored spans, the last received ones, in order of time.
+
+USAGE: devour spans [options]
+
+OPTIONS:
+  --contains <text>      only spans with this text in the name
+  --errors yes           only failed spans
+  --slower-than-ms <ms>  only spans that took this long or longer
+"
+
+priv const COMMON_HELP: str = "  --service <name>       only this service
+  --env <name>           only this environment; an empty name is data without one
+  --trace <id>           only this trace
+  --where <key>=<value>  only with this attribute
+  --day <YYYY-MM-DD>     only what was received on this day (UTC)
+  --since, --until <..>  only what was received from then on, or before: 15m, 2h or 7d
+                         ago, or a time in UTC such as 2026-12-24T07:00
+  --limit <number>       1 to 10000, default 50
+  --data-dir <directory> default devour-data
+  --json                 one JSON document instead of text
+
+It can be used while `devour serve` runs. The exit code is 1 if some stored data
+could not be read.
+"
+
+/// What a command reads.
+@derive(Copy, std.Eq)
+priv enum What { Logs, Spans, Metrics, Services }
+
+priv struct ReadOptions {
+    priv data_dir: str = "devour-data",
+    priv day: Option<acore.Day> = .None,
+    priv limit: u64 = 50,
+    priv filter: aingest.Filter = aingest.Filter {},
+    /// The points of metrics, and not the newest of each series (D7).
+    priv points: bool = false,
+    /// Only what was received from then on, and before then (D11).
+    priv since: Option<acore.Millis> = .None,
+    priv until_at: Option<acore.Millis> = .None,
+    /// When to stop searching, and most bytes to show. Only for agents (M5, M6).
+    priv until: Option<u64> = .None,
+    priv max_bytes: u64 = std.u64.MAX,
+}
+
+
+priv fn parse_read(args: [str], what: What, now: acore.Millis) -> ReadOptions fails { BadOption } {
+    let o = ReadOptions {}
+    let limited = false
+    let i: u64 = 0
+    while i < args.len {
+        let name = args[i].clone()
+        i += 1
+        if name == "--json" { continue }
+        if i == args.len { fail BadOption { message: "$name needs a value, or is not an option" } }
+        let value = args[i].clone()
+        i += 1
+        match name {
+            "--data-dir" => o.data_dir = value,
+            "--service" => o.filter.service = .Some(value),
+            "--env" => o.filter.environment = .Some(value),
+            "--contains" if what != .Services => o.filter.contains = .Some(value),
+            "--name" if what == .Metrics => o.filter.name = .Some(value),
+            "--points" if what == .Metrics => {
+                if value != "yes" { fail BadOption { message: "--points $value: only `yes` is possible" } }
+                o.points = true
+            }
+            "--trace" if what == .Logs || what == .Spans => {
+                let id = std.text.ascii_lower_str(value)
+                if id.len() != 32 || !is_hex_text(id) { fail BadOption { message: "--trace $value: a trace id has 32 hexadecimal digits" } }
+                o.filter.trace_id = .Some(id)
+            }
+            "--day" => {
+                let .Some(day) = astore.parse_partition_file_name("telemetry-$value.db") else { fail BadOption { message: "--day $value: not a date such as 2026-12-23" } }
+                o.day = .Some(day)
+            }
+            "--limit" => {
+                o.limit = number(name, value)?
+                if o.limit < 1 || o.limit > 10_000 { fail BadOption { message: "--limit $value is outside 1..=10000" } }
+                limited = true
+            }
+            "--where" if what == .Logs || what == .Spans => {
+                let .Ok(i) = try value.find("=") else { fail BadOption { message: "--where $value: write key=value" } }
+                if i == 0 { fail BadOption { message: "--where $value: write key=value" } }
+                o.filter.attribute = .Some((value[0..i].clone(), value[i + 1..value.len()].clone()))
+            }
+            "--since" => o.since = .Some(moment_of(name, value, now)?)
+            "--until" => o.until_at = .Some(moment_of(name, value, now)?)
+            "--severity" if what == .Logs => {
+                for (level, least) in awatch.LEVELS { if value == level { o.filter.severity = least } }
+                if o.filter.severity == 0 { fail BadOption { message: "--severity $value: use trace, debug, info, warn, error or fatal" } }
+            }
+            "--errors" if what == .Spans => {
+                if value != "yes" { fail BadOption { message: "--errors $value: only `yes` is possible" } }
+                o.filter.errors = true
+            }
+            "--slower-than-ms" if what == .Spans => {
+                let ms = number(name, value)?
+                if ms > 86_400_000 { fail BadOption { message: "--slower-than-ms $value is more than a day" } }
+                o.filter.took_ns = ms * 1_000_000
+            }
+            _ => fail BadOption { message: "unknown option $name" },
+        }
+    }
+    if what == .Metrics && !o.points && !limited { o.limit = 1_000 }
+    o
+}
+
+priv fn is_hex_text(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_hexdigit(s.byte(i)) { return false } }
+    true
+}
+
+priv struct Found<T: Discard> {
+    priv entries: Vec<T> = [],
+    /// Older data was not searched, or did not fit.
+    priv more: bool = false,
+    /// When the newest batch of this kind was received, of the days searched.
+    priv newest: Option<acore.Millis> = .None,
+    priv damaged: u64 = 0,
+    /// There was no time to search everything (M6).
+    priv stopped: bool = false,
+}
+
+/// Collects the last `limit` entries by arrival. `decode` cannot be a closure
+/// (Blood refuses to call a closure parameter in a loop), so logs and spans
+/// each have their own few lines below.
+priv fn find_logs(o: ReadOptions) -> Found<aingest.LogEntry> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let found: Found<aingest.LogEntry> = Found {}
+    for day in days_of(o)? {
+        match (try add_logs(mut found, o, day)) {
+            .Ok(_) => ()
+            // Retention may delete a day at any moment (D6).
+            .Err(e) => if !astore.is_gone(o.data_dir, day) { fail e }
+        }
+        if found.more { break }
+    }
+    found.entries.sort_by { a, b => a.at_ns().cmp(b.at_ns()) }
+    found
+}
+
+/// Starting batch id for reading `signal` backwards, recording `found.newest` if not yet set.
+priv fn begin_day<T>(mut reader: astore.Reader, mut found: Found<T>, signal: acore.Signal, o: ReadOptions) -> i64 needs { std.sys.Fs } fails { astore.StoreError } {
+    let before = start_of(mut reader, o)?
+    if found.newest is .None { found.newest = newest_before(mut reader, signal, before, o)? }
+    before
+}
+
+priv fn add_logs(mut found: Found<aingest.LogEntry>, o: ReadOptions, day: acore.Day) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(o.data_dir, day)?
+    defer reader.close()
+    let (trace, want, unpacker) = (trace_of(o.filter), want_of(o.filter), acore.Unpacker.new())
+    let before = begin_day(mut reader, mut found, .Logs, o)?
+    while reader.previous_with(.Logs, before, trace, want)? is .Some(batch) {
+        if is_too_old(batch, o) { break }
+        if found.entries.len() >= o.limit { found.more = true; break }
+        if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
+        before = batch.id
+        let read = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { found.damaged += 1; continue } }
+        read.sort_by { a, b => b.at_ns().cmp(a.at_ns()) }
+        for e in move read { if found.entries.len() < o.limit { found.entries.push(move e) } else { found.more = true } }
+    }
+}
+
+priv fn find_spans(o: ReadOptions) -> Found<aingest.SpanEntry> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let found: Found<aingest.SpanEntry> = Found {}
+    for day in days_of(o)? {
+        match (try add_spans(mut found, o, day)) {
+            .Ok(_) => ()
+            // Retention may delete a day at any moment (D6).
+            .Err(e) => if !astore.is_gone(o.data_dir, day) { fail e }
+        }
+        if found.more { break }
+    }
+    found.entries.sort_by { a, b => a.start_ns.cmp(b.start_ns) }
+    found
+}
+
+priv fn add_spans(mut found: Found<aingest.SpanEntry>, o: ReadOptions, day: acore.Day) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(o.data_dir, day)?
+    defer reader.close()
+    let (trace, want, unpacker) = (trace_of(o.filter), want_of(o.filter), acore.Unpacker.new())
+    let before = begin_day(mut reader, mut found, .Traces, o)?
+    while reader.previous_with(.Traces, before, trace, want)? is .Some(batch) {
+        if is_too_old(batch, o) { break }
+        if found.entries.len() >= o.limit { found.more = true; break }
+        if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
+        before = batch.id
+        let read = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { found.damaged += 1; continue } }
+        read.sort_by { a, b => b.start_ns.cmp(a.start_ns) }
+        for e in move read { if found.entries.len() < o.limit { found.entries.push(move e) } else { found.more = true } }
+    }
+}
+
+/// Where to begin, going back: after everything that is too new (D11).
+priv fn start_of(mut reader: astore.Reader, o: ReadOptions) -> i64 needs { std.sys.Fs } fails { astore.StoreError } {
+    if o.until_at is .Some(t) { reader.before(t)? + 1 } else { std.i64.MAX }
+}
+
+priv fn is_too_old(b: astore.Stored, o: ReadOptions) -> bool { o.since is .Some(t) && b.received_at.ms < t.ms }
+
+/// When the newest batch of this kind in the range came, whether anything in it fits or not.
+priv fn newest_before(mut reader: astore.Reader, signal: acore.Signal, before: i64, o: ReadOptions) -> Option<acore.Millis> needs { std.sys.Fs } fails { astore.StoreError } {
+    let .Some(b) = reader.previous(signal, before, .None)? else { return .None }
+    if is_too_old(b, o) { .None } else { .Some(b.received_at) }
+}
+
+/// What a batch must have so that something in it can fit (S11).
+priv fn want_of(f: aingest.Filter) -> acore.Want {
+    acore.Want { level: if f.errors { 17 } else { f.severity }, longest_ns: f.took_ns, service: f.service.clone(), environment: f.environment.clone() }
+}
+
+/// `15m` before `now`, or `2026-12-24T07:00` in UTC.
+priv fn moment_of(name: str, value: str, now: acore.Millis) -> acore.Millis fails { BadOption } {
+    if value.len() >= 2 && value.len() <= 8 {
+        let unit: u64 = match value[value.len() - 1..value.len()] { "s" => 1_000, "m" => 60_000, "h" => 3_600_000, "d" => 86_400_000, _ => 0 }
+        let n = std.num.parse_u64(value[0..value.len() - 1]) ?? std.u64.MAX
+        if unit > 0 && n < std.u64.MAX { return acore.Millis { ms: now.ms.saturating_sub(n.saturating_mul(unit)) } }
+    }
+    let wrong = BadOption { message: "$name $value: use a time ago such as 15m, 2h or 7d, or a time in UTC such as 2026-12-24T07:00" }
+    let text = if value.ends_with("Z") { value[0..value.len() - 1].clone() } else { value.clone() }
+    if text.len() != 16 && text.len() != 19 { fail wrong }
+    let .Some(day) = astore.parse_partition_file_name("telemetry-${text[0..10]}.db") else { fail wrong }
+    let ms = day.n.to_u64() * 86_400_000
+    for (at, mark, most, each) in [(10u64, "T", 23u64, 3_600_000u64), (13, ":", 59, 60_000), (16, ":", 59, 1_000)] {
+        if at >= text.len() { break }
+        if text[at..at + 1] != mark || !std.text.is_ascii_digit(text.byte(at + 1)) || !std.text.is_ascii_digit(text.byte(at + 2)) { fail wrong }
+        let n = (text.byte(at + 1) - '0').to_u64() * 10 + (text.byte(at + 2) - '0').to_u64()
+        if n > most { fail wrong }
+        ms += n * each
+    }
+    acore.Millis { ms }
+}
+
+/// The hash of the trace that is looked for (S9).
+priv fn trace_of(f: aingest.Filter) -> Option<u64> {
+    let .Some(id) = f.trace_id else { return .None }
+    let bytes: [u8; 16] = [0; 16]
+    if id.len() != 32 || (std.enc.hex_decode(id, mut bytes) ?? 0) != 16 { return .None }
+    acore.trace_hash(bytes)
+}
+
+priv fn days_of(o: ReadOptions) -> Vec<acore.Day> needs { std.sys.Fs } fails { astore.StoreError } {
+    let all = astore.stored_days(o.data_dir)?
+    let days = if o.day is .Some(only) { [d for d in all if d == only] } else { all }
+    if o.since is .Some(t) { days.retain { d => d.n >= acore.day_of(t).n } }
+    if o.until_at is .Some(t) { days.retain { d => d.n <= acore.day_of(t).n } }
+    days
+}
+
+priv fn encoding_of_batch(b: astore.Stored) -> acore.Encoding fails { acore.Unreadable } {
+    if b.format is .Some(f) { f.0 } else { fail acore.Unreadable {} }
+}
+
+priv fn body_of(mut u: acore.Unpacker, b: astore.Stored) -> [u8] from { u } fails { acore.Unreadable } {
+    let .Some(f) = b.format else { fail acore.Unreadable {} }
+    u.unpack(f.1, b.body, astore.MAX_BODY)?
+}
+
+/// Text from outside, so that it cannot control the terminal (D4).
+pub fn plain(text: str) -> str {
+    let n = text.len()
+    let first: u64 = 0
+    while first < n && text.byte(first) >= 0x20 && text.byte(first) <= 0x7e { first += 1 }
+    if first == n { let copy = ""; copy.push(text); return copy }
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    out.push_str(text[0..first])
+    let i = first
+    while i < n {
+        let start = i
+        while i < n && text.byte(i) >= 0x20 && text.byte(i) <= 0x7e { i += 1 }
+        if i > start { out.push_str(text[start..i]); continue }
+        let b = text.byte(i)
+        if b == 0x0a {
+            out.push_str("\\n")
+            i += 1
+        } else if b == 0x09 {
+            out.push_str("\\t")
+            i += 1
+        } else if b < 0x20 || b == 0x7f {
+            out.push_str("\\u00${std.enc.hex_str([b])}")
+            i += 1
+        } else {
+            let next = i + 1
+            while next < n && (text.byte(next) & 0xc0) == 0x80 { next += 1 }
+            for c in text[i..next].chars() {
+                let hidden = (c >= 0x80 && c < 0xa0) || c == 0x061c || c == 0x200e || c == 0x200f
+                    || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+                if hidden {
+                    out.push_str("\\u${std.enc.hex_str([(c >> 8).to_u8(), (c & 0xff).to_u8()])}")
+                } else {
+                    out.push_str(text[i..next])
+                }
+            }
+            i = next
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+/// UTC with nanoseconds, or `-` when the sender gave no time.
+priv fn time_text(ns: u64) -> str {
+    if ns == 0 || ns > std.i64.MAX.to_u64() { return if ns == 0 { "-" } else { "$ns" } }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ns.to_i64() })
+}
+
+priv fn level_text(severity: u64) -> str {
+    let name = "-"
+    for (level, least) in awatch.LEVELS { if severity >= least { name = std.text.ascii_upper_str(level) } }
+    name
+}
+
+priv fn attributes_text(attributes: Vec<aingest.Attribute>) -> str {
+    let out = ""
+    for a in attributes { out.push(" ${plain(a.key)}=${plain(a.value.text)}") }
+    out
+}
+
+priv fn log_line(e: aingest.LogEntry) -> str {
+    let out = "${time_text(e.at_ns())} ${level_text(e.severity)} ${plain(e.service)}: ${plain(e.body.text)}"
+    if e.event != "" { out.push(" event=${plain(e.event)}") }
+    if e.trace_id != "" { out.push(" trace=${e.trace_id}") }
+    if e.span_id != "" { out.push(" span=${e.span_id}") }
+    out.push(attributes_text(e.attributes))
+    out
+}
+
+priv fn span_line(e: aingest.SpanEntry) -> str {
+    let us = e.took_ns() / 1_000
+    let state = match e.status { 2 => "ERROR", 1 => "OK", _ => "-" }
+    let out = "${time_text(e.start_ns)} $state ${us / 1_000}.${us / 100 % 10}${us / 10 % 10}${us % 10}ms ${plain(e.service)}: ${plain(e.name)}"
+    if e.status_message != "" { out.push(" message=${plain(e.status_message)}") }
+    out.push(" trace=${e.trace_id} span=${e.span_id}")
+    if e.parent_id != "" { out.push(" parent=${e.parent_id}") }
+    out.push(attributes_text(e.attributes))
+    out
+}
+
+priv fn put_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    std.json.push_str(mut out, name)
+    out.push_byte(':')
+    std.json.push_str(mut out, value)
+    out.push_byte(',')
+}
+
+priv fn put_attribute_value(mut out: std.bytes.Bytes, v: aingest.AttributeValue) {
+    if v.quoted { std.json.push_str(mut out, v.text) } else { out.push_str(v.text) }
+}
+
+/// A list, because the same key can come twice.
+priv fn put_attributes(mut out: std.bytes.Bytes, attributes: Vec<aingest.Attribute>) {
+    out.push_str("\"attributes\":[")
+    let first = true
+    for a in attributes {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_byte('{')
+        put_field(mut out, "key", a.key)
+        out.push_str("\"value\":")
+        put_attribute_value(mut out, a.value)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn put_log(mut out: std.bytes.Bytes, e: aingest.LogEntry) {
+    out.push_byte('{')
+    put_field(mut out, "time_ns", "${e.time_ns}")
+    put_field(mut out, "observed_ns", "${e.observed_ns}")
+    out.push_str("\"severity\":${e.severity},")
+    put_field(mut out, "severity_text", e.severity_text)
+    put_field(mut out, "event", e.event)
+    put_field(mut out, "service", e.service)
+    put_field(mut out, "environment", e.environment)
+    put_field(mut out, "version", e.version)
+    out.push_str("\"body\":")
+    put_attribute_value(mut out, e.body)
+    out.push_byte(',')
+    put_field(mut out, "trace_id", e.trace_id)
+    put_field(mut out, "span_id", e.span_id)
+    put_attributes(mut out, e.attributes)
+}
+
+priv fn put_span(mut out: std.bytes.Bytes, e: aingest.SpanEntry) {
+    out.push_byte('{')
+    put_field(mut out, "start_ns", "${e.start_ns}")
+    put_field(mut out, "end_ns", "${e.end_ns}")
+    put_field(mut out, "name", e.name)
+    out.push_str("\"kind\":${e.kind},\"status\":${e.status},")
+    put_field(mut out, "status_message", e.status_message)
+    put_field(mut out, "service", e.service)
+    put_field(mut out, "environment", e.environment)
+    put_field(mut out, "version", e.version)
+    put_field(mut out, "trace_id", e.trace_id)
+    put_field(mut out, "span_id", e.span_id)
+    put_field(mut out, "parent_id", e.parent_id)
+    put_attributes(mut out, e.attributes)
+}
+
+/// Entries as JSON, in order. Those that do not fit are left out whole, the newest are
+/// kept first (M5). Gives how many were left out.
+priv struct Shown { priv items: std.bytes.Bytes, priv left_out: u64 }
+
+priv fn in_order(move parts: Vec<std.bytes.Bytes>, left_out: u64) -> Shown {
+    let items = std.bytes.Bytes.new()
+    for n in 0..parts.len() {
+        if n > 0 { items.push_byte(',') }
+        items.push_bytes(parts[parts.len() - 1 - n])
+    }
+    Shown { items, left_out }
+}
+
+priv fn keep_part(mut parts: Vec<std.bytes.Bytes>, move one: std.bytes.Bytes, max_bytes: u64, mut used: u64, mut left_out: u64) {
+    if one.len() + 1 > max_bytes - used { left_out += 1; return }
+    used += one.len() + 1
+    parts.push(move one)
+}
+
+priv fn logs_json(entries: Vec<aingest.LogEntry>, max_bytes: u64) -> Shown {
+    let parts: Vec<std.bytes.Bytes> = []
+    let (used, left_out) = (0u64, 0u64)
+    for n in 0..entries.len() {
+        let one = std.bytes.Bytes.new()
+        put_log(mut one, entries[entries.len() - 1 - n])
+        keep_part(mut parts, move one, max_bytes, mut used, mut left_out)
+    }
+    in_order(move parts, left_out)
+}
+
+priv fn spans_json(entries: Vec<aingest.SpanEntry>, max_bytes: u64) -> Shown {
+    let parts: Vec<std.bytes.Bytes> = []
+    let (used, left_out) = (0u64, 0u64)
+    for n in 0..entries.len() {
+        let one = std.bytes.Bytes.new()
+        put_span(mut one, entries[entries.len() - 1 - n])
+        keep_part(mut parts, move one, max_bytes, mut used, mut left_out)
+    }
+    in_order(move parts, left_out)
+}
+
+priv fn newest_ms(newest: Option<acore.Millis>) -> u64 { if newest is .Some(t) { t.ms } else { 0 } }
+
+priv fn document(name: str, shown: Shown, more: bool, newest: Option<acore.Millis>, damaged: u64, stopped: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let ms = newest_ms(newest)
+    out.push_str("{\"$name\":[")
+    out.push_bytes(shown.items)
+    out.push_str("],\"more\":${more || shown.left_out > 0},\"newest_received_ms\":${if ms == 0 { "null" } else { "$ms" }},\"unreadable_batches\":$damaged")
+    if shown.left_out > 0 { out.push_str(",\"left_out_for_size\":${shown.left_out}") }
+    if stopped { out.push_str(",\"stopped_early\":true") }
+    out.push_byte('}')
+    out
+}
+
+/// The JSON, and how many batches could not be read.
+priv fn logs_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let found = find_logs(o)?
+    (document("logs", logs_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped), found.damaged)
+}
+
+priv fn spans_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let found = find_spans(o)?
+    (document("spans", spans_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped), found.damaged)
+}
+
+/// Prints and gives the exit code.
+priv fn show(name: str, count: u64, more: bool, newest: Option<acore.Millis>, damaged: u64, text: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    let printed = (try std.sys.Stdio.write_out(text)).is_ok()
+    let ms = newest_ms(newest)
+    // Not in the output, so that it can be used by other programs.
+    let until = if ms == 0 { "nothing stored" } else { "newest data received ${time_text(ms.saturating_mul(1_000_000))}" }
+    std.sys.Stdio.eprintln("$count $name${if more { ", there may be more (--limit)" } else { "" }}; $until")
+    if damaged > 0 { std.sys.Stdio.eprintln("$damaged stored batches could not be read") }
+    if damaged == 0 && printed { 0 } else { 1 }
+}
+
+priv fn read_command(what: What, args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (name, help) = match what {
+        .Logs => ("logs", "$LOGS_HELP$COMMON_HELP"),
+        .Spans => ("spans", "$SPANS_HELP$COMMON_HELP"),
+        .Metrics => ("metrics", METRICS_HELP.clone()),
+        .Services => ("services", SERVICES_HELP.clone()),
+    }
+    for a in args { if a == "--help" { say(help.trim_end()); return 0 } }
+    let o = try { parse_read(args, what, wall_now())? } catch {
+        e => { std.sys.Stdio.eprintln("devour $name: ${e.message}\nRun `devour $name --help`."); return 2 }
+    }
+    try { if json { read_json(what, o)? } else { read_text(what, o)? } } catch { e => { std.sys.Stdio.eprintln("devour $name: ${e.message()}"); 1 } }
+}
+
+priv fn read_json(what: What, o: ReadOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { astore.StoreError } {
+    let (text, damaged) = match what { .Logs => logs_document(o)?, .Spans => spans_document(o)?, .Metrics => metrics_document(o)?, .Services => (services_document(o, false)?, 0u64) }
+    text.push_byte(0x0a)
+    if (try std.sys.Stdio.write_out(text)).is_ok() && damaged == 0 { 0 } else { 1 }
+}
+
+priv fn read_text(what: What, o: ReadOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { astore.StoreError } {
+    let items = std.bytes.Bytes.new()
+    match what {
+        .Logs => {
+            let found = find_logs(o)?
+            for e in found.entries { items.push_str(log_line(e)); items.push_byte(0x0a) }
+            show("logs", found.entries.len(), found.more, found.newest, found.damaged, items)
+        }
+        .Spans => {
+            let found = find_spans(o)?
+            for e in found.entries { items.push_str(span_line(e)); items.push_byte(0x0a) }
+            show("spans", found.entries.len(), found.more, found.newest, found.damaged, items)
+        }
+        .Metrics => metrics_text(o)?,
+        .Services => show_services(o, false)?,
+    }
+}

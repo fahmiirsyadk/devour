@@ -1,0 +1,199 @@
+/// What every check needs: programs to talk to, requests, and JSON to look into.
+namespace checks
+
+pub struct Failed { pub message: str }
+
+pub fn must(ok: bool, message: str) fails { Failed } { if !ok { fail Failed { message: message.clone() } } }
+
+priv fn io(e: std.sys.IoError) -> str { "${e.path}: ${std.sys.IoKind.message(e.kind)}" }
+
+/// Up to 600 characters, so that a failure can be read.
+pub fn cut(s: str) -> str { if s.len() <= 600 { s.clone() } else { "${std.bytes.Bytes.from_vec(std.bytes.of_str(s)[0..600].to_vec()).into_str_lossy()}..." } }
+
+// ---- JSON -------------------------------------------------------------------
+
+pub fn quoted(s: str) -> str { std.json.encode<str>(s) }
+
+pub fn parsed(text: str) -> std.json.Value fails { Failed } {
+    try { std.json.decode_value_bytes(std.bytes.of_str(text), 64)? } catch { e => fail Failed { message: "not JSON: ${e.format()}: ${cut(text)}" } }
+}
+
+/// `result.tools.0.name`: what is there, or `Null`.
+pub fn at(v: std.json.Value, path: str) -> std.json.Value {
+    let now = v.clone()
+    for step in path.split(".") {
+        let next: Option<std.json.Value> = if number(step) is .Some(i) { try now.at(i) } else { try now.get(step) }
+        now = next ?? { return .Null }
+    }
+    now
+}
+
+/// Text as it is, everything else as JSON.
+pub fn text_at(v: std.json.Value, path: str) -> str { let x = at(v, path); if x is .Str { value } { value.clone() } else { std.text.show(x) } }
+
+pub fn items_at(v: std.json.Value, path: str) -> Vec<std.json.Value> {
+    let x = at(v, path)
+    let out: Vec<std.json.Value> = []
+    if x is .List { items } { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    out
+}
+
+/// The same field of every item of a list.
+pub fn all_at(v: std.json.Value, path: str, field: str) -> Vec<str> { [text_at(x, field) for x in items_at(v, path)] }
+
+// ---- running ----------------------------------------------------------------
+
+pub struct Ran { pub code: i64, pub out: str, pub err: str }
+
+/// Runs to the end, with nothing to read. A signal is a negative code.
+pub fn run(program: str, args: Vec<str>, env: Option<Vec<str>>) -> Ran needs { std.sys.Process } fails { Failed } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    c.env = env.clone()
+    std.sys.timeout(mut c, 30_000_000_000)
+    let o = try { std.sys.Process.run_status(c)? } catch { e => fail Failed { message: io(e) } }
+    Ran { code: code_of(o.status), out: o.stdout.clone(), err: o.stderr.clone() }
+}
+
+pub fn code_of(e: std.sys.Exit) -> i64 { match e { .Code { code } => code.to_i64(), .Signal { number } => -number.to_i64(), .Unknown => -1_000 } }
+
+/// A program with pipes. Linear: call `end` or `kill`.
+pub linear struct Child { priv io: std.sys.IoChild, priv out: std.bytes.Bytes }
+
+pub fn Child.start(program: str, args: Vec<str>) -> Child needs { std.sys.Process } fails { Failed } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    let child = try { std.sys.spawn_io(c, std.sys.SpawnOptions.piped())? } catch { e => fail Failed { message: io(e) } }
+    Child { io: move child, out: std.bytes.Bytes.new() }
+}
+
+pub fn Child.pid(c: Child) -> u64 { c.io.pid().to_u64() }
+
+pub fn Child.write(mut c: Child, bytes: [u8]) fails { Failed } { try { c.io.write_all(bytes)? } catch { e => fail Failed { message: "writing: ${io(e)}" } } }
+
+/// The next line without its end, waiting up to ten seconds.
+pub fn Child.line(mut c: Child) -> str needs { std.sys.Clock } fails { Failed } {
+    let limit = std.sys.Clock.now() + 10_000_000_000
+    let looked: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(c.out, looked, c.out.len(), 0x0a)
+        if end < c.out.len() {
+            let line = std.bytes.to_str(c.out.view_range(0, end)) ?? { fail Failed { message: "a line is not UTF-8" } }
+            c.out.consume(end + 1)
+            return line
+        }
+        looked = c.out.len()
+        must(std.sys.Clock.now() < limit, "no answer for ten seconds")?
+        let got = c.io.read_stdout_within(mut c.out, 200_000_000) ?? 0
+        if got == 0 && (c.io.try_wait() ?? .None) is .Some(e) && (c.io.read_stdout_within(mut c.out, 0) ?? 0) == 0 { fail Failed { message: "the program ended (${code_of(e)})" } }
+    }
+    ""
+}
+
+pub fn Child.signal(c: Child, number: i32) needs { std.sys.Process } { std.sys.Process.kill(c.pid(), number) ?? () }
+
+/// Closes its input and waits up to 20 seconds for its end.
+pub fn Child.end(move c: Child) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    let Child { io: child, out } = move c
+    child.close_stdin()
+    let status = child.wait_within(20_000_000_000) ?? .None
+    if status is .None { std.sys.IoChild.abort(move child); fail Failed { message: "it does not end" } }
+    let o = try { std.sys.IoChild.close(move child)? } catch { e => fail Failed { message: io(e) } }
+    Ran { code: code_of(o.status), out: "${out.into_str_lossy()}${o.stdout}", err: o.stderr.clone() }
+}
+
+pub fn Child.kill(move c: Child) needs { std.sys.Process } { let Child { io: child, .. } = move c; std.sys.IoChild.abort(move child) }
+
+/// Bytes of `VmHWM` and the like, in KiB, of a running process.
+pub fn memory_kib(pid: u64, field: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/$pid/status") ?? ""
+    for line in text.split("\n") {
+        if line.starts_with(field) { for word in line.split_whitespace() { if number(word) is .Some(n) { return n } } }
+    }
+    0
+}
+
+// ---- `devour serve` ---------------------------------------------------------
+
+pub linear struct Server { child: Child, pub url: str }
+
+pub fn Server.start(program: str, folder: str) -> Server needs { std.sys.Process, std.sys.Clock } fails { Failed } { Server.start_with(program, folder, [])? }
+
+pub fn Server.start_with(program: str, folder: str, more: Vec<str>) -> Server needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    let args: Vec<str> = ["serve", "--listen", "127.0.0.1:0", "--data-dir", folder.clone()]
+    for a in more { args.push(a.clone()) }
+    let child = Child.start(program, args)?
+    let first = try child.line()
+    if first is .Ok(l) && l.starts_with("listening on ") { return Server { child: move child, url: l["listening on ".len()..l.len()].clone() } }
+    child.kill()
+    fail Failed { message: "devour serve did not start" }
+}
+
+/// SIGTERM, and it must end well.
+pub fn Server.end(move s: Server) needs { std.sys.Process, std.sys.Clock } fails { Failed } { let _ = Server.end_with(move s)? }
+
+/// The same, and gives what it said.
+pub fn Server.end_with(move s: Server) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    let Server { child, .. } = move s
+    child.signal(15)
+    let r = child.end()?
+    must(r.code == 0, "devour serve ended with ${r.code}: ${r.err}")?
+    r
+}
+
+pub fn Server.kill(move s: Server) needs { std.sys.Process } { let Server { child, .. } = move s; child.kill() }
+
+/// Sends one request and gives the status of the answer.
+pub fn post(url: str, path: str, body: str) -> u16 needs { http.Client } fails { Failed } {
+    let request = http.ClientRequest.post("$url$path").with_json_body(body)
+    let answer = try { http.Client.execute(request)? } catch { e => fail Failed { message: "POST $path: ${std.text.show(e)}" } }
+    answer.status
+}
+
+pub fn Server.send(s: Server, path: str, body: str) needs { http.Client } fails { Failed } {
+    let status = post(s.url, path, body)?
+    must(status == 200, "$path answered $status")?
+}
+
+// ---- OTLP in JSON -----------------------------------------------------------
+
+pub fn attribute(key: str, value: str) -> str { "{\"key\":${quoted(key)},\"value\":{\"stringValue\":${quoted(value)}}}" }
+
+pub fn log(at_ns: u64, severity: u64, body: str, trace: str) -> str {
+    "{\"timeUnixNano\":\"$at_ns\",\"severityNumber\":$severity,\"body\":{\"stringValue\":${quoted(body)}},\"traceId\":\"$trace\",\"attributes\":[${attribute("order", "42")}]}"
+}
+
+pub fn span(at_ns: u64, ms: u64, name: str, trace: str, own: str, parent: str, status: u64) -> str {
+    "{\"traceId\":\"$trace\",\"spanId\":\"$own\",\"parentSpanId\":\"$parent\",\"name\":${quoted(name)},\"startTimeUnixNano\":\"$at_ns\",\"endTimeUnixNano\":\"${at_ns + ms * 1_000_000}\",\"status\":{\"code\":$status}}"
+}
+
+priv fn joined(all: Vec<str>) -> str { let out = ""; for x in all { if out != "" { out.push(",") }; out.push(x) }; out }
+
+/// Of a service, or of `service|environment|version`.
+priv fn resource(from: str) -> str {
+    let parts = [p.clone() for p in from.split("|")]
+    let out = attribute("service.name", parts[0])
+    if parts.len() > 1 && parts[1] != "" { out.push(",${attribute("deployment.environment.name", parts[1])}") }
+    if parts.len() > 2 && parts[2] != "" { out.push(",${attribute("service.version", parts[2])}") }
+    "\"resource\":{\"attributes\":[$out]}"
+}
+
+pub fn logs(service: str, all: Vec<str>) -> str { "{\"resourceLogs\":[{${resource(service)},\"scopeLogs\":[{\"logRecords\":[${joined(all)}]}]}]}" }
+
+pub fn spans(service: str, all: Vec<str>) -> str { "{\"resourceSpans\":[{${resource(service)},\"scopeSpans\":[{\"spans\":[${joined(all)}]}]}]}" }
+
+pub fn metrics(service: str, all: Vec<str>) -> str { "{\"resourceMetrics\":[{${resource(service)},\"scopeMetrics\":[{\"metrics\":[${joined(all)}]}]}]}" }
+
+/// A gauge, or with `start_ns` a growing sum. `points` are a time and a value.
+pub fn metric(name: str, unit: str, start_ns: Option<u64>, points: Vec<(u64, u64)>) -> str {
+    let begin = if start_ns is .Some(s) { "\"startTimeUnixNano\":\"$s\"," } else { "" }
+    let all = joined(["{$begin\"timeUnixNano\":\"$t\",\"asInt\":\"$v\",\"attributes\":[${attribute("method", "GET")}]}" for (t, v) in points])
+    let data = if start_ns.is_some() { "\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[$all]}" } else { "\"gauge\":{\"dataPoints\":[$all]}" }
+    "{\"name\":${quoted(name)},\"unit\":${quoted(unit)},$data}"
+}
+
+pub fn wall_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() }
+
+pub fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+pub fn number(text: str) -> Option<u64> { try { .Some(std.num.parse_u64(text)?) } catch { _ => .None } }

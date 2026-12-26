@@ -1,0 +1,61 @@
+/// Pages of `/metrics`. The ones with a target are in `checks/reach.blood`.
+namespace aingest
+
+priv fn page_of(text: str, limit: u64) -> (Vec<str>, Option<str>) {
+    let s = Scrape { job: "node", instance: "db:9100", labels: [("env", "test")], at: acore.Millis { ms: 5_000 }, took_ms: 250 }
+    let (batch, problem) = scraped(s, .Some(std.bytes.of_str(text)), limit, true, [])
+    let .Some(b) = batch else { return ([], problem) }
+    let points = read_points(.Protobuf, b.body, Filter {}) ?? { return (["unreadable"], problem) }
+    ([point_text(x) for x in points], problem)
+}
+
+test "H16 a page keeps its names, labels, values, types and times" {
+    let (got, problem) = page_of(r#"# HELP requests What came.
+# TYPE requests counter
+requests{path="/a\"b\\c\nd",job="own"} 5
+requests { path = "x" , } 1.5e3 7000
+# TYPE took histogram
+took_bucket{le="+Inf"} 3
+took_sum 0.5
+took_count 3
+# TYPE odd_total gauge
+odd_total 1
+
+# just words
+free_total{password="hunter2"} 4
+free -Inf
+quiet{a=""} NaN
+"#, 100_000)
+    assert problem is .None
+    assert got == [
+        "node up 5000000000 gauge 1.0 env=test;", "node scrape_duration_seconds 5000000000 gauge 0.25 env=test;",
+        "node requests 5000000000 up 5.0 path=/a\"b\\c\nd;exported_job=own;env=test;", "node requests 7000000000 up 1500.0 path=x;env=test;",
+        "node took_bucket 5000000000 up 3.0 le=+Inf;env=test;", "node took_sum 5000000000 up 0.5 env=test;", "node took_count 5000000000 up 3.0 env=test;",
+        "node odd_total 5000000000 gauge 1.0 env=test;", "node free_total 5000000000 up 4.0 password=*******;env=test;",
+        "node free 5000000000 gauge -Infinity env=test;", "node quiet 5000000000 gauge NaN env=test;"]
+}
+
+test "H17 a page that cannot be read whole says only that the target is not up" {
+    for bad in ["a", "a{", "a{b}", "a{b=\"c\" 1", "a{b=\"c} 1", "a 1 x", "a one", "9a 1", "a{b=\"c\"}", "ok 1\n<html>"] {
+        let (got, problem) = page_of(bad, 100_000)
+        assert problem is .Some(p) && p.starts_with("line ") && p.ends_with("is not a sample")
+        assert got.len() == 2 && got[0] == "node up 5000000000 gauge 0.0 env=test;"
+    }
+    let long = ""
+    for i in 0..500 { long.push("m$i 1\n") }
+    let (got, problem) = page_of(long, 2_000)
+    assert got.len() == 2 && problem is .Some(p) && p.contains("2000 bytes")
+    let (batch, problem) = scraped(Scrape { job: "a", instance: "b", at: acore.Millis { ms: 1 }, took_ms: 1 }, .None, 2_000, true, [])
+    assert batch.is_some() && problem is .None
+}
+
+test "H16 random damage never stops the reader" {
+    let good = std.bytes.of_str("# TYPE a counter\na{b=\"c\\\\\",d=\"e\"} 1 2\nup 1\n")
+    let r = std.rand.seeded(3)
+    for _ in 0..5_000 {
+        let bytes = good.clone()
+        for _ in 0..1 + r.below(4) { let i = r.below(bytes.len()); bytes[i] = r.below(256).to_u8() }
+        let (batch, _) = scraped(Scrape { job: "a", instance: "b", at: acore.Millis { ms: 1 }, took_ms: 1 }, .Some(bytes), 10_000, true, [])
+        assert batch.is_some()
+    }
+}

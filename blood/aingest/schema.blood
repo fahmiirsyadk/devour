@@ -1,0 +1,305 @@
+/// The OTLP messages, in one table for protobuf and JSON (SPEC H3).
+///
+/// Field numbers and names come from the OTLP protocol definition,
+/// https://github.com/open-telemetry/opentelemetry-proto (Apache-2.0).
+namespace aingest
+
+/// The type of an OTLP field.
+@derive(Copy, std.Eq)
+priv enum Kind {
+    /// Integer or enum, stored as a varint.
+    Int,
+    Bool,
+    /// Integer in 8 or 4 bytes.
+    Fixed64,
+    Fixed32,
+    Double,
+    Text,
+    /// Base64 in JSON.
+    Bytes,
+    /// Trace or span id: hexadecimal in JSON.
+    Id,
+    Message { of: Msg },
+}
+
+/// Every message in an export request, in the order of `FIELDS`.
+@derive(Copy, std.Eq)
+priv enum Msg {
+    Traces,
+    Logs,
+    Metrics,
+    AnyValue,
+    ArrayValue,
+    KeyValueList,
+    KeyValue,
+    Scope,
+    EntityRef,
+    Resource,
+    ResourceSpans,
+    ScopeSpans,
+    Span,
+    Event,
+    Link,
+    Status,
+    ResourceLogs,
+    ScopeLogs,
+    LogRecord,
+    ResourceMetrics,
+    ScopeMetrics,
+    Metric,
+    Gauge,
+    Sum,
+    Histogram,
+    ExponentialHistogram,
+    Summary,
+    NumberPoint,
+    HistogramPoint,
+    ExponentialPoint,
+    Buckets,
+    SummaryPoint,
+    Quantile,
+    Exemplar,
+}
+
+/// One field of message `of`.
+priv struct Field {
+    priv of: Msg,
+    priv number: u32,
+    priv json: str,
+    priv kind: Kind,
+    priv repeated: bool = false,
+}
+
+/// What a lookup gives: the part of a `Field` that is needed afterwards.
+@derive(Copy)
+priv struct Shape {
+    priv number: u32,
+    priv kind: Kind,
+    priv repeated: bool,
+}
+
+/// All fields, grouped by message.
+priv const FIELDS: [Field; 151] = [
+    Field { of: .Traces, number: 1, json: "resourceSpans", kind: .Message { of: .ResourceSpans }, repeated: true },
+    Field { of: .Logs, number: 1, json: "resourceLogs", kind: .Message { of: .ResourceLogs }, repeated: true },
+    Field { of: .Metrics, number: 1, json: "resourceMetrics", kind: .Message { of: .ResourceMetrics }, repeated: true },
+    Field { of: .AnyValue, number: 1, json: "stringValue", kind: .Text },
+    Field { of: .AnyValue, number: 2, json: "boolValue", kind: .Bool },
+    Field { of: .AnyValue, number: 3, json: "intValue", kind: .Int },
+    Field { of: .AnyValue, number: 4, json: "doubleValue", kind: .Double },
+    Field { of: .AnyValue, number: 5, json: "arrayValue", kind: .Message { of: .ArrayValue } },
+    Field { of: .AnyValue, number: 6, json: "kvlistValue", kind: .Message { of: .KeyValueList } },
+    Field { of: .AnyValue, number: 7, json: "bytesValue", kind: .Bytes },
+    Field { of: .AnyValue, number: 8, json: "stringValueStrindex", kind: .Int },
+    Field { of: .ArrayValue, number: 1, json: "values", kind: .Message { of: .AnyValue }, repeated: true },
+    Field { of: .KeyValueList, number: 1, json: "values", kind: .Message { of: .KeyValue }, repeated: true },
+    Field { of: .KeyValue, number: 1, json: "key", kind: .Text },
+    Field { of: .KeyValue, number: 2, json: "value", kind: .Message { of: .AnyValue } },
+    Field { of: .KeyValue, number: 3, json: "keyStrindex", kind: .Int },
+    Field { of: .Scope, number: 1, json: "name", kind: .Text },
+    Field { of: .Scope, number: 2, json: "version", kind: .Text },
+    Field { of: .Scope, number: 3, json: "attributes", kind: .Message { of: .KeyValue }, repeated: true },
+    Field { of: .Scope, number: 4, json: "droppedAttributesCount", kind: .Int },
+    Field { of: .EntityRef, number: 1, json: "schemaUrl", kind: .Text },
+    Field { of: .EntityRef, number: 2, json: "type", kind: .Text },
+    Field { of: .EntityRef, number: 3, json: "idKeys", kind: .Text, repeated: true },
+    Field { of: .EntityRef, number: 4, json: "descriptionKeys", kind: .Text, repeated: true },
+    Field { of: .Resource, number: 1, json: "attributes", kind: .Message { of: .KeyValue }, repeated: true },
+    Field { of: .Resource, number: 2, json: "droppedAttributesCount", kind: .Int },
+    Field { of: .Resource, number: 3, json: "entityRefs", kind: .Message { of: .EntityRef }, repeated: true },
+    Field { of: .ResourceSpans, number: 1, json: "resource", kind: .Message { of: .Resource } },
+    Field { of: .ResourceSpans, number: 2, json: "scopeSpans", kind: .Message { of: .ScopeSpans }, repeated: true },
+    Field { of: .ResourceSpans, number: 3, json: "schemaUrl", kind: .Text },
+    Field { of: .ScopeSpans, number: 1, json: "scope", kind: .Message { of: .Scope } },
+    Field { of: .ScopeSpans, number: 2, json: "spans", kind: .Message { of: .Span }, repeated: true },
+    Field { of: .ScopeSpans, number: 3, json: "schemaUrl", kind: .Text },
+    Field { of: .Span, number: 1, json: "traceId", kind: .Id },
+    Field { of: .Span, number: 2, json: "spanId", kind: .Id },
+    Field { of: .Span, number: 3, json: "traceState", kind: .Text },
+    Field { of: .Span, number: 4, json: "parentSpanId", kind: .Id },
+    Field { of: .Span, number: 5, json: "name", kind: .Text },
+    Field { of: .Span, number: 6, json: "kind", kind: .Int },
+    Field { of: .Span, number: 7, json: "startTimeUnixNano", kind: .Fixed64 },
+    Field { of: .Span, number: 8, json: "endTimeUnixNano", kind: .Fixed64 },
+    Field { of: .Span, number: 9, json: "attributes", kind: .Message { of: .KeyValue }, repeated: true },
+    Field { of: .Span, number: 10, json: "droppedAttributesCount", kind: .Int },
+    Field { of: .Span, number: 11, json: "events", kind: .Message { of: .Event }, repeated: true },
+    Field { of: .Span, number: 12, json: "droppedEventsCount", kind: .Int },
+    Field { of: .Span, number: 13, json: "links", kind: .Message { of: .Link }, repeated: true },
+    Field { of: .Span, number: 14, json: "droppedLinksCount", kind: .Int },
+    Field { of: .Span, number: 15, json: "status", kind: .Message { of: .Status } },
+    Field { of: .Span, number: 16, json: "flags", kind: .Fixed32 },
+    Field { of: .Event, number: 1, json: "timeUnixNano", kind: .Fixed64 },
+    Field { of: .Event, number: 2, json: "name", kind: .Text },
+    Field { of: .Event, number: 3, json: "attributes", kind: .Message { of: .KeyValue }, repeated: true },
+    Field { of: .Event, number: 4, json: "droppedAttributesCount", kind: .Int },
+    Field { of: .Link, number: 1, json: "traceId", kind: .Id },
+    Field { of: .Link, number: 2, json: "spanId", kind: .Id },
+    Field { of: .Link, number: 3, json: "traceState", kind: .Text },
+    Field { of: .Link, number: 4, json: "attributes", kind: .Message { of: .KeyValue }, repeated: true },
+    Field { of: .Link, number: 5, json: "droppedAttributesCount", kind: .Int },
+    Field { of: .Link, number: 6, json: "flags", kind: .Fixed32 },
+    Field { of: .Status, number: 2, json: "message", kind: .Text },
+    Field { of: .Status, number: 3, json: "code", kind: .Int },
+    Field { of: .ResourceLogs, number: 1, json: "resource", kind: .Message { of: .Resource } },
+    Field { of: .ResourceLogs, number: 2, json: "scopeLogs", kind: .Message { of: .ScopeLogs }, repeated: true },
+    Field { of: .ResourceLogs, number: 3, json: "schemaUrl", kind: .Text },
+    Field { of: .ScopeLogs, number: 1, json: "scope", kind: .Message { of: .Scope } },
+    Field { of: .ScopeLogs, number: 2, json: "logRecords", kind: .Message { of: .LogRecord }, repeated: true },
+    Field { of: .ScopeLogs, number: 3, json: "schemaUrl", kind: .Text },
+    Field { of: .LogRecord, number: 1, json: "timeUnixNano", kind: .Fixed64 },
+    Field { of: .LogRecord, number: 2, json: "severityNumber", kind: .Int },
+    Field { of: .LogRecord, number: 3, json: "severityText", kind: .Text },
+    Field { of: .LogRecord, number: 5, json: "body", kind: .Message { of: .AnyValue } },
+    Field { of: .LogRecord, number: 6, json: "attributes", kind: .Message { of: .KeyValue }, repeated: true },
+    Field { of: .LogRecord, number: 7, json: "droppedAttributesCount", kind: .Int },
+    Field { of: .LogRecord, number: 8, json: "flags", kind: .Fixed32 },
+    Field { of: .LogRecord, number: 9, json: "traceId", kind: .Id },
+    Field { of: .LogRecord, number: 10, json: "spanId", kind: .Id },
+    Field { of: .LogRecord, number: 11, json: "observedTimeUnixNano", kind: .Fixed64 },
+    Field { of: .LogRecord, number: 12, json: "eventName", kind: .Text },
+    Field { of: .ResourceMetrics, number: 1, json: "resource", kind: .Message { of: .Resource } },
+    Field { of: .ResourceMetrics, number: 2, json: "scopeMetrics", kind: .Message { of: .ScopeMetrics }, repeated: true },
+    Field { of: .ResourceMetrics, number: 3, json: "schemaUrl", kind: .Text },
+    Field { of: .ScopeMetrics, number: 1, json: "scope", kind: .Message { of: .Scope } },
+    Field { of: .ScopeMetrics, number: 2, json: "metrics", kind: .Message { of: .Metric }, repeated: true },
+    Field { of: .ScopeMetrics, number: 3, json: "schemaUrl", kind: .Text },
+    Field { of: .Metric, number: 1, json: "name", kind: .Text },
+    Field { of: .Metric, number: 2, json: "description", kind: .Text },
+    Field { of: .Metric, number: 3, json: "unit", kind: .Text },
+    Field { of: .Metric, number: 5, json: "gauge", kind: .Message { of: .Gauge } },
+    Field { of: .Metric, number: 7, json: "sum", kind: .Message { of: .Sum } },
+    Field { of: .Metric, number: 9, json: "histogram", kind: .Message { of: .Histogram } },
+    Field { of: .Metric, number: 10, json: "exponentialHistogram", kind: .Message { of: .ExponentialHistogram } },
+    Field { of: .Metric, number: 11, json: "summary", kind: .Message { of: .Summary } },
+    Field { of: .Metric, number: 12, json: "metadata", kind: .Message { of: .KeyValue }, repeated: true },
+    Field { of: .Gauge, number: 1, json: "dataPoints", kind: .Message { of: .NumberPoint }, repeated: true },
+    Field { of: .Sum, number: 1, json: "dataPoints", kind: .Message { of: .NumberPoint }, repeated: true },
+    Field { of: .Sum, number: 2, json: "aggregationTemporality", kind: .Int },
+    Field { of: .Sum, number: 3, json: "isMonotonic", kind: .Bool },
+    Field { of: .Histogram, number: 1, json: "dataPoints", kind: .Message { of: .HistogramPoint }, repeated: true },
+    Field { of: .Histogram, number: 2, json: "aggregationTemporality", kind: .Int },
+    Field { of: .ExponentialHistogram, number: 1, json: "dataPoints", kind: .Message { of: .ExponentialPoint }, repeated: true },
+    Field { of: .ExponentialHistogram, number: 2, json: "aggregationTemporality", kind: .Int },
+    Field { of: .Summary, number: 1, json: "dataPoints", kind: .Message { of: .SummaryPoint }, repeated: true },
+    Field { of: .NumberPoint, number: 2, json: "startTimeUnixNano", kind: .Fixed64 },
+    Field { of: .NumberPoint, number: 3, json: "timeUnixNano", kind: .Fixed64 },
+    Field { of: .NumberPoint, number: 4, json: "asDouble", kind: .Double },
+    Field { of: .NumberPoint, number: 5, json: "exemplars", kind: .Message { of: .Exemplar }, repeated: true },
+    Field { of: .NumberPoint, number: 6, json: "asInt", kind: .Fixed64 },
+    Field { of: .NumberPoint, number: 7, json: "attributes", kind: .Message { of: .KeyValue }, repeated: true },
+    Field { of: .NumberPoint, number: 8, json: "flags", kind: .Int },
+    Field { of: .HistogramPoint, number: 2, json: "startTimeUnixNano", kind: .Fixed64 },
+    Field { of: .HistogramPoint, number: 3, json: "timeUnixNano", kind: .Fixed64 },
+    Field { of: .HistogramPoint, number: 4, json: "count", kind: .Fixed64 },
+    Field { of: .HistogramPoint, number: 5, json: "sum", kind: .Double },
+    Field { of: .HistogramPoint, number: 6, json: "bucketCounts", kind: .Fixed64, repeated: true },
+    Field { of: .HistogramPoint, number: 7, json: "explicitBounds", kind: .Double, repeated: true },
+    Field { of: .HistogramPoint, number: 8, json: "exemplars", kind: .Message { of: .Exemplar }, repeated: true },
+    Field { of: .HistogramPoint, number: 9, json: "attributes", kind: .Message { of: .KeyValue }, repeated: true },
+    Field { of: .HistogramPoint, number: 10, json: "flags", kind: .Int },
+    Field { of: .HistogramPoint, number: 11, json: "min", kind: .Double },
+    Field { of: .HistogramPoint, number: 12, json: "max", kind: .Double },
+    Field { of: .ExponentialPoint, number: 1, json: "attributes", kind: .Message { of: .KeyValue }, repeated: true },
+    Field { of: .ExponentialPoint, number: 2, json: "startTimeUnixNano", kind: .Fixed64 },
+    Field { of: .ExponentialPoint, number: 3, json: "timeUnixNano", kind: .Fixed64 },
+    Field { of: .ExponentialPoint, number: 4, json: "count", kind: .Fixed64 },
+    Field { of: .ExponentialPoint, number: 5, json: "sum", kind: .Double },
+    Field { of: .ExponentialPoint, number: 6, json: "scale", kind: .Int },
+    Field { of: .ExponentialPoint, number: 7, json: "zeroCount", kind: .Fixed64 },
+    Field { of: .ExponentialPoint, number: 8, json: "positive", kind: .Message { of: .Buckets } },
+    Field { of: .ExponentialPoint, number: 9, json: "negative", kind: .Message { of: .Buckets } },
+    Field { of: .ExponentialPoint, number: 10, json: "flags", kind: .Int },
+    Field { of: .ExponentialPoint, number: 11, json: "exemplars", kind: .Message { of: .Exemplar }, repeated: true },
+    Field { of: .ExponentialPoint, number: 12, json: "min", kind: .Double },
+    Field { of: .ExponentialPoint, number: 13, json: "max", kind: .Double },
+    Field { of: .ExponentialPoint, number: 14, json: "zeroThreshold", kind: .Double },
+    Field { of: .Buckets, number: 1, json: "offset", kind: .Int },
+    Field { of: .Buckets, number: 2, json: "bucketCounts", kind: .Int, repeated: true },
+    Field { of: .SummaryPoint, number: 2, json: "startTimeUnixNano", kind: .Fixed64 },
+    Field { of: .SummaryPoint, number: 3, json: "timeUnixNano", kind: .Fixed64 },
+    Field { of: .SummaryPoint, number: 4, json: "count", kind: .Fixed64 },
+    Field { of: .SummaryPoint, number: 5, json: "sum", kind: .Double },
+    Field { of: .SummaryPoint, number: 6, json: "quantileValues", kind: .Message { of: .Quantile }, repeated: true },
+    Field { of: .SummaryPoint, number: 7, json: "attributes", kind: .Message { of: .KeyValue }, repeated: true },
+    Field { of: .SummaryPoint, number: 8, json: "flags", kind: .Int },
+    Field { of: .Quantile, number: 1, json: "quantile", kind: .Double },
+    Field { of: .Quantile, number: 2, json: "value", kind: .Double },
+    Field { of: .Exemplar, number: 2, json: "timeUnixNano", kind: .Fixed64 },
+    Field { of: .Exemplar, number: 3, json: "asDouble", kind: .Double },
+    Field { of: .Exemplar, number: 4, json: "spanId", kind: .Id },
+    Field { of: .Exemplar, number: 5, json: "traceId", kind: .Id },
+    Field { of: .Exemplar, number: 6, json: "asInt", kind: .Fixed64 },
+    Field { of: .Exemplar, number: 7, json: "filteredAttributes", kind: .Message { of: .KeyValue }, repeated: true },
+]
+
+/// Where the fields of each message start in `FIELDS`. A test compares this
+/// with the table.
+priv const START: [u8; 35] = [0, 1, 2, 3, 11, 12, 13, 16, 20, 24, 27, 30, 33, 49, 53, 59, 61, 64, 67, 78, 81, 84, 93, 94, 97, 99, 101, 102, 109, 120, 134, 136, 143, 145, 151]
+
+/// The position of `m` in `START`.
+priv fn msg_index(m: Msg) -> u64 {
+    match m {
+        .Traces => 0,
+        .Logs => 1,
+        .Metrics => 2,
+        .AnyValue => 3,
+        .ArrayValue => 4,
+        .KeyValueList => 5,
+        .KeyValue => 6,
+        .Scope => 7,
+        .EntityRef => 8,
+        .Resource => 9,
+        .ResourceSpans => 10,
+        .ScopeSpans => 11,
+        .Span => 12,
+        .Event => 13,
+        .Link => 14,
+        .Status => 15,
+        .ResourceLogs => 16,
+        .ScopeLogs => 17,
+        .LogRecord => 18,
+        .ResourceMetrics => 19,
+        .ScopeMetrics => 20,
+        .Metric => 21,
+        .Gauge => 22,
+        .Sum => 23,
+        .Histogram => 24,
+        .ExponentialHistogram => 25,
+        .Summary => 26,
+        .NumberPoint => 27,
+        .HistogramPoint => 28,
+        .ExponentialPoint => 29,
+        .Buckets => 30,
+        .SummaryPoint => 31,
+        .Quantile => 32,
+        .Exemplar => 33,
+    }
+}
+
+/// Numbers go up within a message and start at 1 or later, so field `number`
+/// is never further than `number` places from the start, and mostly right there.
+priv fn field_by_number(m: Msg, number: u32) -> Option<Shape> {
+    if number == 0 { return .None }
+    let i = msg_index(m)
+    let start = START[i].to_u64()
+    let at = std.num.min<u64>(start + number.to_u64(), START[i + 1].to_u64())
+    while at > start {
+        at -= 1
+        let found = FIELDS[at].number
+        if found == number { return .Some(Shape { number: FIELDS[at].number, kind: FIELDS[at].kind, repeated: FIELDS[at].repeated }) }
+        if found < number { return .None }
+    }
+    .None
+}
+
+/// `raw` is a key as it is written in the JSON text, escapes included.
+priv fn field_by_name(m: Msg, raw: [u8]) -> Option<Shape> {
+    let i = msg_index(m)
+    for at in START[i].to_u64()..START[i + 1].to_u64() {
+        if std.json.key_eq(raw, FIELDS[at].json) {
+            return .Some(Shape { number: FIELDS[at].number, kind: FIELDS[at].kind, repeated: FIELDS[at].repeated })
+        }
+    }
+    .None
+}

@@ -1,0 +1,240 @@
+/// `devour services`: how each service does, from the notes of the batches (SPEC D12).
+namespace devour
+
+pub const SERVICES_HELP: str = "Show how each service does: its requests, how many failed, how long they took, and its logs.
+
+USAGE: devour services [options]
+
+OPTIONS:
+  --since, --until <..>  what was received from then on (default 15m), or before: 15m, 2h or
+                         7d ago, or a time in UTC such as 2026-12-24T07:00
+  --service <name>       only this service
+  --env <name>           only this environment; an empty name is data without one
+  --data-dir <directory> default devour-data
+  --json                 one JSON document instead of text
+
+A request is a span of the kind server or consumer, or one that no other span started. Times
+are upper bounds: that share of the requests took at most so long. It can be used while
+`devour serve` runs.
+"
+
+priv const USUAL_MS: u64 = 900_000
+/// Into how many parts the time is cut for charts.
+pub const SLOTS: u64 = 60
+
+/// One part of the time.
+pub struct Slot { pub requests: u64 = 0, pub failed: u64 = 0, pub logs: u64 = 0, pub error_logs: u64 = 0, pub took: Vec<u64> = [] }
+
+pub struct ServiceRow {
+    pub total: acore.Tally,
+    pub slots: Vec<Slot>,
+    /// Those that sent something, in order; without the empty one.
+    pub environments: Vec<str> = [],
+    /// The one that was received last, and when.
+    pub version: str = "",
+    pub version_at: u64 = 0,
+}
+
+pub struct Services {
+    pub rows: Vec<ServiceRow> = [],
+    /// Logs of all of them by level, in each part of the time.
+    pub logs: Vec<Vec<u64>> = [],
+    pub since: acore.Millis,
+    pub until: acore.Millis,
+    /// Some batches could not be counted, because their notes are missing or not whole.
+    pub partly: bool = false,
+    pub stopped: bool = false,
+}
+
+pub fn Services.slot_ms(s: Services) -> u64 { std.num.max((s.until.ms - s.since.ms + SLOTS - 1) / SLOTS, 1) }
+
+/// Only the notes are read. With a service, its times are kept for each part too.
+priv fn find_services(o: ReadOptions) -> Services needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let until = o.until_at ?? wall_now()
+    let since = o.since ?? acore.Millis { ms: until.ms.saturating_sub(USUAL_MS) }
+    if since.ms > until.ms { since = until }
+    let s = Services { since, until, logs: [Vec.filled<u64>(acore.LEVEL_KINDS, 0u64) for _ in 0..SLOTS] }
+    let places: Map<str, u64> = Map.new<str, u64>()
+    let slot_ms = s.slot_ms()
+    let how = each_tally(o, since, until, false) { at, t => s.add(mut places, t, at, std.num.min((at.ms - since.ms) / slot_ms, SLOTS - 1), o.filter.service.is_some()) }?
+    s.partly = how.partly
+    s.stopped = how.stopped
+    s.rows.sort_by { a, b => a.total.service.cmp(b.total.service) }
+    s
+}
+
+struct Walked { partly: bool = false, stopped: bool = false }
+
+/// Goes through the tallies of what was received in that time, and of the service and the
+/// environment of `o`: each day in order, and the days too when `in_order`, else the newest first.
+fn each_tally(o: ReadOptions, since: acore.Millis, until: acore.Millis, in_order: bool, visit: (acore.Millis, acore.Tally) -> ()) -> Walked needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let w = Walked {}
+    if stored_or_none(o.data_dir)?.is_empty() { return w }
+    let bounds = ReadOptions { data_dir: o.data_dir.clone(), day: o.day, since: .Some(since), until_at: .Some(until) }
+    let days = days_of(bounds)?
+    for k in 0..days.len() {
+        let day = days[if in_order { days.len() - 1 - k } else { k }]
+        match (try w.walk_day(o, day, since, until, visit)) {
+            .Ok(_) => ()
+            // Retention may delete a day at any moment (D6).
+            .Err(e) => if !astore.is_gone(o.data_dir, day) { fail e }
+        }
+        if w.stopped { break }
+    }
+    w
+}
+
+priv fn Walked.walk_day(mut w: Walked, o: ReadOptions, day: acore.Day, since: acore.Millis, until: acore.Millis, visit: (acore.Millis, acore.Tally) -> ()) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(o.data_dir, day)?
+    defer reader.close()
+    let after = reader.before(since)?
+    w.partly = w.partly || reader.some_unnoted(after)?
+    loop {
+        if o.until is .Some(t) && std.sys.Clock.now() >= t { w.stopped = true; return }
+        let notes = reader.notes_after(after)?
+        if notes.is_empty() { return }
+        for n in notes {
+            after = n.id
+            if n.received_at.ms > until.ms { return }
+            if n.received_at.ms < since.ms { continue }
+            if !acore.is_whole(n.tallies) { w.partly = true }
+            let .Some(all) = acore.read_tallies(n.tallies) else { w.partly = true; continue }
+            if o.filter.environment.is_some() && !acore.knows_environments(n.tallies) { w.partly = true; continue }
+            for t in all {
+                if o.filter.service is .Some(s) && s != t.service { continue }
+                if o.filter.environment is .Some(e) && e != t.environment { continue }
+                visit(n.received_at, t)
+            }
+        }
+    }
+}
+
+priv fn Services.add(mut s: Services, mut places: Map<str, u64>, t: acore.Tally, at: acore.Millis, slot: u64, times: bool) {
+    let i = s.rows.len()
+    if places.get_cloned(t.service) is .Some(found) { i = found; s.rows[i].total.add(t) } else {
+        let _ = places.insert(t.service.clone(), i)
+        s.rows.push(ServiceRow { total: t.clone(), slots: [Slot {} for _ in 0..SLOTS] })
+    }
+    if t.environment != "" && !s.rows[i].environments.contains(t.environment) { s.rows[i].environments.push(t.environment.clone()); s.rows[i].environments.sort() }
+    if t.version != "" && at.ms >= s.rows[i].version_at { s.rows[i].version = t.version.clone(); s.rows[i].version_at = at.ms }
+    s.rows[i].slots[slot].requests += t.requests
+    s.rows[i].slots[slot].failed += t.failed
+    if times && !t.took.is_empty() {
+        if s.rows[i].slots[slot].took.is_empty() { s.rows[i].slots[slot].took = t.took.clone() } else { for b in 0..t.took.len() { s.rows[i].slots[slot].took[b] += t.took[b] } }
+    }
+    for k in 0..t.logs.len() {
+        s.logs[slot][k] += t.logs[k]
+        s.rows[i].slots[slot].logs += t.logs[k]
+        if k == 4 || k == 5 { s.rows[i].slots[slot].error_logs += t.logs[k] }
+    }
+}
+
+pub fn ServiceRow.logs(r: ServiceRow) -> u64 { let n: u64 = 0; for x in r.total.logs { n += x }; n }
+/// Of the levels error and fatal.
+pub fn ServiceRow.error_logs(r: ServiceRow) -> u64 { if r.total.logs.is_empty() { 0 } else { r.total.logs[4] + r.total.logs[5] } }
+pub fn Services.per_second(s: Services, n: u64) -> f64 { n.to_f64() / std.num.max(s.until.ms - s.since.ms, 1_000).to_f64() * 1_000.0 }
+
+priv const PARTS_TOOK: [(str, f64); 3] = [("p50", 0.5), ("p95", 0.95), ("p99", 0.99)]
+
+/// `charts`: with the numbers for each part of the time.
+priv fn services_document(o: ReadOptions, charts: bool) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let s = find_services(o)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"since_ms\":${s.since.ms},\"until_ms\":${s.until.ms},\"services\":[")
+    for i in 0..s.rows.len() {
+        let r = s.rows[i].clone()
+        let t = r.total.clone()
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        put_field(mut out, "service", t.service)
+        put_field(mut out, "version", r.version)
+        out.push_str("\"environments\":${std.json.encode<Vec<str>>(r.environments)},")
+        out.push_str("\"requests\":${t.requests},\"failed\":${t.failed},")
+        put_number(mut out, "requests_per_second", .Some(s.per_second(t.requests)))
+        for (name, part) in PARTS_TOOK { put_number(mut out, "${name}_ms_at_most", ms_of(acore.took_at_most(t.took, part))) }
+        out.push_str("\"spans\":${t.spans},\"failed_spans\":${t.failed_spans},\"logs\":${r.logs()},\"error_logs\":${r.error_logs()},\"metric_points\":${t.points}")
+        if charts {
+            put_slots(mut out, "requests_by_slot", [x.requests for x in r.slots])
+            put_slots(mut out, "failed_by_slot", [x.failed for x in r.slots])
+            if o.filter.service.is_some() {
+                for (name, part) in PARTS_TOOK {
+                    out.push_str(",\"${name}_by_slot\":[")
+                    for k in 0..r.slots.len() { if k > 0 { out.push_byte(',') }; if ms_of(acore.took_at_most(r.slots[k].took, part)) is .Some(v) { put_attribute_value(mut out, aingest.float_value(v)) } else { out.push_str("null") } }
+                    out.push_byte(']')
+                }
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if charts {
+        out.push_str(",\"slot_ms\":${s.slot_ms()},\"logs_by_slot\":[")
+        for k in 0..s.logs.len() {
+            if k > 0 { out.push_byte(',') }
+            out.push_byte('[')
+            for i in 0..s.logs[k].len() { if i > 0 { out.push_byte(',') }; out.push_u64(s.logs[k][i]) }
+            out.push_byte(']')
+        }
+        out.push_byte(']')
+    }
+    if s.partly { out.push_str(",\"partly_counted\":true") }
+    if s.stopped { out.push_str(",\"stopped_early\":true") }
+    out.push_byte('}')
+    out
+}
+
+priv fn ms_of(ns: Option<u64>) -> Option<f64> { if ns is .Some(n) { .Some(n.to_f64() / 1_000_000.0) } else { .None } }
+
+priv fn put_slots(mut out: std.bytes.Bytes, name: str, all: Vec<u64>) {
+    out.push_str(",\"$name\":[")
+    for k in 0..all.len() { if k > 0 { out.push_byte(',') }; out.push_u64(all[k]) }
+    out.push_byte(']')
+}
+
+pub fn most_text(ns: Option<u64>) -> str { if ns is .Some(n) { took_text(n) } else { "-" } }
+
+/// The columns after the name.
+pub fn Services.cells(s: Services, r: ServiceRow) -> Vec<str> {
+    let t = r.total.clone()
+    let failed = if t.requests == 0 { "-" } else { let parts = (t.failed * 10_000 + t.requests - 1) / t.requests; "${parts / 100}.${parts / 10 % 10}${parts % 10}%" }
+    [if t.requests == 0 { "-" } else { "${short_number(s.per_second(t.requests))}/s" }, failed, most_text(acore.took_at_most(t.took, 0.5)), most_text(acore.took_at_most(t.took, 0.95)), most_text(acore.took_at_most(t.took, 0.99)), "${r.logs()}", "${r.error_logs()}"]
+}
+
+pub const SERVICE_HEAD: [str; 7] = ["REQUESTS", "FAILED", "P50", "P95", "P99", "LOGS", "ERRORS"]
+
+priv fn services_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for a in args { if a == "--help" { say(SERVICES_HELP.trim_end()); return 0 } }
+    let o = try { parse_read(args, .Services, wall_now())? } catch { e => { std.sys.Stdio.eprintln("devour services: ${e.message}\nRun `devour services --help`."); return 2 } }
+    try { show_services(o, json)? } catch { e => { std.sys.Stdio.eprintln("devour services: ${e.message()}"); 1 } }
+}
+
+priv fn show_services(o: ReadOptions, json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { astore.StoreError } {
+    let out = std.bytes.Bytes.new()
+    if json { out = services_document(o, false)?; out.push_byte(0x0a) } else {
+        let s = find_services(o)?
+        let widest: u64 = 7
+        let (versions, environments) = (false, false)
+        for r in s.rows {
+            widest = std.num.max(widest, plain(r.total.service).str_width())
+            if r.version != "" { versions = true }
+            if !r.environments.is_empty() { environments = true }
+        }
+        if s.rows.is_empty() { std.sys.Stdio.eprintln("nothing was received from ${awatch.time_text(s.since)} on") }
+        else {
+            out.push_str(padded("SERVICE", widest))
+            for h in SERVICE_HEAD { out.push_str("  ${padded(h, 9)}") }
+            if versions { out.push_str("  ${padded("VERSION", 14)}") }
+            if environments { out.push_str("  ENVIRONMENTS") }
+            out.push_byte(0x0a)
+        }
+        for r in s.rows {
+            out.push_str(padded(plain(r.total.service), widest))
+            for c in s.cells(r) { out.push_str("  ${padded(c, 9)}") }
+            if versions { out.push_str("  ${padded(plain(r.version), 14)}") }
+            if environments { out.push_str("  ${plain(std.text.join(r.environments, ", "))}") }
+            out.push_byte(0x0a)
+        }
+        if s.partly { std.sys.Stdio.eprintln("some batches are not counted: they came before this version, or name too many services") }
+    }
+    if (try std.sys.Stdio.write_out(out)).is_ok() { 0 } else { 1 }
+}

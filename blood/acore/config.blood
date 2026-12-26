@@ -1,0 +1,100 @@
+namespace acore
+
+/// Smallest and largest check interval (SPEC C1).
+pub const MIN_INTERVAL_MS: u64 = 1_000
+pub const MAX_INTERVAL_MS: u64 = 86_400_000
+/// Largest threshold (SPEC C3).
+pub const MAX_THRESHOLD: u32 = 100
+
+/// One uptime check. The fields are private, so code outside this namespace can
+/// only get a value from `CheckConfig.new`, which checks C1-C3.
+@derive(std.Eq, std.Show, std.Hash)
+pub struct CheckConfig {
+    priv name: str,
+    priv interval_ms: u64,
+    priv timeout_ms: u64,
+    priv fail_threshold: u32,
+    priv recover_threshold: u32,
+    /// It looks at stored data and not at a URL (W8).
+    priv alert: bool = false,
+}
+
+/// Which threshold was wrong.
+@derive(Copy, std.Eq, std.Show)
+pub enum Threshold { Fail, Recover }
+
+/// Why a check was refused.
+@derive(Copy, std.Eq, std.Show)
+pub enum ConfigError {
+    EmptyName,
+    /// C1
+    IntervalOutOfRange { interval_ms: u64 },
+    /// C2
+    TimeoutNotBelowInterval { timeout_ms: u64, interval_ms: u64 },
+    /// C3
+    ThresholdOutOfRange { field: Threshold, value: u32 },
+    /// C14
+    BeatOutOfRange { every_ms: u64 },
+    GraceOutOfRange { grace_ms: u64 },
+}
+
+/// The message for the person who wrote the config.
+pub fn ConfigError.message(e: ConfigError) -> str {
+    match e {
+        .EmptyName => "check name must not be empty",
+        .IntervalOutOfRange { interval_ms } =>
+            "interval ${interval_ms} ms is outside ${MIN_INTERVAL_MS}..=${MAX_INTERVAL_MS} ms",
+        .TimeoutNotBelowInterval { timeout_ms, interval_ms } =>
+            "timeout ${timeout_ms} ms must be greater than 0 and less than interval ${interval_ms} ms",
+        .BeatOutOfRange { every_ms } => "every_seconds ${every_ms / 1_000} is outside ${MIN_BEAT_MS / 1_000}..=${MAX_BEAT_MS / 1_000} for a heartbeat",
+        .GraceOutOfRange { grace_ms } => "grace_seconds ${grace_ms / 1_000} is outside 0..=${MAX_GRACE_MS / 1_000}",
+        .ThresholdOutOfRange { field, value } => {
+            let name = match field { .Fail => "fail_threshold", .Recover => "recover_threshold" }
+            "${name} = ${value} is outside 1..=${MAX_THRESHOLD}"
+        }
+    }
+}
+
+/// Builds a check, or says which rule it breaks (SPEC C1-C3).
+pub fn CheckConfig.new(
+    move name: str,
+    interval_ms: u64,
+    timeout_ms: u64,
+    fail_threshold: u32,
+    recover_threshold: u32,
+) -> CheckConfig fails { ConfigError } {
+    if name.trim().is_empty() { fail ConfigError.EmptyName }
+    if interval_ms < MIN_INTERVAL_MS || interval_ms > MAX_INTERVAL_MS {
+        fail ConfigError.IntervalOutOfRange { interval_ms }
+    }
+    if timeout_ms == 0 || timeout_ms >= interval_ms {
+        fail ConfigError.TimeoutNotBelowInterval { timeout_ms, interval_ms }
+    }
+    if !threshold_ok(fail_threshold) {
+        fail ConfigError.ThresholdOutOfRange { field: .Fail, value: fail_threshold }
+    }
+    if !threshold_ok(recover_threshold) {
+        fail ConfigError.ThresholdOutOfRange { field: .Recover, value: recover_threshold }
+    }
+    CheckConfig { name, interval_ms, timeout_ms, fail_threshold, recover_threshold }
+}
+
+priv fn threshold_ok(n: u32) -> bool { n >= 1 && n <= MAX_THRESHOLD }
+
+pub fn CheckConfig.name(c: CheckConfig) -> view str { c.name }
+pub fn CheckConfig.interval_ms(c: CheckConfig) -> u64 { c.interval_ms }
+pub fn CheckConfig.timeout_ms(c: CheckConfig) -> u64 { c.timeout_ms }
+pub fn CheckConfig.fail_threshold(c: CheckConfig) -> u32 { c.fail_threshold }
+pub fn CheckConfig.recover_threshold(c: CheckConfig) -> u32 { c.recover_threshold }
+/// A job that reports by itself (C14): it has no timeout, and its turns can be longer.
+pub fn CheckConfig.heartbeat(move name: str, every_ms: u64, grace_ms: u64, fail_threshold: u32, recover_threshold: u32) -> CheckConfig fails { ConfigError } {
+    let c = CheckConfig.new(move name, MAX_INTERVAL_MS, 1, fail_threshold, recover_threshold)?
+    if every_ms < MIN_BEAT_MS || every_ms > MAX_BEAT_MS { fail ConfigError.BeatOutOfRange { every_ms } }
+    if grace_ms > MAX_GRACE_MS { fail ConfigError.GraceOutOfRange { grace_ms } }
+    c.interval_ms = every_ms
+    c
+}
+
+/// The same rules hold for an alert.
+pub fn CheckConfig.as_alert(move c: CheckConfig) -> CheckConfig { c.alert = true; c }
+pub fn CheckConfig.is_alert(c: CheckConfig) -> bool { c.alert }

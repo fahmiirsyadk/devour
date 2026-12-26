@@ -1,0 +1,160 @@
+/// Settings of the server (SPEC H5, C7–C10).
+namespace aingest
+
+/// A setting that is refused, with a message for the user.
+@derive(std.Eq, std.Show)
+pub struct BadSetting { pub message: str }
+
+/// SHA-256 of the ingest key (SPEC H5). The key itself is never kept.
+@derive(Copy)
+pub struct KeyHash { priv bytes: [u8; 32] }
+
+pub fn KeyHash.of(key: [u8]) -> KeyHash {
+    KeyHash { bytes: std.crypto.sha256(key) }
+}
+
+/// Reads the 64 hexadecimal digits that `hex` writes.
+pub fn KeyHash.parse(text: str) -> KeyHash fails { BadSetting } {
+    let bytes: [u8; 32] = [0; 32]
+    let read = if text.len() == 64 { std.enc.hex_decode(text, mut bytes) ?? 0 } else { 0 }
+    if read != 32 {
+        fail BadSetting { message: "the key hash must be 64 hexadecimal digits" }
+    }
+    KeyHash { bytes }
+}
+
+pub fn KeyHash.hex(h: KeyHash) -> str { std.enc.hex_32(h.bytes) }
+
+/// The time this takes does not depend on the bytes.
+pub fn KeyHash.same(a: KeyHash, b: KeyHash) -> bool { std.crypto.ct_eq(a.bytes, b.bytes) }
+
+/// Does not show the hash, so that it cannot end up in a log by accident.
+impl std.Show for KeyHash {
+    fn show(_h: Self, mut s: str) { s.push("KeyHash(..)") }
+}
+
+/// Validated settings of the server.
+pub struct ServerConfig {
+    priv listen: std.sys.SocketAddr,
+    /// Other addresses, which take the same (H11).
+    priv also: Vec<std.sys.SocketAddr> = [],
+    priv key: Option<KeyHash>,
+    priv max_body: u64,
+    priv max_connections: u64,
+    priv client_timeout_ms: u64,
+    priv threads: u64 = 1,
+    /// Cover secrets before anything is stored (G1).
+    priv mask: bool = true,
+    /// Extra normalized secret names from `--secret-name` (G2).
+    priv secret_names: Vec<str> = [],
+}
+
+/// Most addresses to listen on (C15).
+pub const MAX_LISTEN: u64 = 4
+
+/// Most server threads (C10).
+pub const MAX_THREADS: u64 = 4
+
+/// Most custom secret names (G2).
+pub const MAX_SECRET_NAMES: u64 = 64
+
+priv fn is_loopback(address: std.sys.SocketAddr) -> bool {
+    match address.ip() {
+        .V4(ip) => ip.octets()[0] == 127,
+        .V6(ip) => ip == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+pub fn ServerConfig.new(
+    listen: std.sys.SocketAddr,
+    key: Option<KeyHash>,
+    max_body: u64,
+    max_connections: u64,
+    client_timeout_ms: u64,
+) -> ServerConfig fails { BadSetting } {
+    needs_key(listen, key)?
+    // C7
+    if max_body < 1024 || max_body > 67_108_864 {
+        fail BadSetting { message: "body limit $max_body is outside 1024..=67108864 bytes" }
+    }
+    // C8
+    if max_connections < 1 || max_connections > 10_000 {
+        fail BadSetting { message: "connection limit $max_connections is outside 1..=10000" }
+    }
+    // C9
+    if client_timeout_ms < 100 || client_timeout_ms > 60_000 {
+        fail BadSetting { message: "client timeout $client_timeout_ms ms is outside 100..=60000" }
+    }
+    ServerConfig { listen, key, max_body, max_connections, client_timeout_ms }
+}
+
+/// Limits that also hold for what the server fetches itself (H17).
+pub fn ServerConfig.max_body(c: ServerConfig) -> u64 { c.max_body }
+pub fn ServerConfig.masks(c: ServerConfig) -> bool { c.mask }
+pub fn ServerConfig.secret_names(c: ServerConfig) -> Vec<str> { c.secret_names.clone() }
+
+/// H5
+priv fn needs_key(listen: std.sys.SocketAddr, key: Option<KeyHash>) fails { BadSetting } {
+    if key is .None && !is_loopback(listen) {
+        fail BadSetting { message: "${listen.text()} can be reached from other machines, so an ingest key is required; create one with `devour key`" }
+    }
+}
+
+/// The same settings, listening on this address too (C15).
+pub fn ServerConfig.also_on(c: ServerConfig, listen: std.sys.SocketAddr) -> ServerConfig fails { BadSetting } {
+    needs_key(listen, c.key)?
+    if c.also.len() + 1 >= MAX_LISTEN { fail BadSetting { message: "more than $MAX_LISTEN addresses to listen on" } }
+    let more = c.clone()
+    more.also.push(listen)
+    more
+}
+
+/// The same settings with this many server threads; without this it is one.
+pub fn ServerConfig.with_threads(c: ServerConfig, threads: u64) -> ServerConfig fails { BadSetting } {
+    // C10
+    if threads < 1 || threads > MAX_THREADS {
+        fail BadSetting { message: "$threads server threads is outside 1..=$MAX_THREADS" }
+    }
+    let more = c.clone()
+    more.threads = std.num.min(threads, c.max_connections)
+    more
+}
+
+/// The same settings, but secrets are stored as they come.
+pub fn ServerConfig.keeping_secrets(c: ServerConfig) -> ServerConfig {
+    let more = c.clone()
+    more.mask = false
+    more.secret_names = []
+    more
+}
+
+/// Adds a custom secret name (G2). Normalized by stripping `_`, `-`, `.` and lowercasing ASCII.
+pub fn ServerConfig.with_secret_name(c: ServerConfig, name: str) -> ServerConfig fails { BadSetting } {
+    if !c.mask { fail BadSetting { message: "--secret-name cannot be used with --secrets keep" } }
+    let clean = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '_' || b == '-' || b == '.' { continue }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            clean.push_byte(std.text.ascii_lower(b))
+        } else {
+            fail BadSetting { message: "--secret-name `$name`: use only ASCII letters, digits, `_`, `-` or `.`" }
+        }
+    }
+    if clean.len() < 3 || clean.len() > 64 {
+        fail BadSetting { message: "--secret-name `$name`: must have 3 to 64 letters or digits" }
+    }
+    let word = std.text.from_utf8_lossy(clean.view_of())
+    let more = c.clone()
+    if more.secret_names.contains(word) { return more }
+    if more.secret_names.len() >= MAX_SECRET_NAMES {
+        fail BadSetting { message: "more than $MAX_SECRET_NAMES custom secret names" }
+    }
+    more.secret_names.push(word)
+    more
+}
+
+/// H9: the part of the connection limit that thread `i` watches over.
+priv fn share_of(connections: u64, threads: u64, i: u64) -> u64 requires threads > 0 {
+    connections / threads + (if i < connections % threads { 1 } else { 0 })
+}

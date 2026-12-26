@@ -1,0 +1,135 @@
+namespace devour.tests
+
+priv fn one(day: u64) -> [acore.Batch; 1] {
+    [acore.Batch { received_at: acore.Millis { ms: day * 86_400_000 + 5 }, signal: .Logs, encoding: .Json, body: [1] }]
+}
+
+priv fn to_day(day: i64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.millis(day * 86_400_000 + 5))
+}
+
+priv fn kept(dir: str) -> Vec<u32> needs { std.sys.Fs } fails { astore.StoreError } { [d.n for d in astore.stored_days(dir)?] }
+
+/// One turn of the writer task: tidy, then write.
+priv fn turn(mut k: devour.Keeper, w: devour.Writer, mut store: astore.SqliteStore, day: u64) -> devour.Tidied needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let told = k.tidy(store, w)
+    let mine = one(day)
+    store.write(mut mine)?
+    told
+}
+
+test "R5 L5: day after day, never more than the retention, and one look for each day" {
+    provide { std.sim.SimDisk() } {
+        provide { std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Test } {
+            let writer = devour.Writer.new(1)?
+            defer writer.release()
+            let store = astore.SqliteStore.open("/data")?
+            defer store.close()
+            let keeper = devour.Keeper.new(.Some(3))
+            for day in 10u64..20 {
+                to_day(day.to_i64())
+                let told = turn(mut keeper, writer, mut store, day)?
+                assert told.problem is .None && told.deleted == (if day >= 13 { 1u64 } else { 0u64 })
+                assert kept("/data")?.len() <= 3
+                assert turn(mut keeper, writer, mut store, day)?.deleted == 0
+            }
+            assert kept("/data")? == [19, 18, 17]
+            // E2: ten years ahead costs one day, and back again nothing.
+            to_day(3_669)
+            assert turn(mut keeper, writer, mut store, 3_669)?.deleted == 1
+            to_day(20)
+            assert turn(mut keeper, writer, mut store, 20)?.deleted == 0
+            assert kept("/data")? == [3_669, 20, 19, 18]
+        }
+    }
+}
+
+test "R6: without a retention nothing is deleted" {
+    provide { std.sim.SimDisk() } {
+        provide { std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Test } {
+            let writer = devour.Writer.new(1)?
+            defer writer.release()
+            let store = astore.SqliteStore.open("/data")?
+            defer store.close()
+            let keeper = devour.Keeper.new(.None)
+            for day in 1u64..9 { to_day(day.to_i64()); assert turn(mut keeper, writer, mut store, day)?.deleted == 0 }
+            assert kept("/data")?.len() == 8
+        }
+    }
+}
+
+test "R8: a day that cannot be deleted is reported once, blocks nothing, and is tried again after a minute" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-stuck")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        // A directory with the name of the oldest partition.
+        let stuck = std.path.join(dir, astore.partition_file_name(acore.Day { n: 1 }))
+        std.sys.Fs.create_dir_mode(stuck, 0o777)?
+        let writer = devour.Writer.new(1)?
+        defer writer.release()
+        let store = astore.SqliteStore.open(dir)?
+        defer store.close()
+        for day in 2u64..5 { let b = one(day); store.write(mut b)? }
+        provide { std.sys.Clock.Test } {
+            let keeper = devour.Keeper.new(.Some(2))
+            to_day(5)
+            let first = turn(mut keeper, writer, mut store, 5)?
+            assert first.problem is .Some(_) && first.deleted == 2
+            assert kept(dir)? == [5, 4, 1]
+            assert turn(mut keeper, writer, mut store, 5)?.problem is .None
+            std.sys.Clock.Test.advance(std.time.millis(59_000))
+            assert turn(mut keeper, writer, mut store, 5)?.problem is .None
+            std.sys.Clock.Test.advance(std.time.millis(2_000))
+            assert turn(mut keeper, writer, mut store, 5)?.problem is .Some(_)
+            std.sys.Fs.remove(stuck)?
+            std.sys.Clock.Test.advance(std.time.millis(61_000))
+            assert turn(mut keeper, writer, mut store, 5)?.problem is .None
+        }
+        assert kept(dir)? == [5, 4]
+    }
+}
+
+test "E4: no new deletion once shutdown has begun" {
+    provide { std.sim.SimDisk() } {
+        provide { std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Test } {
+            let writer = devour.Writer.new(1)?
+            defer writer.release()
+            let queue = devour.IngestQueue.new(1, .Reject)?
+            defer queue.release()
+            let store = astore.SqliteStore.open("/data")?
+            defer store.close()
+            for day in 1u64..5 { let b = one(day); store.write(mut b)? }
+            let _ = writer.shutdown(queue, 0)
+            to_day(5)
+            let keeper = devour.Keeper.new(.Some(1))
+            assert keeper.tidy(store, writer).deleted == 0
+            assert kept("/data")?.len() == 4
+        }
+    }
+}
+
+test "E3 L5: on a full disk, old days make room for the new one" {
+    provide { std.sim.SimDisk() } {
+        provide { std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Test } {
+            let writer = devour.Writer.new(1)?
+            defer writer.release()
+            let store = astore.SqliteStore.open("/data")?
+            defer store.close()
+            for day in 1u64..4 { let b = one(day); store.write(mut b)? }
+            let used: u64 = 0
+            for f in std.sys.Fs.list("/data")? { used += std.sys.Fs.read(std.path.join("/data", f.name))?.len() }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1_000 })
+            let b = one(4)
+            assert (try store.write(mut b)) is .Err(_)
+            to_day(4)
+            let keeper = devour.Keeper.new(.Some(2))
+            let told = keeper.tidy(store, writer)
+            assert told.problem == Option<str>.None
+            assert told.deleted == 2
+            store.write(mut b)? // the disk is as small as before
+            assert kept("/data")? == [4, 3]
+        }
+    }
+}

@@ -1,0 +1,106 @@
+namespace acore.tests
+
+test "S12: buckets are in order, and at most 12.5% wide" {
+    let last: u64 = 0
+    for b in 0..acore.BUCKETS {
+        let end = acore.bucket_end(b)
+        assert end > last || end == std.u64.MAX
+        if end < std.u64.MAX {
+            assert acore.bucket_of(end - 1) == b && acore.bucket_of(end) == b + 1 && acore.bucket_of(last) == b
+            if b >= 8 { assert (end - last) * 8 <= last }
+        }
+        last = end
+    }
+    assert acore.bucket_of(std.u64.MAX) < acore.BUCKETS && acore.bucket_of(0) == 0
+}
+
+/// What was put in, counted by hand.
+priv struct Plainly { priv name: str, priv environment: str, priv version: str, priv logs: Vec<u64> = [], priv spans: Vec<(u64, bool, bool)> = [], priv points: u64 = 0 }
+
+test "S11 S12 S13: a note says exactly what went in, and never misses a service" {
+    for seed in 0u64..400 {
+        let r = std.rand.seeded(seed)
+        let m = acore.NoteMaker.new()
+        let all: Vec<Plainly> = [Plainly { name: n.clone(), environment: e.clone(), version: v.clone() } for (n, e, v) in [("", "", ""), ("shop", "live", "1.0"), ("shop", "live", "1.1"), ("shop", "liv", "1.1"), ("très long ${std.text.repeat("x", 180)}", "", "shop")]]
+        let used: Vec<bool> = [false; 5].to_vec()
+        let (level, longest) = (0u64, 0u64)
+        for _ in 0..r.below(12) {
+            let i = r.below(5)
+            m.from(all[i].name, all[i].environment, all[i].version)
+            used[i] = true
+            for _ in 0..r.below(9) {
+                match r.below(3) {
+                    0 => { let s = r.below(26); m.log(s); all[i].logs.push(s); level = std.num.max(level, s) }
+                    1 => m.point()
+                    _ => {
+                        let (took, failed, request) = (std.rand.splitmix_mix(r.next()) >> r.below(64).to_u32(), r.below(4) == 0, r.below(2) == 0)
+                        m.span(took, failed, request)
+                        all[i].spans.push((took, failed, request))
+                        longest = std.num.max(longest, took)
+                        if failed { level = std.num.max(level, 17) }
+                    }
+                }
+            }
+        }
+        let note = m.done()
+        assert note.level == level && note.longest_ns == longest && acore.is_whole(note.tallies)
+        let .Some(got) = acore.read_tallies(note.tallies) else { std.test.fail_msg("damaged"); return }
+        for i in 0u64..5 {
+            let (alone, either) = (used[i], [used[k] for k in 0u64..5 if all[k].name == all[i].name].contains(true))
+            assert acore.may_have(note.tallies, .Some(all[i].name.clone()), .None) == either
+            let same = [used[k] for k in 0u64..5 if all[k].name == all[i].name && all[k].environment == all[i].environment].contains(true)
+            assert acore.may_have(note.tallies, .Some(all[i].name.clone()), .Some(all[i].environment.clone())) == same && !acore.may_have(note.tallies, .Some(all[i].name.clone()), .Some("li"))
+            for t in got {
+                if t.service != all[i].name || t.environment != all[i].environment || t.version != all[i].version { continue }
+                assert alone && t.spans == all[i].spans.len()
+                let (failed, requests, bad): (u64, u64, u64) = (0, 0, 0)
+                let took: Vec<u64> = []
+                for (ns, f, q) in all[i].spans { if f { failed += 1 }; if q { requests += 1; took.push(ns); if f { bad += 1 } } }
+                assert t.failed_spans == failed && t.requests == requests && t.failed == bad
+                for k in 0..acore.LEVEL_KINDS {
+                    let n: u64 = 0
+                    for s in all[i].logs { if (k == 6 && s == 0) || (s > 0 && k < 6 && s > k * 4 && (s <= k * 4 + 4 || k == 5)) { n += 1 } }
+                    assert (if t.logs.is_empty() { 0 } else { t.logs[k] }) == n
+                }
+                // A percentile is an upper bound, and close.
+                let red = Vec.filled<u64>(if bad == 0 { 0 } else { acore.BUCKETS }, 0u64)
+                for (ns, f, q) in all[i].spans { if f && q { red[acore.bucket_of(ns)] += 1 } }
+                assert t.failed_took == red
+                took.sort()
+                for part in [0.5f64, 0.95, 0.99, 1.0] {
+                    let most = acore.took_at_most(t.took, part)
+                    if took.is_empty() { assert most.is_none(); continue }
+                    let exact = took[std.num.max((took.len().to_f64() * part).ceil().to_u64(), 1) - 1]
+                    assert most is .Some(x) && x >= exact && (x == std.u64.MAX || x - exact <= exact / 8 + 1_000)
+                }
+            }
+        }
+        // Damage never traps, and never hides a whole note's services by mistake of length.
+        for _ in 0..20 {
+            let bad = note.tallies.clone()
+            if bad.len() > 1 { bad[r.below(bad.len())] = r.below(256).to_u8(); if r.below(2) == 0 { bad.truncate(r.below(bad.len())) } }
+            let _ = acore.read_tallies(bad)
+            let _ = acore.may_have(bad, .Some("shop"), .Some("live"))
+        }
+    }
+}
+
+test "S11: too many services, or a very long name, and the note leaves nothing out" {
+    let m = acore.NoteMaker.new()
+    for i in 0u64..300 { m.from("s$i", "", ""); m.log(9) }
+    let n = m.done()
+    assert !acore.is_whole(n.tallies) && acore.may_have(n.tallies, .Some("s299"), .None) && acore.may_have(n.tallies, .Some("nothing"), .None)
+    let long = acore.NoteMaker.new()
+    long.from(std.text.repeat("x", 257), "", "")
+    long.log(21)
+    assert long.done().level == 21 && !acore.is_whole(long.done().tallies) && acore.may_have([], .Some("x"), .None)
+}
+
+test "S13: a note of schema 5 is read as before, and leaves nothing out because of an environment" {
+    // As it was written: whole, then `shop` with 2 spans, 1 of them failed, 1 request, 0 failed, 3 points.
+    let old: Vec<u8> = [1, 4, 's', 'h', 'o', 'p', 2, 1, 1, 0, 3, 0, 1, 7, 1, 0]
+    assert acore.is_whole(old) && !acore.knows_environments(old)
+    let .Some(all) = acore.read_tallies(old) else { std.test.fail_msg("damaged"); return }
+    assert all.len() == 1 && all[0].service == "shop" && all[0].environment == "" && all[0].version == "" && all[0].spans == 2 && all[0].points == 3 && all[0].took[7] == 1
+    assert acore.may_have(old, .Some("shop"), .Some("live")) && acore.may_have(old, .None, .Some("live")) && !acore.may_have(old, .Some("pay"), .Some("live"))
+}

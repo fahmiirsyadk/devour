@@ -1,0 +1,290 @@
+/// Two pictures that are reliefs: how high each point stands decides how the light falls on it.
+/// Eyes that are sewn shut, for the secrets, and an eye behind a keyhole, for the agents.
+namespace grin
+
+fn hump(x: f32) -> f32 { std.f32.exp(-x * x) }
+
+/// The light on a slope. `a`, `b` and `c` are the heights here, a little to the right and a
+/// little above.
+fn slope(a: f32, b: f32, c: f32, e: f32) -> V { unit(v((a - b) / e, (a - c) / e, 1.0)) }
+
+// ---- sewn eyes ---------------------------------------------------------------
+
+const EYE_X: f32 = 0.66
+const HALF: f32 = 0.47
+const STITCHES: i32 = 6
+
+/// Where the lids meet, at `t` from -1 (the outer corner on the left) to 1.
+fn seam_y(t: f32) -> f32 { -0.06 - 0.12 * (1.0 - t * t) }
+
+/// `roll` is where the ball behind the lids looks.
+fn face_height(x: f32, y: f32, roll_x: f32, roll_y: f32) -> f32 {
+    let ax = std.f32.abs(x)
+    let side = if x < 0.0 { -1.0 } else { 1.0 }
+    let t = (x - side * EYE_X) / HALF
+    let z = -0.20 * x * x - 0.08 * y * y
+    // The hollow of the eye, the bone above it and the nose between.
+    let hx = (ax - EYE_X) / 0.60
+    let hy = (y - 0.02) / 0.44
+    let hollow = hx * hx + hy * hy
+    z += -0.30 * std.f32.exp(-hollow * hollow)
+    z += 0.20 * hump((y - 0.56 + 0.16 * (ax - 0.62) * (ax - 0.62)) / 0.17) * smooth(1.55, 0.95, ax)
+    z += 0.27 * hump(x / (0.20 + 0.10 * smooth(0.2, -0.8, y))) * smooth(0.85, -0.55, y)
+    z += 0.14 * hump((ax - 0.74) / 0.42) * hump((y + 0.86) / 0.30)
+    // The ball, and the bulge of the pupil that moves under the skin.
+    let bx = t * 0.98
+    let by = (y - 0.02) / 0.36
+    let ball = 1.0 - bx * bx - by * by
+    if ball > 0.0 { z += 0.27 * std.f32.sqrt(ball) }
+    let px = (x - side * EYE_X - 0.15 * roll_x) / 0.12
+    let py = (y - 0.04 - 0.08 * roll_y) / 0.10
+    z += 0.050 * std.f32.exp(-(px * px + py * py)) * clamp01(ball * 4.0)
+    if t > -1.12 && t < 1.12 {
+        let off = y - seam_y(t)
+        let ends = smooth(1.12, 0.92, std.f32.abs(t))
+        z += (-0.085 * hump(off / 0.024) + 0.035 * hump((off - 0.055) / 0.030) + 0.030 * hump((off + 0.055) / 0.030)) * ends
+        // The skin puckers where the thread pulls.
+        z += 0.016 * std.f32.cos(t * 3.14159 * 5.6) * hump(off / 0.13) * ends
+    }
+    // Wrinkles beside the eyes and between the brows, and pores.
+    let crow = std.f32.sin((y + 0.10) * 34.0 + ax * 5.0)
+    z += 0.010 * crow * smooth(1.12, 1.28, ax) * smooth(0.55, 0.15, std.f32.abs(y + 0.02))
+    z += 0.018 * std.f32.cos(x * 30.0) * hump(x / 0.13) * hump((y - 0.52) / 0.18)
+    z
+}
+
+/// How far blood stands above the skin here, 0 where there is none. It wells up between the lids and
+/// runs from some of the holes, in round streams with beads that slide down them.
+fn weep(x: f32, y: f32, time: f32) -> f32 {
+    let side = if x < 0.0 { -1.0 } else { 1.0 }
+    let t = (x - side * EYE_X) / HALF
+    if std.f32.abs(t) > 1.15 || y > 0.02 || y < -0.95 { return 0.0 }
+    let best = 0.0
+    let off = y - seam_y(t) + 0.004
+    let pool = if std.f32.abs(off) > 0.018 { 0.0f32 } else { 0.017 * smooth(0.35, 0.75, noise(x * 8.0 + 20.0, time * 0.25 + 5.0)) * smooth(1.0, 0.8, std.f32.abs(t)) }
+    if pool > 0.002 && std.f32.abs(off) < pool { best = std.f32.sqrt(pool * pool - off * off) }
+    for i in [1i32, 4] {
+        let id = i * 5 + side.to_i32()
+        let mid = -0.80 + 1.60 * i.to_f32() / (STITCHES - 1).to_f32()
+        if std.f32.abs(x - side * EYE_X - mid * HALF) > 0.15 { continue }
+        let lean = 0.016 + 0.022 * (hash(i, 11) - 0.5)
+        let from = seam_y(mid) - 0.105 - 0.03 * hash(i, 5) + 0.012
+        let s = from - y
+        if s < -0.05 { continue }
+        let long = (0.30 + 0.20 * hash(id, 8)) * (0.30 + 0.70 * smooth(0.0, 4.5, time))
+        // Down the cheek it bends outwards, as the skin does.
+        let path = side * EYE_X + mid * HALF + lean + side * 0.05 * smooth(0.0, 0.45, s) + 0.012 * std.f32.sin(s * 15.0 + id.to_f32()) + 0.005 * std.f32.sin(s * 41.0 + id.to_f32())
+        let turn = time * 0.30 + hash(id, 3)
+        let k = turn - std.f32.floor(turn)
+        let slide = (s - long * k * std.f32.sqrt(k)) / 0.035
+        let wide = 0.0125 + 0.005 * noise(s * 16.0 + 7.0, id.to_f32() + 9.0) + 0.012 * hump(slide) + 0.014 * hump((s - long + 0.012) / 0.034) + 0.008 * hump(s / 0.03)
+        let dx = x - path
+        let ds = if s > long { s - long } else if s < 0.0 { s } else { 0.0 }
+        let r = wide * wide - dx * dx - ds * ds
+        if r > 0.0 { best = std.f32.max(best, std.f32.sqrt(r)) }
+    }
+    best
+}
+
+/// One picture. `roll_x` and `roll_y` are where the eyes would look, -1 to 1, and `pull` how much
+/// they try to open, 0 to 1.
+@export("grin_sewn")
+pub fn grin_sewn(mut out: [u8], w: u32, h: u32, time: f32, roll_x: f32, roll_y: f32, pull: f32) { sewn(mut out, w, h, time, roll_x, roll_y, pull) }
+
+fn sewn(mut out: [u8], w: u32, h: u32, time: f32, roll_x: f32, roll_y: f32, pull: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 { return }
+    let u = std.f32.max(3.05 / wide.to_f32(), 1.72 / high.to_f32())
+    let light = unit(v(-0.56, 0.62, 0.55))
+    let step = std.f32.floor(time * 7.0).to_i32()
+    let e = 0.014
+    for py in 0..high {
+        for px in 0..wide {
+            let at = py * wide + px
+            out[at * 4 + 3] = 0
+            let x = (px.to_f32() - wide.to_f32() * 0.5) * u
+            let y = (high.to_f32() * 0.5 - py.to_f32()) * u
+            // It comes out of the dark, without an edge.
+            let ex = x / 1.50
+            let ey = (y - 0.02) / 0.86
+            let veil = smooth(1.0, 0.42, ex * ex + ey * ey)
+            if veil <= 0.0 { continue }
+            let z = face_height(x, y, roll_x, roll_y)
+            let n = slope(z, face_height(x + e, y, roll_x, roll_y), face_height(x, y + e, roll_x, roll_y), e)
+            let lit = std.f32.max(0.0, dot(n, light))
+            let gloss = std.f32.pow(std.f32.max(0.0, dot(n, unit(v(-0.29, 0.33, 0.9)))), 22.0)
+            let tone = (0.02 + 0.84 * lit + 0.22 * gloss + 0.10 * (noise(x * 31.0, y * 31.0) - 0.5)) * veil
+            let side = if x < 0.0 { -1.0 } else { 1.0 }
+            let t = (x - side * EYE_X) / HALF
+            if std.f32.abs(t) < 1.25 && std.f32.abs(y + 0.12) < 0.75 {
+                for i in 0..STITCHES {
+                    let mid = -0.80 + 1.60 * i.to_f32() / (STITCHES - 1).to_f32()
+                    let lean = 0.016 + 0.022 * (hash(i, 11) - 0.5)
+                    let reach = 0.105 + 0.03 * hash(i, 5) + 0.012 * pull
+                    let sx = side * EYE_X + mid * HALF
+                    if std.f32.abs(x - sx) > 0.075 { continue }
+                    let sy = seam_y(mid)
+                    let a = v(sx - lean, sy + reach, 0.0)
+                    let b = v(sx + lean, sy - reach, 0.0)
+                    let p = v(x, y, 0.0)
+                    let along = clamp01(dot(sub(p, a), sub(b, a)) / dot(sub(b, a), sub(b, a)))
+                    let off = length(sub(p, v(mix(a.x, b.x, along), mix(a.y, b.y, along), 0.0)))
+                    // Its shadow on the skin, then the holes, then the thread, twisted like a rope.
+                    let shade = length(sub(p, v(mix(a.x, b.x, along) + 0.022, mix(a.y, b.y, along) - 0.022, 0.0)))
+                    if shade < 0.034 { tone = tone * 0.25 }
+                    for end in [a, b] { let q = sub(p, end); if q.x * q.x + q.y * q.y < 0.0013 { tone = 0.0 } }
+                    if off < 0.026 {
+                        let across = (dot(sub(p, a), unit(v(a.y - b.y, b.x - a.x, 0.0)))) / 0.026
+                        let twist = std.f32.sin(along * 26.0 + across * 2.2)
+                        tone = (0.72 - 0.35 * across * across - 0.25 * across + 0.42 * twist) * smooth(0.0, 0.3, veil + 0.2)
+                    }
+                }
+            }
+            let rule = grain(px, py, step)
+            let wet = weep(x, y, time)
+            if wet > 0.0 {
+                let d = 0.004
+                let rise = slope(z + wet, face_height(x + d, y, roll_x, roll_y) + weep(x + d, y, time), face_height(x, y + d, roll_x, roll_y) + weep(x, y + d, time), d)
+                let on = std.f32.max(0.0, dot(rise, light))
+                let edge = smooth(0.10, 0.55, rise.z)
+                flesh_red(mut out, at, (0.10 + 0.85 * on * on) * (0.25 + 0.75 * edge) * smooth(0.0, 0.4, veil), std.f32.pow(std.f32.max(0.0, dot(rise, unit(v(-0.30, 0.34, 0.89)))), 40.0) * smooth(0.1, 0.5, veil), rule)
+                continue
+            }
+            // It throws a shadow beside it.
+            if weep(x - 0.018, y + 0.016, time) > 0.004 { tone = tone * 0.22 }
+            if tone > rule { let c = if tone > 0.55 + 0.35 * rule { 248u8 } else { 178u8 }; put(mut out, at, c, c - 4, c - 9) }
+        }
+    }
+}
+
+// ---- the keyhole -------------------------------------------------------------
+
+/// How far a point is outside the keyhole; below 0 is inside.
+fn hole(x: f32, y: f32) -> f32 {
+    let dy = y - 0.17
+    let round = std.f32.sqrt(x * x + dy * dy) - 0.335
+    let down = clamp01((0.0 - y) / 0.62)
+    let slot = std.f32.max((std.f32.abs(x) - 0.115 - 0.115 * down) * 0.98, std.f32.max(y - 0.05, -0.62 - y))
+    std.f32.min(round, slot)
+}
+
+fn round_box(x: f32, y: f32, rx: f32, ry: f32, r: f32) -> f32 {
+    let qx = std.f32.max(0.0, std.f32.abs(x) - rx + r)
+    let qy = std.f32.max(0.0, std.f32.abs(y) - ry + r)
+    std.f32.sqrt(qx * qx + qy * qy) - r
+}
+
+fn plate(x: f32, y: f32) -> f32 {
+    let a = std.f32.sqrt(x * x + (y - 0.17) * (y - 0.17)) - 0.60
+    let b = round_box(x, y + 0.28, 0.40, 0.56, 0.10)
+    let c = std.f32.sqrt(x * x + (std.f32.abs(y + 0.02) - 0.88) * (std.f32.abs(y + 0.02) - 0.88)) - 0.15
+    meld(meld(a, b, 0.14), c, 0.10)
+}
+
+/// The iron plate, with nails at its ends and a raised lip around the hole.
+fn iron_height(x: f32, y: f32, d: f32, k: f32) -> f32 {
+    let z = 0.10 * smooth(0.0, -0.055, d) - 0.045 * hump((d + 0.10) / 0.016)
+    z += 0.075 * hump((k - 0.045) / 0.034)
+    let ny = std.f32.abs(y + 0.02) - 0.88
+    let nail = 1.0 - (x * x + ny * ny) / 0.0072
+    if nail > 0.0 { z += 0.075 * std.f32.sqrt(nail) }
+    z + 0.030 * noise(x * 9.0 + 4.0, y * 9.0) + 0.012 * noise(x * 23.0, y * 23.0 + 8.0)
+}
+
+/// Old boards: the grain runs down and bends around knots.
+fn wood_tone(x: f32, y: f32) -> f32 {
+    let board = std.f32.floor(x / 0.66 + 0.5)
+    let inside = x / 0.66 + 0.5 - board
+    let id = board.to_i32()
+    let bend = 0.0
+    for n in 0i32..2 {
+        let kx = (board + 0.24 + 0.5 * hash(id * 3 + n, 31) - 0.5) * 0.66
+        let ky = -1.0 + 2.0 * hash(id * 5 + n, 17)
+        let dx = (x - kx) / 0.085
+        let dy = (y - ky) / 0.20
+        let far = dx * dx + dy * dy
+        if far < 0.30 { return 0.02 }
+        bend += 1.5 * std.f32.exp(-far * 0.45) * (if dx < 0.0 { -1.0 } else { 1.0 })
+    }
+    let ring = (inside * 9.0 + bend + 1.6 * noise(inside * 3.0 + board * 7.0, y * 1.5) + 0.25 * noise(x * 30.0, y * 4.0)) * 1.25
+    let k = ring - std.f32.floor(ring)
+    let fibre = noise(x * 70.0, y * 5.0 + board * 3.0)
+    let split = smooth(0.0, 0.035, inside) * smooth(1.0, 0.965, inside)
+    (0.03 + 0.62 * k * k * k * k + 0.10 * (fibre - 0.5)) * split + 0.22 * hump((inside - 0.05) / 0.012)
+}
+
+/// One picture. `lid` is how far the eye is open, and `near` whether it is at the hole at all.
+@export("grin_keyhole")
+pub fn grin_keyhole(mut out: [u8], w: u32, h: u32, time: f32, look_x: f32, look_y: f32, lid: f32, near: f32) { keyhole(mut out, [0.0], [0.0], w, h, time, look_x, look_y, lid, near) }
+
+/// The same with words that get cut into the boards, for the video. `field` is as wide and high as
+/// the picture and made by `measure`; `cuts` says for each quarter (left and right above, left and
+/// right below) how much of its words is cut, and for each how far blood fills them.
+@export("grin_door")
+pub fn grin_door(mut out: [u8], field: [f32], cuts: [f32], w: u32, h: u32, time: f32, look_x: f32, look_y: f32, lid: f32, near: f32) { keyhole(mut out, field, cuts, w, h, time, look_x, look_y, lid, near) }
+
+fn keyhole(mut out: [u8], field: [f32], cuts: [f32], w: u32, h: u32, time: f32, look_x: f32, look_y: f32, lid: f32, near: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 { return }
+    let words = cuts.len >= 8 && field.len >= wide * high
+    let u = 2.16 / high.to_f32()
+    let light = unit(v(-0.56, 0.62, 0.55))
+    let shine = unit(v(-0.29, 0.33, 0.90))
+    let watcher = Eye { look_x, look_y, lid, pupil: 0.35 + 0.15 * std.f32.sin(time * 0.6), sore: 0.75, id: 9.0 }
+    let step = std.f32.floor(time * 7.0).to_i32()
+    let e = 0.012
+    let reach = wide.to_f32() * 0.5 * u
+    for py in 0..high {
+        for px in 0..wide {
+            let at = py * wide + px
+            out[at * 4 + 3] = 0
+            let x = (px.to_f32() - wide.to_f32() * 0.5) * u
+            let y = (high.to_f32() * 0.5 - py.to_f32()) * u
+            let k = hole(x, y)
+            let red = false
+            let tone = 0.0
+            if k < 0.0 {
+                let seen = eye(watcher, (x - 0.12 * (1.0 - near)) / 0.30, (0.17 - y) / 0.30)
+                // The edge of the hole throws its shadow on what is behind.
+                let shade = smooth(0.0, -0.09, hole(x - 0.03, y + 0.04)) * near
+                if seen.tone > -0.9 { tone = seen.tone * shade; red = seen.red }
+            } else {
+                let d = plate(x, y)
+                if d < 0.0 {
+                    let z = iron_height(x, y, d, k)
+                    let n = slope(z, iron_height(x + e, y, plate(x + e, y), hole(x + e, y)), iron_height(x, y + e, plate(x, y + e), hole(x, y + e)), e)
+                    tone = 0.02 + 0.80 * std.f32.max(0.0, dot(n, light)) * (0.55 + 0.45 * smooth(-0.9, 0.7, y - x * 0.5)) + 0.60 * std.f32.pow(std.f32.max(0.0, dot(n, shine)), 20.0)
+                    if d > -0.014 { tone = 0.0 }
+                } else {
+                    // The plate throws a shadow on the boards.
+                    tone = wood_tone(x, y) * smooth(0.0, 0.10, plate(x - 0.05, y + 0.06)) * smooth(reach, reach * 0.35, std.f32.abs(x)) * smooth(1.08, 0.80, std.f32.abs(y))
+                    if words && px > 1 && py > 1 && px + 2 < wide && py + 2 < high {
+                        let quarter = (if x < 0.0 { 0u64 } else { 1 }) + (if y > 0.02 { 0u64 } else { 2 })
+                        let begin = if x < 0.0 { 0.0 - reach } else { 0.60 }
+                        let along = (x - begin) / (reach - 0.60)
+                        let f = field[at]
+                        let torn = cuts[quarter] * 1.06 - 0.03 * hash(py.to_i32(), 7) - along
+                        if f < 7.0 && cuts[quarter] > 0.0 && torn > -0.03 {
+                            // The wood is darker around the cut, and the cut itself is fresh and pale.
+                            tone = tone * smooth(1.0, 7.0, f) * 0.8
+                            if f < 0.0 && torn > 0.0 {
+                                let n = unit(v(field[at + 1] - field[at - 1], field[at - wide] - field[at + wide], 1.4))
+                                let lit = std.f32.max(0.0, 0.0 - n.x * light.x - n.y * light.y + n.z * 0.62)
+                                tone = 0.42 + 0.75 * lit + 0.25 * (noise(x * 60.0, y * 14.0) - 0.5)
+                                if cuts[quarter + 4] * 1.1 - 0.1 * noise(x * 14.0, y * 9.0) > along {
+                                    let wet = std.f32.pow(std.f32.max(0.0, dot(v(0.0 - n.x, 0.0 - n.y, n.z), shine)), 30.0)
+                                    flesh_red(mut out, at, 0.35 + 0.65 * lit, wet * 0.8, grain(px, py, step))
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let rule = grain(px, py, step)
+            if tone > rule { if red { put(mut out, at, 227, 33, 63) } else { let c = if tone > 0.55 + 0.35 * rule { 248u8 } else { 178u8 }; put(mut out, at, c, c - 4, c - 9) } }
+        }
+    }
+}

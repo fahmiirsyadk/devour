@@ -1,0 +1,207 @@
+/// The inside of the throat, for the video: wet folds, rings of fangs that lean inward, veins, and
+/// the same eyes as everywhere in the walls. Drawn like the bell, by walking along the ray of
+/// each pixel, but from within.
+namespace grin
+
+/// From one ring of fangs to the next, and how many fangs a ring has.
+const PACE: f32 = 1.15
+const ROW: f32 = 17.0
+const TAU: f32 = 6.28318
+
+/// The middle of the throat at this depth: it winds.
+fn bend_x(z: f32) -> f32 { 0.34 * std.f32.sin(z * 0.46) + 0.12 * std.f32.sin(z * 1.1 + 2.0) }
+fn bend_y(z: f32) -> f32 { 0.26 * std.f32.sin(z * 0.38 + 1.0) }
+
+/// How wide it is here. `time` makes it swallow.
+fn girth(a: f32, z: f32, time: f32) -> f32 {
+    let fold = std.f32.cos(z / PACE * TAU)
+    1.12 + 0.13 * fold + 0.05 * std.f32.sin(z * 2.2 - time * 4.2) + 0.045 * std.f32.sin(a * 5.0 + z * 1.7) + 0.030 * std.f32.sin(a * 9.0 - z * 3.1) + 0.022 * std.f32.cos(z / PACE * TAU * 4.0 + 1.5 * std.f32.sin(a * 3.0))
+}
+
+/// 1 is flesh, 2 is a fang.
+fn gullet(p: V, time: f32) -> Near {
+    let x = p.x - bend_x(p.z)
+    let y = p.y - bend_y(p.z)
+    let r = std.f32.sqrt(x * x + y * y)
+    let a = std.f32.atan2(y, x)
+    let wide = girth(a, p.z, time)
+    let up = wide - r
+    let best = Near { d: up * 0.62, mat: 1.0 }
+    if up > 0.95 { return best }
+    let ring = std.f32.floor(p.z / PACE)
+    let at = (ring + 0.5) * PACE
+    let turn = a / TAU * ROW + 0.5 * (ring - 2.0 * std.f32.floor(ring * 0.5)) + 40.0
+    let k = std.f32.floor(turn)
+    let raw = k - 40.0
+    let id = (raw - ROW * std.f32.floor(raw / ROW)).to_i32()
+    let kind = hash(id * 7 + 3, ring.to_i32())
+    let long = 0.36 + 0.34 * kind
+    let h = std.f32.max(0.0, up)
+    let t = std.f32.min(1.0, h / long)
+    let beside = (turn - k - 0.5) * TAU / ROW * r + 0.05 * (kind - 0.5) * t
+    // They lean down the throat, more towards the tip, so that nothing comes back up.
+    let along = p.z - at - (0.06 + 0.30 * t * t) * 1.0 - 0.10 * (hash(id, ring.to_i32() + 50) - 0.5)
+    let over = std.f32.max(0.0, h - long)
+    let thick = (0.100 + 0.045 * kind) * std.f32.sqrt(1.0 - t) * (1.0 - 0.30 * t)
+    let d = (std.f32.sqrt(beside * beside + along * along * 0.8 + over * over) - thick) * 0.60
+    // Every fang stands in a swollen gum, and the gums make a ridge around the ring.
+    let ridge = std.f32.sqrt(along * along * 0.55 + (h - 0.02) * (h - 0.02)) - 0.115 - 0.030 * std.f32.cos((turn - k - 0.5) * TAU)
+    let collar = std.f32.sqrt(beside * beside + along * along * 0.8 + std.f32.max(0.0, h - 0.13) * std.f32.max(0.0, h - 0.13) * 5.0) - thick - 0.035
+    let gum = meld(meld(best.d, ridge * 0.62, 0.12), collar * 0.55, 0.05)
+    if d < gum { Near { d, mat: 2.0 } } else { Near { d: gum, mat: 1.0 } }
+}
+
+/// One picture from `depth` on. `buf` has two floats for each pixel.
+@export("grin_gullet")
+pub fn grin_gullet(mut out: [u8], mut buf: [f32], w: u32, h: u32, time: f32, depth: f32, light: f32) { swallow(mut out, mut buf, [0.0], [0.0], w, h, time, depth, light) }
+
+/// `place` is short when there are no letters.
+fn swallow(mut out: [u8], mut buf: [f32], field: [f32], place: [f32], w: u32, h: u32, time: f32, depth: f32, light: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 || buf.len < wide * high * 2 { return }
+    let eye_x = bend_x(depth)
+    let eye_y = bend_y(depth)
+    // It looks where the throat goes.
+    let to = unit(v(bend_x(depth + 1.6) - eye_x, bend_y(depth + 1.6) - eye_y, 1.6))
+    let side = unit(v(to.z, 0.0, 0.0 - to.x))
+    let above = cross(to, side)
+    let focal = 0.86
+    let stand = Stand { eye: v(eye_x, eye_y, depth), side, above, to }
+    let word = place.len >= CORDS
+    let lamp = v(-0.42, 0.50, 0.25)
+    // The letters are the brightest thing here.
+    let wall: f32 = if word { 0.62 } else { 1.0 }
+    let px = 2.0 / high.to_f32()
+    for y in 0..high {
+        for x in 0..wide {
+            let i = (y * wide + x) * 2
+            let u = (x.to_f32() - wide.to_f32() * 0.5) * px
+            let s = (high.to_f32() * 0.5 - y.to_f32()) * px
+            let ray = unit(v(side.x * u + above.x * s + to.x * focal, side.y * u + above.y * s + to.y * focal, side.z * u + above.z * s + to.z * focal))
+            let t = 0.10
+            let mat = 0.0
+            for _ in 0u64..60 {
+                let n = stuck(v(eye_x + ray.x * t, eye_y + ray.y * t, depth + ray.z * t), time, stand, field, place)
+                if n.d < 0.004 + 0.0015 * t { mat = n.mat; break }
+                t += n.d
+                if t > 9.0 { break }
+            }
+            buf[i] = 0.0
+            buf[i + 1] = t
+            if mat == 0.0 { continue }
+            let p = v(eye_x + ray.x * t, eye_y + ray.y * t, depth + ray.z * t)
+            let e = 0.010 + 0.002 * t
+            let c = stuck(p, time, stand, field, place).d
+            let e = if mat == 3.0 { 0.005 } else { e }
+            let c = if mat == 3.0 { stuck(p, time, stand, field, place).d } else { c }
+            let n = unit(v(stuck(v(p.x + e, p.y, p.z), time, stand, field, place).d - c, stuck(v(p.x, p.y + e, p.z), time, stand, field, place).d - c, stuck(v(p.x, p.y, p.z + e), time, stand, field, place).d - c))
+            // A lamp a little above and beside the one who falls.
+            let l = unit(v(eye_x - 0.42 - p.x, eye_y + 0.50 - p.y, depth + 0.25 - p.z))
+            let lit = std.f32.max(0.0, dot(n, l))
+            let half = unit(v(l.x - ray.x, l.y - ray.y, l.z - ray.z))
+            let shine = std.f32.max(0.0, dot(n, half))
+            let open = clamp01(stuck(v(p.x + n.x * 0.16, p.y + n.y * 0.16, p.z + n.z * 0.16), time, stand, field, place).d / 0.085)
+            let far = std.f32.exp(-0.30 * std.f32.max(0.0, t - 0.7)) * smooth(9.0, 5.0, t)
+            let q = seen_from(stand, p)
+            if mat == 3.0 {
+                let own = onto(q, place)
+                let coat = if own.z < 0.02 { poured(own.x, own.y, place[9], place[8]) } else { 0.0 }
+                if coat > 0.12 { buf[i] = (if std.f32.pow(shine, 34.0) > 0.45 { 9.0 } else { 6.0 + clamp01((0.06 + 0.80 * lit * lit + 0.25 * lit) * far) }); continue }
+                // Old bone: pores, and cracks that run across.
+                let pore = noise(own.x * 46.0 + 80.0, own.y * 46.0 + 80.0) - 0.5
+                let crack = std.f32.abs(noise(own.x * 7.0 + 3.0 * noise(own.y * 9.0 + 30.0, 4.0) + 60.0, own.y * 11.0 + 60.0) - 0.5) < 0.012
+                let small = own.y < place[1] * place[2] * -0.18
+                if small { buf[i] = clamp01((0.35 + 1.1 * lit) * far); continue }
+                buf[i] = if crack { 0.12 } else { clamp01((0.10 + 1.15 * lit + 0.55 * std.f32.pow(shine, 24.0) + 0.16 * pore) * (0.45 + 0.55 * open) * far) }
+                continue
+            }
+            if word && q.z > place[5] - 0.45 && q.z < place[5] + 2.4 { lit *= 0.15 + 0.85 * past(q, lamp, field, place) }
+            let dim: f32 = if mat == 6.0 { 1.0 } else { wall }
+            let far = far * dim
+            if mat == 2.0 {
+                let edge = 1.0 - smooth(0.05, 0.40, 0.0 - dot(n, ray))
+                buf[i] = clamp01((0.20 + 1.02 * lit + 0.7 * std.f32.pow(shine, 30.0) - 0.42 * edge) * (0.30 + 0.70 * open) * far)
+                continue
+            }
+            if mat == 6.0 { buf[i] = clamp01((0.10 + 0.85 * lit + 0.9 * std.f32.pow(shine, 26.0)) * (0.35 + 0.65 * open) * far); continue }
+            // Around the wall without a seam.
+            let round = unit(v(p.x - bend_x(p.z), p.y - bend_y(p.z), 0.0))
+            let skin = noise(round.x * 9.0 + p.z * 5.0 + 60.0, round.y * 9.0 - p.z * 4.0 + 60.0) * 0.6 + noise(round.x * 26.0 + p.z * 13.0 + 90.0, round.y * 26.0 + 90.0) * 0.4 - 0.5
+            let wet = std.f32.pow(shine, 40.0) * (0.5 + skin)
+            let tone = (0.03 + 0.54 * lit + 0.95 * std.f32.max(0.0, wet) + 0.16 * skin * lit) * (0.12 + 0.88 * open) * far
+            // Veins run lengthwise and branch; they swell with each beat.
+            let beat = std.f32.pow(std.f32.max(0.0, std.f32.sin(time * 6.6 - p.z * 0.8)), 6.0)
+            let line = std.f32.abs(noise(round.x * 2.9 + p.z * 0.55 + 40.0 + 0.8 * noise(p.z * 2.6, round.x * 3.0 + 9.0), round.y * 2.9 - p.z * 0.45 + 40.0 + 0.6 * noise(round.y * 5.0 + 40.0, p.z * 3.0)) - 0.5)
+            if line < (0.011 + 0.010 * beat) * smooth(0.9, 2.4, t) && open > 0.35 { buf[i] = 4.0 + clamp01((0.24 + 0.75 * lit + 0.35 * beat) * far); continue }
+            buf[i] = clamp01(tone)
+        }
+    }
+    // Eyes in the walls, between the rings, the far ones first.
+    let first = std.f32.floor(depth / PACE)
+    for back in 0i32..6 {
+        let ring = first + (5 - back).to_f32()
+        for m in 0i32..3 {
+            let id = ring.to_i32() * 3 + m
+            if hash(id, 71) < 0.18 { continue }
+            let a = (m.to_f32() + 0.15 + 0.7 * hash(id, 5)) / 3.0 * TAU
+            let z = (ring + 1.0) * PACE + 0.10 * (hash(id, 9) - 0.5)
+            let r = girth(a, z, time) * bulge(z - depth, place) - 0.26
+            let c = v(bend_x(z) + std.f32.cos(a) * r - eye_x, bend_y(z) + std.f32.sin(a) * r - eye_y, z - depth)
+            let away = dot(c, to)
+            if away < 0.42 || away > 6.0 { continue }
+            let cx = dot(c, side) / away * focal / px + wide.to_f32() * 0.5
+            let cy = high.to_f32() * 0.5 - dot(c, above) / away * focal / px
+            let size = (0.215 + 0.075 * hash(id, 13)) / away * focal / px
+            if size < 2.0 { continue }
+            // Its long side goes around the wall, and it looks at the one who falls.
+            let lean = std.f32.atan2(cy - high.to_f32() * 0.5, cx - wide.to_f32() * 0.5) + 1.5708
+            let lean = if std.f32.cos(lean) < 0.0 { lean + 3.14159 } else { lean }
+            let cl = std.f32.cos(lean)
+            let sl = std.f32.sin(lean)
+            let gx = (wide.to_f32() * 0.5 - cx) / wide.to_f32() * 1.6 + 0.25 * std.f32.sin(time * 1.7 + id.to_f32())
+            let gy = (high.to_f32() * 0.5 - cy) / high.to_f32() * 1.4
+            let blink = std.f32.sin(time * 1.1 + id.to_f32() * 2.4)
+            let lid = smooth(5.4, 3.2, away) * (if blink > 0.985 { 0.1 } else { 1.0 })
+            let far = std.f32.exp(-0.26 * std.f32.max(0.0, away - 0.7))
+            let it = Eye { look_x: std.f32.max(-1.0, std.f32.min(1.0, gx * cl + gy * sl)), look_y: std.f32.max(-1.0, std.f32.min(1.0, gy * cl - gx * sl)), lid, pupil: 0.25, sore: 0.9, id: id.to_f32() * 3.7 + 2.0 }
+            let x0 = std.f32.max(0.0, cx - size * 1.6).to_u64()
+            let x1 = std.f32.max(0.0, std.f32.min(wide.to_f32() - 1.0, cx + size * 1.6)).to_u64()
+            let y0 = std.f32.max(0.0, cy - size * 1.6).to_u64()
+            let y1 = std.f32.max(0.0, std.f32.min(high.to_f32() - 1.0, cy + size * 1.6)).to_u64()
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let i = (y * wide + x) * 2
+                    if buf[i + 1] < away - 0.12 { continue }
+                    let dx = (x.to_f32() - cx) / size
+                    let dy = (y.to_f32() - cy) / size
+                    let seen = eye(it, dx * cl + dy * sl, dy * cl - dx * sl)
+                    if seen.tone <= -0.9 { continue }
+                    let tone = clamp01(seen.tone * far)
+                    buf[i] = if seen.red { 4.0 + tone } else { tone }
+                    buf[i + 1] = away
+                }
+            }
+        }
+    }
+    let step = std.f32.floor(time * 7.0).to_i32()
+    for y in 0..high {
+        for x in 0..wide {
+            let at = y * wide + x
+            let i = at * 2
+            let tone = buf[i]
+            let rule = grain(x, y, step)
+            let z = buf[i + 1]
+            let rim = (x > 0 && z - buf[i - 1] > 0.14 + 0.05 * z) || (y > 0 && z - buf[i - wide * 2 + 1] > 0.14 + 0.05 * z)
+            if tone >= 6.0 {
+                if rim { put(mut out, at, 30, 5, 10) } else { flesh_red(mut out, at, if tone > 8.0 { 1.0 } else { (tone - 6.0) * light }, if tone > 8.0 { light } else { 0.0 }, rule) }
+                continue
+            }
+            let red = tone >= 4.0
+            let shown = (if red { tone - 4.0 } else { tone }) * light
+            if !rim && shown > rule {
+                if red { put(mut out, at, 227, 33, 63) } else { let c = if shown > 0.55 + 0.35 * rule { 248u8 } else { 178u8 }; put(mut out, at, c, c - 4, c - 9) }
+            } else { out[at * 4 + 3] = 0 }
+        }
+    }
+}

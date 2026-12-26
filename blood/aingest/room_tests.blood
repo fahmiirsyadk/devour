@@ -1,0 +1,79 @@
+/// The limit for bodies that are still arriving (SPEC H18), without sockets.
+namespace aingest
+
+priv struct Shared { priv held: u64 = 0, priv most: u64, priv peak: u64 = 0, priv batches: u64 = 0 }
+
+priv layer Limited(shared: view std.sync.Mutex<Shared>): Intake {
+    fn offer(move batch: acore.Batch) -> acore.Admit { let n = batch.body.len(); shared.with { mut s => if n > 0 { s.batches += 1 } }; .Accepted }
+    fn reserve(bytes: u64) -> bool {
+        shared.with { mut s =>
+            let fits = s.held + bytes <= s.most
+            if fits { s.held += bytes; s.peak = std.num.max(s.peak, s.held) }
+            fits
+        }
+    }
+    // Giving back what nobody has is a mistake of the server.
+    fn give_back(bytes: u64) { shared.with { mut s => s.held = if bytes > s.held { 1_000_000_000 } else { s.held - bytes } } }
+}
+
+priv fn json_request(bytes: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("POST /v1/logs HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: $bytes\r\n\r\n{\"x\":\"")
+    for _ in 0..bytes - 8 { out.push_byte('a') }
+    out.push_str("\"}")
+    out
+}
+
+/// As the loop does after each turn.
+priv fn after_turn(mut peer: Peer, ended: bool) needs { Intake } { Intake.give_back(no_longer_reserved(mut peer, ended)) }
+
+priv fn in_parts(mut peer: Peer, config: ServerConfig, all: std.bytes.Bytes, to: u64, part: u64) needs { Intake, std.sys.Clock } {
+    let from: u64 = 0
+    while from < to && peer.conn.tx.is_empty() {
+        let end = std.num.min(from + part, to)
+        feed(mut peer, config, all.view_range(from, end), 1)
+        after_turn(mut peer, false)
+        from = end
+    }
+}
+
+test "H18: a body that does not fit is refused in the middle, and small ones still get in" {
+    let config = test_config(1_048_576)?
+    let shared = std.sync.Mutex.new(Shared { most: 300_000 })
+    provide { Limited(shared), At42 } {
+        let (first, second, small) = (open_peer(config, 0), open_peer(config, 0), open_peer(config, 0))
+        let large = json_request(250_000)
+        in_parts(mut first, config, large, 240_000, 16_384)
+        assert first.conn.tx.is_empty() && shared.with { mut s => s.held } > 200_000
+        in_parts(mut second, config, large, large.len(), 16_384)
+        assert sent_text(second).contains("429") && sent_text(second).contains("retry-after: 1") && sent_text(second).contains("arriving at once")
+        let little = json_request(16_000)
+        in_parts(mut small, config, little, little.len(), 16_384)
+        assert starts(small, "HTTP/1.1 200")
+        // The first one goes on, and leaves nothing behind.
+        feed(mut first, config, large.view_range(245_760, large.len()), 2)
+        let _ = first
+        after_turn(mut first, true)
+        after_turn(mut second, true)
+        after_turn(mut small, true)
+    }
+    let s = std.sync.Mutex.into_inner(move shared)
+    assert s.held == 0 && s.peak <= 300_000 && s.batches >= 1
+}
+
+test "H18 R10: whatever is cut off, everything reserved comes back" {
+    let config = test_config(1_048_576)?
+    let all = json_request(60_000)
+    for cut in 0..all.len() / 499 {
+        let shared = std.sync.Mutex.new(Shared { most: 1_000_000 })
+        provide { Limited(shared), At42 } {
+            let peer = open_peer(config, 0)
+            in_parts(mut peer, config, all, cut * 499, 7_001)
+            // Half of them time out first.
+            if cut % 2 == 0 { time_is_over(mut peer, config, at(1_000)); after_turn(mut peer, false) }
+            after_turn(mut peer, true)
+        }
+        let s = std.sync.Mutex.into_inner(move shared)
+        assert s.held == 0 && (cut * 499 < 40_000 || s.peak > 0)
+    }
+}

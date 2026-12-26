@@ -1,0 +1,191 @@
+/// OTLP in JSON to the same message in protobuf, by the table in
+/// `schema.blood`. So one reader (`read.blood`) is enough for both, and the same
+/// content gives the same result (SPEC D2).
+namespace aingest
+
+/// `body` must be an export request for `signal`, as `check` accepts it.
+priv fn to_protobuf(signal: acore.Signal, body: [u8]) -> std.bytes.Bytes fails { Invalid } {
+    let message: Msg = match signal { .Traces => .Traces, .Logs => .Logs, .Metrics => .Metrics }
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    let scratch = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(body.len)
+    try {
+        put_message(message, body, mut p, mut scratch, mut out)?
+    } catch {
+        std.json.Bad { .. } => fail Invalid { encoding: .Json, why: .Syntax { at: p.offset() } },
+        w => fail Invalid { encoding: .Json, why: w },
+    }
+    out
+}
+
+priv fn put_varint(mut out: std.bytes.Bytes, move n: u64) {
+    while n >= 0x80 {
+        out.push_byte(((n & 0x7f) | 0x80).to_u8())
+        n = n >> 7
+    }
+    out.push_byte(n.to_u8())
+}
+
+priv fn put_key(mut out: std.bytes.Bytes, number: u32, wire: u32) {
+    put_varint(mut out, ((number << 3) | wire).to_u64())
+}
+
+priv fn put_bytes(mut out: std.bytes.Bytes, number: u32, content: [u8]) {
+    put_key(mut out, number, LENGTH)
+    put_varint(mut out, content.len)
+    out.push_bytes(content)
+}
+
+priv fn put_message(message: Msg, body: [u8], mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { Why, std.json.Bad } {
+    if !(p.peek_kind()? is .Object) { fail wrong(p, .Object) }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let .Some(field) = field_by_name(message, raw) else {
+            p.skip_value()?
+            continue
+        }
+        if !field.repeated {
+            put_value(field, body, mut p, mut scratch, mut out)?
+            continue
+        }
+        match p.peek_kind()? {
+            .Null => p.read_null()?,
+            .Array => {
+                p.enter_array()?
+                while p.next_elem_kind()? is .Some(_) { put_value(field, body, mut p, mut scratch, mut out)? }
+            }
+            _ => fail wrong(p, .Array),
+        }
+    }
+}
+
+priv fn put_value(field: Shape, body: [u8], mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { Why, std.json.Bad } {
+    let found = p.peek_kind()?
+    if found is .Null {
+        p.read_null()?
+        return
+    }
+    let number = field.number
+    match field.kind {
+        .Message { of } => {
+            let inner = std.bytes.Bytes.new()
+            put_message(of, body, mut p, mut scratch, mut inner)?
+            put_bytes(mut out, number, inner)
+        }
+        .Text => {
+            if !(found is .Str) { fail wrong(p, .Text) }
+            put_bytes(mut out, number, p.read_str_bytes(mut scratch)?)
+        }
+        .Bool => {
+            put_key(mut out, number, VARINT)
+            out.push_byte(if p.read_bool()? { 1 } else { 0 })
+        }
+        .Int => {
+            let n = whole(found, body, mut p, mut scratch)?
+            put_key(mut out, number, VARINT)
+            put_varint(mut out, n)
+        }
+        .Fixed64 => {
+            let n = whole(found, body, mut p, mut scratch)?
+            put_key(mut out, number, EIGHT_BYTES)
+            out.push_u64_le(n)
+        }
+        .Fixed32 => {
+            let n = whole(found, body, mut p, mut scratch)?
+            put_key(mut out, number, FOUR_BYTES)
+            out.push_u32_le((n & 0xffff_ffff).to_u32())
+        }
+        .Double => {
+            let v = match found {
+                .Number => p.read_f64()?,
+                .Str => float_of(p.read_str_bytes(mut scratch)?) ?? { fail wrong(p, .Number) },
+                _ => fail wrong(p, .Number),
+            }
+            put_key(mut out, number, EIGHT_BYTES)
+            out.push_u64_le(v.to_bits())
+        }
+        .Bytes => {
+            if !(found is .Str) { fail wrong(p, .Base64) }
+            put_bytes(mut out, number, bytes_of(p.read_str_bytes(mut scratch)?) ?? { fail wrong(p, .Base64) })
+        }
+        .Id => {
+            if !(found is .Str) { fail wrong(p, .Hex) }
+            put_bytes(mut out, number, id_of(p.read_str_bytes(mut scratch)?) ?? { fail wrong(p, .Hex) })
+        }
+    }
+}
+
+/// The 64 bits of an integer, which is text or a number in JSON. One that does
+/// not fit is an error here: showing another number would be wrong (D2).
+priv fn whole(found: std.json.Kind, body: [u8], mut p: std.json.Pull, mut scratch: std.bytes.Bytes) -> u64 fails { Why, std.json.Bad } {
+    if found is .Str { return integer_of(p.read_str_bytes(mut scratch)?) ?? { fail wrong(p, .Integer) } }
+    if !(found is .Number) { fail wrong(p, .Integer) }
+    let from = p.offset()
+    let v = p.read_f64()?
+    // From the text, because an `f64` has only 53 bits.
+    if integer_of(body[from..p.offset()].trim_ascii()) is .Some(n) { return n }
+    // Such as 1e3.
+    if !is_whole(v) || v >= 9007199254740992.0 || v <= -9007199254740992.0 { fail wrong(p, .Integer) }
+    let n = v.to_i64()
+    if n < 0 { 0u64.wrapping_sub((-n).to_u64()) } else { n.to_u64() }
+}
+
+priv fn integer_of(text: [u8]) -> Option<u64> {
+    if !is_integer_text(text) { return .None }
+    let negative = text[0] == '-'
+    let n: u64 = 0
+    for i in after_sign(text, 0)..text.len {
+        let digit = (text[i] - '0').to_u64()
+        if n > (std.u64.MAX - digit) / 10 { return .None }
+        n = n * 10 + digit
+    }
+    if !negative { return .Some(n) }
+    if n > 9_223_372_036_854_775_808 { return .None }
+    .Some(0u64.wrapping_sub(n))
+}
+
+priv fn float_of(text: [u8]) -> Option<f64> {
+    if !is_number_text(text) { return .None }
+    let from = after_sign(text, 0)
+    let word = text[from..text.len]
+    let size: f64 = if is_word(word, b"nan") {
+        std.f64.NAN
+    } else if is_word(word, b"inf") || is_word(word, b"infinity") {
+        std.f64.INFINITY
+    } else {
+        std.num.parse_f64(std.bytes.to_str(word) ?? "") ?? { return .None }
+    }
+    .Some(if text[0] == '-' { -size } else { size })
+}
+
+/// Both alphabets, with or without padding.
+priv fn bytes_of(text: [u8]) -> Option<Vec<u8>> {
+    if !is_base64(text) { return .None }
+    let out: Vec<u8> = []
+    let bits: u32 = 0
+    let have: u32 = 0
+    for b in text {
+        if b == '=' { break }
+        let six: u8 = if b >= 'A' && b <= 'Z' { b - 'A' }
+            else if b >= 'a' && b <= 'z' { b - 'a' + 26 }
+            else if b >= '0' && b <= '9' { b - '0' + 52 }
+            else if b == '+' || b == '-' { 62 }
+            else { 63 }
+        bits = ((bits << 6) | six.to_u32()) & 0xffff
+        have += 6
+        if have >= 8 {
+            have -= 8
+            out.push(((bits >> have) & 0xff).to_u8())
+        }
+    }
+    .Some(out)
+}
+
+priv fn id_of(text: [u8]) -> Option<Vec<u8>> {
+    if !is_hex(text) { return .None }
+    .Some([hex_digit(text[2 * i]) * 16 + hex_digit(text[2 * i + 1]) for i in 0..text.len / 2])
+}
+
+priv fn hex_digit(b: u8) -> u8 {
+    if b <= '9' { b - '0' } else { std.text.ascii_lower(b) - 'a' + 10 }
+}

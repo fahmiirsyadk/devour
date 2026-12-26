@@ -1,0 +1,20 @@
+/// The program: `devour serve` and `devour key`.
+Package {
+    name: "devour"
+    entry: "devour.main"
+    deps: [
+        Dep { name: "acore", source: .Path { path: "../acore" }, caps: [] }
+        Dep { name: "aingest", source: .Path { path: "../aingest" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "awatch", source: .Path { path: "../awatch" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grin", source: .Path { path: "../grin" }, allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env, .Tty], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "astore", source: .Path { path: "../astore" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    // Only for `std.os.exit`, which ends the process when a write hangs (E4).
+    // No C code or symbol of our own.
+    ffi: Ffi {}
+    test_deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+    test_caps: [.Clock, .Scheduler]
+}

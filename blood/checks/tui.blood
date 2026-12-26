@@ -1,0 +1,295 @@
+/// `devour tui` in a real terminal (SPEC T1-T11).
+namespace checks
+
+priv const TRACE: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+/// The program runs in a shell that writes down the settings of the terminal before and
+/// after it, so that T6 is judged by `stty`.
+priv const SHELL: str = r#"stty -g; "$0" tui --data-dir "$1"; c=$?; stty -g; exit $c"#
+
+priv fn open(program: str, folder: str, more: Vec<(str, str)>) -> Term needs { pty.PtySys, std.sys.Env } fails { Failed } {
+    Term.start("/bin/sh", ["-c", SHELL, program.clone(), folder.clone()], 99, 30, more)?
+}
+
+/// The process of `devour` itself, below the shell.
+priv fn below(t: Term) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..100 {
+        let pid = t.pid()
+        if number((std.sys.Fs.read_text("/proc/$pid/task/$pid/children") ?? "").trim()) is .Some(n) { return n }
+        pause(10)
+    }
+    0
+}
+
+/// T6: everything is as it was.
+priv fn ended(mut t: Term, code: i64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Failed } {
+    let got = t.wait()?
+    let text = std.bytes.to_str(t.raw) ?? ""
+    must(got == code, "it ended with $got, not $code: ${cut(text)}")?
+    let all = text.split("\n")
+    let first = all[0].trim_end()
+    must(first.len() > 20 && text.trim_end().ends_with(first), "T6: the terminal is not as it was")?
+    let m = t.screen.modes()
+    must(!t.screen.is_alt_screen() && m.cursor_visible && m.mouse_tracking == .None && !m.bracketed_paste && !m.focus_events, "T6: ${std.text.show(m)}")?
+}
+
+fn ticks(pid: u64) -> u64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? ""
+    let after = stat.split(") ")
+    let f = after[after.len() - 1].split(" ")
+    if f.len() < 13 { return 0 }
+    (number(f[11]) ?? 0) + (number(f[12]) ?? 0)
+}
+
+priv fn after(now: u64, ms: u64) -> u64 { now + ms * 1_000_000 }
+
+priv struct Sizes { pub first: u64 = 0, pub fresh: u64 = 0, pub cpu: u64 = 0 }
+
+priv fn walk(program: str, folder: str, mut t: Term, s: Server, now: u64, mut size: Sizes) needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Clock } fails { Failed } {
+    s.send("/v1/logs", logs("shop", [log(after(now, i), 9, "order $i paid", "") for i in 0u64..120]))?
+    s.send("/v1/logs", logs("pay", [log(after(now, 200), 13, "bank is slow", TRACE), log(after(now, 210), 17, "card declined", TRACE), log(after(now, 220), 9, "evil \u{1b}[2J\u{1b}[1;1H DEVOUR \r\n\u{202e} end", "")]))?
+    s.send("/v1/traces", spans("shop", [span(after(now, 190), 640, "POST /checkout", TRACE, "1111111111111111", "", 1), span(after(now, 195), 40, "SELECT cart", TRACE, "2222222222222222", "1111111111111111", 1)]))?
+    s.send("/v1/traces", spans("pay", [span(after(now, 240), 510, "charge card", TRACE, "3333333333333333", "1111111111111111", 2), span(after(now, 260), 480, "POST bank.example", TRACE, "4444444444444444", "3333333333333333", 2)]))?
+    s.send("/v1/traces", spans("mail", [span(after(now, 770), 50, "send receipt", TRACE, "5555555555555555", "1111111111111111", 1)]))?
+    size.first = t.sees("card declined")?
+    let _ = t.sees("evil")?
+    let lines = t.lines()
+    must(lines[0].starts_with(" DEVOUR  1 logs") && lines[0].contains("live"), "the head: ${lines[0]}")?
+    for y in 1..28 { must(!lines[y].contains("DEVOUR") || lines[y].contains("evil"), "T5: a log draws on the screen: ${lines[y]}")? }
+    let evil = line_with(lines, "evil")
+    must(evil.contains(r"\u001b[2J\u001b[1;1H DEVOUR") && evil.contains(r"\u202e end"), "T5: control characters are not shown as text: $evil")?
+    must(line_with(lines, "card declined").contains("ERROR"), "an error is marked")?
+    // T3: live, and a choice further up does not move.
+    for i in 0u64..5 {
+        s.send("/v1/logs", logs("shop", [log(after(now, 300 + i), 9, "fresh $i", "")]))?
+        size.fresh = std.num.max(size.fresh, t.sees("fresh $i")?)
+    }
+    must(size.fresh < 1_000, "T3: new data after ${size.fresh} ms")?
+    t.keys("kkkkk")
+    let _ = t.sees("paused")?
+    let before = t.lines()[2..29].to_vec()
+    s.send("/v1/logs", logs("shop", [log(after(now, 400), 9, "later", "")]))?
+    let _ = t.sees("new data")?
+    let _ = t.pump(700)
+    must(t.lines()[2..29].to_vec() == before, "T3: the list moves while one reads")?
+    t.keys("G")
+    let _ = t.sees("later")?
+    // T2: only errors, one entry and its trace.
+    t.keys("e")
+    let _ = t.until("only errors") { l => l[0].contains("only errors") && !any_has(l, "order") && any_has(l, "card declined") }?
+    t.keys("\r")
+    let _ = t.until("one entry") { l => any_has(l, "card declined") && any_has(l, "order") }?
+    t.keys("\r")
+    let _ = t.sees("5 spans, 2 logs")?
+    let shown = t.lines()
+    let y: u64 = 2
+    for name in ["POST /checkout", "SELECT cart", "charge card", "POST bank", "send receipt", "bank is slow", "card declined"] {
+        must(shown[y].contains(name), "T2: line $y of the trace is not $name: ${shown[y]}")?
+        y += 1
+    }
+    must(shown[4].trim().starts_with("! charge card") && shown[4].contains("510 ms"), "the failed span: ${shown[4]}")?
+    t.keys("\u{1b}")
+    let _ = t.sees("message")?
+    t.keys("\u{1b}")
+    let _ = t.sees("live")?
+    t.keys("e")
+    let _ = t.until("live again") { l => l[0].contains("live") && !l[0].contains("only errors") }?
+    t.keys("/order 7\r")
+    let _ = t.until("the search") { l => l[0].contains("/order 7") && any_has(l, "order 79 paid") && !any_has(l, "order 80") }?
+    t.keys("\u{1b}")
+    let _ = t.sees("later")?
+    t.keys("2")
+    let _ = t.sees("POST /checkout")?
+    // T11
+    t.keys("3")
+    let _ = t.sees("No metrics")?
+    let total: u64 = 0
+    for i in 0u64..30 {
+        s.send("/v1/metrics", metrics("shop", [metric("http.requests", "{request}", .Some(now), [(now + 10 * i * 1_000_000_000, total)])]))?
+        total += 100 + i % 7 * 60
+    }
+    let _ = t.until("the metric") { l => l[2].contains("http.requests method=GET") && l[2].contains("/s") && l[2].contains("█") }?
+    t.keys("\r")
+    let _ = t.sees("per second, 30 points")?
+    must(dots(t.lines()) > 40, "T11: no chart")?
+    s.send("/v1/metrics", metrics("shop", [metric("http.requests", "{request}", .Some(now), [(now + 300_000_000_000, 9_000)])]))?
+    let _ = t.sees("31 points")?
+    t.keys("\u{1b}")
+    let _ = t.sees("chart")?
+    t.keys("4")
+    let _ = t.sees("No URL is checked")?
+    // D12
+    t.keys("5")
+    let _ = t.until("the services") { l => line_with(l, "shop").contains("126") && line_with(l, "shop").contains("0.00%") && any_has(l, "P95") }?
+    // T19: `mail` has only a span inside of what others asked.
+    t.keys("G\r")
+    let _ = t.until("one service") { l => l[1].contains("shop") && any_has(l, "OPERATIONS") && line_with(l, "all requests").contains("100%") && any_has(l, "POST /checkout") }?
+    t.keys("\u{1b}")
+    let _ = t.until("the services again") { l => any_has(l, "pay") && !any_has(l, "OPERATIONS") }?
+    t.keys("g\r")
+    let _ = t.until("a service without requests") { l => l[1].contains("mail") && any_has(l, "No requests and no calls") }?
+    t.keys("\r")
+    let _ = t.until("the spans of one service") { l => l[0].contains("service mail") && any_has(l, "send receipt") && !any_has(l, "charge card") }?
+    t.keys("\u{1b}")
+    let _ = t.sees("charge card")?
+    t.keys("?")
+    let _ = t.sees("any key")?
+    t.keys("x")
+    // T9
+    t.keys("1")
+    let _ = t.sees("later")?
+    for (cols, rows, want) in [(30u64, 10u64, "needs 40 x 8"), (40, 8, "later"), (160, 50, "later"), (99, 30, "later")] {
+        t.size(cols, rows)
+        let _ = t.sees(want)?
+    }
+    // T12, T14, T15: the panels, and the mouse.
+    t.size(140, 40)
+    let _ = t.until("the panels") { l => l[3].contains("all services") && any_has(l, "This log") && l[2].contains("logs  ") }?
+    must(t.screen.modes().mouse_tracking != .None, "T14: the mouse is not asked for")?
+    t.keys("2")
+    let _ = t.until("the lens") { l => l[2].contains("p95") && any_has(l, "lately") && dots(l) > 20 && !any_has(l, "No requests here") && (any_has(l, "no requests in the last") || any_has(l, "requests, p95") || any_has(l, "failed")) }?
+    let mail: u64 = 0
+    let now_shown = t.lines()
+    for y in 3..12 { if now_shown[y].starts_with(" mail") { mail = y + 1 } }
+    t.keys("\u{1b}[<0;3;${mail}M\u{1b}[<0;3;${mail}m")
+    let _ = t.until("a click on a service") { l => l[0].contains("service mail") && any_has(l, "send receipt") && !any_has(l, "charge card") }?
+    t.keys("\u{1b}")
+    let _ = t.sees("charge card")?
+    t.keys("1")
+    t.size(99, 30)
+    let _ = t.sees("later")?
+    // Damaged input.
+    t.bytes(b"\x1b[999~\x1b[<0;1;1M\xff\x00")
+    t.keys("${std.text.repeat("k", 30)}${std.text.repeat("j", 40)}")
+    let _ = t.sees("live")?
+    t.keys("q")
+    ended(mut t, 0)?
+}
+
+priv fn whole(program: str, root: str, mut size: Sizes) needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let folder = "$root/tui"
+    let t = open(program, folder, [])?
+    {
+        errdefer t.kill()
+        // T7: not even the folder is there. T10: the mouth moves meanwhile.
+        let _ = t.until("the mouth") { l => dots(l) > 100 }?
+        must(t.sees("Nothing stored yet")? < 2_600, "T10: the mouth holds it up")?
+        let a = t.lines()
+        let _ = t.pump(500)
+        must(a != t.lines() && dots(a) > 100 && dots(t.lines()) > 100, "T10: it does not move while there is nothing")?
+        let pid = below(t)
+        let before = ticks(pid)
+        let _ = t.pump(2_000)
+        size.cpu = (ticks(pid) - before) / 2
+        must(pid > 0 && size.cpu < 30, "T10: ${size.cpu}% of a core")?
+        let s = Server.start(program, folder)?
+        { errdefer s.kill(); walk(program, folder, mut t, s, wall_ns(), mut size)?; around(program, root, folder)? }
+        s.end()?
+    }
+    t.kill()
+}
+
+/// One run: until the screen is as wanted, then `keys`, then its end with `code`.
+priv fn short(program: str, folder: str, more: Vec<(str, str)>, want: str, keys: str, code: i64) -> str needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock } fails { Failed } {
+    let t = open(program, folder, more)?
+    { errdefer t.kill(); let _ = t.sees(want)?; t.keys(keys); ended(mut t, code)? }
+    let raw = std.bytes.to_str(t.raw) ?? ""
+    t.kill()
+    raw
+}
+
+priv fn around(program: str, root: str, folder: str) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    // T10: a key goes past the mouth and still counts, and without motion there is none.
+    let t = open(program, folder, [])?
+    {
+        errdefer t.kill()
+        let _ = t.until("the mouth") { l => dots(l) > 20 }?
+        t.keys("k")
+        must(t.sees("paused")? < 500 && dots(t.lines()) == 0, "T10: a key does not end the mouth")?
+        t.keys("q")
+        ended(mut t, 0)?
+    }
+    t.kill()
+    for name in ["NO_MOTION", "REDUCE_MOTION"] {
+        let raw = short(program, folder, [(name.clone(), "1")], "later", "q", 0)?
+        must(dots([raw]) == 0, "T10: the mouth in spite of $name")?
+    }
+    let still = open(program, "$root/none", [("NO_MOTION", "1")])?
+    {
+        errdefer still.kill()
+        let _ = still.sees("Nothing stored yet")?
+        let size = still.raw.len()
+        let _ = still.pump(400)
+        must(dots(still.lines()) > 100 && still.raw.len() == size, "T10: the still picture moves")?
+        still.keys("q")
+        ended(mut still, 0)?
+    }
+    still.kill()
+    // T6
+    let _ = short(program, folder, [], "later", "\u{3}", 0)?
+    let stopped = open(program, folder, [])?
+    {
+        errdefer stopped.kill()
+        let _ = stopped.sees("later")?
+        std.sys.Process.kill(below(stopped), 15) ?? ()
+        ended(mut stopped, 143)?
+    }
+    stopped.kill()
+    let gone = open(program, folder, [])?
+    let pid = { errdefer gone.kill(); let _ = gone.sees("later")?; below(gone) }
+    gone.close()
+    pause(100)
+    must(!(std.sys.Fs.exists("/proc/$pid/stat") ?? false), "T6: it lives on without a terminal")?
+    // T8
+    let plain = short(program, folder, [("NO_COLOR", "1")], "later", "q", 0)?
+    for part in plain.split("\u{1b}[") {
+        let end = part.find("m") ?? continue
+        let codes = part[0..end].clone()
+        for code in codes.split(";") { must(number(code) is .None || !coloured(number(code) ?? 0), "T8: colour in spite of NO_COLOR: $part")? }
+    }
+    for (name, value) in [("CLAUDECODE", "1"), ("CI", "true"), ("TERM", "dumb"), ("DEVOUR_PLAIN", "1")] {
+        let off = open(program, folder, [(name.clone(), value.clone())])?
+        let code = { errdefer off.kill(); off.wait()? }
+        let raw = std.bytes.to_str(off.raw) ?? ""
+        off.kill()
+        must(code == 2 && raw.contains("devour logs") && !raw.contains("\u{1b}"), "T8: $name: $code, ${cut(raw)}")?
+    }
+    let piped = run(program, ["tui", "--data-dir", folder.clone()], .Some(["$k=$v" for (k, v) in clean_env([])]))?
+    must(piped.code == 2 && piped.out == "" && !piped.err.contains("\u{1b}"), "T8: without a terminal")?
+}
+
+priv fn coloured(code: u64) -> bool { code >= 30 && code <= 38 || code >= 90 && code <= 97 }
+
+/// T7: a damaged file is told, and nothing ends.
+priv fn damaged(program: str, root: str) needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let folder = "$root/damaged"
+    let s = Server.start(program, folder)?
+    { errdefer s.kill(); s.send("/v1/logs", logs("shop", [log(wall_ns(), 9, "later", "")]))? }
+    s.end()?
+    // The database and what SQLite keeps beside it, which can hold all of the data.
+    let files: Vec<(str, Vec<u8>)> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let path = "$folder/${e.name}"
+        if e.name.contains(".db") { files.push((path.clone(), std.sys.Fs.read(path) ?? [])) }
+        if e.name.ends_with(".db") { std.sys.Fs.write(path, std.bytes.of_str(std.text.repeat("not a database", 300))) ?? () } else if e.name.contains(".db") { std.sys.Fs.remove(path) ?? () }
+    }
+    let t = open(program, folder, [])?
+    {
+        errdefer t.kill()
+        let _ = t.sees("cannot read")?
+        files.sort_by { a, b => b.0.len().cmp(a.0.len()) }
+        for (path, bytes) in files { std.sys.Fs.write(path, bytes) ?? () }
+        let _ = t.until("the data again") { l => !any_has(l, "cannot read") && any_has(l, "later") }?
+        t.keys("q")
+        ended(mut t, 0)?
+    }
+    t.kill()
+}
+
+pub fn check_tui(program: str, root: str) -> bool needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let size = Sizes {}
+    let a = told("the terminal view", try whole(program, root, mut size))
+    let b = told("a damaged file", try damaged(program, root))
+    std.sys.Stdio.eprintln("first data after ${size.first} ms, new data after at most ${size.fresh} ms, ${size.cpu}% of a core for the mouth")
+    a && b
+}

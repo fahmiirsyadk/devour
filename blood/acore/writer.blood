@@ -1,0 +1,77 @@
+namespace acore
+
+/// Largest writer batch (SPEC C5).
+pub const MAX_BATCH: u64 = 10_000
+/// First and longest delay between attempts (SPEC S4).
+pub const FIRST_RETRY_MS: u64 = 100
+pub const LONGEST_RETRY_MS: u64 = 5_000
+
+/// The batch size is not in `1..=MAX_BATCH` (C5).
+@derive(Copy, std.Eq, std.Show)
+pub struct BatchSizeOutOfRange { pub batch_max: u64 }
+
+pub fn BatchSizeOutOfRange.message(e: BatchSizeOutOfRange) -> str {
+    "writer batch size ${e.batch_max} is outside 1..=${MAX_BATCH}"
+}
+
+/// Holds the items taken from the queue that are not durable yet. They leave
+/// only through `synced`, so a failed write is always tried again with the same
+/// items (S4). Pure: the storage adapter writes, and sleeps the returned delay.
+pub struct BatchWriter<T: Discard> {
+    priv pending: Vec<T>,
+    priv batch_max: u64,
+    priv failures: u32,
+}
+
+/// `batch_max` must be in `1..=MAX_BATCH` (C5).
+pub fn BatchWriter.new<T>(batch_max: u64) -> BatchWriter<T> fails { BatchSizeOutOfRange } {
+    if batch_max < 1 || batch_max > MAX_BATCH { fail BatchSizeOutOfRange { batch_max } }
+    BatchWriter { pending: Vec.with_capacity<T>(batch_max), batch_max, failures: 0 }
+}
+
+/// Takes the next batch, oldest first (S3). Does nothing while the previous
+/// batch is not durable (S4). Says whether there is something to write.
+pub fn BatchWriter.fill<T: std.Storable>(mut w: BatchWriter<T>, mut queue: Ring<T>) -> bool {
+    if w.pending.is_empty() {
+        while w.pending.len() < w.batch_max {
+            let .Some(item) = queue.take() else { break }
+            w.pending.push(item)
+        }
+    }
+    !w.pending.is_empty()
+}
+
+/// What has to be written, in order. A view: nothing is copied.
+pub fn BatchWriter.pending<T>(w: BatchWriter<T>) -> [T] { w.pending.view_of() }
+
+/// The same, for a storage that borrows parts of the items while it writes. It
+/// must leave them as they were: a retry brings them again (S4).
+pub fn BatchWriter.pending_mut<T>(mut w: BatchWriter<T>) -> [T] { w.pending.view_of_mut() }
+
+/// The pending batch is durable. Drops it and returns its size.
+pub fn BatchWriter.synced<T>(mut w: BatchWriter<T>) -> u64 {
+    let count = w.pending.len()
+    w.pending.clear()
+    w.failures = 0
+    count
+}
+
+/// The write failed. Keeps the batch and returns the milliseconds to wait
+/// before the next attempt: 100, doubling, at most 5000 (S4).
+pub fn BatchWriter.failed<T>(mut w: BatchWriter<T>) -> u64 {
+    let delay = FIRST_RETRY_MS
+    // Six doublings already pass the limit, so the loop is short.
+    for _ in 0..std.num.min(w.failures, 6) { delay = delay * 2 }
+    w.failures = w.failures.saturating_add(1)
+    std.num.min(delay, LONGEST_RETRY_MS)
+}
+
+/// Failed attempts since the last durable batch.
+pub fn BatchWriter.failures<T>(w: BatchWriter<T>) -> u32 { w.failures }
+
+// Here and not in writer_tests.blood: only this namespace may set `failures`.
+test "S4: the failure count stops at its largest value" {
+    let w = BatchWriter.new<u8>(1)?
+    w.failures = std.u32.MAX
+    assert w.failed() == LONGEST_RETRY_MS && w.failures() == std.u32.MAX
+}

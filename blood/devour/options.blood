@@ -1,0 +1,170 @@
+/// Options of `devour serve` (SPEC C4-C11).
+namespace devour
+
+pub const SERVE_HELP: str = "Receive logs, traces and metrics and store them in SQLite: OTLP over HTTP and
+gRPC, Prometheus remote write (/api/v1/write) and Loki push (/loki/api/v1/push).
+
+USAGE: devour serve [options]
+
+OPTIONS:
+  --listen <address>          can be given 4 times; each takes everything above;
+                              default 127.0.0.1:4318 and 127.0.0.1:4317
+  --data-dir <directory>      default devour-data
+  --retention-days <number>   keep today and the newest days before it, this many in
+                              all, and delete older ones; default: delete nothing
+  --uptime <file>             check URLs, judge alerts on logs and metrics, report trouble, and
+                              fetch pages of /metrics (see `devour uptime --help`)
+  --ingest-key-hash <hash>    from `devour key`; required unless on loopback
+  --secrets <policy>          mask (default): passwords, tokens and the like are replaced
+                              by * before they are stored; keep: store all as it comes
+  --secret-name <word>        extra attribute/key suffix to mask (repeatable, up to 64)
+  --overflow <policy>         reject (default) or drop_oldest
+  --memory <MiB>              most memory for telemetry that arrives or waits to be stored,
+                              default 64; beyond it senders are told to try again
+  --queue <batches>           most batches waiting, default 256
+  --batch <batches>           batches per transaction, default 16
+  --max-body <bytes>          per request, default 4194304
+  --max-connections <number>  default 64
+  --client-timeout-ms <ms>    default 10000
+  --threads <number>          server threads, 1 to 4, default 2
+  --write-timeout-ms <ms>     when storage counts as stalled, default 5000
+
+SIGTERM or Ctrl-C stores what was accepted and stops within 10 seconds. The
+exit code is 1 if something was lost.
+"
+
+/// Half of what `bsqlite` was seen to accept.
+priv const MAX_TRANSACTION: u64 = 536_870_912
+
+pub struct BadOption { pub message: str }
+
+pub struct Options {
+    pub server: aingest.ServerConfig,
+    pub data_dir: str,
+    /// The settings file of the uptime checks.
+    pub uptime: Option<str>,
+    /// `None`: nothing is ever deleted (R6).
+    pub retention_days: Option<u32>,
+    pub overflow: acore.OverflowPolicy,
+    pub queue: u64,
+    pub batch: u64,
+    pub write_timeout_ms: u64,
+    /// Most bytes of telemetry in memory at once, and how they are shared (C19).
+    pub memory: u64,
+    pub room: Room,
+}
+
+priv const MIB: u64 = 1_048_576
+priv const USUAL_MEMORY: u64 = 64 * MIB
+/// What a batch can have besides its body.
+priv const BESIDES: u64 = 262_144
+
+/// C19: of all memory first what is always needed. `None` as `wanted` takes the usual size,
+/// or more if that is not enough.
+priv fn share_memory(wanted: Option<u64>, max_body: u64, connections: u64, threads: u64) -> (u64, Room) fails { BadOption } {
+    // A thread can hold a body unpacked, converted, and read for its note; the writer one compressed, with spare room.
+    let aside = (3 * threads + 2) * max_body + connections * aingest.FREE_ROOM
+    let largest = max_body + BESIDES
+    let least = aside + max_body + 2 * largest
+    let memory = wanted ?? std.num.max(USUAL_MEMORY, least)
+    if memory < least { fail BadOption { message: "--memory ${memory / MIB}: these settings need at least ${(least + MIB - 1) / MIB} MiB; a smaller --max-body, --threads or --max-connections needs less" } }
+    let shared = memory - aside
+    let arriving = std.num.min(shared / 2, shared - 2 * largest)
+    (memory, Room { arriving, queued: shared - arriving, largest })
+}
+
+priv fn number(name: str, text: str) -> u64 fails { BadOption } {
+    std.num.parse_u64(text) ?? { fail BadOption { message: "$name $text: not a whole number" } }
+}
+
+priv fn address_of(text: str) -> std.sys.SocketAddr fails { BadOption } {
+    try { std.sys.SocketAddr.parse(text)? } catch { _ => fail BadOption { message: "--listen $text: not an address and port" } }
+}
+
+/// Checks everything, so that later steps cannot meet a bad setting.
+pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
+    let listen: Vec<str> = []
+    let data_dir = "devour-data"
+    let key: Option<aingest.KeyHash> = .None
+    let overflow = acore.OverflowPolicy.default()
+    let queue: u64 = 256
+    let batch: u64 = 16
+    let max_body: u64 = 4_194_304
+    let connections: u64 = 64
+    let client_ms: u64 = 10_000
+    let write_ms: u64 = 5_000
+    let threads: u64 = 2
+    let retention: Option<u32> = .None
+    let uptime: Option<str> = .None
+    let keep = false
+    let secret_names: Vec<str> = []
+    let wanted: Option<u64> = .None
+    let i: u64 = 0
+    while i < args.len {
+        let name = args[i].clone()
+        if i + 1 == args.len { fail BadOption { message: "$name needs a value, or is not an option" } }
+        let value = args[i + 1].clone()
+        i += 2
+        match name {
+            "--listen" => listen.push(value),
+            "--data-dir" => data_dir = value,
+            // Without the value: it may be a key given by mistake.
+            "--ingest-key-hash" => key = .Some(try { aingest.KeyHash.parse(value)? } catch { e => fail BadOption { message: "$name: ${e.message}" } }),
+            "--uptime" => uptime = .Some(value),
+            "--retention-days" => {
+                let days = number(name, value)?
+                if days < 1 || days > acore.MAX_RETENTION_DAYS.to_u64() { fail BadOption { message: "$name $days is outside 1..=${acore.MAX_RETENTION_DAYS}" } }
+                retention = .Some(days.to_u32())
+            }
+            "--secrets" => match value {
+                "mask" => keep = false,
+                "keep" => keep = true,
+                _ => fail BadOption { message: "--secrets $value: use mask or keep" },
+            }
+            "--secret-name" => secret_names.push(value),
+            "--overflow" => overflow = try { acore.OverflowPolicy.parse(value)? } catch { e => fail BadOption { message: "$name: ${e.message()}" } },
+            "--memory" => {
+                let mib = number(name, value)?
+                if mib < 16 || mib > 65_536 { fail BadOption { message: "--memory $mib is outside 16..=65536 MiB" } }
+                wanted = .Some(mib * MIB)
+            }
+            "--queue" => queue = number(name, value)?,
+            "--batch" => batch = number(name, value)?,
+            "--max-body" => max_body = number(name, value)?,
+            "--max-connections" => connections = number(name, value)?,
+            "--client-timeout-ms" => client_ms = number(name, value)?,
+            "--threads" => threads = number(name, value)?,
+            "--write-timeout-ms" => write_ms = number(name, value)?,
+            _ => fail BadOption { message: "unknown option $name" },
+        }
+    }
+    // C15: where clients of OTLP look for HTTP and for gRPC.
+    if listen.len() == 0 { listen = ["127.0.0.1:4318", "127.0.0.1:4317"] }
+    let server = try { aingest.ServerConfig.new(address_of(listen[0])?, key, max_body, connections, client_ms)?.with_threads(threads)? } catch {
+        aingest.BadSetting { message } => fail BadOption { message }
+        BadOption { message } => fail BadOption { message }
+    }
+    for i in 1..listen.len() {
+        server = try { server.also_on(address_of(listen[i])?)? } catch {
+            aingest.BadSetting { message } => fail BadOption { message }
+            BadOption { message } => fail BadOption { message }
+        }
+    }
+    if keep { server = server.keeping_secrets() }
+    for name in secret_names {
+        server = try { server.with_secret_name(name)? } catch {
+            aingest.BadSetting { message } => fail BadOption { message }
+        }
+    }
+    if queue < 1 || queue > acore.MAX_QUEUE_CAPACITY { fail BadOption { message: acore.CapacityOutOfRange { capacity: queue }.message() } }
+    if batch < 1 || batch > acore.MAX_BATCH { fail BadOption { message: acore.BatchSizeOutOfRange { batch_max: batch }.message() } }
+    // One row and one transaction of `bsqlite` have a limit. A batch above it
+    // could never be stored, and would be tried again forever (S4).
+    if max_body > astore.MAX_BODY { fail BadOption { message: "--max-body $max_body: at most ${astore.MAX_BODY} bytes can be stored" } }
+    if batch * max_body > MAX_TRANSACTION { fail BadOption { message: "--batch $batch times --max-body $max_body is more than the $MAX_TRANSACTION bytes that one transaction can take" } }
+    // C6
+    if write_ms < 100 || write_ms > 60_000 { fail BadOption { message: "write timeout $write_ms ms is outside 100..=60000" } }
+    // All limits were checked above, so this cannot overflow.
+    let (memory, room) = share_memory(wanted, max_body, connections, threads)?
+    Options { server, data_dir, uptime, retention_days: retention, overflow, queue, batch, write_timeout_ms: write_ms, memory, room }
+}

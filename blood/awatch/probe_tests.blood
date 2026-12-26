@@ -1,0 +1,64 @@
+namespace awatch
+
+test "U1: resolve_redirect handles relative, absolute, and refuses non-http schemes" {
+    assert resolve_redirect("https://a.example/dir/page?x=1", "https://b.example/ok") == .Some("https://b.example/ok")
+    assert resolve_redirect("https://a.example/dir/page?x=1", "/health#top") == .Some("https://a.example/health")
+    assert resolve_redirect("https://a.example/dir/page?x=1", "next") == .Some("https://a.example/dir/next")
+    assert resolve_redirect("https://a.example/dir/page?x=1", "?ok=1") == .Some("https://a.example/dir/page?ok=1")
+    assert resolve_redirect("https://a.example/dir/page", "//other.example/x") == .Some("https://other.example/x")
+    assert resolve_redirect("http://a.example:8080", "status") == .Some("http://a.example:8080/status")
+    assert resolve_redirect("https://a.example/", "file:///etc/passwd").is_none()
+    assert resolve_redirect("https://a.example/", "javascript:alert(1)").is_none()
+    assert resolve_redirect("https://a.example/", "   ").is_none()
+    assert resolve_redirect("https://a.example/", "/bad\r\nheader").is_none()
+}
+
+priv fn redir(status: u16, to: str) -> http.StubReply fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    h.append("location", to)?
+    .Ok { status, headers: h }
+}
+
+test "U1: url check follows redirects up to limit, respects expect_status, and leaks no bodies" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url { url: "https://a.example/to-ok" }, reply: redir(302, "/ok")? })
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url { url: "https://a.example/ok" }, reply: .Ok { status: 200 } })
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url { url: "https://a.example/to-bad" }, reply: redir(301, "/fail")? })
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url { url: "https://a.example/fail" }, reply: .Ok { status: 500 } })
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url { url: "https://a.example/loop" }, reply: redir(307, "/loop")? })
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url { url: "https://a.example/bad-scheme" }, reply: redir(302, "file:///etc/passwd")? })
+
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        // 302 -> 200 is Up
+        assert get("https://a.example/to-ok", .None, deadline).is_none()
+        // 301 -> 500 is Down with final status
+        assert get("https://a.example/to-bad", .None, deadline) == .Some("status 500")
+        // Expecting 301 directly succeeds without following
+        assert get("https://a.example/to-bad", .Some(301), deadline).is_none()
+        // Redirect loop fails with too many redirects
+        assert get("https://a.example/loop", .None, deadline) == .Some("too many redirects")
+        // Non-http redirect target fails cleanly
+        assert get("https://a.example/bad-scheme", .None, deadline) == .Some("bad redirect")
+        // Zero leaked body handles across every hop
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "U8 U3: tcp check works over IPv6 loopback, enforces allow_private, and reports closed port" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let addr = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let up_cfg = Config.parse(std.bytes.of_str("{\"allow_private_addresses\":true,\"checks\":[{\"name\":\"v6\",\"tcp\":\"[::1]:$port\",\"every_seconds\":10,\"timeout_ms\":1000}]}"))?
+        let priv_cfg = Config.parse(std.bytes.of_str("{\"checks\":[{\"name\":\"v6\",\"tcp\":\"[::1]:$port\",\"every_seconds\":10,\"timeout_ms\":1000}]}"))?
+        // Open IPv6 loopback port succeeds when allow_private is true, and is blocked when false.
+        let open_res = up_cfg.targets[0].look()
+        let blocked_res = priv_cfg.targets[0].look()
+        std.sys.Net.close_quiet(move listener)
+        assert open_res.is_none()
+        assert blocked_res == .Some("private address, not allowed in the settings")
+        // After closing the listener, the same IPv6 port reports no connection.
+        assert up_cfg.targets[0].look() == .Some("no connection")
+    }
+}

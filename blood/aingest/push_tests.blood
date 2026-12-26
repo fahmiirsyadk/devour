@@ -1,0 +1,159 @@
+/// What Prometheus and the clients of Loki push, read back as Devour shows it.
+/// `checks/ingest.blood` uses the real programs.
+namespace aingest
+
+priv fn field(number: u32, content: [u8]) -> std.bytes.Bytes { let out = std.bytes.Bytes.new(); put_bytes(mut out, number, content); out }
+
+priv fn both(a: [u8], b: [u8]) -> std.bytes.Bytes { let out = std.bytes.Bytes.new(); out.push_bytes(a); out.push_bytes(b); out }
+
+priv fn pair(number: u32, name: str, value: str) -> std.bytes.Bytes { field(number, both(field(1, std.bytes.of_str(name)), field(2, std.bytes.of_str(value)))) }
+
+/// A series of `WriteRequest`.
+priv fn series(labels: [(str, str)], samples: [(f64, u64)]) -> std.bytes.Bytes {
+    let s = std.bytes.Bytes.new()
+    for (name, value) in labels { s.push_bytes(pair(1, name, value)) }
+    for (value, ms) in samples {
+        let x = std.bytes.Bytes.new()
+        put_fixed(mut x, 1, value.to_bits())
+        put_number(mut x, 2, ms)
+        put_bytes(mut s, 2, x)
+    }
+    field(1, s)
+}
+
+test "H13 samples keep their names, labels, values and times" {
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(series([("__name__", "http_requests_total"), ("code", "200"), ("instance", "a:80"), ("job", "shop")], [(5.0, 1000), (7.5, 2000)]))
+    m.push_bytes(series([("__name__", "queue_size"), ("instance", "a:80"), ("job", "shop")], [(std.f64.from_bits(STALE), 3000)]))
+    m.push_bytes(series([("__name__", "http_requests_total"), ("code", "500"), ("instance", "a:80"), ("job", "shop")], [(1.0, 1000)]))
+    m.push_bytes(series([("__name__", "up"), ("instance", "b:80"), ("job", "bank")], [(1.0, 1000)]))
+    m.push_bytes(field(3, b"\x08\x01")) // metadata
+    let p = from_remote_write(m, 100_000)?
+    assert p.records == 5 && p.left_out is .None
+    check(.Metrics, .Protobuf, p.body)?
+    let got = read_points(.Protobuf, p.body, Filter {})?
+    let text = [point_text(x) for x in got]
+    assert text == [
+        "shop http_requests_total 1000000000 up 5.0 code=200;", "shop http_requests_total 2000000000 up 7.5 code=200;", "shop http_requests_total 1000000000 up 1.0 code=500;",
+        "shop queue_size 3000000000 gauge none ", "bank up 1000000000 gauge 1.0 "]
+}
+
+priv fn point_text(x: PointEntry) -> str {
+    let kind = if x.monotonic { "up" } else { x.kind.text() }
+    let value = if x.value is .Some(v) { v.text.clone() } else { "none" }
+    "${x.service} ${x.name} ${x.time_ns} $kind $value ${join_all(x.attributes)}"
+}
+
+test "H13 what cannot be stored is counted, and the rest is stored" {
+    let m = series([("job", "x")], [(1.0, 1)])
+    let odd = both(pair(1, "__name__", "h"), field(4, []))
+    m.push_bytes(field(1, odd))
+    m.push_bytes(series([("__name__", "ok")], [(1.0, 1)]))
+    let p = from_remote_write(m, 100_000)?
+    assert p.records == 1
+    assert p.left_out == .Some("stored 1 samples, but not 1 native histograms and 1 series without a name")
+    assert from_remote_write([], 1024)?.records == 0
+    let small = try from_remote_write(series([("__name__", "ok")], [(1.0, i) for i in 0..100]), 1024)
+    assert small is .Err(r) && r.status == 413
+    let cut = try from_remote_write(m.view_range(0, m.len() - 1), 100_000)
+    assert cut is .Err(r) && r.status == 400
+}
+
+test "H13 half a million tiny series do not block the server" {
+    provide { std.sys.Host } {
+        let m = std.bytes.Bytes.new()
+        for i in 0..150_000u64 { m.push_bytes(series([("__name__", "n$i")], [])) }
+        let from = std.sys.Clock.now()
+        let done = try from_remote_write(m, 4_194_304)
+        assert done is .Err(r) && r.status == 413 || done is .Ok(_)
+        assert std.sys.Clock.now() - from < 5_000_000_000
+    }
+}
+
+priv fn shown(p: Pushed) -> Vec<str> fails { Invalid } {
+    [ "${e.service}|${e.time_ns}|${e.severity}${e.severity_text}|${e.body.text}|${e.trace_id}|${join_all(e.attributes)}" for e in read_logs(.Protobuf, p.body, Filter {})? ]
+}
+
+priv fn join_all(all: Vec<Attribute>) -> str {
+    let out = ""
+    for a in all { out.push("${a.key}=${a.value.text};") }
+    out
+}
+
+test "H14 JSON and protobuf give the same logs" {
+    let json = r#"{"streams":[{"values":[["1700000000000000001","line \"one\"",{"trace_id":"0af7651916cd43dd8448eb211c80319c","user":"7"}],["2","level=warn x"]],"stream":{"job":"j","app":"shop","level":"error"}},{"stream":{},"values":[["3","{\"msg\":\"a\",\"level\": \"INFO\"}"]]}],"other":[1]}"#
+    let a = from_loki_json(std.bytes.of_str(json), 100_000)?
+    let time = std.bytes.Bytes.new()
+    put_number(mut time, 1, 1_700_000_000)
+    put_number(mut time, 2, 1)
+    let early = std.bytes.Bytes.new()
+    put_number(mut early, 2, 2)
+    let first = both(both(field(1, time), field(2, b"line \"one\"")), both(pair(3, "trace_id", "0af7651916cd43dd8448eb211c80319c"), pair(3, "user", "7")))
+    let one = both(field(1, b"{job=\"j\", app=\"\\x73h\\u006fp\", level=\"error\"}"), both(field(2, first), field(2, both(field(1, early), field(2, b"level=warn x")))))
+    let last = std.bytes.Bytes.new()
+    put_number(mut last, 2, 3)
+    let two = both(field(1, b"{}"), field(2, both(field(1, last), field(2, b"{\"msg\":\"a\",\"level\": \"INFO\"}"))))
+    let b = from_loki(both(field(1, one), field(1, two)), 100_000)?
+    assert a.records == 3 && a.body.view_of().eq(b.body)
+    check(.Logs, .Protobuf, a.body)?
+    assert shown(a)? == [
+        "shop|1700000000000000001|17error|line \"one\"|0af7651916cd43dd8448eb211c80319c|user=7;",
+        "shop|2|17error|level=warn x||",
+        "unknown_service|3|9INFO|{\"msg\":\"a\",\"level\": \"INFO\"}||"]
+}
+
+test "H14 a level is taken from the line only where it is named" {
+    for (line, want) in [("level=warn a", "warn"), ("t=1 level=\"error\" b", "error"), ("{\"level\":\"Debug\"}", "Debug"), ("{\"a\":1, \"level\" : \"info\"}", "info"),
+        ("loglevel=warn", ""), ("the level is error", ""), ("level=high", ""), ("level", ""), ("\"level", ""), ("\"level\":", ""), ("level=x level=err", "err")] {
+        assert std.text.from_utf8_lossy(level_in(std.bytes.of_str(line))) == want
+    }
+}
+
+test "H14 wrong labels and wrong JSON are refused" {
+    for text in ["", "{", "a=\"b\"", "{a}", "{a=}", "{a=b}", "{a=\"b}", "{a=\"\\q\"}", "{a=\"\\x7\"}", "{=\"b\"}"] { assert (try labels_of(std.bytes.of_str(text))).is_err() }
+    let l = labels_of(b"{a=\"b,c}\\n\\\\\", b=\"\"}")?
+    assert l.len() == 2 && l[0].value.view_of().eq(b"b,c}\n\\") && l[1].name.view_of().eq(b"b")
+    for text in ["", "[]", "{\"streams\":[1]}", "{\"streams\":[{\"stream\":{},\"values\":[[1,\"x\"]]}]}", "{\"streams\":[{\"values\":[[\"1\"]]}]}", "{\"streams\":[]} x", "{\"streams\":[{\"values\":[[\"x\",\"y\"]]}]}"] {
+        assert (try from_loki_json(std.bytes.of_str(text), 10_000)) is .Err(r) && r.status == 400
+    }
+    assert from_loki_json(b"{\"streams\":[]}", 10_000)?.records == 0
+    assert (try from_loki_json(b"{\"streams\":[{\"stream\":{\"a\":\"b\"},\"values\":[[\"1\",\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"]]}]}", 100)) is .Err(r) && r.status == 413
+}
+
+test "H13 H14 H15 over HTTP: keys, compression and answers" {
+    let open = test_config(4096)?
+    let closed = ServerConfig.new(std.sys.SocketAddr.localhost(0), .Some(KeyHash.of(b"key")), 4096, 4, 100)?
+    let write = snappy.compress(series([("__name__", "up"), ("job", "x")], [(1.0, 1)]))?
+    let json = std.bytes.of_str("{\"streams\":[{\"stream\":{\"app\":\"x\"},\"values\":[[\"1\",\"password=hunter2\"]]}]}")
+    let nothing = snappy.compress([])?
+    let prom = "content-type: application/x-protobuf\r\ncontent-encoding: snappy\r\n"
+    let taken = std.sync.Mutex.new(Taken {})
+    let cases: [(bool, str, str, [u8], str); 11] = [
+        (false, "/api/v1/write", "", write, "204"),
+        (false, "/api/v1/write", "content-type: application/x-protobuf;proto=io.prometheus.write.v2.Request\r\ncontent-encoding: snappy\r\n", write, "415"),
+        (false, "/api/v1/write", "content-type: application/x-protobuf\r\n", write, "415"),
+        (false, "/api/v1/write", "", b"\xff\xff\xff\xff\x0f", "413"),
+        (false, "/api/v1/write", "", b"nonsense", "400"),
+        (false, "/loki/api/v1/push", "content-type: application/json\r\n", json, "204"),
+        (false, "/loki/api/v1/push", "content-type: application/x-protobuf\r\n", nothing, "204"),
+        (false, "/loki/api/v1/push", "content-type: text/plain\r\n", json, "415"),
+        (true, "/loki/api/v1/push", "content-type: application/json\r\n", json, "401"),
+        // user:key and user:other
+        (true, "/loki/api/v1/push", "content-type: application/json\r\nauthorization: Basic dXNlcjprZXk=\r\n", json, "204"),
+        (true, "/api/v1/write", "authorization: Basic dXNlcjpvdGhlcg==\r\n", write, "401"),
+    ]
+    provide { Fake(taken), At42 } {
+        for (keyed, path, headers, body, want) in cases {
+            let config = if keyed { closed.clone() } else { open.clone() }
+            let usual = if path == "/api/v1/write" && !headers.contains("content-type") { prom } else { "" }
+            let peer = open_peer(config, 0)
+            feed(mut peer, config, std.bytes.of_str("POST $path HTTP/1.1\r\nhost: x\r\n$usual${headers}content-length: ${body.len()}\r\n\r\n"), 1)
+            if peer.conn.tx.is_empty() { feed(mut peer, config, body, 1) }
+            assert starts(peer, "HTTP/1.1 $want ")
+        }
+    }
+    let got = std.sync.Mutex.into_inner(move taken).batches
+    assert got.len() == 3
+    // G1 holds for what was turned into OTLP, too.
+    assert read_logs(.Protobuf, got[1].body, Filter {})?[0].body.text == "password=*******"
+}

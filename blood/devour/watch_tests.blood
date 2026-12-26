@@ -1,0 +1,257 @@
+namespace devour.tests
+
+priv const SITE: str = "https://a.example/health"
+priv const HOOK: str = "https://h.example/s3cret"
+
+priv fn uptime_config(webhook: bool) -> awatch.Config fails { awatch.BadConfig } {
+    let hook = if webhook { ",\"webhook\":{\"url\":\"$HOOK\"}" } else { "" }
+    awatch.Config.parse(std.bytes.of_str("{\"checks\":[{\"name\":\"a\",\"url\":\"$SITE\",\"every_seconds\":1,\"timeout_ms\":500,\"fail_after\":2,\"recover_after\":1}]$hook}"))?
+}
+
+/// The site and the webhook answer like this from now on.
+priv fn answers(site: u16, hook: u16) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url { url: SITE }, reply: .Ok { status: site } })
+    http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url { url: HOOK }, reply: .Ok { status: hook } })
+}
+
+/// The bodies that the webhook got, in order.
+priv fn hook_got() -> Vec<str> needs { http.ClientStubCtrl } {
+    let out: Vec<str> = []
+    for r in http.ClientStubCtrl.requests() {
+        if r.url == HOOK && r.body is .Json { data } { out.push(data.clone()) }
+    }
+    out
+}
+
+/// Waits until the webhook got `n` requests.
+priv fn hook_waits(n: u64) -> bool needs { http.ClientStubCtrl, std.sys.Clock } {
+    for _ in 0u64..1_000 {
+        if hook_got().len() >= n { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn open_channel() -> std.sync.Channel<Option<str>> { std.sync.Channel.new<Option<str>>(1) }
+
+test "I1 I3 N1 E5: down once, also after a restart, and recovered with the first beginning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-watch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            answers(503, 200)
+            for turn in 0u64..2 {
+                let config = uptime_config(true)?
+                let watch = devour.Watch.new()
+                defer watch.release()
+                let opened = open_channel()
+                defer std.sync.Channel.release(move opened)
+                scope {
+                    let running = fork { watch.run(config, dir, opened) }
+                    if turn == 0 {
+                        assert hook_waits(1)
+                        std.sys.Clock.sleep(std.time.millis(1_500)) // it stays down
+                    } else {
+                        std.sys.Clock.sleep(std.time.millis(1_500)) // still down after the restart
+                        answers(200, 200)
+                        assert hook_waits(2)
+                    }
+                    watch.stop()
+                    assert watch.wait_done(2_000)
+                    running.join_ok()
+                }
+                assert opened.try_recv() is .Ok(problem) && problem.is_none()
+            }
+            let got = hook_got()
+            assert got.len() == 2 && got[0].contains("\"event\":\"down\"") && got[1].contains("\"event\":\"recovered\"")
+            let .Some(r) = move astore.UptimeReader.open(tmp.path())? else { std.test.fail_msg("no file"); return }
+            defer r.close()
+            let incidents = r.incidents(10)?
+            assert incidents.len() == 1 && incidents[0].until.is_some() && r.waiting()? == 0
+            for body in got { assert body.contains("\"id\":\"a@${incidents[0].since.ms}\"") }
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "N1 N2: a webhook that fails gets the same notice again, before the next one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-hook")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            answers(503, 500)
+            let config = uptime_config(true)?
+            let watch = devour.Watch.new()
+            defer watch.release()
+            let opened = open_channel()
+            defer std.sync.Channel.release(move opened)
+            scope {
+                let running = fork { watch.run(config, dir, opened) }
+                assert hook_waits(1)
+                answers(200, 500) // it recovers while the webhook is still broken
+                assert hook_waits(2)
+                answers(200, 200)
+                assert hook_waits(4)
+                watch.stop()
+                running.join_ok()
+            }
+            let got = hook_got()
+            assert got.len() == 4 && got[0] == got[1] && got[1] == got[2] && got[3].contains("recovered")
+        }
+    }
+}
+
+test "N2 E5: what was not sent is sent after a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-unsent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            for hook in [500u16, 200] {
+                answers(503, hook)
+                let config = uptime_config(true)?
+                let watch = devour.Watch.new()
+                defer watch.release()
+                let opened = open_channel()
+                defer std.sync.Channel.release(move opened)
+                let before = hook_got().len()
+                scope {
+                    let running = fork { watch.run(config, dir, opened) }
+                    assert hook_waits(before + 1)
+                    std.sys.Clock.sleep(std.time.millis(200))
+                    watch.stop()
+                    running.join_ok()
+                }
+            }
+            let got = hook_got()
+            assert got[0] == got[got.len() - 1]
+            let .Some(r) = move astore.UptimeReader.open(tmp.path())? else { std.test.fail_msg("no file"); return }
+            defer r.close()
+            assert r.waiting()? == 0 && r.incidents(10)?.len() == 1
+        }
+    }
+}
+
+test "U7: a storage that fails does not stop the checks or the notices" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-broken")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "data")
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            answers(200, 200)
+            let config = uptime_config(true)?
+            let watch = devour.Watch.new()
+            defer watch.release()
+            let opened = open_channel()
+            defer std.sync.Channel.release(move opened)
+            scope {
+                let running = fork { watch.run(config, dir, opened) }
+                let problem = opened.recv() ?? .Some("nothing came")
+                assert problem.is_none()
+                std.sys.Clock.sleep(std.time.millis(300))
+                let broken = try { std.sys.Fs.remove_tree(dir)?; std.sys.write_text(dir, "not a directory")? }
+                assert broken is .Ok(_)
+                answers(503, 200)
+                assert hook_waits(1)
+                answers(200, 200)
+                assert hook_waits(2)
+                watch.stop()
+                running.join_ok()
+            }
+        }
+    }
+}
+
+test "U5: percentages are rounded down" {
+    assert devour.percent(0, 0) == "-" && devour.percent(5, 0) == "100.00%" && devour.percent(99_999, 1) == "99.99%" && devour.percent(0, 3) == "0.00%" && devour.percent(2, 1) == "66.66%"
+}
+
+test "U11 U12: a job that does not report is late, again and again, until it reports" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-job")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            answers(200, 200)
+            let config = awatch.Config.parse(std.bytes.of_str("{\"checks\":[{\"name\":\"job\",\"heartbeat\":\"j\",\"every_seconds\":60,\"grace_seconds\":0}],\"webhook\":{\"url\":\"$HOOK\"}}"))?
+            config.targets[0].every_ms = 1_500 // no test waits a minute
+            let watch = devour.Watch.hearing(config)
+            defer watch.release()
+            let opened = open_channel()
+            defer std.sync.Channel.release(move opened)
+            scope {
+                let running = fork { watch.run(config, dir, opened) }
+                assert hook_waits(1)
+                std.sys.Clock.sleep(std.time.millis(3_500)) // still nothing
+                assert hook_got().len() == 1 && hook_got()[0].contains("no heartbeat in time")
+                let now = acore.Millis { ms: (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+                assert watch.beat("x", false, now) == .Unknown && watch.beat("j", false, now) == .Taken
+                assert hook_waits(2)
+                watch.stop()
+                running.join_ok()
+            }
+            assert hook_got()[1].contains("\"event\":\"recovered\"")
+            let full = 0u64
+            for _ in 0..300 { if watch.beat("j", false, acore.Millis { ms: 1 }) == .Full { full += 1 } }
+            assert full == 100
+            let .Some(r) = move astore.UptimeReader.open(tmp.path())? else { std.test.fail_msg("no file"); return }
+            defer r.close()
+            let hours = r.hours("job", 0, std.i64.MAX.to_u64())?
+            let failed: u64 = 0
+            for h in hours { failed += h.failed }
+            assert failed >= 2 && failed <= 5
+        }
+    }
+}
+
+test "L2 U7: a hanging uptime.db write is reported as stalled, holds notices, and recovers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-hang-uptime")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            answers(200, 200)
+            let config = awatch.Config.parse(std.bytes.of_str("{\"checks\":[{\"name\":\"a\",\"url\":\"$SITE\",\"every_seconds\":1,\"timeout_ms\":500,\"fail_after\":1,\"recover_after\":1}],\"webhook\":{\"url\":\"$HOOK\"}}"))?
+            let watch = devour.Watch.new()
+            defer watch.release()
+            let opened = open_channel()
+            defer std.sync.Channel.release(move opened)
+            scope {
+                let running = fork { watch.run(config, dir, opened) }
+                let problem = opened.recv() ?? .Some("nothing came")
+                assert problem.is_none()
+                let locked = try {
+                    let locker = bsqlite.Database.open_rw(std.path.join(dir, astore.UPTIME_FILE))?
+                    defer bsqlite.Database.close(move locker)
+                    locker.set_busy_timeout(std.time.Duration { ns: 5_000_000_000 })
+                    let _ = locker.exec("BEGIN IMMEDIATE")?
+                    answers(503, 200)
+                    // Wait until `uptime.db` write stalls past 100 ms and is reported by `stalled_ms`.
+                    let saw_stall = false
+                    for _ in 0u64..300 {
+                        if watch.stalled_ms(100).is_some() { saw_stall = true; break }
+                        std.sys.Clock.sleep(std.time.millis(10))
+                    }
+                    assert saw_stall
+                    assert hook_got().is_empty()
+                    assert !watch.wait_done(30)
+                    // Release the lock: stall clears and the held notice is delivered.
+                    let _ = locker.exec("ROLLBACK")?
+                }
+                assert locked is .Ok(_)
+                assert hook_waits(1)
+                assert watch.stalled_ms(100).is_none()
+                watch.stop()
+                assert watch.wait_done(2_000)
+                running.join_ok()
+            }
+            assert hook_got()[0].contains("\"event\":\"down\"")
+            let .Some(r) = move astore.UptimeReader.open(tmp.path())? else { std.test.fail_msg("no file"); return }
+            defer r.close()
+            assert r.waiting()? == 0 && r.incidents(10)?.len() == 1
+        }
+    }
+}

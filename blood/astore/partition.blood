@@ -1,0 +1,54 @@
+// Partition files (SPEC S5, R4).
+namespace astore
+
+priv const PREFIX: str = "telemetry-"
+priv const SUFFIX: str = ".db"
+
+/// Inverse of `acore.Day.civil` for real dates. Other input gives some other
+/// day or `.None`, so the caller must compare. Needs `year` from 1970 to
+/// 99,999,999.
+priv fn day_from_civil(year: u64, m: u64, d: u64) -> Option<acore.Day> {
+    if m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    let y = if m <= 2 { year - 1 } else { year }
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let yoe = y % 400
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let days = y / 400 * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy
+    // 1970-01-01 is day 719,468 of this count.
+    if days < 719_468 || days - 719_468 > std.u32.MAX.to_u64() { return .None }
+    .Some(acore.Day { n: (days - 719_468).to_u32() })
+}
+
+/// The number in `s[from..to]`. Digits only: no sign, no space, no `_`.
+/// Reads bytes, because cutting a `str` inside a character is a trap.
+priv fn digits(s: str, from: u64, to: u64) -> Option<u64> {
+    if from >= to || to - from > 8 { return .None }
+    let n: u64 = 0
+    for i in from..to {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// File name of the telemetry partition for `day` (S5).
+pub fn partition_file_name(day: acore.Day) -> str { "$PREFIX${day.iso()}$SUFFIX" }
+
+/// The day of a partition file name. Exact inverse of `partition_file_name`:
+/// any other name gives `.None`, so such a file is never deleted (R4).
+pub fn parse_partition_file_name(name: str) -> Option<acore.Day> {
+    // At least `telemetry-YYYY-MM-DD.db`; only the year can be longer.
+    let from = PREFIX.len()
+    if name.len() < from + 10 + SUFFIX.len() || !name.starts_with(PREFIX) || !name.ends_with(SUFFIX) {
+        return .None
+    }
+    let to = name.len() - SUFFIX.len()
+    let .Some(y) = digits(name, from, to - 6) else { return .None }
+    let .Some(m) = digits(name, to - 5, to - 3) else { return .None }
+    let .Some(d) = digits(name, to - 2, to) else { return .None }
+    if y < 1970 { return .None }
+    let .Some(day) = day_from_civil(y, m, d) else { return .None }
+    // Refuses dates that do not exist and other spellings, such as `2026-1-1`.
+    if partition_file_name(day) == name { .Some(day) } else { .None }
+}

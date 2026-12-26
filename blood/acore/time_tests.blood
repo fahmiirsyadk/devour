@@ -1,0 +1,61 @@
+namespace acore.tests
+
+test "day 0 is 1970-01-01" {
+    assert acore.Day { n: 0 }.iso() == "1970-01-01"
+}
+
+test "known dates" {
+    // 2026-12-22T00:00:00Z = 1_797_897_600 s (date -u -d 2026-12-22 +%s)
+    assert acore.day_of(acore.Millis { ms: 1_797_897_600_000 }).iso() == "2026-12-22"
+    assert acore.day_of(acore.Millis { ms: 951_782_400_000 }).iso() == "2000-02-29"
+}
+
+test "a day changes exactly at midnight UTC" {
+    assert acore.day_of(acore.Millis { ms: 86_399_999 }).n == 0
+    assert acore.day_of(acore.Millis { ms: 86_400_000 }).n == 1
+}
+
+test "a time past the last day stays at the last day" {
+    assert acore.day_of(acore.Millis { ms: std.u64.MAX }).n == std.u32.MAX
+}
+
+/// Days in a month, written from the calendar rules and not from `Day.civil`.
+priv fn month_len(year: i64, month: u32) -> u32 {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    match month {
+        2 => if leap { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Walks a calendar one day at a time next to `civil`, and returns the first
+/// day where they differ. `shift` moves the days given to `civil`.
+priv fn first_wrong_day(days: u32, shift: u32) -> Option<u32> {
+    let (year, month, day) = (1970i64, 1u32, 1u32)
+    for n in 0..days {
+        let got = acore.Day { n: n + shift }.civil()
+        if got != (acore.CivilDate { year, month, day }) { return .Some(n) }
+        day += 1
+        if day > month_len(year, month) { day = 1; month += 1 }
+        if month > 12 { month = 1; year += 1 }
+    }
+    .None
+}
+
+test "every day of 547 years matches a calendar that is counted by hand" {
+    assert first_wrong_day(200_000, 0) == Option<u32>.None
+}
+
+test "days are contiguous: each date is after the one before" {
+    let prev = acore.Day { n: 0 }.civil()
+    for n in 1u32..200_000 {
+        let cur = acore.Day { n }.civil()
+        assert cur > prev
+        prev = cur
+    }
+}
+
+test "non-vacuity: the calendar check catches a date that is one day off" {
+    assert first_wrong_day(10, 1) == .Some(0)
+}

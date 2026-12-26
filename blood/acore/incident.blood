@@ -1,0 +1,103 @@
+namespace acore
+
+/// Result of one probe, as decided by the prober.
+@derive(Copy, std.Eq, std.Show)
+pub enum Outcome { Up, Failed }
+
+/// Where one check stands (SPEC section 4).
+@derive(Copy, std.Eq, std.Show, std.Hash)
+pub enum State {
+    /// No observation yet.
+    Unknown,
+    Healthy,
+    /// Failing, but fewer than `fail_threshold` failures in a row.
+    Suspect { consecutive_failures: u32 },
+    /// An incident is open since `since`.
+    Down { since: Millis, consecutive_successes: u32 },
+}
+
+/// What to tell people. `check` is the name of the check.
+@derive(std.Eq, std.Show)
+pub enum Notification {
+    Down { check: str, at: Millis },
+    Recovered { check: str, at: Millis, down_since: Millis },
+}
+
+/// The observation is older than the last accepted one, and was ignored (I5).
+@derive(Copy, std.Eq, std.Show)
+pub struct StaleObservation { pub at: Millis, pub last_at: Millis }
+
+/// The incident state machine of one check. Pure: sending the notification is
+/// the caller's work.
+@derive(std.Eq, std.Hash)
+pub struct Monitor {
+    priv cfg: CheckConfig,
+    priv state: State,
+    priv last_at: Option<Millis>,
+}
+
+/// The new state, and at most one notification.
+pub struct Step { pub state: State, pub note: Option<Notification> }
+
+pub fn Monitor.new(move cfg: CheckConfig) -> Monitor {
+    Monitor { cfg, state: .Unknown, last_at: .None }
+}
+
+/// After a restart with an incident that was open (SPEC E5). Successes count from
+/// zero again, and there is no second `Down`.
+pub fn Monitor.resume(move cfg: CheckConfig, since: Millis, last_at: Millis) -> Monitor {
+    Monitor { cfg, state: .Down { since, consecutive_successes: 0 }, last_at: .Some(last_at) }
+}
+
+pub fn Monitor.state(m: Monitor) -> State { m.state }
+pub fn Monitor.config(m: Monitor) -> view CheckConfig { m.cfg }
+
+/// Feeds one observation. Time must not go backwards: an older observation is
+/// refused and changes nothing (I5).
+pub fn Monitor.observe(mut m: Monitor, at: Millis, outcome: Outcome) -> Option<Notification> fails { StaleObservation } {
+    if m.last_at is .Some(last_at) {
+        if at.ms < last_at.ms { fail StaleObservation { at, last_at } }
+    }
+    let Step { state, note } = step(m.cfg, m.state, at, outcome)
+    m.last_at = .Some(at)
+    m.state = state
+    note
+}
+
+/// The transition function (I1-I4).
+pub fn step(cfg: CheckConfig, state: State, at: Millis, outcome: Outcome) -> Step {
+    match outcome {
+        .Failed => match state {
+            .Unknown | .Healthy => on_failure(cfg, 1, at),
+            .Suspect { consecutive_failures } => on_failure(cfg, consecutive_failures.saturating_add(1), at),
+            // Already open: no second Down (I1).
+            .Down { since, .. } => Step { state: .Down { since, consecutive_successes: 0 }, note: .None },
+        },
+        .Up => match state {
+            .Unknown | .Healthy | .Suspect { .. } => Step { state: .Healthy, note: .None },
+            .Down { since, consecutive_successes } => on_success_while_down(cfg, since, consecutive_successes.saturating_add(1), at),
+        },
+    }
+}
+
+/// The `n`th failure in a row with no open incident (I3).
+priv fn on_failure(cfg: CheckConfig, n: u32, at: Millis) -> Step {
+    if n < cfg.fail_threshold() {
+        return Step { state: .Suspect { consecutive_failures: n }, note: .None }
+    }
+    Step {
+        state: .Down { since: at, consecutive_successes: 0 },
+        note: .Some(Notification.Down { check: cfg.name().to_owned(), at }),
+    }
+}
+
+/// The `n`th success in a row while an incident is open (I2, I4).
+priv fn on_success_while_down(cfg: CheckConfig, since: Millis, n: u32, at: Millis) -> Step {
+    if n < cfg.recover_threshold() {
+        return Step { state: .Down { since, consecutive_successes: n }, note: .None }
+    }
+    Step {
+        state: .Healthy,
+        note: .Some(Notification.Recovered { check: cfg.name().to_owned(), at, down_since: since }),
+    }
+}

@@ -1,0 +1,373 @@
+namespace acore.model
+
+/// Design model of the ingest path (SPEC Q1-Q4, I7, L1).
+///
+/// Clients offer batches 1, 2, 3, ... to a bounded queue. The writer takes some
+/// of the oldest ones and then syncs them to disk. The process may crash at any
+/// time: queued and unsynced batches are lost, synced ones stay (assumption
+/// A2). This is a model of the design. It does not run `Ring` or `BatchWriter`.
+///
+/// The checks visit every reachable state of one size only: queue 2, writer
+/// batch 2, 7 batches offered. That says nothing certain about other sizes.
+const CAPACITY: u64 = 2
+const BATCH_MAX: u64 = 2
+const MAX_ID: u8 = 7
+
+/// Every list holds batch ids. `stored` is in write order; the last four are in
+/// increasing order, so equal sets are equal states.
+@derive(std.Eq, std.Hash)
+pub struct IngestState {
+    /// The id a client sends next.
+    next: u8,
+    queue: Vec<u8>,
+    /// Taken by the writer, not durable yet.
+    pending: Vec<u8>,
+    stored: Vec<u8>,
+    accepted: Vec<u8>,
+    rejected: Vec<u8>,
+    dropped: Vec<u8>,
+    lost: Vec<u8>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum IngestAct {
+    Offer,
+    /// The writer takes the `n` oldest batches.
+    TakeBatch { n: u64 },
+    Fsync,
+    Crash,
+    /// Nothing happens. Without it no run could leave the writer waiting for
+    /// ever, and `drains` would hold for an unfair writer too.
+    Stutter,
+}
+
+/// A planted design bug, for the non-vacuity checks (AGENTS.md R7).
+@derive(Copy, std.Eq, std.Show)
+pub enum DesignBug {
+    None,
+    QueueTooLong,
+    TakesBeforeSync,
+    OffersPastTheEnd,
+    LostOutOfOrder,
+    CrashForgetsPending,
+    SyncStoresTwice,
+    DropsUnderReject,
+    RejectsButKeeps,
+    RejectsUnderDrop,
+    DropsNewestQueued,
+    SyncWritesBackwards,
+    CrashDamagesDisk,
+}
+
+/// Something the design must be able to reach. Asking for one makes the walk
+/// fail at the first state that has it.
+@derive(Copy, std.Eq, std.Show)
+pub enum Goal { Drop, Reject, Loss, Store }
+
+@derive(Copy)
+pub struct IngestModel {
+    drop_oldest: bool,
+    bug: DesignBug = .None,
+    never: Option<Goal> = .None,
+}
+
+priv fn append(mut to: Vec<u8>, more: [u8]) {
+    for id in more { to.push(id) }
+}
+
+priv fn offer(m: IngestModel, mut s: IngestState) {
+    let id = s.next
+    s.next += 1
+    if s.queue.len() < CAPACITY || m.bug == DesignBug.QueueTooLong {
+        s.queue.push(id)
+        s.accepted.push(id)
+        return
+    }
+    let drops = (m.drop_oldest && m.bug != DesignBug.RejectsUnderDrop) || m.bug == DesignBug.DropsUnderReject
+    if !drops {
+        s.rejected.push(id)
+        if m.bug == DesignBug.RejectsButKeeps { s.accepted.push(id); s.lost.push(id) }
+        return
+    }
+    let victim = if m.bug == DesignBug.DropsNewestQueued { s.queue.len() - 1 } else { 0u64 }
+    s.dropped.push(s.queue.remove(victim) ?? 0)
+    s.queue.push(id)
+    s.accepted.push(id)
+}
+
+priv fn take_batch(mut s: IngestState, n: u64) {
+    for _ in 0..n { s.pending.push(s.queue.remove(0) ?? 0) }
+}
+
+priv fn fsync(m: IngestModel, mut s: IngestState) {
+    let done = std.mem.take(mut s.pending)
+    if m.bug == DesignBug.SyncWritesBackwards { done.reverse() }
+    append(mut s.stored, done)
+    if m.bug == DesignBug.SyncStoresTwice { append(mut s.stored, done) }
+}
+
+priv fn crash(m: IngestModel, mut s: IngestState) {
+    let pending = std.mem.take(mut s.pending)
+    let queue = std.mem.take(mut s.queue)
+    // `pending` is older than `queue`.
+    if m.bug == DesignBug.LostOutOfOrder {
+        append(mut s.lost, queue)
+        append(mut s.lost, pending)
+        return
+    }
+    if m.bug != DesignBug.CrashForgetsPending { append(mut s.lost, pending) }
+    append(mut s.lost, queue)
+    if m.bug == DesignBug.CrashDamagesDisk {
+        // The last synced batch goes missing, but is counted as lost, so the
+        // totals still add up and only `stored_only_grows` can see it.
+        if s.stored.try_remove(s.stored.len().saturating_sub(1)) is .Some(id) {
+            s.lost.push(id)
+            s.lost.sort()
+        }
+    }
+}
+
+impl verify.Named<IngestAct> for IngestModel {
+    fn action_name(_m: Self, a: IngestAct) -> str {
+        match a {
+            .Offer => "Offer",
+            .TakeBatch { .. } => "TakeBatch",
+            .Fsync => "Fsync",
+            .Crash => "Crash",
+            .Stutter => "Stutter",
+        }
+    }
+}
+
+impl verify.Model<IngestState, IngestAct> for IngestModel {
+    fn init(_m: Self, mut out: Vec<IngestState>) {
+        out.push(IngestState {
+            next: 1, queue: [], pending: [], stored: [], accepted: [], rejected: [], dropped: [], lost: [],
+        })
+    }
+
+    fn actions(m: Self, s: IngestState, mut out: Vec<IngestAct>) {
+        let last = if m.bug == DesignBug.OffersPastTheEnd { MAX_ID + 1 } else { MAX_ID }
+        if s.next <= last { out.push(.Offer) }
+        if !s.queue.is_empty() && (s.pending.is_empty() || m.bug == DesignBug.TakesBeforeSync) {
+            for n in 1..=std.num.min(BATCH_MAX, s.queue.len()) { out.push(.TakeBatch { n }) }
+        }
+        if !s.pending.is_empty() { out.push(.Fsync) }
+        if !s.queue.is_empty() || !s.pending.is_empty() { out.push(.Crash) }
+        out.push(.Stutter)
+    }
+
+    fn step(m: Self, s: IngestState, a: IngestAct) -> Option<IngestState> {
+        let to = s.clone()
+        match a {
+            .Offer => offer(m, mut to),
+            .TakeBatch { n } => take_batch(mut to, n),
+            .Fsync => fsync(m, mut to),
+            .Crash => crash(m, mut to),
+            .Stutter => (),
+        }
+        .Some(to)
+    }
+
+    fn check(m: Self, s: IngestState, mut broken: Vec<verify.FailureId>) {
+        // Q1
+        require(mut broken, "queue_bounded", s.queue.len() <= CAPACITY)
+        require(mut broken, "pending_bounded", s.pending.len() <= BATCH_MAX)
+        require(mut broken, "next_in_range", s.next >= 1 && s.next <= MAX_ID + 1)
+        require(mut broken, "sets_sorted",
+            increasing(s.accepted) && increasing(s.rejected) && increasing(s.dropped) && increasing(s.lost))
+        // Q4: every accepted batch is in exactly one place, and nothing else is.
+        let kept: Vec<u8> = []
+        append(mut kept, s.stored)
+        append(mut kept, s.queue)
+        append(mut kept, s.pending)
+        append(mut kept, s.dropped)
+        append(mut kept, s.lost)
+        require(mut broken, "conservation_members", subset(s.accepted, kept) && subset(kept, s.accepted))
+        require(mut broken, "conservation_count", s.accepted.len() == kept.len())
+        // Q2
+        require(mut broken, "no_drop_under_reject", m.drop_oldest || s.dropped.is_empty())
+        require(mut broken, "rejected_never_accepted", disjoint(s.rejected, s.accepted))
+        // Q3
+        require(mut broken, "newest_always_accepted", !m.drop_oldest || s.rejected.is_empty())
+        require(mut broken, "drops_oldest", all_below(s.dropped, s.queue))
+        // FIFO (Q2, Q3)
+        require(mut broken, "stored_in_order", increasing(s.stored))
+        if m.never is .Some(goal) {
+            let reached = match goal {
+                .Drop => !s.dropped.is_empty(),
+                .Reject => !s.rejected.is_empty(),
+                .Loss => !s.lost.is_empty(),
+                .Store => !s.stored.is_empty(),
+            }
+            require(mut broken, "never", !reached)
+        }
+    }
+}
+
+priv fn require(mut broken: Vec<verify.FailureId>, name: str, holds: bool) {
+    if !holds { broken.push(verify.FailureId.invariant(name, .Custom("safety"))) }
+}
+
+priv fn increasing(ids: [u8]) -> bool {
+    for i in 1..ids.len() { if ids[i - 1] >= ids[i] { return false } }
+    true
+}
+
+priv fn has(ids: [u8], id: u8) -> bool {
+    for x in ids { if x == id { return true } }
+    false
+}
+
+priv fn subset(small: [u8], big: [u8]) -> bool {
+    for id in small { if !has(big, id) { return false } }
+    true
+}
+
+priv fn disjoint(a: [u8], b: [u8]) -> bool {
+    for id in a { if has(b, id) { return false } }
+    true
+}
+
+priv fn all_below(low: [u8], high: [u8]) -> bool {
+    for a in low { for b in high { if a >= b { return false } } }
+    true
+}
+
+/// What the liveness property says for ever from some point on (L1).
+@derive(Copy, std.Eq)
+pub enum IngestPred { Drained }
+
+/// The fairness promises about the writer.
+@derive(Copy, std.Eq)
+pub enum WriterLaw { Take, Sync }
+
+impl verify.Temporal<IngestState, IngestAct, IngestPred, WriterLaw> for IngestModel {
+    fn holds(_m: Self, p: IngestPred, s: IngestState) -> bool {
+        match p { .Drained => s.queue.is_empty() && s.pending.is_empty() }
+    }
+    fn law(_m: Self, a: IngestAct) -> Option<WriterLaw> {
+        match a {
+            .TakeBatch { .. } => .Some(WriterLaw.Take),
+            .Fsync => .Some(WriterLaw.Sync),
+            .Offer | .Crash | .Stutter => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: WriterLaw) -> u8 {
+        match law { .Take => 0, .Sync => 1 }
+    }
+    /// `drains`: with a fair writer, the queue and the writer end up empty and
+    /// stay so. Offers end by themselves after `MAX_ID`.
+    fn properties(_m: Self, mut props: Vec<verify.Property<IngestPred>>, mut fair: Vec<verify.Fairness<WriterLaw>>) {
+        props.push(.EventuallyAlways { pred: IngestPred.Drained })
+        fair.push(.Weak { law: WriterLaw.Take })
+        fair.push(.Weak { law: WriterLaw.Sync })
+    }
+}
+
+/// `stored_only_grows` (I7): the number of steps, over every step from every
+/// reachable state, that remove or change something already stored. `verify`
+/// has state invariants and four liveness shapes, but no property over a pair
+/// of states, so this walks the finished state space by hand.
+priv fn steps_that_harm_storage(
+    m: IngestModel, space: verify.Space<IngestState, IngestAct, verify.Exact<IngestModel, IngestState>>,
+) -> (u64, u64) {
+    let (steps, harmful) = (0u64, 0u64)
+    for i in 0..space.states_len() {
+        let .Some(from) = space.get_cloned(i) else { continue }
+        let acts: Vec<IngestAct> = []
+        verify.Model.actions(m, from, mut acts)
+        for a in acts {
+            let .Some(to) = verify.Model.step(m, from, a) else { continue }
+            steps += 1
+            let kept = to.stored.len() >= from.stored.len()
+                && to.stored.view_of()[0..from.stored.len()] == from.stored.view_of()
+            if !kept { harmful += 1 }
+        }
+    }
+    (steps, harmful)
+}
+
+test "safety: every reachable state keeps Q1-Q4 and FIFO, both policies" {
+    for drop_oldest in [false, true] {
+        let spec = verify.spec<IngestModel, IngestState, IngestAct>(IngestModel { drop_oldest })
+        let space = spec.explore(.{ name: "ingest" })
+        // The Lean model reaches 3100 states at the same size.
+        std.test.assert_eq("states", space.states_len(), 3_100)
+        assert space.is_exhausted()
+    }
+}
+
+test "L1 drains: a fair writer empties the queue, both policies" {
+    for drop_oldest in [false, true] {
+        let spec = verify.spec<IngestModel, IngestState, IngestAct>(IngestModel { drop_oldest })
+        let space = spec.explore(.{ name: "ingest" })
+        spec.liveness(space, .{ name: "ingest" })
+    }
+}
+
+test "I7 stored_only_grows: no step harms stored data, both policies" {
+    for drop_oldest in [false, true] {
+        let m = IngestModel { drop_oldest }
+        let spec = verify.spec<IngestModel, IngestState, IngestAct>(m)
+        let space = spec.explore(.{ name: "ingest" })
+        let (steps, harmful) = steps_that_harm_storage(m, space)
+        std.test.assert_msg(steps == 8_546, "${steps} steps")
+        assert steps == space.generated_edges() && harmful == 0
+    }
+}
+
+test "non-vacuity: drop, reject, loss and store are all reachable" {
+    // Each row: policy, goal.
+    let rows: Vec<(bool, Goal)> = [
+        (true, .Drop), (false, .Reject), (false, .Loss), (true, .Loss), (false, .Store), (true, .Store),
+    ]
+    for row in rows {
+        let m = IngestModel { drop_oldest: row.0, never: .Some(row.1) }
+        let proof = verify.spec<IngestModel, IngestState, IngestAct>(m).try_explore(.{ name: "ingest" }).verdict
+        verify.breaks("never ${row.1}", proof, op: .Some("never")).assert_caught()
+    }
+}
+
+test "non-vacuity: drains fails when the writer is not fair" {
+    let props: Vec<verify.Property<IngestPred>> = [.EventuallyAlways { pred: IngestPred.Drained }]
+    let too_weak: Vec<Vec<verify.Fairness<WriterLaw>>> =
+        [[], [.Weak { law: WriterLaw.Take }], [.Weak { law: WriterLaw.Sync }]]
+    for drop_oldest in [false, true] {
+        let spec = verify.spec<IngestModel, IngestState, IngestAct>(IngestModel { drop_oldest })
+        let space = spec.explore(.{ name: "ingest" })
+        for fair in too_weak {
+            let proof = spec.try_liveness_of(space, props, fair, .{ name: "ingest" })
+            verify.breaks("unfair writer", proof, kind: .Some(.Liveness)).assert_caught()
+        }
+    }
+}
+
+test "non-vacuity: every safety property catches a planted design bug" {
+    let rows: Vec<(DesignBug, bool, str)> = [
+        (.QueueTooLong, false, "queue_bounded"),
+        (.TakesBeforeSync, false, "pending_bounded"),
+        (.OffersPastTheEnd, false, "next_in_range"),
+        (.LostOutOfOrder, false, "sets_sorted"),
+        (.CrashForgetsPending, false, "conservation_members"),
+        (.SyncStoresTwice, false, "conservation_count"),
+        (.DropsUnderReject, false, "no_drop_under_reject"),
+        (.RejectsButKeeps, false, "rejected_never_accepted"),
+        (.RejectsUnderDrop, true, "newest_always_accepted"),
+        (.DropsNewestQueued, true, "drops_oldest"),
+        (.SyncWritesBackwards, false, "stored_in_order"),
+    ]
+    for row in rows {
+        let m = IngestModel { drop_oldest: row.1, bug: row.0 }
+        let proof = verify.spec<IngestModel, IngestState, IngestAct>(m).try_explore(.{ name: "ingest" }).verdict
+        verify.breaks("${row.0}", proof, op: .Some(row.2.clone())).assert_caught()
+    }
+}
+
+test "non-vacuity: stored_only_grows catches a crash that damages the disk" {
+    let m = IngestModel { drop_oldest: false, bug: .CrashDamagesDisk }
+    // No state invariant sees this bug, so the walk itself still passes.
+    let space = verify.spec<IngestModel, IngestState, IngestAct>(m).explore(.{ name: "ingest" })
+    let (_, harmful) = steps_that_harm_storage(m, space)
+    assert harmful > 0
+}

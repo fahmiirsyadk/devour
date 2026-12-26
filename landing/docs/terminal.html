@@ -1,0 +1,36 @@
+<section id="terminal">
+<h2>Terminal view and HTTP JSON API</h2>
+<p>Devour focuses on its terminal view, CLI (<code>--json</code>), MCP tools, and a read-only HTTP JSON API so you can build your own frontend or process data directly. Both update while <code>devour serve</code> runs.</p>
+
+<h3 id="terminal-tui">Terminal view: <code>devour tui</code></h3>
+<p>The terminal view shows logs, spans, metrics, uptime and services. It needs a real terminal, so it does not run in a pipe or in a script. Start it with:</p>
+<pre>devour tui</pre>
+<p>The keys are:</p>
+<table>
+<thead>
+<tr><th>Key</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>1</code> to <code>6</code></td><td>Logs, spans, metrics, uptime, services, errors in groups</td></tr>
+<tr><td><code>Tab</code></td><td>Switch between the list and the services</td></tr>
+<tr><td><code>m</code></td><td>Compare the services by p95, failures, requests or error logs</td></tr>
+<tr><td><code>up</code>, <code>down</code></td><td>Choose an entry. Also <code>j</code>, <code>k</code>, <code>PageUp</code>, <code>PageDown</code>, <code>Home</code>, <code>End</code></td></tr>
+<tr><td><code>Enter</code></td><td>Show everything about the entry. Press it again to see the whole trace. For a metric, a chart of the last hour. For a service, its operations and calls, and from there their spans.</td></tr>
+<tr><td><code>/</code></td><td>Search in messages, span names, and attributes</td></tr>
+<tr><td><code>e</code></td><td>Show only errors</td></tr>
+<tr><td><code>Esc</code></td><td>Go back</td></tr>
+<tr><td><code>l</code>, <code>t</code></td><td>Change the least level, and how far back to look</td></tr>
+<tr><td><code>f</code></td><td>In an entry, show only the entries that have this field</td></tr>
+<tr><td><code>Space</code></td><td>Stop the updates, and go on again</td></tr>
+<tr><td><code>?</code></td><td>Show all keys</td></tr>
+<tr><td><code>q</code></td><td>Quit</td></tr>
+</tbody>
+</table>
+<p>The mouse works too: click once to select, click again to open, and scroll. Hold Shift to select text in the terminal. Use <code>devour tui --no-mouse</code> to leave the mouse to the terminal.</p>
+
+<h3 id="terminal-web">HTTP JSON API: <code>devour web</code></h3>
+<p>Start the read-only HTTP JSON API with:</p>
+<pre>devour web</pre>
+<p>It serves <code>GET /api/{services,service,deploys,errors,lens,story,logs,spans,series,uptime,state}</code> on <code>http://127.0.0.1:4319</code> across <code>--threads</code> workers (1 to 8, default 4; use <code>--port</code> to choose another port, or <code>0</code> for a free one). For a custom frontend on another origin, pass <code>--api-key-hash &lt;hash&gt;</code> (from <code>devour key</code>) and <code>--cors-origin &lt;origin&gt;</code>; every request then sends <code>Authorization: Bearer &lt;key&gt;</code>. Without them it listens on <code>127.0.0.1</code> only with no login. From another computer, use an SSH tunnel or a TLS reverse proxy:</p>
+<pre>ssh -L 4319:127.0.0.1:4319 &lt;server&gt;</pre>
+</section>

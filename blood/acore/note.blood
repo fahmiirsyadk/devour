@@ -1,0 +1,253 @@
+/// What is known of a batch without opening it (SPEC S11-S13): enough to leave it out of a
+/// search, and to say how its services do. The bytes are stored, so none of this may change
+/// without a new version of the schema.
+namespace acore
+
+/// More services than this in one body, or longer names, are not counted.
+pub const MAX_NOTED: u64 = 256
+/// Trace, debug, info, warn, error, fatal, and without a level.
+pub const LEVEL_KINDS: u64 = 7
+/// Enough for every length of a span.
+pub const BUCKETS: u64 = 496
+
+/// Of one version of a service in one environment in one batch, or of more together.
+pub struct Tally {
+    pub service: str,
+    /// Empty when it is not known.
+    pub environment: str = "",
+    pub version: str = "",
+    /// Logs by level: see `level_kind`.
+    pub logs: Vec<u64> = [],
+    pub spans: u64 = 0,
+    pub failed_spans: u64 = 0,
+    pub requests: u64 = 0,
+    pub failed: u64 = 0,
+    /// How many requests took how long, by `bucket_of`; empty when there are none.
+    pub took: Vec<u64> = [],
+    /// The same of those that failed.
+    pub failed_took: Vec<u64> = [],
+    pub points: u64 = 0,
+}
+
+/// As it is stored.
+pub struct Note {
+    /// The highest severity; 17 when a span failed.
+    pub level: u64,
+    pub longest_ns: u64,
+    pub tallies: Vec<u8>,
+}
+
+/// The first byte of a note. Those of schema 5 were 0 and 1, without environments and versions (S13).
+priv const OLD_WHOLE: u8 = 1
+priv const NOT_WHOLE: u8 = 2
+priv const WHOLE: u8 = 3
+
+/// Makes a note while going through a body.
+pub struct NoteMaker { priv level: u64 = 0, priv longest_ns: u64 = 0, priv whole: bool = true, priv all: Vec<Tally> = [], priv now: Option<u64> = .None }
+
+pub fn NoteMaker.new() -> NoteMaker { NoteMaker {} }
+
+/// What comes next is of this service, in this environment and version.
+pub fn NoteMaker.from(mut m: NoteMaker, service: str, environment: str, version: str) {
+    m.now = .None
+    for i in 0..m.all.len() { if m.all[i].service == service && m.all[i].environment == environment && m.all[i].version == version { m.now = .Some(i); return } }
+    if m.all.len() >= MAX_NOTED || service.len() > MAX_NOTED || environment.len() > MAX_NOTED || version.len() > MAX_NOTED { m.whole = false; return }
+    m.now = .Some(m.all.len())
+    m.all.push(Tally { service: service.clone(), environment: environment.clone(), version: version.clone() })
+}
+
+/// 0 to 6; 6 is without a level.
+pub fn level_kind(severity: u64) -> u64 { if severity == 0 { 6 } else { std.num.min((severity - 1) / 4, 5) } }
+
+pub fn NoteMaker.log(mut m: NoteMaker, severity: u64) {
+    m.level = std.num.max(m.level, severity)
+    let .Some(i) = m.now else { return }
+    if m.all[i].logs.is_empty() { m.all[i].logs = Vec.filled<u64>(LEVEL_KINDS, 0u64) }
+    m.all[i].logs[level_kind(severity)] += 1
+}
+
+pub fn NoteMaker.span(mut m: NoteMaker, took_ns: u64, failed: bool, request: bool) {
+    if failed { m.level = std.num.max(m.level, 17) }
+    m.longest_ns = std.num.max(m.longest_ns, took_ns)
+    let .Some(i) = m.now else { return }
+    m.all[i].spans += 1
+    if failed { m.all[i].failed_spans += 1 }
+    if !request { return }
+    m.all[i].requests += 1
+    if failed { m.all[i].failed += 1 }
+    if m.all[i].took.is_empty() { m.all[i].took = Vec.filled<u64>(BUCKETS, 0u64) }
+    m.all[i].took[bucket_of(took_ns)] += 1
+    if !failed { return }
+    if m.all[i].failed_took.is_empty() { m.all[i].failed_took = Vec.filled<u64>(BUCKETS, 0u64) }
+    m.all[i].failed_took[bucket_of(took_ns)] += 1
+}
+
+pub fn NoteMaker.point(mut m: NoteMaker) { if m.now is .Some(i) { m.all[i].points += 1 } }
+
+/// Up to 8 µs each has its own bucket; above, eight for each doubling.
+pub fn bucket_of(ns: u64) -> u64 {
+    let us = ns / 1_000
+    if us < 8 { return us }
+    let high: u64 = 63 - us.leading_zeros()
+    (high - 2) * 8 + ((us >> (high - 3).to_u32()) & 7)
+}
+
+/// The least length that is too long for the bucket.
+pub fn bucket_end(bucket: u64) -> u64 {
+    if bucket < 8 { return (bucket + 1) * 1_000 }
+    let shift = bucket / 8 - 1
+    let end = (8 + bucket % 8 + 1).to_f64() * (1u64 << shift.to_u32()).to_f64() * 1_000.0
+    if end >= 18_000_000_000_000_000_000.0 { std.u64.MAX } else { (8 + bucket % 8 + 1) * (1u64 << shift.to_u32()) * 1_000 }
+}
+
+/// At most how long the fastest `part` (0 to 1) of these took; `None` without any.
+pub fn took_at_most(took: [u64], part: f64) -> Option<u64> {
+    let all: u64 = 0
+    for n in took { all += n }
+    if all == 0 { return .None }
+    let want = std.num.max((all.to_f64() * part).ceil().to_u64(), 1)
+    let seen: u64 = 0
+    for i in 0..took.len { seen += took[i]; if seen >= want { return .Some(bucket_end(i)) } }
+    .None
+}
+
+pub fn NoteMaker.done(m: NoteMaker) -> Note {
+    let out: Vec<u8> = [if m.whole { WHOLE } else { NOT_WHOLE }]
+    for t in m.all {
+        for name in [t.service.clone(), t.environment.clone(), t.version.clone()] {
+            put(mut out, name.len())
+            for i in 0..name.len() { out.push(name.byte(i)) }
+        }
+        for n in [t.spans, t.failed_spans, t.requests, t.failed, t.points] { put(mut out, n) }
+        put_counts(mut out, t.logs)
+        put_counts(mut out, t.took)
+        put_counts(mut out, t.failed_took)
+    }
+    Note { level: m.level, longest_ns: m.longest_ns, tallies: out }
+}
+
+/// Only those that are not 0, with the distance to the one before.
+priv fn put_counts(mut out: Vec<u8>, counts: Vec<u64>) {
+    let some: u64 = 0
+    for n in counts { if n > 0 { some += 1 } }
+    put(mut out, some)
+    let last: u64 = 0
+    for i in 0..counts.len() { if counts[i] > 0 { put(mut out, i - last); put(mut out, counts[i]); last = i } }
+}
+
+priv fn put(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left >= 0x80 { out.push((left & 0x7f).to_u8() | 0x80); left = left >> 7 }
+    out.push(left.to_u8())
+}
+
+priv fn take(from: [u8], mut at: u64) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0u32..10 {
+        if at >= from.len { return .None }
+        let b = from[at]
+        at += 1
+        if i == 9 && b > 1 { return .None }
+        n = n | ((b & 0x7f).to_u64() << (7 * i))
+        if b < 0x80 { return .Some(n) }
+    }
+    .None
+}
+
+/// Whether all services of the batch are in its note.
+pub fn is_whole(tallies: [u8]) -> bool { tallies.len > 0 && (tallies[0] == WHOLE || tallies[0] == OLD_WHOLE) }
+
+/// Whether the note can tell environments and versions.
+pub fn knows_environments(tallies: [u8]) -> bool { tallies.len > 0 && tallies[0] >= NOT_WHOLE }
+
+/// False only if surely nothing in the batch is of this service and environment. The disk may
+/// be damaged, so what makes no sense may be anything.
+pub fn may_have(tallies: [u8], service: Option<str>, environment: Option<str>) -> bool {
+    if !is_whole(tallies) { return true }
+    let new = knows_environments(tallies)
+    let wanted: [Option<str>; 3] = [service.clone(), environment.clone(), .None]
+    let at: u64 = 1
+    while at < tallies.len {
+        let fits = true
+        for k in 0u64..if new { 3u64 } else { 1 } {
+            let .Some(len) = take(tallies, mut at) else { return true }
+            if len > tallies.len - at { return true }
+            if wanted[k] is .Some(w) && !tallies[at..at + len].eq(std.bytes.of_str(w)) { fits = false }
+            at += len
+        }
+        if fits { return true }
+        if skip_counts(tallies, mut at).is_none() { return true }
+    }
+    false
+}
+
+priv fn skip_counts(from: [u8], mut at: u64) -> Option<bool> {
+    for _ in 0..5 { let _ = take(from, mut at)? }
+    for _ in 0..3 { let n = take(from, mut at)?; for _ in 0..n { let _ = take(from, mut at)?; let _ = take(from, mut at)? } }
+    .Some(true)
+}
+
+priv fn take_name(from: [u8], mut at: u64) -> Option<str> {
+    let len = take(from, mut at)?
+    if len > from.len - at { return .None }
+    let name = std.bytes.to_str(from[at..at + len]) ?? { return .None }
+    at += len
+    .Some(name)
+}
+
+/// `None` when it is damaged.
+pub fn read_tallies(from: [u8]) -> Option<Vec<Tally>> {
+    let out: Vec<Tally> = []
+    let new = knows_environments(from)
+    let at: u64 = 1
+    while at < from.len {
+        let service = take_name(from, mut at)?
+        let environment = if new { take_name(from, mut at)? } else { "" }
+        let version = if new { take_name(from, mut at)? } else { "" }
+        let n: [u64; 5] = [0; 5]
+        for i in 0u64..5 { n[i] = take(from, mut at)? }
+        let logs = take_counts(from, mut at, LEVEL_KINDS)?
+        let took = take_counts(from, mut at, BUCKETS)?
+        let failed_took = take_counts(from, mut at, BUCKETS)?
+        out.push(Tally { service, environment, version, spans: n[0], failed_spans: n[1], requests: n[2], failed: n[3], points: n[4], logs, took, failed_took })
+    }
+    .Some(out)
+}
+
+priv fn take_counts(from: [u8], mut at: u64, most: u64) -> Option<Vec<u64>> {
+    let some = take(from, mut at)?
+    if some == 0 { return .Some([]) }
+    if some > most { return .None }
+    let out = Vec.filled<u64>(most, 0u64)
+    let i: u64 = 0
+    for _ in 0..some {
+        let step = take(from, mut at)?
+        if step >= most - i { return .None }
+        i += step
+        out[i] = take(from, mut at)?
+    }
+    .Some(out)
+}
+
+/// Adds what another tally counted.
+pub fn Tally.add(mut t: Tally, other: Tally) {
+    t.spans = t.spans.saturating_add(other.spans)
+    t.failed_spans = t.failed_spans.saturating_add(other.failed_spans)
+    t.requests = t.requests.saturating_add(other.requests)
+    t.failed = t.failed.saturating_add(other.failed)
+    t.points = t.points.saturating_add(other.points)
+    add_counts(mut t.logs, other.logs)
+    add_counts(mut t.took, other.took)
+    add_counts(mut t.failed_took, other.failed_took)
+}
+
+priv fn add_counts(mut to: Vec<u64>, from: Vec<u64>) {
+    if from.is_empty() { return }
+    if to.is_empty() { to = from.clone(); return }
+    for i in 0..from.len() { to[i] = to[i].saturating_add(from[i]) }
+}
+
+/// What a search needs a batch to have (S11). The default is anything.
+pub struct Want { pub level: u64 = 0, pub longest_ns: u64 = 0, pub service: Option<str> = .None, pub environment: Option<str> = .None }
+
+pub fn Want.is_any(w: Want) -> bool { w.level == 0 && w.longest_ns == 0 && w.service.is_none() && w.environment.is_none() }

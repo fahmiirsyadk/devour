@@ -1,0 +1,133 @@
+<section id="uptime">
+<h2>Uptime</h2>
+<p>Devour can check that things are up, and tell you when they are not. You list the checks in a settings file. Then you start the server with that file:</p>
+<pre>devour serve --uptime uptime.json</pre>
+<p>The same file can also hold alerts on logs and metrics, and lists of metric pages to read. See <a href="#alerts">alerts</a> and <a href="#send-scrape">scrape</a>.</p>
+
+<h3 id="uptime-types">Kinds of check</h3>
+<p>Each check has a name, and one of these five kinds:</p>
+<table>
+<thead>
+<tr><th>Kind</th><th>What it checks</th><th>Up when</th></tr>
+</thead>
+<tbody>
+<tr><td><code>url</code></td><td>One <code>GET</code> request to the address</td><td>The status is <code>expect_status</code>, or from 200 to 399 when that is not set</td></tr>
+<tr><td><code>tcp</code></td><td>A connection to <code>host:port</code></td><td>The connection opens in time. Nothing is sent.</td></tr>
+<tr><td><code>dns</code></td><td>The name, with the resolver of this computer</td><td>The name has an address, and <code>expect_address</code> is one of them</td></tr>
+<tr><td><code>certificate</code></td><td>The TLS certificate of a host</td><td>The handshake works, the chain and name are valid, and the certificate lasts <code>days_left</code> days or more</td></tr>
+<tr><td><code>heartbeat</code></td><td>A job that reports when it ends</td><td>The report came in time. See below.</td></tr>
+</tbody>
+</table>
+
+<h3 id="uptime-settings">Example settings file</h3>
+<p>This file has every kind of check, an alert of each kind, a scrape target and somebody to tell. The names <code>example</code> are placeholders, so the checks for them will fail. Save it as <code>uptime.json</code>:</p>
+<pre>{
+  "checks": [
+    {
+      "name": "shop",
+      "url": "https://shop.example/health",
+      "every_seconds": 60,
+      "timeout_ms": 10000,
+      "fail_after": 3,
+      "recover_after": 1,
+      "expect_status": 200
+    },
+    { "name": "database", "tcp": "db.example:5432" },
+    { "name": "name", "dns": "shop.example", "expect_address": "203.0.113.7" },
+    { "name": "certificate", "certificate": "shop.example", "days_left": 14 },
+    { "name": "nightly backup", "heartbeat": "backup", "every_seconds": 86400, "grace_seconds": 1800 }
+  ],
+  "alerts": [
+    { "name": "payment errors", "service": "pay", "severity": "error", "at_least": 10 },
+    { "name": "long queue", "metric": "queue.size", "above": 100, "fail_after": 3 },
+    { "name": "slow shop", "service": "shop", "requests": "p95_ms", "above": 500 },
+    { "name": "failures", "requests": "failed_percent", "above": 5 },
+    { "name": "new errors", "errors": "new" }
+  ],
+  "scrape": [
+    { "name": "node", "url": "http://db.example:9100/metrics", "every_seconds": 15, "labels": { "env": "live" } }
+  ],
+  "notify": [{ "type": "slack", "url": "https://hooks.example/abc" }],
+  "allow_private_addresses": false
+}</pre>
+<p>Devour checks the file when it starts. A misspelled field, or a value out of range, stops the start. The message names the field or the check, and the exit code is 2.</p>
+
+<h3 id="uptime-defaults">Defaults</h3>
+<table>
+<thead>
+<tr><th>Setting</th><th>Default</th></tr>
+</thead>
+<tbody>
+<tr><td><code>every_seconds</code>, check</td><td>60, and 3600 for <code>certificate</code></td></tr>
+<tr><td><code>timeout_ms</code></td><td>10000</td></tr>
+<tr><td><code>fail_after</code>, check</td><td>3, and 1 for <code>heartbeat</code></td></tr>
+<tr><td><code>recover_after</code></td><td>1</td></tr>
+<tr><td><code>expect_status</code></td><td>not set: 200 to 399 is up</td></tr>
+<tr><td><code>days_left</code></td><td>14</td></tr>
+<tr><td><code>grace_seconds</code>, heartbeat</td><td>300</td></tr>
+</tbody>
+</table>
+<p>A check stops being <code>up</code> after <code>fail_after</code> failures in a row, and is <code>up</code> again after <code>recover_after</code> successes in a row. The state is <code>failing</code> before that, and <code>down</code> after it.</p>
+<p>A <code>url</code> check only supports TLS 1.3 and IPv4. A server that only has TLS 1.2 or only an IPv6 address shows as down, and the reason says so. Redirects are not followed. Addresses on this computer or in a private network need <code>"allow_private_addresses": true</code>.</p>
+
+<h3 id="uptime-heartbeat">Heartbeat: a job reports in</h3>
+<p>A heartbeat is down when the job does not report in within <code>every_seconds</code> plus <code>grace_seconds</code>. The job reports when it ends, with <code>curl</code>:</p>
+<pre>curl -fsS -X POST http://127.0.0.1:4318/heartbeat/backup</pre>
+<p>If the job failed, report to the <code>/fail</code> path instead:</p>
+<pre>curl -fsS -X POST http://127.0.0.1:4318/heartbeat/backup/fail</pre>
+<p>In a shell script, run the job and report the result in one line:</p>
+<pre>if backup.sh; then r=backup; else r=backup/fail; fi; curl -fsS -X POST http://127.0.0.1:4318/heartbeat/$r</pre>
+<p>If you use an ingest key, add the header <code>-H "authorization: Bearer &lt;key&gt;"</code>. An unknown id answers <code>404</code>.</p>
+
+<h3 id="uptime-try">Try it on this computer</h3>
+<p>This file checks a local address, a port that is closed, and a heartbeat. Its alert fires when the <code>pay</code> service has error logs in the last 10 minutes. Send some before you start it, as in <a href="#send">send data</a>:</p>
+<pre>{
+  "checks": [
+    { "name": "api", "url": "http://127.0.0.1:4318/", "every_seconds": 5,
+      "timeout_ms": 2000, "expect_status": 404 },
+    { "name": "db", "tcp": "127.0.0.1:4599", "every_seconds": 5,
+      "timeout_ms": 2000 },
+    { "name": "backup", "heartbeat": "backup",
+      "every_seconds": 60, "grace_seconds": 0 }
+  ],
+  "alerts": [
+    { "name": "payment errors", "service": "pay",
+      "severity": "error", "at_least": 1, "within_seconds": 600 }
+  ],
+  "allow_private_addresses": true
+}</pre>
+<p>After about ten seconds, <code>devour uptime</code> shows the state. The output looks like this:</p>
+<pre>CHECK   STATE    24 HOURS  30 DAYS   ANSWER    LAST CHECK
+api     up       100.00%   100.00%   0 ms      2026-12-24T13:57:37.787Z
+backup  up       100.00%   100.00%   0 ms      2026-12-24T13:57:36.815Z
+db      down     0.00%     0.00%     -         2026-12-24T13:57:37.838Z  no connection
+
+ALERT           STATE    LAST LOOK
+payment errors  firing   2026-12-24T13:57:37.788Z  2 logs in 10m 0s, limit 1
+
+INCIDENTS
+2026-12-24T13:57:37.838Z  db: no connection, still open
+2026-12-24T13:57:27.791Z  payment errors: 2 logs in 10m 0s, limit 1, still open</pre>
+<p>The percentages count the checks that were made. Time when Devour was not running is not counted. Use <code>devour uptime --incidents 20</code> for more incidents. Add <code>--json</code> for one JSON document.</p>
+<p>The exit code of <code>devour uptime</code> is <code>3</code> when a check is down or an alert is firing. It is <code>1</code> when the stored data cannot be read. In the example above, the exit code is 3.</p>
+
+<h3 id="uptime-webhook">Who is told</h3>
+<p>Devour sends a notice when a check goes down or comes back, and when an alert fires or is resolved. The <code>notify</code> setting lists up to 10 destinations. Each has a <code>type</code>, and a <code>name</code> if there are two of one type:</p>
+<ul>
+<li><code>json</code>, <code>slack</code>, <code>discord</code> and <code>teams</code> need a <code>url</code>.</li>
+<li><code>telegram</code> needs the <code>token</code> of a bot, and a <code>chat</code>.</li>
+<li><code>pagerduty</code> needs a <code>key</code>, the integration key of a service.</li>
+<li><code>email</code> needs <code>server</code> (<code>host:port</code>), <code>from</code>, <code>to</code>, and usually <code>user</code> and <code>password</code>. It is only sent over TLS 1.3, unless you turn that off for a server in a private network.</li>
+</ul>
+<p>Keep the settings file private, because it holds secrets. Devour never prints them.</p>
+<p>In the <code>json</code> format, a notice for a check looks like this:</p>
+<pre>{"event":"down","id":"db@1798120826379","check":"db","since":"2026-12-24T14:00:26.379Z","reason":"no connection","text":"DOWN: db (no connection) since 2026-12-24T14:00:26.379Z"}</pre>
+<p>If a destination does not accept a notice, Devour tries again, with a longer wait each time, for up to 24 hours. The other destinations do not wait for it.</p>
+
+<h3 id="uptime-pause">Pause notices</h3>
+<p>During a deploy, or while you work on a known problem, hold back the notices about one check or alert, or about everything:</p>
+<pre>devour uptime --pause "shop" --for 2h
+devour uptime --pause-all --for 30m
+devour uptime --resume-all</pre>
+<p>Everything is still checked and shown. What begins and ends during the pause is never told. What is still wrong when it ends is told then.</p>
+</section>

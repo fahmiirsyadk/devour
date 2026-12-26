@@ -1,0 +1,56 @@
+namespace acore
+
+priv fn made(move body: Vec<u8>) -> Batch {
+    Batch { received_at: Millis { ms: 9 }, signal: .Metrics, encoding: .Json, body }
+}
+
+/// Packs `body`, checks S7, and returns the packed length.
+priv fn packed_len(mut p: Packer, mut u: Unpacker, body: Vec<u8>) -> u64 fails { Unreadable } {
+    let b = made(body.clone())
+    p.pack(mut b)
+    assert b.received_at == Millis { ms: 9 } && b.signal is .Metrics && b.encoding is .Json
+    assert b.body.len() <= body.len()
+    assert (b.packing is .Plain) == (b.body == body)
+    assert unpack(b.packing, b.body, body.len())? == body
+    assert u.unpack(b.packing, b.body, body.len())? == body
+    // One that was used before gives the same as a new one.
+    let (fresh, other) = (Packer.new(), made(body.clone()))
+    fresh.pack(mut other)
+    assert other.body == b.body
+    let once = b.body.clone()
+    p.pack(mut b)
+    assert b.body == once
+    once.len()
+}
+
+test "S7: every body comes back as it was, and is never stored longer" (seed: u64) {
+    let state = seed * 2 + 1
+    let (p, u) = (Packer.new(), Unpacker.new())
+    for len in [0u64, 1, PACK_FROM - 1, PACK_FROM, PACK_FROM + 1, 1_000, 4_096, 65_535, 65_536, 200_000] {
+        // From noise to one value again and again.
+        for values in [256u64, 16, 2, 1] {
+            let body: Vec<u8> = []
+            for _ in 0..len {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+                body.push(((state >> 40) % values).to_u8())
+            }
+            let short = packed_len(mut p, mut u, body)?
+            if len < PACK_FROM || values == 256 { assert short == len }
+            if len >= 1_000 && values <= 2 { assert short < len / 4 }
+        }
+    }
+}
+
+test "S7: a damaged or too long body is an error" {
+    let (b, p, u) = (made(Vec.filled<u8>(10_000, 7u8)), Packer.new(), Unpacker.new())
+    p.pack(mut b)
+    assert b.packing is .Deflate
+    assert (try unpack(.Deflate, b.body, 9_999)) is .Err(_)
+    assert (try unpack(.Deflate, b.body[0..b.body.len() - 2], 10_000)) is .Err(_)
+    assert (try unpack(.Plain, b"abc", 2)) is .Err(_)
+    assert (try u.unpack(.Deflate, b.body, 9_999)) is .Err(_)
+    assert (try u.unpack(.Deflate, b.body[0..b.body.len() - 2], 10_000)) is .Err(_)
+    assert (try u.unpack(.Plain, b"abc", 2)) is .Err(_)
+    // After errors, the same unpacker still unpacks cleanly.
+    assert u.unpack(.Deflate, b.body, 10_000)? == Vec.filled<u8>(10_000, 7u8)
+}

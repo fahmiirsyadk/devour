@@ -1,0 +1,64 @@
+/// Which traces a batch may contain, in about two bytes for each trace (SPEC S9): a
+/// Bloom filter. It can say "maybe" for a trace that is not there, never "no" for
+/// one that is. The bytes are stored, so none of this may change without a new
+/// version of the schema.
+namespace acore
+
+/// Bits for each trace, and how many of them are set. Together: fewer than one
+/// wrong "maybe" in a thousand.
+priv const BITS_FOR_EACH: u64 = 16
+priv const SET_FOR_EACH: u64 = 8
+
+/// For a batch about which nothing is known: it may contain every trace.
+pub fn unknown_filter() -> Vec<u8> { [] }
+
+@overflow(wrap)
+priv fn mix(n: u64) -> u64 {
+    let x = n + 0x9e37_79b9_7f4a_7c15
+    x = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9
+    x = (x ^ (x >> 27)) * 0x94d0_49bb_1331_11eb
+    x ^ (x >> 31)
+}
+
+priv fn word(id: [u8], from: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..8 { n = n | (id[from + i].to_u64() << (8 * i).to_u32()) }
+    n
+}
+
+/// Of a trace id of 16 bytes. Other lengths have no hash: nobody can search for them.
+pub fn trace_hash(id: [u8]) -> Option<u64> {
+    if id.len != 16 { return .None }
+    .Some(mix(mix(word(id, 0)) ^ word(id, 8)))
+}
+
+/// The filter of a batch with these traces. The same ones may come many times.
+pub fn trace_filter(move hashes: Vec<u64>) -> Vec<u8> {
+    hashes.sort()
+    hashes.dedup()
+    let words = std.num.max((hashes.len() * BITS_FOR_EACH + 63) / 64, 1)
+    let bits = words * 64
+    let out = Vec.filled<u8>(words * 8, 0u8)
+    for h in hashes {
+        for i in 0u64..SET_FOR_EACH {
+            let at = place(h, i, bits)
+            out[at / 8] = out[at / 8] | (1u8 << (at % 8).to_u8())
+        }
+    }
+    out
+}
+
+/// The `i`th bit of a trace.
+@overflow(wrap)
+priv fn place(hash: u64, i: u64, bits: u64) -> u64 { (hash + i * (mix(hash) | 1)) % bits }
+
+/// False only if the trace is surely not there.
+pub fn may_contain(filter: [u8], hash: u64) -> bool {
+    let bits = filter.len * 8
+    if bits == 0 { return true }
+    for i in 0u64..SET_FOR_EACH {
+        let at = place(hash, i, bits)
+        if filter[at / 8] & (1u8 << (at % 8).to_u8()) == 0 { return false }
+    }
+    true
+}

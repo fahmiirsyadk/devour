@@ -1,0 +1,239 @@
+namespace acore.tests
+
+priv fn uptime_cfg(name: str, fails: u32, recovers: u32) -> acore.CheckConfig fails { acore.ConfigError } { acore.CheckConfig.new(name.clone(), 60_000, 5_000, fails, recovers)? }
+
+priv fn saw(index: u64, ms: u64, up: bool) -> acore.Observation {
+    acore.Observation { index, at: at(ms), took_ms: 7, failure: if up { .None } else { .Some("status 503") } }
+}
+
+/// What a storage would hold: every `unsaved` written over what was there.
+priv struct Disk {
+    priv last: Map<str, u64> = Map.new<str, u64>(),
+    priv hours: Vec<(str, acore.HourCount)> = [],
+    priv incidents: Vec<acore.Incident> = [],
+    priv notices: Vec<acore.Notice> = [],
+}
+
+priv fn Disk.write(mut d: Disk, u: acore.Unsaved) {
+    for l in u.last { d.last.insert(l.check.clone(), l.at.ms) }
+    for (name, h) in u.hours {
+        d.hours = [x.clone() for x in d.hours if !(x.0 == name && x.1.hour == h.hour)]
+        d.hours.push((name.clone(), h))
+    }
+    for i in u.incidents {
+        let reason = i.reason.clone()
+        for x in d.incidents { if x.check == i.check && x.since == i.since { reason = x.reason.clone() } }
+        d.incidents = [x.clone() for x in d.incidents if !(x.check == i.check && x.since == i.since)]
+        d.incidents.push(acore.Incident { check: i.check.clone(), since: i.since, until: i.until, reason })
+    }
+    if u.notices is .Some(n) { d.notices = n.clone() }
+}
+
+priv fn Disk.remembered(d: Disk) -> Vec<acore.Remembered> {
+    let out: Vec<acore.Remembered> = []
+    for name in ["a", "b"] {
+        let .Some(ms) = d.last.lookup(name) else { continue }
+        let open: Option<acore.Incident> = .None
+        for i in d.incidents { if i.check == name && i.until.is_none() { open = .Some(i.clone()) } }
+        let hour: Option<acore.HourCount> = .None
+        for (n, h) in d.hours { if n == name && h.hour == ms / 3_600_000 { hour = .Some(h) } }
+        out.push(acore.Remembered { check: name.clone(), last_at: at(ms), open, hour })
+    }
+    out
+}
+
+test "U4 N1: counts, incidents and notices of one check" {
+    let b = acore.UptimeBook.new([uptime_cfg("a", 2, 1)?], [], [])
+    assert b.unsaved().is_empty()
+    for (ms, up) in [(1_000u64, true), (2_000, false), (3_000, false), (4_000, false), (3_600_000, true)] { let _ = b.observe(saw(0, ms, up)) }
+    let u = b.unsaved()
+    assert u.hours == [("a", acore.HourCount { hour: 0, up: 1, failed: 3, took_sum_ms: 7, took_max_ms: 7 }), ("a", acore.HourCount { hour: 1, up: 1, took_sum_ms: 7, took_max_ms: 7 })]
+    assert u.last.len() == 1 && u.last[0].up && u.last[0].at == at(3_600_000)
+    let .Some(first) = b.next_for("", at(0)) else { assert false; return }
+    assert first == acore.Notice { check: "a", since: at(3_000), until: .None, reason: "status 503" }
+    b.settle(first)
+    assert b.next_for("", at(0)) == .Some(acore.Notice { check: "a", since: at(3_000), until: .Some(at(3_600_000)), reason: "" })
+    b.saved()
+    assert b.unsaved().is_empty()
+}
+
+/// The same observations go to a plain list that is judged afterwards. The book is
+/// restarted, and its storage fails, at random moments. Returns what is wrong.
+priv fn play_uptime(seed: u64, forget_open: bool) -> Option<str> fails { acore.ConfigError } {
+    let r = Rng.new(seed)
+    let fails = (1 + r.below(3)).to_u32()
+    let recovers = (1 + r.below(2)).to_u32()
+    let disk = Disk {}
+    let b = acore.UptimeBook.new([uptime_cfg("a", fails, recovers)?, uptime_cfg("b", 1, 1)?], [], [])
+    let sent: Vec<acore.Notice> = []
+    let up_count: u64 = 0
+    let failed_count: u64 = 0
+    let time: u64 = 1_000
+    // The model: is an incident open, since when, and how long is the run.
+    let open: Option<u64> = .None
+    let run: u32 = 0
+    let last_up = true
+    let want: Vec<acore.Notice> = []
+    for _ in 0u32..120 {
+        time += 1 + r.below(2_000_000)
+        let up = if r.below(4) == 0 { !last_up } else { last_up }
+        let _ = b.observe(saw(0, time, up))
+        if up { up_count += 1 } else { failed_count += 1 }
+        run = if up == last_up { run + 1 } else { 1 }
+        last_up = up
+        if open is .Some(since) {
+            if up && run >= recovers { want.push(acore.Notice { check: "a", since: at(since), until: .Some(at(time)), reason: "" }); open = .None }
+        } else if !up && run >= fails {
+            want.push(acore.Notice { check: "a", since: at(time), until: .None, reason: "status 503" })
+            open = .Some(time)
+        }
+        // Send, now and then.
+        if r.below(3) == 0 { if b.next_for("", at(0)) is .Some(n) { sent.push(n.clone()); b.settle(n) } }
+        // Store; written twice is the same as once.
+        let stored = r.below(5) != 0
+        if stored { let u = b.unsaved(); disk.write(u); if r.below(2) == 0 { disk.write(u) }; b.saved() }
+        if stored && r.below(6) == 0 {
+            let old = disk.remembered()
+            if forget_open { for i in 0..old.len() { old[i].open = .None } }
+            b = acore.UptimeBook.new([uptime_cfg("a", fails, recovers)?, uptime_cfg("b", 1, 1)?], old, disk.notices.clone())
+            run = 0 // E5: a run that was not finished starts again
+        }
+    }
+    while b.next_for("", at(0)) is .Some(n) { sent.push(n.clone()); b.settle(n) }
+    disk.write(b.unsaved())
+    if sent != want { return .Some("N1 E5: ${sent.len()} notices, ${want.len()} wanted (seed $seed)") }
+    let (u, f): (u64, u64) = (0, 0)
+    for (name, h) in disk.hours { if name == "a" { u += h.up; f += h.failed } }
+    if u != up_count || f != failed_count { return .Some("U4: counted $u and $f, not $up_count and $failed_count (seed $seed)") }
+    let still: u64 = 0
+    for i in disk.incidents { if i.until.is_none() { still += 1 } }
+    if still != (if open.is_some() { 1u64 } else { 0u64 }) { return .Some("I1: $still incidents open (seed $seed)") }
+    .None
+}
+
+test "I1-I4 U4 U7 N1 E5: random failures, restarts and storage errors against a plain model" {
+    for seed in 0u64..600 { assert play_uptime(seed, false)? == Option<str>.None }
+}
+
+test "non-vacuity: forgetting an open incident at a restart is caught" {
+    let caught: u64 = 0
+    for seed in 0u64..100 { if play_uptime(seed, true)?.is_some() { caught += 1 } }
+    assert caught > 20
+}
+
+test "U2: a clock that goes back never gives two incidents the same beginning" {
+    let b = acore.UptimeBook.new([uptime_cfg("a", 1, 1)?], [], [])
+    for i in 0u64..20 { let _ = b.observe(saw(0, 50_000 - i * 1_000, i % 2 == 1)) }
+    let seen: Vec<u64> = []
+    while b.next_for("", at(0)) is .Some(n) {
+        if n.until is .None { assert !seen.contains(n.since.ms); seen.push(n.since.ms) }
+        b.settle(n)
+    }
+    assert seen.len() == 10
+}
+
+test "E5: an incident of a check that is gone is closed without a notice" {
+    let old = acore.Remembered { check: "gone", last_at: at(9_000), open: .Some(acore.Incident { check: "gone", since: at(5_000), until: .None, reason: "dns" }), hour: .None }
+    let b = acore.UptimeBook.new([uptime_cfg("a", 1, 1)?], [old], [])
+    assert b.unsaved().incidents == [acore.Incident { check: "gone", since: at(5_000), until: .Some(at(9_000)), reason: "dns" }]
+    assert b.next_for("", at(0)).is_none()
+}
+
+test "N3 U7: what waits stays bounded" {
+    let b = acore.UptimeBook.new([uptime_cfg("a", 1, 1)?], [], [])
+    for i in 0u64..3_000 { let _ = b.observe(saw(0, i * 3_600_000, i % 2 == 1)) }
+    assert b.take_dropped() == 2_000 && b.take_dropped() == 0
+    let u = b.unsaved()
+    assert u.hours.len() == acore.MAX_UNSAVED_HOURS + 1 && u.incidents.len() == acore.MAX_NOTICES
+    assert b.next_for("", at(0)) is .Some(n) && n.at() == at(2_000 * 3_600_000)
+}
+
+/// Random failures, pauses, restarts and two destinations. Every step sends all that may be sent.
+/// Afterwards each incident is judged alone: was there a moment to tell it? Returns what is wrong.
+priv fn play_pauses(seed: u64, bug: u64) -> Option<str> fails { acore.ConfigError } {
+    let r = Rng.new(seed)
+    let disk = Disk {}
+    let b = acore.UptimeBook.new([uptime_cfg("a", 1, 1)?], [], [])
+    b.tell_to(["x", "y"])
+    let time: u64 = 1_000
+    let pause: Option<acore.Pause> = .None
+    // Of each incident: when it began, when it ended, whether it could be told.
+    let model: Vec<(u64, Option<u64>, bool)> = []
+    let sent: Vec<(u64, acore.Notice)> = []
+    let down = false
+    for _ in 0u32..150 {
+        time += 1 + r.below(60_000)
+        if r.below(6) == 0 {
+            pause = if r.below(3) == 0 { .None } else { .Some(acore.Pause { check: if r.below(2) == 0 { .None } else { .Some("a") }, from: at(time), until: at(time + r.below(400_000)) }) }
+        }
+        // One about another check never matters.
+        let all: Vec<acore.Pause> = [acore.Pause { check: .Some("b"), from: at(0), until: at(std.u64.MAX) }]
+        if pause is .Some(p) { all.push(p.clone()) }
+        b.pause(all.clone(), if bug == 1 { at(std.u64.MAX) } else { at(time) })
+        let quiet = if pause is .Some(p) { time >= p.from.ms && time < p.until.ms } else { false }
+        if r.below(3) == 0 { down = !down }
+        let _ = b.observe(saw(0, time, !down))
+        let last = model.len()
+        if down && (last == 0 || model[last - 1].1.is_some()) { model.push((time, .None, false)) }
+        if !down && last > 0 && model[last - 1].1.is_none() { model[last - 1].1 = .Some(time) }
+        let restart = r.below(12) == 0
+        if restart {
+            disk.write(b.unsaved()); b.saved()
+            b = acore.UptimeBook.new([uptime_cfg("a", 1, 1)?], disk.remembered(), disk.notices.clone())
+            b.tell_to(["x", "y"])
+            b.pause([p.clone() for p in all], at(time))
+        }
+        for to in ["x", "y"] {
+            while b.next_for(to, if bug == 1 { at(std.u64.MAX) } else { at(time) }) is .Some(n) { sent.push((time, n.clone())); b.settle(n) }
+        }
+        for i in 0..model.len() {
+            let (since, until, _) = model[i]
+            if !quiet && (until.is_none() || until == .Some(time)) && since <= time { model[i].2 = true }
+        }
+        for (when, n) in sent { if when == time && quiet { return .Some("N8: ${n.check} told during a pause (seed $seed)") } }
+    }
+    b.pause([], at(time))
+    for to in ["x", "y"] { while b.next_for(to, at(time)) is .Some(n) { sent.push((time, n.clone())); b.settle(n) } }
+    for to in ["x", "y"] {
+        let want: Vec<(u64, bool)> = []
+        for i in 0..model.len() {
+            let (since, until, told) = model[i]
+            if !told && until.is_some() { continue }
+            want.push((since, true))
+            if until.is_some() { want.push((since, false)) }
+        }
+        if bug == 2 { let _ = try want.pop() }
+        let got = [(n.since.ms, n.until.is_none()) for (_, n) in sent if n.to == to]
+        if got != want { return .Some("N1 N8: $to got ${got.len()} notices, ${want.len()} wanted (seed $seed)") }
+    }
+    .None
+}
+
+test "N1 N5 N8 N9: pauses hold back what they should and lose nothing" {
+    for seed in 0u64..600 { assert play_pauses(seed, 0)? == Option<str>.None }
+}
+
+test "non-vacuity: a pause that does not hold, and a notice that is missing, are caught" {
+    for bug in [1u64, 2] {
+        let caught: u64 = 0
+        for seed in 0u64..100 { if play_pauses(seed, bug)?.is_some() { caught += 1 } }
+        assert caught > 50
+    }
+}
+
+test "N9: a pause does not hold before it began or after it ended" {
+    let p = acore.Pause { check: .Some("a"), from: at(1_000), until: at(2_000) }
+    assert [p.holds("a", at(t)) for t in [0u64, 999, 1_000, 1_999, 2_000]] == [false, false, true, true, false]
+    assert !p.holds("b", at(1_500)) && acore.Pause { check: .None, ..p }.holds("b", at(1_500))
+}
+
+test "N5: a destination that is gone gets nothing, and the others keep theirs" {
+    let b = acore.UptimeBook.new([uptime_cfg("a", 1, 1)?], [], [])
+    b.tell_to(["x", "y"])
+    let _ = b.observe(saw(0, 1_000, false))
+    b.saved()
+    b.tell_to(["y", "z"])
+    assert b.next_for("x", at(2_000)).is_none() && b.next_for("z", at(2_000)).is_none()
+    assert b.next_for("y", at(2_000)) is .Some(n) && n.since == at(1_000)
+    assert b.unsaved().notices is .Some(left) && left.len() == 1
+}

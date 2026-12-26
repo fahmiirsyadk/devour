@@ -1,0 +1,88 @@
+namespace atools.store_writer
+
+// Usage: store_writer DIR MODE COUNT
+//
+// Writes COUNT writer batches (0: until killed) and prints `stored N` after
+// each one is durable, where N counts batches. MODE:
+//   store   the real store
+//   early   wrong on purpose: reports before it writes
+//   normal  wrong on purpose: writes with synchronous=NORMAL
+// The wrong modes show that the checks in checks/power.blood can fail (AGENTS.md R7).
+
+priv const BATCH: u64 = 16
+priv const BODY_LEN: u64 = 3_000
+/// 2026-12-22T00:00:00Z
+priv const TIME_MS: u64 = 1_797_897_600_000
+
+/// The number of the batch, then bytes that depend on it and take every value.
+priv fn body(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(BODY_LEN)
+    out.push_u64_be(n)
+    for i in 8..BODY_LEN { out.push(((n * 7 + i) % 256).to_u8()) }
+    out
+}
+
+priv fn writer_batch(first: u64) -> Vec<acore.Batch> {
+    [acore.Batch { received_at: acore.Millis { ms: TIME_MS }, signal: .Logs, encoding: .Json, body: body(n) } for n in first..first + BATCH]
+}
+
+priv fn report(n: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("stored $n\n"))?
+}
+
+priv struct Failed { text: str }
+
+priv fn with_store(dir: str, early: bool, count: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let store = try { astore.SqliteStore.open(dir)? } catch { e => fail Failed { text: e.message() } }
+    defer astore.SqliteStore.close(move store)
+    let n: u64 = 0
+    while count == 0 || n < count {
+        if early { report((n + 1) * BATCH)? }
+        let batch = writer_batch(n * BATCH)
+        try { store.write(mut batch)? } catch { e => fail Failed { text: e.message() } }
+        n += 1
+        if !early { report(n * BATCH)? }
+    }
+}
+
+/// The same inserts straight through bsqlite, without a sync per commit.
+priv fn with_normal(dir: str, count: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    with_store(dir, false, 1)?
+    let path = std.path.join(dir, astore.partition_file_name(acore.Day { n: (TIME_MS / 86_400_000).to_u32() }))
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail Failed { text: bsqlite.error_text(e) } }
+    defer bsqlite.Database.close(move db)
+    let n: u64 = 1
+    while count == 0 || n < count {
+        try { insert_normal(mut db, n)? } catch { e => fail Failed { text: bsqlite.error_text(e) } }
+        n += 1
+        report(n * BATCH)?
+    }
+}
+
+priv fn insert_normal(mut db: bsqlite.Database, n: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA synchronous = NORMAL; BEGIN IMMEDIATE")?
+    for b in writer_batch(n * BATCH) {
+        let row: [bsqlite.OwnedVal; 2] = [.Int(n.to_i64()), .Blob(b.body.clone())]
+        let _ = db.exec_params("INSERT INTO batch (run, seq, received_ms, signal, encoding, body) VALUES (randomblob(16), ?1, 0, 2, 2, ?2)", row)?
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3 { std.sys.Stdio.eprintln("usage: store_writer DIR MODE COUNT"); return 2 }
+        try {
+            let count = std.num.parse_u64(args[2])?
+            if args[1] == "store" { with_store(args[0], false, count)? }
+            else if args[1] == "early" { with_store(args[0], true, count)? }
+            else if args[1] == "normal" { with_normal(args[0], count)? }
+            else { std.sys.Stdio.eprintln("unknown mode"); return 2 }
+            0
+        } catch {
+            Failed { text } => { std.sys.Stdio.eprintln(text); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("i/o error: $path"); 1 }
+            std.Malformed { .. } | std.Overflow {} => { std.sys.Stdio.eprintln("COUNT is not a number"); 2 }
+        }
+    }
+}

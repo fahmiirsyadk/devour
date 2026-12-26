@@ -1,0 +1,150 @@
+namespace devour.tests
+
+const DAY: u64 = 86_400_000
+
+priv fn alerts(text: str) -> Vec<awatch.Alert> fails { awatch.BadConfig } { awatch.Config.parse(std.bytes.of_str("{\"alerts\":[$text]}"))?.alerts.clone() }
+
+priv fn stored(at_ms: u64, signal: acore.Signal, body: str) -> acore.Batch {
+    acore.Batch { received_at: acore.Millis { ms: at_ms }, signal, encoding: .Json, body: std.bytes.of_str(body)[..].to_vec() }
+}
+
+priv fn group(service: str, kind: str, scope: str, all: str) -> str {
+    "{\"resource$kind\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"$service\"}}]},\"scope$kind\":[{\"$scope\":[$all]}]}]}"
+}
+
+priv fn one_log(service: str, severity: u64, text: str) -> str { group(service, "Logs", "logRecords", "{\"severityNumber\":$severity,\"body\":{\"stringValue\":\"$text\"}}") }
+
+/// A gauge, or a growing sum that began at 1.
+priv fn one_point(service: str, name: str, sum: bool, at_ms: u64, v: str, host: str) -> str {
+    let point = "{\"startTimeUnixNano\":\"1\",\"timeUnixNano\":\"${at_ms * 1_000_000}\",\"asDouble\":$v,\"attributes\":[{\"key\":\"host\",\"value\":{\"stringValue\":\"$host\"}}]}"
+    group(service, "Metrics", "metrics", "{\"name\":\"$name\",${if sum { "\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true," } else { "\"gauge\":{" }}\"dataPoints\":[$point]}}")
+}
+
+priv fn store_it(dir: str, all: Vec<acore.Batch>) needs { std.sys.Fs, std.sys.Random } fails { astore.StoreError } {
+    let store = astore.SqliteStore.open(dir)?
+    defer astore.SqliteStore.close(move store)
+    let mine = all.clone()
+    store.write(mut mine)?
+}
+
+priv struct Said { priv at: u64, priv service: str, priv severity: u64, priv text: str }
+
+test "W1 W4 W5: alerts on logs count what a look at every log counts, over midnight and restarts" {
+    provide { std.sys.Host } {
+        for seed in 0u64..12 {
+            let tmp = std.r#test.TempDir.with_prefix("devour-alerts")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let r = std.rand.seeded(seed)
+            let rules = alerts("{\"name\":\"a\",\"at_least\":1,\"within_seconds\":60},{\"name\":\"b\",\"at_least\":1,\"service\":\"pay\",\"severity\":\"error\",\"within_seconds\":120},{\"name\":\"c\",\"at_least\":1,\"contains\":\"slow\",\"within_seconds\":30}")?
+            let f = devour.Follower.new(rules)
+            let all: Vec<Said> = []
+            let now = 5 * DAY - 150_000
+            let restarts: u64 = 0
+            for _ in 0u64..60 {
+                now += r.below(12_000)
+                let new: Vec<acore.Batch> = []
+                for _ in 0..r.below(4) {
+                    let x = Said { at: now, service: ["pay", "shop"][r.below(2)].clone(), severity: [9u64, 17, 21][r.below(3)], text: ["ok", "very slow", "slow"][r.below(3)].clone() }
+                    new.push(stored(now, .Logs, one_log(x.service, x.severity, x.text)))
+                    if r.below(3) == 0 { new.push(stored(now, .Traces, "{}")) }
+                    all.push(move x)
+                }
+                if !new.is_empty() { store_it(tmp.path(), new)? }
+                if r.below(10) == 0 { f = devour.Follower.new(rules); restarts += 1 }
+                assert !f.read(tmp.path(), acore.Millis { ms: now })?
+                for i in 0u64..3 {
+                    let n: u64 = 0
+                    let from = (now - rules[i].within_ms) / 1_000
+                    for x in all {
+                        let fits = match i { 0 => true, 1 => x.service == "pay" && x.severity >= 17, _ => x.text.contains("slow") }
+                        if fits && x.at / 1_000 >= from { n += 1 }
+                    }
+                    let (said, _) = f.judge(i, acore.Millis { ms: now }, false)
+                    let .Some(why) = said else { std.test.fail_msg("not known"); return }
+                    if n == 0 { assert why is .None } else { assert why is .Some(text) && text.starts_with("$n logs in ") }
+                }
+            }
+            assert restarts > 0 && now > 5 * DAY && astore.stored_days(tmp.path())?.len() == 2
+        }
+    }
+}
+
+/// What the only alert says after these were stored and read.
+priv fn verdict(mut f: devour.Follower, dir: str, now: u64, all: Vec<acore.Batch>) -> Option<Option<str>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { astore.StoreError } {
+    if !all.is_empty() { store_it(dir, all)? }
+    let more = f.read(dir, acore.Millis { ms: now })?
+    f.judge(0, acore.Millis { ms: now }, more).0
+}
+
+test "W2 W3: a metric over the limit, silence, and a series that comes back" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-metric")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let f = devour.Follower.new(alerts("{\"name\":\"a\",\"metric\":\"q\",\"service\":\"shop\",\"above\":10,\"within_seconds\":60}")?)
+        let t = 3 * DAY + 1_000_000
+        assert verdict(mut f, "$dir/none", t, [])? is .None && verdict(mut f, dir, t, [])? is .None
+        // Another metric and another service say nothing.
+        assert verdict(mut f, dir, t, [stored(t, .Metrics, one_point("shop", "qq", false, t, "99", "x")), stored(t, .Metrics, one_point("pay", "q", false, t, "99", "x"))])? is .None
+        assert verdict(mut f, dir, t, [stored(t, .Metrics, one_point("shop", "q", false, t, "10", "x"))])? == .Some(.None)
+        assert verdict(mut f, dir, t + 1_000, [stored(t + 1_000, .Metrics, one_point("shop", "q", false, t + 1_000, "12.5", "y"))])? == .Some(.Some("12.5 above 10 (shop host=y)"))
+        // The other series does not hide it, and it counts until it is too old.
+        assert verdict(mut f, dir, t + 50_000, [stored(t + 50_000, .Metrics, one_point("shop", "q", false, t + 50_000, "1", "x"))])? is .Some(why) && why.is_some()
+        assert verdict(mut f, dir, t + 61_001, [])? == .Some(.None)
+        assert verdict(mut f, dir, t + 111_000, [])? is .None
+        // A restart reads the same back.
+        let again = devour.Follower.new(alerts("{\"name\":\"a\",\"metric\":\"q\",\"above\":10,\"alert_without_data\":true}")?)
+        assert verdict(mut again, dir, t + 60_000, [])? is .Some(why) && why is .Some(text) && text.starts_with("99 above 10 (pay")
+        assert verdict(mut again, dir, t + 900_000, [])? == .Some(.Some("no data for 5m 0s"))
+    }
+}
+
+test "W2: a growing sum counts per second, and a restart of the program is no rate" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-sum")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = devour.Follower.new(alerts("{\"name\":\"a\",\"metric\":\"q\",\"above\":4,\"within_seconds\":60}")?)
+        let t = 3 * DAY + 1_000_000
+        let known: Vec<Option<Option<str>>> = []
+        for (after, v) in [(0u64, "1000"), (10_000, "1030"), (20_000, "1080"), (30_000, "2"), (40_000, "12")] {
+            known.push(verdict(mut f, tmp.path(), t + after, [stored(t + after, .Metrics, one_point("shop", "q", true, t + after, v, "x"))])?)
+        }
+        // At the fall the last known rate still holds.
+        assert known == [.None, .Some(.None), .Some(.Some("5/s above 4 (shop host=x)")), .Some(.Some("5/s above 4 (shop host=x)")), .Some(.None)]
+    }
+}
+
+test "W6: more series than are looked at" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-many")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = devour.Follower.new(alerts("{\"name\":\"a\",\"metric\":\"q\",\"above\":4}")?)
+        let t = 3 * DAY + 1_000_000
+        let all = [stored(t, .Metrics, one_point("shop", "q", false, t, if i == 999 { "7" } else if i >= 1_000 { "9" } else { "1" }, "h$i")) for i in 0u64..1_005]
+        assert verdict(mut f, tmp.path(), t, all)? == .Some(.Some("7 above 4 (shop host=h999)"))
+    }
+}
+
+test "W5: a damaged batch is left out, and the others count" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-damaged")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = devour.Follower.new(alerts("{\"name\":\"a\",\"at_least\":2}")?)
+        let t = 3 * DAY + 1_000_000
+        let log = one_log("shop", 9, "x")
+        assert verdict(mut f, tmp.path(), t, [stored(t, .Logs, log), stored(t, .Logs, "{\"resourceLogs\":7}"), stored(t, .Logs, log)])? == .Some(.Some("2 logs in 5m 0s, limit 2"))
+    }
+}
+
+test "W3: right after a start, no logs may only mean that nobody listened" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-start")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = devour.Follower.new(alerts("{\"name\":\"a\",\"at_least\":1,\"within_seconds\":60}")?)
+        let t = 3 * DAY + 1_000_000
+        for (after, unsure) in [(0u64, true), (59_999, true), (60_000, false), (90_000, false)] {
+            let _ = f.read(tmp.path(), acore.Millis { ms: t + after })?
+            assert f.judge(0, acore.Millis { ms: t + after }, false) == (.Some(.None), unsure)
+        }
+    }
+}

@@ -1,0 +1,49 @@
+namespace acore
+
+const MS_PER_DAY: u64 = 86_400_000
+
+/// A date in the civil (Gregorian) calendar. Orders by year, month, day.
+@derive(Copy, std.Eq, std.Ord, std.Show)
+pub struct CivilDate { pub year: i64, pub month: u32, pub day: u32 }
+
+/// The UTC day that contains `t`. Past the last day a `Day` can hold (about
+/// the year 11 million) it stays at that last day.
+pub fn day_of(t: Millis) -> Day {
+    let days = t.ms / MS_PER_DAY
+    Day { n: std.num.min(days, std.u32.MAX_U64).to_u32() }
+}
+
+/// Civil date (month 1..=12, day 1..=31) of this day. Algorithm: Howard
+/// Hinnant, "chrono-Compatible Low-Level Date Algorithms". Days before 1970
+/// cannot be written down, so plain unsigned division is enough.
+pub fn Day.civil(d: Day) -> CivilDate {
+    let z = d.n.to_u64() + 719_468
+    let era = z / 146_097
+    let doe = z % 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1u64 } else { 0u64 })
+    CivilDate { year: year.to_i64(), month: month.to_u32(), day: day.to_u32() }
+}
+
+/// `YYYY-MM-DD`, used for partition file names.
+pub fn Day.iso(d: Day) -> str {
+    let c = d.civil()
+    let out = ""
+    push_padded(mut out, c.year.to_u64(), 4)
+    out.push("-")
+    push_padded(mut out, c.month.to_u64(), 2)
+    out.push("-")
+    push_padded(mut out, c.day.to_u64(), 2)
+    out
+}
+
+/// Appends `n` in decimal, with zeros in front up to `width` digits.
+priv fn push_padded(mut out: str, n: u64, width: u64) {
+    let digits = "${n}"
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+}

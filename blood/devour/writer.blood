@@ -1,0 +1,162 @@
+/// The task that writes batches (SPEC S1-S4, L1, L2, L4, E4).
+namespace devour
+
+/// While shutting down, do not wait longer than this between attempts.
+priv const SHUTDOWN_RETRY_MS: u64 = 100
+
+@derive(std.Eq, std.Show)
+pub enum Health {
+    /// Idle, or writing within the time limit.
+    Healthy,
+    /// The last attempts failed; the batch will be tried again (S4).
+    Retrying { failures: u32, error: str },
+    /// One write has taken longer than the limit (L2).
+    Stalled { for_ms: u64 },
+}
+
+/// What `Writer.shutdown` found.
+@derive(Copy, std.Eq, std.Show)
+pub struct Flushed {
+    pub stored: u64,
+    /// Accepted, but not known to be durable when the deadline passed (E4).
+    pub lost: u64,
+    /// The writer has ended. If not, a write hangs in the kernel and cannot be
+    /// cancelled: only the end of the process ends it.
+    pub ended: bool,
+}
+
+priv struct Progress {
+    priv stored: u64 = 0,
+    priv writing_since: Option<u64> = .None,
+    priv failure: Option<(u32, str)> = .None,
+}
+
+/// State shared by the writer task and the tasks that watch and stop it.
+pub struct Writer {
+    /// Handed to the one task that writes.
+    priv work: std.sync.Channel<acore.BatchWriter<acore.Batch>>,
+    priv progress: std.sync.Mutex<Progress>,
+    /// Shutdown has begun.
+    priv closing: std.sync.WaitFlag,
+    /// The shutdown deadline has passed: give up.
+    priv abandoned: std.sync.WaitFlag,
+    priv ended: std.sync.WaitFlag,
+}
+
+/// `batch_max` is the most batches in one transaction (SPEC C5).
+pub fn Writer.new(batch_max: u64) -> Writer fails { acore.BatchSizeOutOfRange } {
+    let batch = acore.BatchWriter.new<acore.Batch>(batch_max)?
+    let work = std.sync.Channel.new<acore.BatchWriter<acore.Batch>>(1)
+    let _ = work.try_send(move batch)
+    Writer {
+        work: move work,
+        progress: std.sync.Mutex.new(Progress {}),
+        closing: std.sync.WaitFlag.new(),
+        abandoned: std.sync.WaitFlag.new(),
+        ended: std.sync.WaitFlag.new(),
+    }
+}
+
+/// Only when no other task uses it any more.
+pub fn Writer.release(move w: Writer) {
+    let Writer { work, progress, closing, abandoned, ended } = move w
+    std.sync.Channel.release(move work)
+    let _ = std.sync.Mutex.into_inner(move progress)
+    std.sync.WaitFlag.close(move closing)
+    std.sync.WaitFlag.close(move abandoned)
+    std.sync.WaitFlag.close(move ended)
+}
+
+/// The task that writes, and there is only one (S3), looks like this:
+///
+///     let .Some(batch) = writer.start() else { return }
+///     while writer.next(queue, mut batch) {
+///         if !writer.wrote(mut batch, STORE(batch.pending_mut())) { break }
+///     }
+///     writer.end()
+///
+/// STORE keeps all batches or none, in order, and returns only once they are
+/// durable. If it returns an error text, the next turn brings the same batches.
+/// (It is not a closure, because Blood refuses to call a closure parameter in a loop.)
+pub fn Writer.start(w: Writer) -> Option<acore.BatchWriter<acore.Batch>> {
+    let handed = w.work.try_recv()
+    match move handed { .Ok(batch) => .Some(batch), .Err(_) => .None }
+}
+
+pub fn Writer.end(w: Writer) { w.ended.notify_all() }
+
+/// Waits for something to write, and compresses what the server left as it was
+/// (S7). False when the queue is closed and empty.
+pub fn Writer.next(w: Writer, queue: IngestQueue, mut batch: acore.BatchWriter<acore.Batch>) -> bool needs { std.sys.Clock } {
+    if !queue.wait_fill(mut batch) { return false }
+    let start = std.sys.Clock.now()
+    w.progress.with { mut p => p.writing_since = .Some(start) }
+    let mine = batch.pending_mut()
+    queue.pack(mut mine)
+    true
+}
+
+/// Records how the write went, and after an error waits before the next
+/// attempt (S4). False when the shutdown deadline has passed: give up.
+pub fn Writer.wrote(w: Writer, mut batch: acore.BatchWriter<acore.Batch>, error: Option<str>) -> bool {
+    if error is .Some(text) {
+        let delay = batch.failed()
+        let failures = batch.failures()
+        w.progress.with { mut p =>
+            p.writing_since = .None
+            p.failure = .Some((failures, text.clone()))
+        }
+        w.pause(delay)
+    } else {
+        let count = batch.synced()
+        w.progress.with { mut p =>
+            p.writing_since = .None
+            p.failure = .None
+            p.stored += count
+        }
+        !w.abandoned.is_set()
+    }
+}
+
+/// Waits before the next attempt. False if the batch should be given up.
+priv fn Writer.pause(w: Writer, delay_ms: u64) -> bool {
+    if !w.closing.wait_timeout(delay_ms * 1_000_000) { return true }
+    !w.abandoned.wait_timeout(std.num.min(delay_ms, SHUTDOWN_RETRY_MS) * 1_000_000)
+}
+
+/// Shutdown has begun, so only what is needed should still be done (E4).
+pub fn Writer.is_closing(w: Writer) -> bool { w.closing.is_set() }
+
+/// The writer task begins or ends work on the storage that is not a write, so
+/// that `health` sees when it hangs (L5).
+pub fn Writer.busy(w: Writer, on: bool) needs { std.sys.Clock } {
+    let since: Option<u64> = if on { .Some(std.sys.Clock.now()) } else { .None }
+    w.progress.with { mut p => p.writing_since = since }
+}
+
+/// Never waits for the storage. `limit_ms` is the time a write may take (C6).
+pub fn Writer.health(w: Writer, limit_ms: u64) -> Health needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    w.progress.with { mut p =>
+        let for_ms = if p.writing_since is .Some(start) { now.saturating_sub(start) / 1_000_000 } else { 0 }
+        if for_ms > limit_ms {
+            Health.Stalled { for_ms }
+        } else if p.failure is .Some(f) {
+            Health.Retrying { failures: f.0, error: f.1.clone() }
+        } else {
+            Health.Healthy
+        }
+    }
+}
+
+/// Refuses new batches, lets the writer store what is queued, and returns
+/// after `deadline_ms` at the latest (SPEC E4).
+pub fn Writer.shutdown(w: Writer, queue: IngestQueue, deadline_ms: u64) -> Flushed {
+    queue.close()
+    w.closing.notify_all()
+    let ended = w.ended.wait_timeout(deadline_ms * 1_000_000)
+    w.abandoned.notify_all()
+    let stored = w.progress.with { mut p => p.stored }
+    let c = queue.counters()
+    Flushed { stored, lost: c.accepted - c.dropped - stored, ended }
+}

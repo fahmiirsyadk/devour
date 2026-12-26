@@ -1,0 +1,208 @@
+/// Two more pictures for the video: an old monitor that is stuck in the throat, and the race as
+/// five claws that tear skin.
+namespace grin
+
+// ---- the monitor -------------------------------------------------------------
+
+/// Half its width and height, and half those of its opening.
+const CASE_X: f32 = 1.66
+const CASE_Y: f32 = 0.955
+const HOLE_X: f32 = 1.462
+const HOLE_Y: f32 = 0.800
+
+fn brick(x: f32, y: f32, z: f32, rx: f32, ry: f32, rz: f32, r: f32) -> f32 {
+    let a = std.f32.abs(x) - rx + r
+    let b = std.f32.abs(y) - ry + r
+    let c = std.f32.abs(z) - rz + r
+    let ax = std.f32.max(a, 0.0)
+    let bx = std.f32.max(b, 0.0)
+    let cx = std.f32.max(c, 0.0)
+    std.f32.sqrt(ax * ax + bx * bx + cx * cx) + std.f32.min(0.0, std.f32.max(a, std.f32.max(b, c))) - r
+}
+
+/// 1 is the case, 2 is flesh that has grown over it, 3 is the glass.
+fn monitor(p: V, time: f32) -> Near {
+    let y = p.y - 0.02
+    let shell = brick(p.x, y, p.z + 0.30, CASE_X, CASE_Y, 0.42, 0.11)
+    let opening = brick(p.x, y - 0.018, p.z - 0.10, HOLE_X + 0.05 * clamp01(p.z * 6.0), HOLE_Y + 0.05 * clamp01(p.z * 6.0), 0.17, 0.10)
+    let case = std.f32.max(shell, 0.0 - opening)
+    // A slot under the screen, two knobs and a lamp.
+    let low = y + CASE_Y - 0.075
+    case = std.f32.max(case, 0.0 - brick(p.x + 0.55, low, p.z - 0.12, 0.62, 0.010, 0.05, 0.008))
+    for at in [1.16f32, 1.36] {
+        let kx = p.x - at
+        let r = std.f32.sqrt(kx * kx + low * low)
+        case = std.f32.min(case, std.f32.max(r - 0.046, std.f32.abs(p.z - 0.13) - 0.045))
+    }
+    let best = Near { d: case, mat: 1.0 }
+    let glass = std.f32.sqrt(p.x * p.x * 0.06 + y * y * 0.14 + (p.z + 2.10) * (p.z + 2.10)) - 2.10
+    if glass < best.d { best = Near { d: std.f32.max(glass, brick(p.x, y, p.z, HOLE_X + 0.03, HOLE_Y + 0.03, 0.30, 0.08)), mat: 3.0 } }
+    // Cords of flesh from outside, that hold it.
+    let flesh = 9.0
+    for i in 0i32..9 {
+        let side = if (i & 1) == 0 { 1.0 } else { -1.0 }
+        let k = i.to_f32()
+        let up = (hash(i, 3) - 0.5) * 2.0
+        let across = i >= 6
+        let a = if across { v((hash(i, 7) - 0.5) * 2.6, side * 1.60, -0.1) } else { v(side * 2.75, up * 1.15, -0.2) }
+        let b = if across { v((hash(i, 11) - 0.5) * 2.4, side * (CASE_Y - 0.03), 0.13) } else { v(side * (CASE_X - 0.02 - 0.06 * hash(i, 5)), up * 0.80, 0.14) }
+        let ab = sub(b, a)
+        let t = clamp01(dot(sub(p, a), ab) / dot(ab, ab))
+        let sag = 0.07 * std.f32.sin(t * 6.0 + k * 1.9)
+        let c = v(a.x + ab.x * t + (if across { sag } else { 0.0 }), a.y + ab.y * t + (if across { 0.0 } else { sag }), a.z + ab.z * t + 0.10 * std.f32.sin(t * 3.14159))
+        let thick = 0.060 + 0.045 * hash(i, 13) + 0.10 * (1.0 - t) * (1.0 - t) + 0.012 * std.f32.sin(t * 22.0 - time * 5.0 + k) + 0.035 * hump((t - 0.97) / 0.10)
+        flesh = meld(flesh, length(sub(p, c)) - thick, 0.09)
+        // Its end spreads into fingers on the case.
+        for f in [-1.0f32, 0.0, 1.0] {
+            let e = if across { v(b.x + f * 0.13, b.y - side * (0.10 + 0.05 * hash(i, 20)), 0.125) } else { v(b.x - side * (0.12 + 0.05 * hash(i, 20)), b.y + f * 0.11, 0.125) }
+            flesh = meld(flesh, rod(p, b, e, 0.026), 0.05)
+        }
+    }
+    if flesh * 0.8 < best.d { best = Near { d: flesh * 0.8, mat: 2.0 } }
+    best
+}
+
+/// One picture. The place of the screen stays black: `glow` is how bright it is, and lights the rim.
+@export("grin_monitor")
+pub fn grin_monitor(mut out: [u8], mut buf: [f32], w: u32, h: u32, time: f32, glow: f32) { old_monitor(mut out, mut buf, w, h, time, glow) }
+
+fn old_monitor(mut out: [u8], mut buf: [f32], w: u32, h: u32, time: f32, glow: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 || buf.len < wide * high * 2 { return }
+    let unitpx = 3.87 / 640.0
+    let light = unit(v(-0.46, 0.66, 0.60))
+    for y in 0..high {
+        for x in 0..wide {
+            let i = (y * wide + x) * 2
+            buf[i] = -1.0
+            buf[i + 1] = 9.0
+            let px = (x.to_f32() + 0.5 - wide.to_f32() * 0.5) * unitpx
+            let py = (high.to_f32() * 0.5 - y.to_f32() - 0.5) * unitpx
+            let t = 0.0
+            let mat = 0.0
+            for _ in 0u64..46 {
+                let n = monitor(v(px, py, 0.62 - t), time)
+                if n.d < 0.005 { mat = n.mat; break }
+                t += n.d * 0.9
+                if t > 1.5 { break }
+            }
+            if mat == 0.0 { continue }
+            buf[i + 1] = t
+            if mat == 3.0 { buf[i] = 0.0; continue }
+            let p = v(px, py, 0.62 - t)
+            let e = 0.008
+            let c = monitor(p, time).d
+            let n = unit(v(monitor(v(p.x + e, p.y, p.z), time).d - c, monitor(v(p.x, p.y + e, p.z), time).d - c, monitor(v(p.x, p.y, p.z + e), time).d - c))
+            let lit = std.f32.max(0.0, dot(n, light))
+            let shine = std.f32.pow(std.f32.max(0.0, dot(n, unit(v(-0.25, 0.36, 0.90)))), 30.0)
+            let open = clamp01(monitor(v(p.x + n.x * 0.07, p.y + n.y * 0.07, p.z + n.z * 0.07), time).d / 0.06)
+            // The screen shines on what leans over it.
+            let inward = std.f32.max(0.0, 0.0 - (n.x * px / CASE_X + n.y * py / CASE_Y)) * glow
+            if mat == 2.0 {
+                let vein = std.f32.abs(noise(px * 6.0 + 30.0, py * 6.0 + 30.0) - 0.5) < 0.035
+                let tone = (0.05 + 0.62 * lit + 0.75 * shine + 0.30 * inward) * (0.25 + 0.75 * open)
+                buf[i] = if vein { 4.0 + clamp01(tone + 0.15) } else { clamp01(tone) }
+                continue
+            }
+            let stain = noise(px * 2.3 + 10.0, py * 2.3 + 10.0) * 0.6 + noise(px * 11.0 + 5.0, py * 11.0) * 0.4 - 0.5
+            let scratch = std.f32.abs(noise(px * 3.0 + py * 9.0 + 70.0, py * 2.0 - px * 1.0 + 70.0) - 0.5) < 0.008
+            let tone = (0.06 + 0.44 * lit + 0.55 * shine + 0.55 * inward + 0.26 * stain * lit) * (0.20 + 0.80 * open)
+            buf[i] = if scratch { 0.0 } else { clamp01(tone) }
+        }
+    }
+    let step = std.f32.floor(time * 7.0).to_i32()
+    for y in 0..high {
+        for x in 0..wide { shade_dithered(mut out, buf, wide, x, y, step, 0.10, true) }
+    }
+}
+
+// ---- claws -------------------------------------------------------------------
+
+/// How deep the skin is torn here (below 0), how far beside the middle of the tear (1 is its
+/// edge), for the lane `n` whose claw has come from `from` to `head`.
+fn tear(x: f32, y: f32, mid: f32, from: f32, head: f32, n: f32) -> f32 {
+    let along = x - from
+    let left = head - x
+    if along < -5.0 || left < -1.0 { return 9.0 }
+    let grow = smooth(-5.0, 12.0, along) * std.f32.sqrt(clamp01((left + 1.0) / 11.0))
+    let wide = (6.4 + 5.4 * smooth(20.0, 120.0, along)) * (0.35 + 0.65 * grow) * (0.72 + 0.56 * noise(x * 0.055 + n * 9.0, n * 3.0)) * (0.86 + 0.28 * noise(x * 0.45, n * 7.0 + 3.0))
+    let off = y - mid - 2.6 * std.f32.sin(x * 0.021 + n * 2.1) - 1.8 * (noise(x * 0.03 + 50.0, n * 5.0) - 0.5)
+    off / std.f32.max(0.4, wide)
+}
+
+fn skin_height(x: f32, y: f32, lanes: [f32]) -> f32 {
+    let z = 15.0 * noise(x * 0.035 + 9.0, y * 0.05 + 9.0) + 5.0 * noise(x * 0.12, y * 0.17 + 30.0) + 0.8 * noise(x * 0.42 + 70.0, y * 0.47)
+    let ridge = std.f32.abs(noise(x * 0.085 + 21.0, y * 0.12 + 5.0) - 0.5)
+    z -= 3.2 * smooth(0.075, 0.0, ridge)
+    for n in 0..lanes.len / 4 {
+        let q = std.f32.abs(tear(x, y, lanes[n * 4], lanes[n * 4 + 3], lanes[n * 4 + 1], n.to_f32()))
+        if q > 3.0 { continue }
+        if q < 1.0 { z -= 9.0 * (1.0 - q * q) }
+        z += 3.4 * hump((q - 1.22) / 0.26)
+    }
+    z
+}
+
+/// One picture. Four floats for each lane: its middle, how far the claw has come, how far it goes,
+/// and where it began.
+@export("grin_claws")
+pub fn grin_claws(mut out: [u8], lanes: [f32], w: u32, h: u32, time: f32, light: f32) { claws(mut out, lanes, w, h, time, light) }
+
+fn claws(mut out: [u8], lanes: [f32], w: u32, h: u32, time: f32, light: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 { return }
+    let lamp = unit(v(-0.55, 0.64, 0.54))
+    let step = std.f32.floor(time * 7.0).to_i32()
+    for py in 0..high {
+        for px in 0..wide {
+            let at = py * wide + px
+            out[at * 4 + 3] = 0
+            let x = px.to_f32()
+            let y = py.to_f32()
+            // The skin shows only in the middle, where the light is.
+            let ex = (x - wide.to_f32() * 0.54) / (wide.to_f32() * 0.36)
+            let ey = (y - high.to_f32() * 0.5) / (high.to_f32() * 0.56)
+            let veil = smooth(1.12, 0.45, ex * ex + ey * ey * ey * ey)
+            let z = skin_height(x, y, lanes)
+            let n = unit(v(z - skin_height(x + 1.0, y, lanes), skin_height(x, y + 1.0, lanes) - z, 1.25))
+            let lit = std.f32.max(0.0, dot(n, lamp))
+            let wet = std.f32.pow(std.f32.max(0.0, dot(n, unit(v(-0.29, 0.34, 0.90)))), 24.0)
+            let tone = (0.58 * lit * lit - 0.04 + 0.30 * wet) * veil
+            let red = false
+            let gloss = 0.0
+            for k in 0..lanes.len / 4 {
+                let q = tear(x, y, lanes[k * 4], lanes[k * 4 + 3], lanes[k * 4 + 1], k.to_f32())
+                let a = std.f32.abs(q)
+                if a < 0.92 { red = true; tone = 0.22 + 0.62 * lit + 0.35 * wet - 0.42 * smooth(0.35, 0.0, a) }
+                else if a < 1.62 { red = false; tone = std.f32.max(tone, 0.10 + 0.95 * lit * smooth(1.62, 1.2, a) + 0.3 * wet) }
+                // Drops that run from the long ones.
+                if lanes[k * 4 + 1] - lanes[k * 4 + 3] > 60.0 {
+                    for d in 0i32..5 {
+                        let dx = lanes[k * 4 + 3] + (0.12 + 0.19 * d.to_f32() + 0.05 * hash(d, 3)) * (lanes[k * 4 + 2] - lanes[k * 4 + 3])
+                        if dx > lanes[k * 4 + 1] - 14.0 { continue }
+                        let down = y - lanes[k * 4] - 5.0
+                        let long = (8.0 + 15.0 * hash(d, 8)) * clamp01((lanes[k * 4 + 1] - dx) / 90.0)
+                        let across = (x - dx - 0.9 * std.f32.sin(y * 0.30 + d.to_f32())) / (1.7 + 1.5 * hump((down - long) / 4.0))
+                        if down > 0.0 && down < long && std.f32.abs(across) < 1.0 { red = true; tone = 0.62 - 0.55 * across; gloss = hump((across + 0.35) / 0.22) * hump((down - long + 3.0) / 3.5) }
+                    }
+                }
+            }
+            // The claw itself, while it moves: horn, bent, with its tip in the skin.
+            for k in 0..lanes.len / 4 {
+                let head = lanes[k * 4 + 1]
+                if head >= lanes[k * 4 + 2] - 0.01 || head <= lanes[k * 4 + 3] + 0.5 { continue }
+                let u = x - head + 2.0
+                if u < 0.0 || u > 78.0 { continue }
+                let bent = lanes[k * 4] - 0.20 * u - 0.0085 * u * u
+                let thick = 1.4 + 10.5 * std.f32.sqrt(u / 78.0)
+                let c = (y - bent) / thick
+                if std.f32.abs(c) < 1.0 { red = false; tone = (0.98 - 0.62 * smooth(-0.35, 0.95, c) + 0.10 * std.f32.sin(u * 0.8)) * smooth(78.0, 44.0, u) }
+                else if std.f32.abs(c) < 1.22 && u < 60.0 { tone = 0.0 }
+            }
+            if red { if light > grain(px, py, step) { flesh_red(mut out, at, tone, gloss, grain(px, py, step)) }; continue }
+            if tone * light > grain(px, py, step) { { let c = if tone > 0.62 { 248u8 } else { 178u8 }; put(mut out, at, c, c - 4, c - 9) } }
+        }
+    }
+}

@@ -1,0 +1,218 @@
+/// All requests by time and length, and what is different about a part of the time (SPEC D13).
+namespace devour
+
+/// Into how many columns the time is cut.
+pub const LENS_COLUMNS: u64 = 180
+pub struct Lens {
+    pub since: acore.Millis,
+    pub until: acore.Millis,
+    /// For each column how many requests took how long (`acore.bucket_of`); empty without any.
+    pub took: Vec<Vec<u64>> = [],
+    pub failed: Vec<u64> = [],
+    /// The same as `took`, of those that failed.
+    pub failed_took: Vec<Vec<u64>> = [],
+    pub partly: bool = false,
+    pub stopped: bool = false,
+}
+
+pub fn Lens.column_ms(l: Lens) -> u64 { std.num.max((l.until.ms - l.since.ms + LENS_COLUMNS - 1) / LENS_COLUMNS, 1) }
+
+priv fn lens_time(o: ReadOptions) -> (acore.Millis, acore.Millis) needs { std.sys.Clock } {
+    let until = o.until_at ?? wall_now()
+    let since = o.since ?? acore.Millis { ms: until.ms.saturating_sub(USUAL_MS) }
+    (if since.ms > until.ms { until } else { since }, until)
+}
+
+priv fn add_up(mut to: Vec<u64>, from: Vec<u64>) {
+    if from.is_empty() { return }
+    if to.is_empty() { to = from.clone() } else { for b in 0..from.len() { to[b] += from[b] } }
+}
+
+priv fn Lens.empty(since: acore.Millis, until: acore.Millis) -> Lens {
+    Lens { since, until, took: [Vec.new<u64>() for _ in 0..LENS_COLUMNS], failed_took: [Vec.new<u64>() for _ in 0..LENS_COLUMNS], failed: Vec.filled<u64>(LENS_COLUMNS, 0u64) }
+}
+
+priv fn Lens.add(mut l: Lens, at: acore.Millis, t: acore.Tally) {
+    let c = std.num.min((at.ms - l.since.ms) / l.column_ms(), LENS_COLUMNS - 1)
+    l.failed[c] += t.failed
+    add_up(mut l.took[c], t.took)
+    add_up(mut l.failed_took[c], t.failed_took)
+}
+
+fn find_lens(o: ReadOptions) -> Lens needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let (since, until) = lens_time(o)
+    let l = Lens.empty(since, until)
+    let how = each_tally(o, since, until, false) { at, t => l.add(at, t) }?
+    l.partly = how.partly
+    l.stopped = how.stopped
+    l
+}
+
+/// The lens without a long empty time before what there is, and what is different about the
+/// last one of `parts` of it; nothing is said when there was no time to count everything.
+fn find_lately(o: ReadOptions, parts: u64) -> (Lens, Option<Story>) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let (since, until) = lens_time(o)
+    loop {
+        let l = Lens.empty(since, until)
+        let from = until.ms - (until.ms - since.ms) / parts
+        let (part, all): (Vec<acore.Tally>, Vec<acore.Tally>) = ([], [])
+        let how = each_tally(o, since, until, false) { at, t =>
+            l.add(at, t)
+            add_tally(mut all, t)
+            if at.ms >= from { add_tally(mut part, t) }
+        }?
+        l.partly = how.partly
+        l.stopped = how.stopped
+        let first: u64 = 0
+        while first < LENS_COLUMNS && l.took[first].is_empty() { first += 1 }
+        if how.stopped || first == LENS_COLUMNS { return (l, .None) }
+        if first <= LENS_COLUMNS / 5 || until.ms - since.ms < 20_000 {
+            let some = false
+            for t in part { some = some || t.requests > 0 }
+            return (l, .Some(if some { story_of(part, all) } else { Story { text: "no requests in the last ${std.num.max((until.ms - from) / 1_000, 1)} s" } }))
+        }
+        since = acore.Millis { ms: since.ms + (first - 1) * l.column_ms() }
+    }
+}
+
+priv fn failed_requests(o: ReadOptions, since: acore.Millis, until: acore.Millis, limit: u64) -> Vec<aingest.SpanEntry> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let look = o.clone()
+    look.since = .Some(since)
+    look.until_at = .Some(until)
+    look.filter = aingest.Filter { service: o.filter.service.clone(), environment: o.filter.environment.clone(), errors: true }
+    look.limit = limit
+    [e.clone() for e in find_spans(look)?.entries if is_request(e)]
+}
+
+/// A request as the notes count it (S12).
+fn is_request(e: aingest.SpanEntry) -> bool { e.kind == 2 || e.kind == 5 || e.parent_id == "" }
+
+priv fn lens_document(o: ReadOptions) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let l = find_lens(o)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"since_ms\":${l.since.ms},\"until_ms\":${l.until.ms},\"column_ms\":${l.column_ms()},\"columns\":$LENS_COLUMNS")
+    put_slots(mut out, "failed_by_column", l.failed)
+    put_lengths(mut out, "took", l.took)
+    put_lengths(mut out, "failed_took", l.failed_took)
+    out.push_str(",\"bucket_ms\":[")
+    // Up to more than a day: longer ones are drawn at the edge.
+    for b in 0..LENS_BUCKETS { if b > 0 { out.push_byte(',') }; put_attribute_value(mut out, aingest.float_value(acore.bucket_end(b).to_f64() / 1_000_000.0)) }
+    out.push_byte(']')
+    if l.partly { out.push_str(",\"partly_counted\":true") }
+    if l.stopped { out.push_str(",\"stopped_early\":true") }
+    out.push_byte('}')
+    out
+}
+
+/// Only the lengths that there are, each as its bucket and how many.
+priv fn put_lengths(mut out: std.bytes.Bytes, name: str, all: Vec<Vec<u64>>) {
+    out.push_str(",\"$name\":[")
+    for c in 0..all.len() {
+        if c > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        let first = true
+        for b in 0..all[c].len() {
+            if all[c][b] == 0 { continue }
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("$b,${all[c][b]}")
+        }
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+priv const LENS_BUCKETS: u64 = 300
+
+// ---- what is different ----------------------------------------------------------
+
+/// A part of the time against the rest of it, in one sentence.
+pub struct Story { pub text: str, pub bad: bool = false, pub service: str = "" }
+
+/// Less is chance.
+priv const FEW: u64 = 10
+priv const FEW_FAILED: u64 = 3
+
+priv fn share_of(part: u64, all: u64) -> f64 { if all == 0 { 0.0 } else { part.to_f64() / all.to_f64() } }
+
+/// `all` without `part`, of which it is made.
+priv fn rest_of(all: acore.Tally, part: acore.Tally) -> acore.Tally {
+    let took = all.took.clone()
+    if !part.took.is_empty() { for i in 0..took.len() { took[i] = took[i].saturating_sub(part.took[i]) } }
+    acore.Tally { service: all.service.clone(), requests: all.requests.saturating_sub(part.requests), failed: all.failed.saturating_sub(part.failed), took }
+}
+
+/// Without anything of the disk, so that it can be tested: tallies of the same services in both.
+pub fn story_of(part: Vec<acore.Tally>, all: Vec<acore.Tally>) -> Story {
+    let (sum, sum_all) = (acore.Tally { service: "" }, acore.Tally { service: "" })
+    let worst: Option<(f64, Story)> = .None
+    for t in all { sum_all.add(t) }
+    for t in part {
+        sum.add(t)
+        let usual = acore.Tally { service: "" }
+        for a in all { if a.service == t.service { usual = rest_of(a, t) } }
+        let name = if t.service == "" { "(no name)" } else { plain(t.service) }
+        let (now, before) = (share_of(t.failed, t.requests), share_of(usual.failed, usual.requests))
+        if t.failed >= FEW_FAILED && now >= 0.01 && now >= before * 2.0 {
+            let against = if usual.requests < FEW { "" } else { ", usually ${if before == 0.0 { "none" } else { share_text(before) }}" }
+            // Failing is worse than being slow.
+            let weight = 1_000.0 + now
+            if worst is .None || (worst is .Some(w) && w.0 < weight) { worst = .Some((weight, Story { text: "$name: ${t.failed} of ${t.requests} requests failed, ${share_text(now)}$against", bad: true, service: t.service.clone() })) }
+        }
+        if t.requests < FEW || usual.requests < FEW { continue }
+        let (.Some(a), .Some(b)) = (acore.took_at_most(t.took, 0.95), acore.took_at_most(usual.took, 0.95)) else { continue }
+        let times = a.to_f64() / std.num.max(b, 1).to_f64()
+        if times >= 1.5 && (worst is .None || (worst is .Some(w) && w.0 < times)) { worst = .Some((times, Story { text: "$name slowed down: p95 ${took_text(a)} against a usual ${took_text(b)}", bad: true, service: t.service.clone() })) }
+    }
+    if worst is .Some(w) { return w.1.clone() }
+    let .Some(p95) = acore.took_at_most(sum.took, 0.95) else { return Story { text: "No requests here" } }
+    let rest = rest_of(sum_all, sum)
+    let count = "${sum.requests} request${if sum.requests == 1 { "" } else { "s" }}, p95 ${took_text(p95)}"
+    let failed = if sum.failed == 0 { "" } else { ", ${share_text(share_of(sum.failed, sum.requests))} failed" }
+    if rest.requests < FEW { return Story { text: "$count$failed; too little outside to compare with" } }
+    let before = if failed == "" { "" } else { ", usually ${share_text(share_of(rest.failed, rest.requests))}" }
+    Story { text: "Nothing unusual: $count, usually ${took_text(acore.took_at_most(rest.took, 0.95) ?? 0)}$failed$before" }
+}
+
+priv fn share_text(x: f64) -> str { let n = (x * 10_000.0).ceil().to_u64(); "${n / 100}.${n / 10 % 10}${n % 10}%" }
+
+/// `part` is within the time of `o`.
+fn find_story(o: ReadOptions, from: acore.Millis, to: acore.Millis) -> Story needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let (since, until) = lens_time(o)
+    let (part, all): (Vec<acore.Tally>, Vec<acore.Tally>) = ([], [])
+    let _ = each_tally(o, since, until, false) { at, t =>
+        add_tally(mut all, t)
+        if at.ms >= from.ms && at.ms < to.ms { add_tally(mut part, t) }
+    }?
+    let s = story_of(part, all)
+    if !s.bad || !s.text.contains("failed") { return s }
+    // What fails most, in the words of the program itself.
+    let only = o.clone()
+    only.filter.service = .Some(s.service.clone())
+    let whys: Vec<(str, u64)> = []
+    for e in failed_requests(only, from, to, 200)? {
+        let why = if e.status_message == "" { e.name.clone() } else { "${e.name}: ${e.status_message}" }
+        let known = false
+        for i in 0..whys.len() { if whys[i].0 == why { whys[i].1 += 1; known = true } }
+        if !known { whys.push((why, 1)) }
+    }
+    let most: (str, u64) = ("", 0)
+    for w in whys { if w.1 > most.1 { most = w.clone() } }
+    if most.1 > 0 { s.text = "${s.text}. Mostly ${plain(most.0)}" }
+    s
+}
+
+priv fn add_tally(mut all: Vec<acore.Tally>, t: acore.Tally) {
+    for i in 0..all.len() { if all[i].service == t.service { all[i].add(t); return } }
+    all.push(t.clone())
+}
+
+priv fn story_document(o: ReadOptions, from: acore.Millis, to: acore.Millis) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let s = find_story(o, from, to)?
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_field(mut out, "text", s.text)
+    put_field(mut out, "service", s.service)
+    out.push_str("\"bad\":${s.bad}}")
+    out
+}

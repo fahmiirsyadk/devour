@@ -1,0 +1,45 @@
+namespace acore
+
+test "K2: what changes from one time to the next does not count, and words and codes do" {
+    for (a, b) in [
+        ("no answer from the bank after 312 ms", "no answer from the bank after 9 ms"), ("user 'bob' not found", "user 'eve smith' not found"),
+        ("connect 10.0.0.1:5432: refused", "connect 10.0.0.77:5433: refused"), ("order 0af7651916cd43dd8448eb211c80319c is gone.", "order 7 is gone."),
+        ("no such file /tmp/x-91/a", "no such file /tmp/x-7/a"), ("mail to a@b.example failed", "mail to eve@c.example failed"), ("first\nline 2", "first\r\nother"), ("  padded ", "padded"),
+    ] { assert same_words(a) == same_words(b) }
+    for (a, b) in [("E1001 failed", "E1002 failed"), ("ORA-942", "ORA-943"), ("not found", "not allowed"), ("don't x", "don't y"), ("a", "")] { assert same_words(a) != same_words(b) }
+    assert same_words("took 12.5ms, id=77.") == "took #, id=#."
+    assert same_words("it's 'open") == "it's 'open" && same_words("é 漢字") == "é 漢字"
+    assert same_words(std.text.repeat("漢", 500)).len() == 900
+}
+
+priv fn seen(service: str, kind: str, message: str, trace: str) -> ErrorSeen { ErrorSeen { service: service.clone(), source: "span", kind: kind.clone(), message: message.clone(), trace_id: trace.clone() } }
+
+test "K1: service, source, kind and words make the group, unless the application says so" {
+    let a = seen("pay", "T", "after 1 ms", "")
+    assert a.group().len() == 16 && a.group() == seen("pay", "T", "after 2 ms", "x").group()
+    for other in [seen("shop", "T", "after 1 ms", ""), seen("pay", "U", "after 1 ms", ""), seen("pay", "T", "before 1 ms", ""), ErrorSeen { source: "log", ..a.clone() }] { assert other.group() != a.group() }
+    // The parts cannot run into each other.
+    assert seen("ab", "c", "", "").group() != seen("a", "bc", "", "").group()
+    let mine = ErrorSeen { given: "bank", ..a.clone() }
+    assert mine.group() != a.group() && mine.group() == (ErrorSeen { given: "bank", source: "log", ..seen("pay", "X", "other", "") }).group()
+}
+
+test "K3 K4: a batch is added up, with one for each trace and each hour" {
+    let t = ErrorTally {}
+    t.add([seen("pay", "T", "after 1 ms\nmore", "t1"), seen("pay", "T", "after 2 ms", "t1"), seen("pay", "T", "after 3 ms", "t2"), seen("pay", "T", "x", ""), seen("pay", "T", "x", "")], Millis { ms: 3_600_000 })
+    t.add([seen("pay", "T", "after 4 ms", "t1")], Millis { ms: 7_200_001 })
+    assert t.all.len() == 2 && t.all[0].hours == [(1, 2), (2, 1)] && t.all[1].hours == [(1, 2)]
+    assert t.all[0].seen.message == "after 1 ms" && t.all[0].seen.trace_id == "t1" && t.all[0].first.ms == 3_600_000 && t.all[0].last.ms == 7_200_001
+}
+
+test "K5: the state of a group" {
+
+    let g = ErrorGroup { id: "a", service: "s", source: "span", kind: "T", message: "m", first: Millis { ms: 10 }, last: Millis { ms: 20 }, total: 2 }
+    assert g.state(Millis { ms: 5 }) == "new" && g.state(Millis { ms: 11 }) == "open" && g.title() == "T: m"
+    g.resolved = .Some(Millis { ms: 30 })
+    assert g.state(Millis { ms: 5 }) == "resolved"
+    g.back = .Some(Millis { ms: 40 })
+    assert g.state(Millis { ms: 5 }) == "back"
+    g.ignored = true
+    assert g.state(Millis { ms: 5 }) == "ignored"
+}

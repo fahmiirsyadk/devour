@@ -1,0 +1,56 @@
+<section id="errors">
+<h2>Errors</h2>
+<p>Devour collects the errors that your applications send. A failed span and a log with level error or fatal both count as errors. Devour puts errors that are the same into one group, and counts them. Then you can mark a group as resolved or ignored.</p>
+
+<h3 id="errors-list">List the groups</h3>
+<pre>devour errors</pre>
+<p>The output is:</p>
+<pre>ID        STATE     COUNT    LAST SEEN                 SERVICE  ERROR
+36c88df4  new       1        2026-12-24T13:56:26.218Z  pay      CardError: card declined for order 1234
+65cc481d  new       2        2026-12-24T13:56:13.001Z  pay      payment failed for user 42 at 10.0.0.5</pre>
+<p>By default it shows the errors of the last 24 hours. Use <code>--since 2h</code> for a shorter time, <code>--service pay</code> for one service, and <code>--limit</code> for more rows. Add <code>--all</code> to also show the resolved and ignored groups.</p>
+
+<h3 id="errors-grouping">How errors are grouped</h3>
+<p>Two errors are in the same group when they have the same service, the same origin (a span or a log), the same kind and the same message. Before the comparison, Devour treats words that contain numbers or an <code>@</code>, and text in quotes, as the same. So these two logs are one group:</p>
+<pre>payment failed for user 42 at 10.0.0.5
+payment failed for user 77 at 10.0.0.9</pre>
+<p>Codes such as <code>E1001</code> or <code>ORA-942</code> stay in separate groups. Only the first line of the message is compared, and up to 300 characters of it.</p>
+<p>For a failed span, the kind is taken from its exception event, then from the attribute <code>exception.type</code> or <code>error.type</code>, and last from the name of the span.</p>
+
+<h3 id="errors-fingerprint">Set the group yourself: <code>devour.fingerprint</code></h3>
+<p>If the automatic grouping is not right for your application, add the attribute <code>devour.fingerprint</code> to the log. Logs with the same value are one group, whatever their message says. This example sends two logs with the same fingerprint:</p>
+<pre>{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"worker"}}]},"scopeLogs":[{"logRecords":[
+{"timeUnixNano":"1798120800000000000","severityNumber":17,"severityText":"ERROR","body":{"stringValue":"job 17 failed"},"attributes":[{"key":"devour.fingerprint","value":{"stringValue":"job-failed"}}]},
+{"timeUnixNano":"1798120800000000000","severityNumber":17,"severityText":"ERROR","body":{"stringValue":"job 99 failed, something else"},"attributes":[{"key":"devour.fingerprint","value":{"stringValue":"job-failed"}}]}
+]}]}]}</pre>
+<p>Both logs are in one group, with a count of 2.</p>
+
+<h3 id="errors-states">States</h3>
+<table>
+<thead>
+<tr><th>State</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>new</code></td><td>Seen for the first time in the time that is shown.</td></tr>
+<tr><td><code>open</code></td><td>Seen before, and not yet resolved or ignored.</td></tr>
+<tr><td><code>resolved</code></td><td>Marked as fixed with <code>--resolve</code>.</td></tr>
+<tr><td><code>back</code></td><td>The group came again after it was resolved.</td></tr>
+<tr><td><code>ignored</code></td><td>Marked with <code>--ignore</code>. Devour does not alert on it.</td></tr>
+</tbody>
+</table>
+
+<h3 id="errors-mark">Resolve, ignore and reopen</h3>
+<p>Use the id of a group, or only its first letters. These commands change the state of a group, and they work while the server runs:</p>
+<pre>devour errors --resolve 65cc481d
+devour errors --ignore 36c88df4
+devour errors --reopen 65cc481d</pre>
+<p>Each command prints the new state of the group. Resolve a group after you fix the problem. If the error comes again, the group shows <code>back</code>, so you know the fix did not hold.</p>
+
+<h3 id="errors-one">One group over time</h3>
+<p>Give an id to see one group, with the count per hour, and the last trace of the group:</p>
+<pre>devour errors 65cc481d</pre>
+<p>The output shows the first and last time the group was seen, and the last trace id. Use that trace id with <code>devour spans --trace</code> to see the whole request. Apart from <code>devour serve</code>, only the options <code>--resolve</code>, <code>--ignore</code> and <code>--reopen</code> write to the data folder.</p>
+
+<h3 id="errors-alerts">Alerts about errors</h3>
+<p>An alert can tell you when a new error group appears, or when a resolved one comes back. See <a href="#alerts">alerts</a>.</p>
+</section>

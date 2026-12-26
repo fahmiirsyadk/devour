@@ -1,0 +1,57 @@
+<section id="configuration">
+<h2>Configuration</h2>
+<p>Devour works without any settings. Everything that the server does is set by the options of <code>devour serve</code>. Checks, alerts, notices and pages to scrape are in one JSON file, which <a href="#uptime">uptime</a> and <a href="#alerts">alerts</a> describe. There are no environment variables and no hidden files. A wrong value stops the start, with a message that says what is allowed.</p>
+
+<h3 id="configuration-serve">Options of <code>devour serve</code></h3>
+<table>
+<thead>
+<tr><th>Option</th><th>Default</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>--listen</code></td><td>127.0.0.1:4318 and 127.0.0.1:4317</td><td>An address and port. It can be given four times, and each takes every protocol. Another address than this computer needs a key.</td></tr>
+<tr><td><code>--ingest-key-hash</code></td><td>none</td><td>The hash from <code>devour key</code>. Senders then need the key. See <a href="#send">send data</a>.</td></tr>
+<tr><td><code>--data-dir</code></td><td>devour-data</td><td>The folder for the data. See <a href="#storage">storage</a>.</td></tr>
+<tr><td><code>--retention-days</code></td><td>keep all</td><td>Keeps so many days that have data, and deletes older ones.</td></tr>
+<tr><td><code>--uptime</code></td><td>none</td><td>The JSON file with checks, alerts, notices and scrape targets.</td></tr>
+<tr><td><code>--secrets</code></td><td>mask</td><td><code>mask</code> covers passwords and tokens before they are stored. <code>keep</code> stores all as it comes.</td></tr>
+<tr><td><code>--secret-name</code></td><td>none</td><td>Extra attribute or key suffix to mask (repeatable, up to 64 names; refused with <code>--secrets keep</code>).</td></tr>
+<tr><td><code>--memory</code></td><td>64</td><td>The most memory for telemetry that arrives or waits to be stored, in MiB.</td></tr>
+<tr><td><code>--overflow</code></td><td>reject</td><td>What happens when that is full. <code>reject</code> asks the sender to try again. <code>drop_oldest</code> takes the new data and drops the oldest that waits.</td></tr>
+<tr><td><code>--max-body</code></td><td>4194304</td><td>The largest request, in bytes.</td></tr>
+<tr><td><code>--max-connections</code></td><td>64</td><td>More clients wait until one leaves.</td></tr>
+<tr><td><code>--client-timeout-ms</code></td><td>10000</td><td>How long to wait for a slow client.</td></tr>
+<tr><td><code>--threads</code></td><td>2</td><td>Threads that receive data, 1 to 4.</td></tr>
+<tr><td><code>--queue</code></td><td>256</td><td>The most requests that wait to be stored.</td></tr>
+<tr><td><code>--batch</code></td><td>16</td><td>The most requests stored in one transaction.</td></tr>
+<tr><td><code>--write-timeout-ms</code></td><td>5000</td><td>When a slow disk is reported as stalled.</td></tr>
+</tbody>
+</table>
+<p>Most people only need <code>--listen</code>, <code>--ingest-key-hash</code>, <code>--data-dir</code> and <code>--retention-days</code>.</p>
+
+<h3 id="configuration-memory">How much memory it uses</h3>
+<p>Usually about 16 MB. The option <code>--memory</code> is the limit for bad moments, when far more arrives than the disk can take. The program itself and SQLite come on top, so plan for about 100 MB in all with the default. When the limit is reached, large requests get the answer 429 and OpenTelemetry exporters send them again. Small ones still get through.</p>
+<p>A smaller limit needs a smaller <code>--max-body</code>. This fits a very small server:</p>
+<pre>devour serve --memory 24 --max-body 1048576</pre>
+
+<h3 id="configuration-service">Run it as a service</h3>
+<p>On a server, let systemd start Devour and restart it when needed. Copy the program to <code>/usr/local/bin/devour</code>, and save this as <code>/etc/systemd/system/devour.service</code>:</p>
+<pre>[Unit]
+Description=Devour
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/devour serve --data-dir %S/devour --retention-days 14
+DynamicUser=yes
+StateDirectory=devour
+Restart=on-failure
+MemoryMax=256M
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target</pre>
+<p>Then start it, and look at what it says:</p>
+<pre>sudo systemctl enable --now devour
+journalctl -u devour</pre>
+<p>The data is in <code>/var/lib/devour</code>. Give that folder to the other commands with <code>--data-dir</code>, and use <code>sudo</code>, because only the service can read it.</p>
+</section>

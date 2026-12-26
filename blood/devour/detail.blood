@@ -1,0 +1,279 @@
+/// `devour service`: one service in detail, from its spans (SPEC D16).
+namespace devour
+
+pub const SERVICE_HELP: str = "Show one service in detail: its operations, and the databases, queues and services it calls.
+
+USAGE: devour service <name> [options]
+
+OPTIONS:
+  --since, --until <..>  what was received from then on (default 15m), or before: 15m, 2h or
+                         7d ago, or a time in UTC such as 2026-12-24T07:00
+  --env <name>           only this environment; an empty name is data without one
+  --limit <number>       operations and calls to show, each; 1 to 10000, default 50
+  --data-dir <directory> default devour-data
+  --json                 one JSON document instead of text
+
+An operation is a kind of request, by the name of its span and its route. Calls are the spans
+that the service sent for what it asked of others. TIME is the part of the time of all
+operations, or of all calls; the largest is first. It reads every span of that time, so a long
+time with much data takes a while. It can be used while `devour serve` runs.
+"
+
+/// What a group is named after, to find its spans again.
+pub struct Clue { pub kind: str, pub name: str, pub contains: str, pub attribute: Option<(str, str)> = .None }
+
+pub struct Detail {
+    pub service: str,
+    pub since: acore.Millis,
+    pub until: acore.Millis,
+    pub version: str = "",
+    pub environments: Vec<str> = [],
+    pub operations: acore.GroupBook,
+    pub calls: acore.GroupBook,
+    pub clues: Vec<Clue> = [],
+    /// When the oldest batch that was read came.
+    pub oldest: acore.Millis,
+    pub damaged: u64 = 0,
+    /// There was no time for older ones: `since` is where it counts from.
+    pub stopped: bool = false,
+}
+
+pub fn Detail.new(service: str, since: acore.Millis, until: acore.Millis) -> Detail {
+    Detail { service: service.clone(), since, until, oldest: until, operations: acore.GroupBook.new(), calls: acore.GroupBook.new() }
+}
+
+/// All attributes that `operation_of` and `call_of` look at.
+priv const LOOKED_AT: [str; 18] = [
+    "http.route", "server.address", "net.peer.name", "net.sock.peer.addr", "server.port", "net.peer.port",
+    "db.system.name", "db.system", "db.namespace", "db.name", "messaging.system", "messaging.destination.name", "messaging.destination",
+    "service.peer.name", "peer.service", "rpc.service", "url.full", "http.url",
+]
+
+/// The first of these attributes that is there and not empty.
+priv fn first_of(e: aingest.SpanEntry, keys: [str]) -> Option<(str, str)> {
+    for key in keys { for a in e.attributes { if a.key == key && a.value.text != "" { return .Some((key.clone(), a.value.text.clone())) } } }
+    .None
+}
+
+/// The host and the port of a URL, without a name and password.
+priv fn host_of(url: str) -> str {
+    let from = (url.find("://") ?? { return "" }) + 3
+    let out = ""
+    for c in url[from..url.len()].chars() {
+        if c == '/' || c == '?' || c == '#' { break }
+        if c == '@' { out = ""; continue }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+/// The name of a request, and how to find others like it.
+pub fn operation_of(e: aingest.SpanEntry) -> Clue {
+    let kind = match e.kind { 2 => "server", 5 => "consumer", _ => "own" }
+    if first_of(e, ["http.route"]) is .Some(route) && !e.name.contains(route.1) {
+        return Clue { kind: kind.clone(), name: "${e.name} ${route.1}", contains: e.name.clone(), attribute: .Some(route) }
+    }
+    Clue { kind: kind.clone(), name: e.name.clone(), contains: e.name.clone() }
+}
+
+/// What a span asked of others, or nothing when it did not.
+pub fn call_of(e: aingest.SpanEntry) -> Option<Clue> {
+    if e.kind == 2 || e.kind == 5 || e.attributes.is_empty() && e.kind != 3 && e.kind != 4 { return .None }
+    let sent = e.kind == 3 || e.kind == 4
+    let address = first_of(e, ["server.address", "net.peer.name", "net.sock.peer.addr"])
+    if first_of(e, ["db.system.name", "db.system"]) is .Some(system) {
+        let which = first_of(e, ["db.namespace", "db.name"]) ?? (address ?? ("", ""))
+        return .Some(Clue { kind: "database", name: if which.1 == "" { system.1.clone() } else { "${system.1} ${which.1}" }, contains: "", attribute: .Some(if which.1 == "" { system } else { which }) })
+    }
+    if !sent { return .None }
+    if first_of(e, ["messaging.system"]) is .Some(system) {
+        let which = first_of(e, ["messaging.destination.name", "messaging.destination"]) ?? ("", "")
+        return .Some(Clue { kind: "queue", name: if which.1 == "" { system.1.clone() } else { "${system.1} ${which.1}" }, contains: "", attribute: .Some(if which.1 == "" { system } else { which }) })
+    }
+    if first_of(e, ["service.peer.name", "peer.service", "rpc.service"]) is .Some(peer) { return .Some(Clue { kind: "service", name: peer.1.clone(), contains: "", attribute: .Some(peer) }) }
+    if address is .Some(peer) {
+        let name = if first_of(e, ["server.port", "net.peer.port"]) is .Some(port) { "${peer.1}:${port.1}" } else { peer.1.clone() }
+        return .Some(Clue { kind: "service", name, contains: "", attribute: .Some(peer) })
+    }
+    if first_of(e, ["url.full", "http.url"]) is .Some(url) && host_of(url.1) != "" { return .Some(Clue { kind: "service", name: host_of(url.1), contains: e.name.clone() }) }
+    .Some(Clue { kind: "service", name: e.name.clone(), contains: e.name.clone() })
+}
+
+pub fn Detail.add(mut d: Detail, e: aingest.SpanEntry) { d.add_all(e, [e.took_ns()]) }
+
+/// Spans that differ only in how long they took.
+pub fn Detail.add_all(mut d: Detail, e: aingest.SpanEntry, took: Vec<u64>) {
+    if took.is_empty() { return }
+    // The newest batch comes first.
+    if d.version == "" { d.version = e.version.clone() }
+    if e.environment != "" && !d.environments.contains(e.environment) { d.environments.push(e.environment.clone()); d.environments.sort() }
+    if is_request(e) {
+        let c = operation_of(e)
+        if d.operations.add_all(c.kind, c.name, took, e.status == 2) { d.clues.push(c) }
+    }
+    if call_of(e) is .Some(c) && d.calls.add_all(c.kind, c.name, took, e.status == 2) { d.clues.push(c) }
+}
+
+pub fn Detail.clue(d: Detail, g: acore.Group) -> Option<Clue> {
+    for c in d.clues { if c.kind == g.kind && c.name == g.name { return .Some(c.clone()) } }
+    .None
+}
+
+pub fn Detail.per_second(d: Detail, n: u64) -> f64 { n.to_f64() / std.num.max(d.until.ms - d.since.ms, 1_000).to_f64() * 1_000.0 }
+
+/// `o.filter.service` is the service.
+priv fn find_detail(o: ReadOptions) -> Detail needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let (since, until) = lens_time(o)
+    let d = Detail.new(o.filter.service ?? "", since, until)
+    if stored_or_none(o.data_dir)?.is_empty() { return d }
+    let look = ReadOptions { data_dir: o.data_dir.clone(), day: o.day, since: .Some(since), until_at: .Some(until), until: o.until }
+    look.filter = aingest.Filter { service: o.filter.service.clone(), environment: o.filter.environment.clone(), only_keys: [k.clone() for k in LOOKED_AT] }
+    for day in days_of(look)? {
+        match (try d.read_day(look, day)) {
+            .Ok(_) => ()
+            // Retention may delete a day at any moment (D6).
+            .Err(e) => if !astore.is_gone(o.data_dir, day) { fail e }
+        }
+        if d.stopped { break }
+    }
+    d
+}
+
+priv fn Detail.read_day(mut d: Detail, o: ReadOptions, day: acore.Day) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(o.data_dir, day)?
+    defer reader.close()
+    let before = start_of(mut reader, o)?
+    let want = want_of(o.filter)
+    let unpacker = acore.Unpacker.new()
+    while reader.previous_with(.Traces, before, .None, want)? is .Some(batch) {
+        if is_too_old(batch, o) { break }
+        if o.until is .Some(t) && std.sys.Clock.now() >= t { d.stopped = true; d.since = d.oldest; return }
+        before = batch.id
+        let read = try { aingest.read_shapes(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { d.damaged += 1; continue } }
+        let took: Vec<Vec<u64>> = [Vec.new<u64>() for _ in read.all]
+        for (shape, ns) in read.spans { took[shape].push(ns) }
+        for i in 0..read.all.len() { d.add_all(read.all[i], took[i]) }
+        d.oldest = batch.received_at
+    }
+}
+
+/// The columns after the name.
+pub fn Detail.cells(d: Detail, g: acore.Group, all: acore.Group) -> Vec<str> {
+    if g.count == 0 { return ["-" for _ in 0..DETAIL_HEAD.len] }
+    let parts = (g.failed * 10_000 + g.count - 1) / g.count
+    [
+        "${short_number(d.per_second(g.count))}/s", "${parts / 100}.${parts / 10 % 10}${parts % 10}%",
+        most_text(acore.took_at_most(g.took, 0.5)), most_text(acore.took_at_most(g.took, 0.95)), most_text(acore.took_at_most(g.took, 0.99)),
+        "${(share_of(g.took_ns, all.took_ns) * 100.0).round().to_u64()}%",
+    ]
+}
+
+pub const DETAIL_HEAD: [str; 6] = ["REQUESTS", "FAILED", "P50", "P95", "P99", "TIME"]
+
+priv fn put_numbers(mut out: std.bytes.Bytes, d: Detail, g: acore.Group, all: acore.Group) {
+    out.push_str("\"requests\":${g.count},\"failed\":${g.failed},")
+    put_number(mut out, "requests_per_second", .Some(d.per_second(g.count)))
+    for (name, part) in PARTS_TOOK { put_number(mut out, "${name}_ms_at_most", ms_of(acore.took_at_most(g.took, part))) }
+    put_number(mut out, "took_ms_in_all", .Some(g.took_ns.to_f64() / 1_000_000.0))
+    out.push_str("\"part_of_time\":")
+    put_attribute_value(mut out, aingest.float_value(share_of(g.took_ns, all.took_ns)))
+}
+
+/// The JSON, and how many batches could not be read.
+priv fn detail_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let d = find_detail(o)?
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_field(mut out, "service", d.service)
+    put_field(mut out, "version", d.version)
+    out.push_str("\"environments\":${std.json.encode<Vec<str>>(d.environments)},\"since_ms\":${d.since.ms},\"until_ms\":${d.until.ms},")
+    for (list, book, kind) in [("operations", d.operations.clone(), "kind"), ("calls", d.calls.clone(), "to")] {
+        let all = book.groups()
+        out.push_str("\"$list\":[")
+        let used: u64 = 0
+        let shown: u64 = 0
+        for g in all {
+            if shown >= o.limit { break }
+            let one = std.bytes.Bytes.new()
+            one.push_byte('{')
+            put_field(mut one, "name", g.name)
+            put_field(mut one, kind, g.kind)
+            put_numbers(mut one, d, g, book.total)
+            one.push_byte('}')
+            if used + one.len() + 1 > o.max_bytes / 2 { break }
+            if shown > 0 { out.push_byte(',') }
+            used += one.len() + 1
+            shown += 1
+            out.push_bytes(one)
+        }
+        out.push_str("],\"${list}_not_shown\":${all.len() - shown},\"${list}_in_all\":{")
+        put_numbers(mut out, d, book.total, book.total)
+        out.push_str("},")
+        if book.rest.count > 0 { out.push_str("\"${list}_counted_together\":{"); put_numbers(mut out, d, book.rest, book.total); out.push_str("},") }
+    }
+    out.push_str("\"unreadable_batches\":${d.damaged}")
+    if d.stopped { out.push_str(",\"stopped_early\":true") }
+    out.push_byte('}')
+    (out, d.damaged)
+}
+
+/// `service shop --env live` is `--service shop --env live`.
+priv fn with_name(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let args = [a.clone() for a in args if a != "--json"]
+    if args.len() > 0 && !args[0].starts_with("--") { out.push("--service") }
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+priv fn service_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for a in args { if a == "--help" { say(SERVICE_HELP.trim_end()); return 0 } }
+    let o = try {
+        let o = parse_read(with_name(args), .Services, wall_now())?
+        if o.filter.service.is_none() { fail BadOption { message: "which service? `devour services` lists them" } }
+        o
+    } catch { e => { std.sys.Stdio.eprintln("devour service: ${e.message}\nRun `devour service --help`."); return 2 } }
+    try { show_detail(o, json)? } catch { e => { std.sys.Stdio.eprintln("devour service: ${e.message()}"); 1 } }
+}
+
+priv fn show_detail(o: ReadOptions, json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { astore.StoreError } {
+    if json {
+        let (out, damaged) = detail_document(o)?
+        out.push_byte(0x0a)
+        return if written(out) == 0 && damaged == 0 { 0 } else { 1 }
+    }
+    let d = find_detail(o)?
+    let out = std.bytes.Bytes.new()
+    if d.operations.total.count + d.calls.total.count == 0 { std.sys.Stdio.eprintln("no requests or calls of ${plain(d.service)} from ${awatch.time_text(d.since)} on") }
+    else {
+        out.push_str("${plain(d.service)}${if d.version == "" { "" } else { "  version ${plain(d.version)}" }}${if d.environments.is_empty() { "" } else { "  in ${plain(std.text.join(d.environments, ", "))}" }}\n")
+        out.push_str("${awatch.time_text(d.since)} to ${awatch.time_text(d.until)}\n")
+        for (title, book) in [("OPERATIONS", d.operations.clone()), ("CALLS", d.calls.clone())] {
+            if book.total.count == 0 { continue }
+            let all = book.groups()
+            let widest: u64 = 12
+            for i in 0..std.num.min(o.limit, all.len()) { widest = std.num.max(widest, std.num.min(group_name(all[i]).str_width(), 60)) }
+            out.push_str("\n${padded(title, widest)}")
+            for h in DETAIL_HEAD { out.push_str("  ${padded(if h == "REQUESTS" && title == "CALLS" { "NUMBER" } else { h }, 9)}") }
+            out.push_byte(0x0a)
+            for i in 0..std.num.min(o.limit, all.len()) { put_line(mut out, d, group_name(all[i]), all[i], book.total, widest) }
+            if book.rest.count > 0 { put_line(mut out, d, "(others)", book.rest, book.total, widest) }
+            if all.len() > 1 { put_line(mut out, d, "(all)", book.total, book.total, widest) }
+            if all.len() > o.limit { std.sys.Stdio.eprintln("${all.len() - o.limit} more ${std.text.ascii_lower_str(title)} (--limit)") }
+        }
+    }
+    if d.damaged > 0 { std.sys.Stdio.eprintln("${d.damaged} stored batches could not be read") }
+    if written(out) == 0 && d.damaged == 0 { 0 } else { 1 }
+}
+
+/// Calls say what they go to.
+pub fn group_name(g: acore.Group) -> str {
+    let name = if g.name == "" { "(no name)" } else { plain(g.name) }
+    if g.kind == "database" || g.kind == "queue" || g.kind == "service" { "${g.kind} $name" } else { name }
+}
+
+priv fn put_line(mut out: std.bytes.Bytes, d: Detail, name: str, g: acore.Group, all: acore.Group, widest: u64) {
+    out.push_str(padded(name, widest))
+    for c in d.cells(g, all) { out.push_str("  ${padded(c, 9)}") }
+    out.push_byte(0x0a)
+}

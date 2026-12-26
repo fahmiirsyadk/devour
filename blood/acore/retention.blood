@@ -1,0 +1,25 @@
+namespace acore
+
+/// Largest number of days to keep (SPEC C11).
+pub const MAX_RETENTION_DAYS: u32 = 36_500
+
+/// Which day partitions may be deleted, oldest first and without repeats
+/// (SPEC R1-R3, R5).
+///
+/// Kept are today and the `retention_days - 1` newest days before it that exist.
+/// Everything older goes. A `retention_days` of 0 counts as 1, so today is never
+/// deleted (R2), and neither are days in the future (R3). A deleted day has at
+/// least `retention_days - 1` existing days between it and today, so it is also
+/// older than the window of calendar days (R1). Counting existing days and not
+/// calendar days limits what a wrong clock can destroy (R5).
+pub fn partitions_to_delete(existing: [Day], today: Day, retention_days: u32) -> Vec<Day> {
+    let out: Vec<Day> = []
+    for d in existing {
+        if d.n < today.n { out.push(d) }
+    }
+    out.sort_by { a, b => a.n.cmp(b.n) }
+    out.dedup()
+    let keep = std.num.max(retention_days, 1).to_u64() - 1
+    out.truncate(out.len().saturating_sub(keep))
+    out
+}

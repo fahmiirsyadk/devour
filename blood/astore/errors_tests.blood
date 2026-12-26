@@ -1,0 +1,71 @@
+namespace astore
+
+priv fn errors_of(texts: [str], at: u64) -> Vec<acore.ErrorDelta> {
+    let t = acore.ErrorTally.new()
+    for x in texts { t.add([acore.ErrorSeen { service: "pay", source: "span", kind: "T", message: x.clone(), trace_id: "t$at" }], ms(at)) }
+    t.all
+}
+
+test "K3 K4 K5: groups add up over restarts, and marks stay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-errors")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let hour: u64 = 3_600_000
+        let day = acore.day_of(ms(100 * hour))
+        match move ErrorReader.open(tmp.path())? { .None => (), .Some(r) => { r.close(); std.test.fail_msg("a file") } }
+        for k in 0u64..3 {
+            let s = ErrorStore.open(tmp.path())?
+            defer s.close()
+            assert [c.batch for c in s.counted()?] == (if k == 0 { [] } else { [k.to_i64() * 10] })
+            s.add(errors_of(["a", "a", "b"], (100 + k) * hour), [Counted { day, batch: (k.to_i64() + 1) * 10 }], ms((100 + k) * hour))?
+        }
+        let .Some(r) = move ErrorReader.open(tmp.path())? else { std.test.fail_msg("no file"); return }
+        defer r.close()
+        let all = r.groups(ms(0), .None)?
+        assert all.len() == 2 && all[0].total + all[1].total == 9 && r.groups(ms(0), .Some("shop"))?.is_empty() && r.groups(ms(103 * hour), .None)?.is_empty()
+        let a = if all[0].message == "a" { all[0].clone() } else { all[1].clone() }
+        assert a.total == 6 && a.count == 6 && a.first == ms(100 * hour) && a.last == ms(102 * hour) && a.trace_id == "t${102 * hour}"
+        assert r.groups(ms(102 * hour + 5), .None)?.is_empty() && r.hours(a.id, 101)? == [(101, 2), (102, 2)]
+        assert r.fresh(ms(101 * hour), .None)?.is_empty() && r.fresh(ms(100 * hour), .None)?.len() == 2
+        // Resolved, it comes again; ignored, nobody hears of it.
+        assert mark_error(tmp.path(), a.id, .Resolved, ms(110 * hour))? && !mark_error(tmp.path(), "nothing", .Resolved, ms(1))?
+        assert r.named(a.id[0..6].clone())?[0].state(ms(0)) == "resolved" && r.fresh(ms(0), .None)?.len() == 1
+        let s = ErrorStore.open(tmp.path())?
+        defer s.close()
+        s.add(errors_of(["a"], 109 * hour), [], ms(111 * hour))?
+        assert r.named(a.id)?[0].state(ms(0)) == "resolved"
+        s.add(errors_of(["a"], 112 * hour), [], ms(112 * hour))?
+        assert r.named(a.id)?[0].state(ms(0)) == "back" && r.fresh(ms(112 * hour), .Some("pay"))?.len() == 1
+        assert mark_error(tmp.path(), a.id, .Ignored, ms(113 * hour))?
+        assert r.named(a.id)?[0].state(ms(0)) == "ignored" && r.fresh(ms(112 * hour), .None)?.is_empty()
+        assert mark_error(tmp.path(), a.id, .Reopened, ms(113 * hour))? && r.named(a.id)?[0].state(ms(0)) == "new"
+        // What was not seen for 90 days goes.
+        s.add(errors_of(["c"], 2_300 * hour), [], ms(2_300 * hour))?
+        assert [g.message.clone() for g in r.groups(ms(0), .None)?] == ["c"]
+    }
+}
+
+test "K4: only the last seen groups stay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-many")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = ErrorStore.open(tmp.path())?
+        defer s.close()
+        let letters = "abcdefghij"
+        for round in 0u64..2 {
+            let t = acore.ErrorTally.new()
+            for i in 0..3_000u64 {
+                let word = ""
+                let n = i + round * 3_000
+                for _ in 0..4 { word.push(letters[n % 10..n % 10 + 1]); n = n / 10 }
+                t.add([acore.ErrorSeen { service: "s", source: "log", kind: "", message: word }], ms(1_000 + i + round * 3_000))
+            }
+            s.add(t.all, [], ms(10_000))?
+        }
+        let .Some(r) = move ErrorReader.open(tmp.path())? else { std.test.fail_msg("no file"); return }
+        defer r.close()
+        let all = r.groups(ms(0), .None)?
+        assert all.len() == MAX_GROUPS && all[MAX_GROUPS - 1].last.ms == 2_000
+        assert as_int(read(mut s.db, s.path, "SELECT count(*) FROM error_hour")?) == MAX_GROUPS.to_i64()
+    }
+}

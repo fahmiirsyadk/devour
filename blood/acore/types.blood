@@ -1,0 +1,54 @@
+namespace acore
+
+/// Milliseconds since the Unix epoch. The core never reads a clock; callers
+/// pass time in.
+@derive(Copy, std.Eq, std.Show, std.Hash)
+pub struct Millis { pub ms: u64 }
+
+/// A UTC calendar day, counted as days since 1970-01-01.
+@derive(Copy, std.Eq, std.Show)
+pub struct Day { pub n: u32 }
+
+/// The three kinds of telemetry in OTLP.
+@derive(Copy, std.Eq, std.Show)
+pub enum Signal { Traces, Logs, Metrics }
+
+/// How a request body is encoded.
+@derive(Copy, std.Eq, std.Show)
+pub enum Encoding { Protobuf, Json }
+
+/// What was done to a body to make it shorter.
+@derive(Copy, std.Eq, std.Show)
+pub enum Packing { Plain, Deflate }
+
+/// One accepted ingest request: a valid OTLP message.
+pub struct Batch {
+    /// Wall clock when the request arrived. Picks the partition (S5).
+    pub received_at: Millis,
+    pub signal: Signal,
+    pub encoding: Encoding,
+    pub body: Vec<u8>,
+    pub packing: Packing = .Plain,
+    /// Which traces may be in it (S9); empty when nobody looked.
+    pub traces: Vec<u8> = [],
+    /// What is in it (S11); `None` when nobody looked.
+    pub note: Option<Note> = .None,
+}
+
+/// Answer of the ingest queue for one batch.
+@derive(Copy, std.Eq, std.Show)
+pub enum Admit {
+    /// Reply 200.
+    Accepted,
+    /// Accepted, and the oldest queued batch was dropped. Reply 200.
+    AcceptedDroppedOldest,
+    /// Queue full under `reject`: reply 429. Nothing stored.
+    Backpressure,
+    /// Shutting down: reply 503. Nothing stored.
+    Closed,
+}
+
+test "types can be used" {
+    let b = Batch { received_at: Millis { ms: 5 }, signal: .Logs, encoding: .Json, body: [1u8] }
+    assert b.signal == Signal.Logs && b.body.len() == 1
+}

@@ -1,0 +1,48 @@
+namespace devour.tests
+
+priv fn sent(kind: u64, name: str, attributes: Vec<(str, str)>) -> aingest.SpanEntry {
+    aingest.SpanEntry { kind, name: name.clone(), parent_id: "1111111111111111", attributes: [aingest.Attribute { key: k.clone(), value: aingest.AttributeValue { text: v.clone(), quoted: true } } for (k, v) in attributes] }
+}
+
+priv fn called(kind: u64, attributes: Vec<(str, str)>) -> str { if devour.call_of(sent(kind, "work", attributes)) is .Some(c) { "${c.kind} ${c.name}" } else { "" } }
+
+test "D16: what a call goes to" {
+    let cases: Vec<(u64, Vec<(str, str)>, str)> = [
+        (3, [("db.system.name", "postgresql"), ("db.namespace", "shop"), ("server.address", "db1")], "database postgresql shop"),
+        (3, [("db.system", "redis"), ("net.peer.name", "cache")], "database redis cache"),
+        (3, [("db.system", "redis"), ("peer.service", "other")], "database redis"),
+        (1, [("db.system", "sqlite"), ("db.name", "a.db")], "database sqlite a.db"),
+        (2, [("db.system", "sqlite")], ""),
+        (4, [("messaging.system", "kafka"), ("messaging.destination.name", "orders")], "queue kafka orders"),
+        (5, [("messaging.system", "kafka")], ""),
+        (3, [("server.address", "10.0.0.1"), ("peer.service", "pay")], "service pay"),
+        (3, [("rpc.service", "shop.Pay"), ("server.address", "10.0.0.1")], "service shop.Pay"),
+        (3, [("server.address", "pay.local"), ("server.port", "8080")], "service pay.local:8080"),
+        (3, [("url.full", "https://me:pw@pay.local:9/a?b=http://x")], "service pay.local:9"),
+        (3, [("http.url", "https://pay.local?q")], "service pay.local"),
+        (3, [("url.full", "nothing")], "service work"),
+        (3, [("peer.service", "")], "service work"),
+        (1, [("server.address", "pay.local")], ""),
+        (0, [], ""),
+    ]
+    for (kind, attributes, want) in cases { assert called(kind, attributes) == want }
+}
+
+test "D16: the route is added to a name without it" {
+    for (name, route, want) in [("GET", "/a/{id}", "GET /a/{id}"), ("GET /a/{id}", "/a/{id}", "GET /a/{id}"), ("GET /b", "", "GET /b")] {
+        assert devour.operation_of(sent(2, name, [("http.route", route.clone())])).name == want
+    }
+}
+
+test "D16: a span can be a request, a call, both, or neither" {
+    let d = devour.Detail.new("shop", acore.Millis { ms: 0 }, acore.Millis { ms: 10_000 })
+    let alone = sent(3, "job", [("peer.service", "pay")])
+    alone.parent_id = ""
+    alone.end_ns = 5_000_000
+    for e in [alone, sent(1, "inside", []), sent(2, "GET /", []), sent(3, "ask", [("peer.service", "pay")])] { d.add(e) }
+    assert [g.name.clone() for g in d.operations.groups()] == ["job", "GET /"]
+    let calls = d.calls.groups()
+    assert calls.len() == 1 && calls[0].count == 2 && d.per_second(calls[0].count) == 0.2
+    assert d.cells(d.operations.groups()[0], d.operations.total)[5] == "100%"
+    assert (d.clue(calls[0]) ?? devour.Clue { kind: "", name: "", contains: "" }).attribute == .Some(("peer.service", "pay"))
+}

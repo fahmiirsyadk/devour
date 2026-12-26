@@ -1,0 +1,140 @@
+/// `devour update`: puts a newer release in the place of this program, only when asked (SPEC V1-V4).
+namespace devour
+
+pub const UPDATE_HELP: str = "Replace this program with the newest release. Nothing happens by itself: Devour never looks for
+updates unless you run this.
+
+USAGE: devour update [options]
+
+OPTIONS:
+  --check yes            only say whether there is a newer version
+  --version <X.Y.Z>      this version, also an older one
+  --from <URL>           another place for releases, with the same files
+  --timeout <seconds>    download time limit, 1 to 600 (default 300)
+
+It downloads with curl, compares the SHA-256 with that of the release, tries the new program,
+and only then replaces this one. The old one stays beside it with the end `.old`. Restart
+`devour serve` afterwards. An older version may not read data that a newer one has stored, so copy
+the data folder first if you may want to go back.
+"
+
+/// Where releases are. The release build puts the address of its repository here.
+priv const RELEASES: str = "@RELEASES@"
+priv const LARGEST: u64 = 100_000_000
+/// How long one download may take, and the first try of the new program.
+priv const DOWNLOAD_S: u64 = 300
+priv const TRY_NS: u64 = 10_000_000_000
+
+priv struct UpdateFailed { message: str }
+
+/// The name of the program for this machine in a release.
+priv fn asset_name() -> str { if std.os.host_cpu() is .Aarch64 { "devour-linux-arm64" } else { "devour-linux-x86_64" } }
+
+/// `1.2.3` as numbers.
+pub fn version_of(text: str) -> Option<[u64; 3]> {
+    let parts = [p.clone() for p in text.split(".")]
+    if parts.len() != 3 { return .None }
+    let out: [u64; 3] = [0; 3]
+    for i in 0u64..3 {
+        if parts[i].len() > 9 || (parts[i].len() > 1 && parts[i].starts_with("0")) { return .None }
+        out[i] = std.num.parse_u64(parts[i]) ?? { return .None }
+    }
+    .Some(out)
+}
+
+pub fn is_newer(a: [u64; 3], b: [u64; 3]) -> bool {
+    for i in 0u64..3 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}
+
+/// The digest of `name` in a list as `sha256sum` writes it. Not twice, and nothing else.
+pub fn digest_in(list: str, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for line in list.split("\n") {
+        let words = [w.clone() for w in line.split_whitespace()]
+        if words.len() != 2 || (words[1] != name && words[1] != "*$name") { continue }
+        if found.is_some() || words[0].len() != 64 || !is_hex_text(words[0]) { return .None }
+        found = .Some(std.text.ascii_lower_str(words[0]))
+    }
+    found
+}
+
+/// Only https, or this machine for a trial.
+pub fn is_allowed(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://127.0.0.1:") }
+
+/// Gives what came, or saves it to `file`. TLS is that of curl, which has been audited more than ours.
+priv fn fetch(url: str, file: Option<str>, most: u64, timeout_s: u64) -> str needs { std.sys.Process } fails { UpdateFailed } {
+    let c = std.sys.command("curl")
+    let proto = if url.starts_with("https://") { "=https" } else { "=http" }
+    let connect_s = std.num.min(20u64, timeout_s)
+    for a in ["-q", "-fsSL", "--proto", proto, "--max-redirs", "5", "--connect-timeout", "$connect_s", "--max-time", "$timeout_s", "--max-filesize", "$most"] { std.sys.arg(mut c, a) }
+    if file is .Some(f) { std.sys.arg(mut c, "-o"); std.sys.arg(mut c, f) }
+    std.sys.arg(mut c, "--")
+    std.sys.arg(mut c, url)
+    c.timeout_ns = (timeout_s + 10) * 1_000_000_000
+    let o = try { std.sys.Process.run_status(c)? } catch { e => fail UpdateFailed { message: "curl: ${std.sys.IoKind.message(e.kind)}; it is needed for this" } }
+    if !(o.status is .Code { code: 0 }) { fail UpdateFailed { message: "cannot download $url: ${plain(o.stderr.trim())}" } }
+    o.stdout.clone()
+}
+
+priv fn update_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let (check, wanted, from, timeout_s): (bool, str, str, u64) = (false, "", RELEASES.clone(), DOWNLOAD_S)
+    let i: u64 = 0
+    while i < args.len {
+        if args[i] == "--help" { say(UPDATE_HELP.trim_end()); return 0 }
+        let value = if i + 1 < args.len { args[i + 1].clone() } else { "" }
+        let good = match args[i] {
+            "--check" => { check = true; value == "yes" }
+            "--version" => { wanted = value.clone(); version_of(value).is_some() }
+            "--from" => { from = value.clone(); is_allowed(value) }
+            "--timeout" => { let n = std.num.parse_u64(value) ?? 0; timeout_s = n; n >= 1 && n <= 600 }
+            _ => false
+        }
+        if !good { std.sys.Stdio.eprintln("devour update: ${args[i]} $value: not possible\nRun `devour update --help`."); return 2 }
+        i += 2
+    }
+    if !is_allowed(from) { std.sys.Stdio.eprintln("devour update: this program was built from source and does not know where releases are; use --from <URL>, or build it again"); return 1 }
+    try { say(update(check, wanted, from, timeout_s)?); 0 } catch { e => { std.sys.Stdio.eprintln("devour update: ${e.message}"); 1 } }
+}
+
+/// What was done, in words.
+priv fn update(check: bool, wanted: str, from: str, timeout_s: u64) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { UpdateFailed } {
+    let next = if wanted != "" { wanted.clone() } else { fetch("$from/latest/download/VERSION", .None, 100, timeout_s)?.trim().clone() }
+    let .Some(new) = version_of(next) else { fail UpdateFailed { message: "the release does not say its version" } }
+    let now = version_of(VERSION) ?? [0; 3]
+    if new == now { return "devour $VERSION is up to date" }
+    if wanted == "" && !is_newer(new, now) { return "devour $VERSION is newer than the release $next" }
+    if check { return "devour $next is there; this is $VERSION. Run `devour update` to take it" }
+    let me = try { std.sys.Fs.resolve(std.sys.Process.self_path()?)? } catch { e => fail UpdateFailed { message: "where this program is: ${std.sys.IoKind.message(e.kind)}" } }
+    let (fresh, name) = ("$me.new", asset_name())
+    let done = try replace(me, fresh, name, "$from/download/v$next", next, timeout_s)
+    if done is .Err(e) { let _ = try std.sys.Fs.remove(fresh); fail e }
+    "updated from $VERSION to $next; the old program is $me.old. Restart `devour serve`"
+}
+
+priv fn replace(me: str, fresh: str, name: str, base: str, next: str, timeout_s: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { UpdateFailed } {
+    let digest = digest_in(fetch("$base/SHA256SUMS", .None, 100_000, timeout_s)?, name) ?? { fail UpdateFailed { message: "the release has no single checksum for $name" } }
+    // First, so that a folder without permission is known before a long download.
+    try { std.sys.Fs.write(fresh, [])? } catch { e => fail UpdateFailed { message: "cannot write beside $me: ${std.sys.IoKind.message(e.kind)}; run it as the user who installed it, for example with sudo" } }
+    let _ = fetch("$base/$name", .Some(fresh.clone()), LARGEST, timeout_s)?
+    try {
+        let bytes = std.sys.Fs.read(fresh)?
+        if std.enc.hex_32(std.crypto.sha256(bytes)) != digest { fail UpdateFailed { message: "the checksum is wrong, so nothing was changed" } }
+        let fd = std.sys.Fs.open(fresh, .Read)?
+        let raw = std.os.into_raw(move fd)
+        let changed = try std.os.fchmod(raw, 0o755)
+        std.sys.Fs.close(move std.os.from_raw(raw))?
+        if changed.is_err() { fail UpdateFailed { message: "cannot make it a program" } }
+    } catch {
+        UpdateFailed { message } => fail UpdateFailed { message }
+        std.sys.IoError { kind, .. } => fail UpdateFailed { message: "reading the download: ${std.sys.IoKind.message(kind)}" }
+    }
+    // It must run here, and be what it says.
+    let c = std.sys.command(fresh)
+    std.sys.arg(mut c, "version")
+    c.timeout_ns = TRY_NS
+    let said = try { std.sys.Process.run_status(c)?.stdout.trim().clone() } catch { e => fail UpdateFailed { message: "the new program does not run here (${std.sys.IoKind.message(e.kind)}), so nothing was changed" } }
+    if said != "devour $next" { fail UpdateFailed { message: "the new program does not run here, so nothing was changed" } }
+    // The old one is copied, not moved, so that there is a program at every moment.
+    try { let _ = std.sys.Fs.copy_file(me, "$me.old")?; std.sys.Fs.rename(fresh, me)? } catch { e => fail UpdateFailed { message: "replacing $me: ${std.sys.IoKind.message(e.kind)}" } }
+}

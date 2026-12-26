@@ -1,0 +1,242 @@
+/// `devour web` HTTP JSON API over real sockets (SPEC B1-B4, B6, B7).
+namespace checks
+
+priv const PATHS: [str; 8] = ["/api/logs", "/api/spans", "/api/series", "/api/uptime", "/api/state", "/api/lens", "/api/deploys", "/api/errors"]
+
+priv struct Got { priv status: u16, priv body: str, priv policy: str, priv sniff: str, priv cache: str, priv cors: bool }
+
+priv fn fetch(method: str, url: str, headers: Vec<(str, str)>) -> Got needs { http.Client } fails { Failed } {
+    let r = match method { "GET" => http.ClientRequest.get(url), "HEAD" => http.ClientRequest.head(url), "DELETE" => http.ClientRequest.delete(url), "OPTIONS" => http.ClientRequest.new(.Options, url), _ => http.ClientRequest.post(url).with_json_body("{}") }
+    for (k, v) in headers { r = r.with_header(k, v) ?? { fail Failed { message: "header $k" } } }
+    let a = try { http.Client.execute(r)? } catch { e => fail Failed { message: "$method $url: ${std.text.show(e)}" } }
+    Got { status: a.status, body: a.text() ?? "", policy: a.header("content-security-policy") ?? "", sniff: a.header("x-content-type-options") ?? "", cache: a.header("cache-control") ?? "", cors: a.header("access-control-allow-origin").is_some() }
+}
+
+priv fn web_start(program: str, folder: str) -> Server needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    web_start_with(program, folder, [])?
+}
+
+priv fn web_start_with(program: str, folder: str, extra: Vec<str>) -> Server needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    let args: Vec<str> = ["web", "--port", "0", "--data-dir", folder.clone()]
+    for a in extra { args.push(a.clone()) }
+    let child = Child.start(program, args)?
+    let first = try child.line()
+    if first is .Ok(l) && l.starts_with("open http") { return Server { child: move child, url: l["open ".len()..l.len()].clone() } }
+    child.kill()
+    fail Failed { message: "devour web did not start" }
+}
+
+/// B2, B3: who may ask, and what is said about the content.
+priv fn guards(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Net } fails { Failed } {
+    fill(program, folder, wall_ns())?.end()?
+    let w = web_start(program, folder)?
+    {
+        errdefer w.kill()
+        let port = w.url["http://127.0.0.1:".len()..w.url.len()].clone()
+        must(w.url == "http://127.0.0.1:$port", "B1: ${w.url}")?
+        for path in ["/api/logs", "/api/state", "/", "/nothing", "/api/nothing"] {
+            let g = fetch("GET", "${w.url}$path", [])?
+            must(g.status == (if path.starts_with("/api/") && !path.contains("nothing") { 200u16 } else { 404 }), "$path: ${g.status}")?
+            must(g.policy.contains("default-src 'none'") && !g.policy.contains("'unsafe-") && !g.policy.contains(" *") && g.sniff == "nosniff" && g.cache == "no-store" && !g.cors, "B3: headers of $path")?
+        }
+        for path in PATHS { for method in ["POST", "DELETE"] { must(fetch(method, "${w.url}$path", [])?.status == 405, "B2: $method $path")? } }
+        must(fetch("HEAD", "${w.url}/api/state", [])?.body == "", "HEAD")?
+        for (host, good) in [("localhost:$port", true), ("127.0.0.1:$port", true), ("[::1]:$port", true), ("localhost", true), ("evil.example:$port", false), ("localhost.evil.example", false), ("127.0.0.1.evil.example:$port", false), ("localhost:", false), ("localhost:80a", false), ("LOCALHOST@evil", false)] {
+            let status = raw_status(port, "GET /api/logs HTTP/1.1\r\nhost: $host\r\nconnection: close\r\n\r\n")?
+            must((status == "200") == good, "B2: host $host: $status")?
+        }
+        must(raw_status(port, "GET /api/logs HTTP/1.1\r\nconnection: close\r\n\r\n")? != "200", "B2: no host")?
+        for (site, good) in [("same-origin", true), ("none", true), ("cross-site", false), ("same-site", false)] {
+            must((fetch("GET", "${w.url}/api/logs", [("sec-fetch-site", site.clone())])?.status == 200) == good, "B2: from $site")?
+        }
+    }
+    w.end()?
+}
+
+/// The status of a request that the client would not send.
+priv fn raw_status(port: str, request: str) -> str needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    let address = std.sys.SocketAddr.parse("127.0.0.1:$port") ?? { fail Failed { message: "port $port" } }
+    let fd = try { std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch { _ => fail Failed { message: "no connection" } }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(request)) ?? ()
+    let got = std.bytes.Bytes.new()
+    for _ in 0..200 { if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 || got.len() > 12 { break } }
+    let text = std.text.from_utf8_lossy(got.view_of())
+    if text.len() < 12 { "" } else { text[9..12].clone() }
+}
+
+/// B4: the same as the commands, and every mistake is named.
+priv fn answers_alike(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    fill(program, folder, wall_ns())?.end()?
+    let before = state_of(folder)?
+    let w = web_start(program, folder)?
+    {
+        errdefer w.kill()
+        for (query, args) in [
+            ("logs", "logs --limit 200"), ("logs?limit=3", "logs --limit 3"), ("logs?service=pay&severity=error", "logs --service pay --severity error --limit 200"), ("logs?contains=order+29&limit=1000", "logs --limit 1000 --contains order 29"),
+            ("logs?trace=$T1", "logs --limit 200 --trace $T1"), ("logs?day=2001-01-01", "logs --limit 200 --day 2001-01-01"), ("logs?env=", "logs --limit 200 --env "), ("spans", "spans --limit 200"), ("spans?errors=yes", "spans --limit 200 --errors yes"), ("spans?slower_than_ms=650", "spans --limit 200 --slower-than-ms 650"), ("spans?contains=GET%20%2F", "spans --limit 200 --contains GET /"),
+            ("errors?since=2026-12-25T00:00&limit=50", "errors --since 2026-12-25T00:00 --limit 50"), ("errors?since=2026-12-25T00:00&all=yes&limit=50", "errors --since 2026-12-25T00:00 --all --limit 50"), ("errors?since=2026-12-25T00:00&service=pay&env=&limit=50", "errors --since 2026-12-25T00:00 --service pay --env  --limit 50"),
+        ] {
+            let g = fetch("GET", "${w.url}/api/$query", [])?
+            // A text with a space is one argument.
+            let parts: Vec<str> = []
+            let split = args.split(" --contains ")
+            for a in split[0].split(" ") { parts.push(a.clone()) }
+            if split.len() > 1 { parts.push("--contains"); parts.push(split[1].clone()) }
+            for a in ["--json", "--data-dir", folder.clone()] { parts.push(a.clone()) }
+            let want = run(program, parts, .None)?.out.trim_end()
+            must(g.status == 200 && g.body == want && want.len() > 20, "B4: $query\n got ${cut(g.body)}\nwant ${cut(want)}")?
+        }
+        must(items_at(parsed(fetch("GET", "${w.url}/api/logs?contains=order+29&limit=1000", [])?.body)?, "logs").len() == 11, "B4: a search with a space")?
+        let all = parsed(fetch("GET", "${w.url}/api/series", [])?.body)?
+        must(all_at(all, "series", "name") == ["http.requests", "queue.size"] && all_at(all, "series", "shows") == ["per second", "value"], "B4: series: ${cut(std.text.show(all))}")?
+        let one = parsed(fetch("GET", "${w.url}/api/series?name=http.requests", [])?.body)?
+        must([text_at(p, "1") for p in items_at(one, "series.0.points")] == ["null", "30.0", "30.0"], "T11: the rates: ${cut(std.text.show(one))}")?
+        let svc = parsed(fetch("GET", "${w.url}/api/service?service=shop&since=1h", [])?.body)?
+        must(text_at(svc, "service") == "shop" && items_at(svc, "operations").len() >= 1, "B4: service detail: ${cut(std.text.show(svc))}")?
+        let dep = parsed(fetch("GET", "${w.url}/api/deploys?since=1h", [])?.body)?
+        must(items_at(dep, "deploys").len() == 0 && text_at(dep, "more") == "false", "B4: deploys: ${cut(std.text.show(dep))}")?
+        for (query, part) in [("logs?limt=1", "limt"), ("logs?limit=0", "limit"), ("logs?limit=1001", "limit"), ("logs?limit=x", "limit"), ("logs?limit=1&limit=2", "twice"), ("logs?data-dir=/", "data-dir"), ("logs?data_dir=/", "data_dir"), ("logs?errors=yes", "errors"), ("spans?severity=error", "severity"), ("logs?severity=loud", "severity"), ("logs?trace=12", "trace"), ("logs?day=../x", "day"), ("series?trace=$T1", "trace"), ("series?points=yes", "points"), ("logs?contains=%ff", "damaged"), ("state?x=1", "parameters"), ("uptime?limit=1", "parameters"), ("lens?limit=5", "limit"), ("lens?since=x", "since"), ("story", "from"), ("story?from=1", "from"), ("story?from=x&to=5", "from"), ("story?from=1&from=2&to=5", "twice"), ("story?from=1&to=5&limit=2", "limit"), ("service", "service"), ("service?env=live", "service"), ("deploys?trace=$T1", "trace"), ("errors?all=maybe", "all"), ("errors?limit=0", "limit"), ("errors?env=a&env=b", "twice")] {
+            let g = fetch("GET", "${w.url}/api/$query", [])?
+            must(g.status == 400 && text_at(parsed(g.body)?, "error").contains(part) && !g.body.contains("--"), "B4: $query: ${g.status} ${cut(g.body)}")?
+        }
+    }
+    w.end()?
+    must(state_of(folder)? == before && before.len() > 0, "B1: a file changed")?
+}
+
+/// D13, B11: the columns of the lens add up to the services, and a part of the time has a story.
+priv fn lens_adds_up(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let s = fill(program, folder, wall_ns())?
+    {
+        errdefer s.kill()
+        // Many that are as always, and after a moment as many that fail.
+        s.send("/v1/traces", many_requests("bank", 40, 10, ""))?
+        pause(4_000)
+        let turn = wall_ns() / 1_000_000
+        s.send("/v1/traces", many_requests("bank", 40, 10, "no answer"))?
+        pause(300)
+        let w = web_start(program, folder)?
+        {
+            errdefer w.kill()
+            for of in ["", "&service=bank", "&service=nobody"] {
+                let lens = parsed(fetch("GET", "${w.url}/api/lens?since=5m$of", [])?.body)?
+                let services = parsed(fetch("GET", "${w.url}/api/services?since=5m$of", [])?.body)?
+                let (all, failed): (u64, u64) = (0, 0)
+                for c in 0..items_at(lens, "took").len() {
+                    let numbers = items_at(lens, "took.$c")
+                    for i in 0..numbers.len() { if i % 2 == 1 { all += number(std.text.show(numbers[i])) ?? 0 } }
+                }
+                for n in items_at(lens, "failed_by_column") { failed += number(std.text.show(n)) ?? 0 }
+                let (want, want_failed): (u64, u64) = (0, 0)
+                for x in items_at(services, "services") { want += number(text_at(x, "requests")) ?? 0; want_failed += number(text_at(x, "failed")) ?? 0 }
+                must(all == want && failed == want_failed && (all > 0) == (of != "&service=nobody"), "D13: $of: $all and $failed, not $want and $want_failed")?
+                let red: u64 = 0
+                for c in 0..items_at(lens, "failed_took").len() {
+                    let numbers = items_at(lens, "failed_took.$c")
+                    for i in 0..numbers.len() { if i % 2 == 1 { red += number(std.text.show(numbers[i])) ?? 0 } }
+                }
+                must(red == want_failed, "D13: the lengths of $red that failed, not of $want_failed $of")?
+            }
+            let bad = fetch("GET", "${w.url}/api/story?since=5m&from=$turn&to=${turn + 60_000}", [])?.body
+            must(bad.contains("bank: 40 of 40 requests failed, 100.00%, usually none. Mostly pay: no answer") && bad.contains("\"bad\":true"), "D13: $bad")?
+            let calm = fetch("GET", "${w.url}/api/story?since=5m&service=bank&from=${turn - 60_000}&to=$turn", [])?.body
+            must(calm.contains("Nothing unusual") && calm.contains("\"bad\":false"), "D13: $calm")?
+            must(fetch("GET", "${w.url}/api/story?from=1&to=5", [])?.body.contains("No requests here"), "D13: a time without anything")?
+        }
+        w.end()?
+    }
+    s.end()?
+}
+
+priv fn many_requests(service: str, count: u64, ms: u64, bad: str) -> str needs { std.sys.Clock } {
+    let now = wall_ns()
+    spans(service, [traced(now - ms * 1_000_000, ms, "pay", "${std.text.repeat("7", 29)}${100 + i}", 1, 0, bad, []) for i in 0..count])
+}
+
+/// B7, D1: a folder that comes later, and data that comes while it runs.
+priv fn later(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let w = web_start(program, folder)?
+    {
+        errdefer w.kill()
+        for path in PATHS { let g = fetch("GET", "${w.url}$path", [])?; must(g.status == 200, "B7: $path without a folder: ${cut(g.body)}")? }
+        must(!(std.sys.Fs.exists(folder) ?? true), "B1: it made the folder")?
+        let first = text_at(parsed(fetch("GET", "${w.url}/api/state", [])?.body)?, "newest")
+        let s = fill(program, folder, wall_ns())?
+        {
+            errdefer s.kill()
+            let limit = std.sys.Clock.now() + 5_000_000_000
+            while !fetch("GET", "${w.url}/api/logs", [])?.body.contains("card declined") { must(std.sys.Clock.now() < limit, "D1: new data does not come")?; pause(20) }
+            let second = text_at(parsed(fetch("GET", "${w.url}/api/state", [])?.body)?, "newest")
+            must(first == "" && second != "" && second.contains("/"), "B6: the state does not change")?
+            s.send("/v1/logs", logs("late", [log(wall_ns(), 9, "just now", "")]))?
+            while text_at(parsed(fetch("GET", "${w.url}/api/state", [])?.body)?, "newest") == second { must(std.sys.Clock.now() < limit, "B6: the state stays")?; pause(20) }
+        }
+        s.end()?
+    }
+    w.end()?
+}
+
+/// B2: --api-key-hash and --cors-origin guard cross-origin custom frontends.
+priv fn auth_and_cors(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let secret = "devour-test-secret-key"
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(secret)))
+    // --cors-origin without --api-key-hash, or wildcard *, must be refused.
+    must(run(program, ["web", "--cors-origin", "https://dash.example"], .None)?.code == 2, "B2: cors without key")?
+    must(run(program, ["web", "--api-key-hash", hash.clone(), "--cors-origin", "*"], .None)?.code == 2, "B2: wildcard cors")?
+    let w = web_start_with(program, folder, ["--api-key-hash", hash, "--cors-origin", "https://dash.example"])?
+    {
+        errdefer w.kill()
+        must(fetch("GET", "${w.url}/api/state", [])?.status == 401, "B2: missing bearer")?
+        must(fetch("GET", "${w.url}/api/state", [("authorization", "Bearer wrong")])?.status == 401, "B2: wrong bearer")?
+        let ok = fetch("GET", "${w.url}/api/state", [("authorization", "Bearer $secret")])?
+        must(ok.status == 200 && !ok.cors, "B2: local bearer without origin")?
+        let pre = fetch("OPTIONS", "${w.url}/api/state", [("origin", "https://dash.example")])?
+        must(pre.status == 204 && pre.cors, "B2: preflight matching origin")?
+        let bad_pre = fetch("OPTIONS", "${w.url}/api/state", [("origin", "https://evil.example")])?
+        must(bad_pre.status == 403 && !bad_pre.cors, "B2: preflight wrong origin")?
+        let cross = fetch("GET", "${w.url}/api/state", [("authorization", "Bearer $secret"), ("origin", "https://dash.example"), ("sec-fetch-site", "cross-site")])?
+        must(cross.status == 200 && cross.cors, "B2: cross-origin with bearer")?
+        let evil = fetch("GET", "${w.url}/api/state", [("authorization", "Bearer $secret"), ("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")])?
+        must(evil.status == 403 && !evil.cors, "B2: evil cross-origin blocked")?
+    }
+    w.end()?
+}
+
+/// B4: --threads validation and concurrent API requests across worker threads.
+priv fn concurrent(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    fill(program, folder, wall_ns())?.end()?
+    for bad in ["0", "9", "abc"] {
+        must(run(program, ["web", "--threads", bad.clone()], .None)?.code == 2, "B4: bad --threads $bad")?
+    }
+    for n in ["1", "4"] {
+        let w = web_start_with(program, folder, ["--threads", n.clone()])?
+        {
+            errdefer w.kill()
+            let u1 = "${w.url}/api/logs"
+            let u2 = "${w.url}/api/spans"
+            let u3 = "${w.url}/api/services"
+            let u4 = "${w.url}/api/state"
+            let (a, b, c, d) = scope {
+                let t1 = fork { try fetch("GET", u1, []) }
+                let t2 = fork { try fetch("GET", u2, []) }
+                let t3 = fork { try fetch("GET", u3, []) }
+                let t4 = fork { try fetch("GET", u4, []) }
+                (t1.join_ok(), t2.join_ok(), t3.join_ok(), t4.join_ok())
+            }
+            must(a is .Ok(ga) && ga.status == 200 && b is .Ok(gb) && gb.status == 200 && c is .Ok(gc) && gc.status == 200 && d is .Ok(gd) && gd.status == 200, "B4: concurrent --threads $n")?
+        }
+        w.end()?
+    }
+}
+
+pub fn check_web(program: str, root: str) -> bool needs { http.Client, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let good = true
+    good = told("who may ask", try guards(program, "$root/guards")) && good
+    good = told("the same answers", try answers_alike(program, "$root/alike")) && good
+    good = told("the lens", try lens_adds_up(program, "$root/lens")) && good
+    good = told("data that comes later", try later(program, "$root/later")) && good
+    good = told("auth and cors", try auth_and_cors(program, "$root/auth")) && good
+    good = told("concurrent", try concurrent(program, "$root/concurrent")) && good
+    good
+}

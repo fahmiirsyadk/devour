@@ -1,0 +1,35 @@
+namespace acore.tests
+
+test "D16: groups are the same as counted one by one, and no request is lost" {
+    let limits: u64 = 0
+    for seed in 0u64..200 {
+        let r = std.rand.seeded(seed)
+        // Often more names than are kept.
+        let names = [3u64, 40, 2_000][r.below(3)]
+        let b = acore.GroupBook.new()
+        let sent: Vec<(str, str, u64, bool)> = []
+        for _ in 0..r.below(1_500) {
+            let one = (["database", "service"][r.below(2)].clone(), "n${r.below(names)}", r.below(9_000_000), r.below(4) == 0)
+            let _ = b.add(one.0, one.1, one.2, one.3)
+            sent.push(one)
+        }
+        let kept: Vec<(str, str)> = []
+        for (kind, name, _, _) in sent { if kept.len() < acore.MAX_GROUPS && !kept.contains((kind.clone(), name.clone())) { kept.push((kind.clone(), name.clone())) } }
+        let all = b.groups()
+        assert all.len() == kept.len()
+        let (count, failed, took) = (b.rest.count, b.rest.failed, b.rest.took_ns)
+        for i in 0..all.len() {
+            let g = all[i].clone()
+            assert kept.contains((g.kind.clone(), g.name.clone())) && (i == 0 || all[i - 1].took_ns >= g.took_ns)
+            let (n, bad, ns) = (0u64, 0u64, 0u64)
+            for (kind, name, t, f) in sent { if kind == g.kind && name == g.name { n += 1; ns += t; if f { bad += 1 } } }
+            assert g.count == n && g.failed == bad && g.took_ns == ns
+            count += n
+            failed += bad
+            took += ns
+        }
+        if b.rest.count > 0 { limits += 1 }
+        assert count == sent.len() && b.total.count == count && b.total.failed == failed && b.total.took_ns == took
+    }
+    assert limits > 10
+}

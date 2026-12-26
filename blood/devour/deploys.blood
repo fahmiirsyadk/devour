@@ -1,0 +1,106 @@
+/// `devour deploys`: when new versions began, and whether they do worse (SPEC D15).
+namespace devour
+
+pub const DEPLOYS_HELP: str = "Show when a new version of a service began, and how it does against the one before.
+
+USAGE: devour deploys [options]
+
+OPTIONS:
+  --since, --until <..>  what was received from then on (default 24h), or before: 15m, 2h or
+                         7d ago, or a time in UTC such as 2026-12-24T07:00
+  --service <name>       only this service
+  --env <name>           only this environment; an empty name is data without one
+  --limit <number>       1 to 10000, default 50
+  --data-dir <directory> default devour-data
+  --json                 one JSON document instead of text
+
+Versions come from the resource attribute service.version, and environments from
+deployment.environment.name. A version fails more with at least 3 failed requests, 1%, and
+twice the part of before; it is slower when its p95 is at least 1.5 times that of before.
+Both need 10 requests. It can be used while `devour serve` runs.
+"
+
+priv const DEPLOYS_MS: u64 = 86_400_000
+
+pub struct Deploys { pub all: Vec<acore.Deploy> = [], pub since: acore.Millis, pub until: acore.Millis, pub partly: bool = false, pub stopped: bool = false, pub cut: bool = false }
+
+/// Oldest first.
+priv fn find_deploys(o: ReadOptions, usual_ms: u64) -> Deploys needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let until = o.until_at ?? wall_now()
+    let since = o.since ?? acore.Millis { ms: until.ms.saturating_sub(usual_ms) }
+    if since.ms > until.ms { since = until }
+    let book = acore.DeployBook.new()
+    let how = each_tally(o, since, until, true) { at, t => book.add(t, at) }?
+    Deploys { all: book.deploys(), since, until, partly: how.partly, stopped: how.stopped, cut: book.cut }
+}
+
+priv fn share(t: acore.Tally) -> str {
+    let parts = (t.failed * 1_000 + t.requests / 2) / std.num.max(t.requests, 1)
+    "${parts / 10}.${parts % 10}%"
+}
+
+/// How it does, in words, and whether that is bad.
+pub fn told_change(d: acore.Deploy) -> (str, bool) {
+    let (now, then) = (d.total.clone(), d.previous.clone())
+    match d.change() {
+        .FailsMore => ("fails more: ${share(now)} of ${now.requests} requests, before ${share(then)}", true)
+        .Slower => ("slower: p95 ${most_text(acore.took_at_most(now.took, 0.95))}, before ${most_text(acore.took_at_most(then.took, 0.95))}", true)
+        .Same => ("no worse in ${now.requests} requests", false)
+        .TooEarly => ("too early to tell (${now.requests} requests, ${then.requests} before)", false)
+    }
+}
+
+priv fn deploys_document(o: ReadOptions) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let found = find_deploys(o, DEPLOYS_MS)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"since_ms\":${found.since.ms},\"until_ms\":${found.until.ms},\"deploys\":[")
+    let n = found.all.len()
+    for i in 0..std.num.min(o.limit, n) {
+        let d = found.all[n - 1 - i].clone()
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        put_field(mut out, "service", d.service)
+        put_field(mut out, "environment", d.environment)
+        put_field(mut out, "version", d.version)
+        put_field(mut out, "before", d.before)
+        out.push_str("\"at_ms\":${d.at.ms},")
+        put_field(mut out, "change", match d.change() { .FailsMore => "fails_more", .Slower => "slower", .Same => "no_worse", .TooEarly => "too_early" })
+        put_field(mut out, "text", told_change(d).0)
+        for (name, t) in [("now", d.total.clone()), ("then", d.previous.clone())] {
+            out.push_str("\"$name\":{\"requests\":${t.requests},\"failed\":${t.failed},")
+            put_number(mut out, "p95_ms_at_most", ms_of(acore.took_at_most(t.took, 0.95)))
+            out.push_str("\"error_logs\":${if t.logs.is_empty() { 0 } else { t.logs[4] + t.logs[5] }}}${if name == "now" { "," } else { "" }}")
+        }
+        out.push_byte('}')
+    }
+    out.push_str("],\"more\":${n > o.limit || found.cut}")
+    if found.partly { out.push_str(",\"partly_counted\":true") }
+    if found.stopped { out.push_str(",\"stopped_early\":true") }
+    out.push_byte('}')
+    out
+}
+
+priv fn deploys_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for a in args { if a == "--help" { say(DEPLOYS_HELP.trim_end()); return 0 } }
+    let o = try { parse_read(args, .Services, wall_now())? } catch { e => { std.sys.Stdio.eprintln("devour deploys: ${e.message}\nRun `devour deploys --help`."); return 2 } }
+    try { show_deploys(o, json)? } catch { e => { std.sys.Stdio.eprintln("devour deploys: ${e.message()}"); 1 } }
+}
+
+priv fn show_deploys(o: ReadOptions, json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { astore.StoreError } {
+    if json { let out = deploys_document(o)?; out.push_byte(0x0a); return written(out) }
+    let found = find_deploys(o, DEPLOYS_MS)?
+    if found.all.is_empty() { std.sys.Stdio.eprintln("no new version since ${awatch.time_text(found.since)}; versions come from the attribute service.version") }
+    let shown = [found.all[found.all.len() - 1 - i].clone() for i in 0..std.num.min(o.limit, found.all.len())]
+    let (a, b, c): (u64, u64, u64) = (7, 11, 7)
+    for d in shown {
+        a = std.num.max(a, std.num.min(plain(d.service).str_width(), 30))
+        b = std.num.max(b, std.num.min(plain(d.environment).str_width(), 30))
+        c = std.num.max(c, std.num.min(plain("${d.before} to ${d.version}").str_width(), 40))
+    }
+    let out = std.bytes.Bytes.new()
+    if !shown.is_empty() { out.push_str("BEGAN                     ${padded("SERVICE", a)}  ${padded("ENVIRONMENT", b)}  ${padded("VERSION", c)}  RESULT\n") }
+    for d in shown { out.push_str("${awatch.time_text(d.at)}  ${padded(plain(d.service), a)}  ${padded(plain(d.environment), b)}  ${padded(plain("${d.before} to ${d.version}"), c)}  ${told_change(d).0}\n") }
+    if found.all.len() > o.limit { std.sys.Stdio.eprintln("${found.all.len() - o.limit} more (--limit)") }
+    if found.partly { std.sys.Stdio.eprintln("some batches are not counted: they came before this version, or name too many services") }
+    written(out)
+}

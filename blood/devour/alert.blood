@@ -1,0 +1,340 @@
+/// Follows what is stored and judges the alerts on it (SPEC W1-W7).
+namespace devour
+
+/// Longest time to read before the alerts that are due are judged.
+priv const READ_NS: u64 = 2_000_000_000
+/// Being behind for less than this is not told.
+priv const BEHIND_NS: u64 = 10_000_000_000
+/// Most characters of a reason.
+priv const REASON_MAX: u64 = 300
+
+/// Up to where a partition was read, for both signals and the notes.
+priv struct Place { priv day: acore.Day, priv logs: i64, priv metrics: i64, priv notes: i64 }
+
+/// The last value of a series, and when it was received.
+priv struct Known { priv key: str, priv series: Series, priv last: Option<(f64, acore.Millis)>, priv received: acore.Millis }
+
+/// The series of one alert.
+priv struct SeriesSet { priv known: Vec<Known> = [], priv places: Map<str, u64>, priv full: bool = false }
+
+priv fn SeriesSet.take(mut s: SeriesSet, e: aingest.PointEntry, at: acore.Millis) {
+    let key = series_key(e)
+    let i = s.known.len()
+    if s.places.get_cloned(key) is .Some(found) {
+        i = found
+        s.known[i].series.follow(e)
+        s.known[i].received = at
+    } else {
+        if i >= acore.MAX_ALERT_SERIES { s.full = true; return }
+        let _ = s.places.insert(key.clone(), i)
+        s.known.push(Known { key, series: Series.new(e), last: .None, received: at })
+    }
+    if s.known[i].series.now() is .Some(v) { s.known[i].last = .Some((v, at)) }
+}
+
+/// Forgets the series that sent nothing since `oldest`.
+priv fn SeriesSet.forget(mut s: SeriesSet, oldest: acore.Millis) {
+    let before = s.known.len()
+    s.known.retain { k => k.received.ms >= oldest.ms }
+    if s.known.len() == before { return }
+    s.places = Map.new<str, u64>()
+    for i in 0..s.known.len() { let _ = s.places.insert(s.known[i].key.clone(), i) }
+}
+
+/// One alert and what is known for it.
+priv struct Judge { priv alert: awatch.Alert, priv filter: aingest.Filter, priv window: acore.LogWindow, priv series: SeriesSet, priv requests: Vec<(str, acore.RequestWindow)> = [], priv told_full: bool = false }
+
+pub struct Follower {
+    priv judges: Vec<Judge>,
+    /// The oldest first.
+    priv places: Vec<Place> = [],
+    /// Since when it reads; before that, nobody may have listened.
+    priv began: Option<acore.Millis> = .None,
+    priv damaged: u64 = 0,
+}
+
+pub fn Follower.new(alerts: Vec<awatch.Alert>) -> Follower {
+    let judges: Vec<Judge> = []
+    for a in alerts {
+        let filter = aingest.Filter { service: a.service.clone(), environment: a.environment.clone() }
+        match a.rule {
+            .Logs { severity, contains, .. } => { filter.severity = severity; filter.contains = contains.clone() }
+            .Metric { name, .. } => filter.name = .Some(name.clone())
+            .Requests { .. } | .Errors => ()
+        }
+        judges.push(Judge { alert: a.clone(), filter, window: acore.LogWindow.new(a.within_ms), series: SeriesSet { places: Map.new<str, u64>() } })
+    }
+    Follower { judges }
+}
+
+priv fn Judge.reads(j: Judge, logs: bool) -> bool { match j.alert.rule { .Logs { .. } => logs, .Metric { .. } => !logs, _ => false } }
+
+/// Takes the notes of a batch (W9).
+priv fn Judge.count(mut j: Judge, all: Vec<acore.Tally>, at: acore.Millis) {
+    if !(j.alert.rule is .Requests { .. }) { return }
+    for t in all {
+        if t.requests == 0 || (j.alert.service is .Some(s) && s != t.service) || (j.alert.environment is .Some(e) && e != t.environment) { continue }
+        let i = j.requests.len()
+        for k in 0..j.requests.len() { if j.requests[k].0 == t.service { i = k } }
+        if i == j.requests.len() {
+            if i >= acore.MAX_ALERT_SERVICES { j.series.full = true; continue }
+            j.requests.push((t.service.clone(), acore.RequestWindow.new(j.alert.within_ms)))
+        }
+        j.requests[i].1.add(at, t.requests, t.failed, t.took)
+    }
+}
+
+/// Reads what was stored since the last time, and gives whether there is still more (W5).
+/// The first time that begins as long ago as the longest window (W4).
+pub fn Follower.read(mut f: Follower, data_dir: str, now: acore.Millis) -> bool needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let window: u64 = 0
+    for j in f.judges { window = std.num.max(window, j.alert.within_ms) }
+    // Whole seconds, as they are counted.
+    let since = acore.Millis { ms: now.ms.saturating_sub(window) / 1_000 * 1_000 }
+    let first = f.began.is_none()
+    let days = stored_or_none(data_dir)?
+    let until = std.sys.Clock.now() + READ_NS
+    let more = false
+    // What is older than the last two days cannot be in a window.
+    for n in 0..std.num.min(days.len(), 2) {
+        let day = days[std.num.min(days.len(), 2) - 1 - n]
+        if day.n < acore.day_of(since).n { continue }
+        match (try f.read_day(data_dir, day, if first { .Some(since) } else { .None }, until)) {
+            .Ok(left) => more = more || left
+            // Retention may delete a day at any moment (D6).
+            .Err(e) => if !astore.is_gone(data_dir, day) { fail e }
+        }
+    }
+    if first { f.began = .Some(now) }
+    more
+}
+
+priv fn Follower.read_day(mut f: Follower, data_dir: str, day: acore.Day, since: Option<acore.Millis>, until: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(data_dir, day)?
+    defer reader.close()
+    let p = f.places.len()
+    for i in 0..f.places.len() { if f.places[i].day == day { p = i } }
+    if p == f.places.len() {
+        let from: i64 = if since is .Some(t) { reader.before(t)? } else { 0 }
+        f.places.push(Place { day, logs: from, metrics: from, notes: from })
+        if f.places.len() > 3 { let _ = try f.places.remove(0); p -= 1 }
+    }
+    // Not what comes in meanwhile, or this would not end while much arrives.
+    let newest = reader.newest_id()?
+    let unpacker = acore.Unpacker.new()
+    for signal in [acore.Signal.Logs, .Metrics] {
+        let logs = signal is .Logs
+        let wanted = false
+        for j in f.judges { if j.reads(logs) { wanted = true } }
+        if !wanted { continue }
+        loop {
+            let after = if logs { f.places[p].logs } else { f.places[p].metrics }
+            if after >= newest { break }
+            if std.sys.Clock.now() >= until { return true }
+            let batch = reader.next(signal, after)?
+            let .Some(b) = batch else { break }
+            try { f.take(b, logs, mut unpacker)? } catch { _ => f.damaged += 1 }
+            if logs { f.places[p].logs = b.id } else { f.places[p].metrics = b.id }
+        }
+        if logs { f.places[p].logs = std.num.max(f.places[p].logs, newest) } else { f.places[p].metrics = std.num.max(f.places[p].metrics, newest) }
+    }
+    let counts = false
+    for j in f.judges { if j.alert.rule is .Requests { .. } { counts = true } }
+    while counts && f.places[p].notes < newest {
+        if std.sys.Clock.now() >= until { return true }
+        let notes = reader.notes_after(f.places[p].notes)?
+        if notes.is_empty() { break }
+        for n in notes {
+            f.places[p].notes = n.id
+            if !(n.signal is .Some(.Traces)) { continue }
+            let .Some(all) = acore.read_tallies(n.tallies) else { f.damaged += 1; continue }
+            for i in 0..f.judges.len() { f.judges[i].count(all, n.received_at) }
+        }
+    }
+    false
+}
+
+/// Every batch is taken apart once, for all alerts.
+priv fn Follower.take(mut f: Follower, b: astore.Stored, logs: bool, mut u: acore.Unpacker) fails { acore.Unreadable, aingest.Invalid } {
+    let (encoding, body) = (encoding_of_batch(b)?, body_of(mut u, b)?)
+    if logs {
+        let all = aingest.read_logs(encoding, body, f.shared(true))?
+        for i in 0..f.judges.len() {
+            if !f.judges[i].reads(true) { continue }
+            let n: u64 = 0
+            for e in all { if f.judges[i].filter.keeps_log(e) { n += 1 } }
+            f.judges[i].window.add(b.received_at, n)
+        }
+    } else {
+        for e in aingest.read_points(encoding, body, f.shared(false))? {
+            for i in 0..f.judges.len() {
+                if !f.judges[i].reads(false) || f.judges[i].filter.name != .Some(e.name.clone()) { continue }
+                if f.judges[i].filter.service is .Some(s) && s != e.service { continue }
+                if f.judges[i].filter.environment is .Some(w) && w != e.environment { continue }
+                f.judges[i].series.take(e, b.received_at)
+            }
+        }
+    }
+}
+
+/// What at least one alert wants, as well as one filter can say it.
+priv fn Follower.shared(f: Follower, logs: bool) -> aingest.Filter {
+    let out: Option<aingest.Filter> = .None
+    for j in f.judges {
+        if !j.reads(logs) { continue }
+        let .Some(o) = out else { out = .Some(j.filter.clone()); continue }
+        out = .Some(aingest.Filter {
+            service: if o.service == j.filter.service { o.service.clone() } else { .None },
+            environment: if o.environment == j.filter.environment { o.environment.clone() } else { .None },
+            contains: if o.contains == j.filter.contains { o.contains.clone() } else { .None },
+            name: if o.name == j.filter.name { o.name.clone() } else { .None },
+            severity: std.num.min(o.severity, j.filter.severity),
+        })
+    }
+    out ?? aingest.Filter {}
+}
+
+/// Why alert `i` is broken; `Some(None)` when it is fine, and `None` when that is not
+/// known (W3). The second is whether a log could have come while nobody listened.
+pub fn Follower.judge(mut f: Follower, i: u64, now: acore.Millis, behind: bool) -> (Option<Option<str>>, bool) {
+    let a = f.judges[i].alert.clone()
+    let span = awatch.long(a.within_ms)
+    match a.rule {
+        .Logs { at_least, .. } => {
+            let n = f.judges[i].window.count(now)
+            let began = if f.began is .Some(t) { t.ms } else { now.ms }
+            let said: Option<Option<str>> = match acore.judge_logs(n, at_least, behind) {
+                .Broken => .Some(.Some("$n logs in $span, limit $at_least"))
+                .Fine => .Some(.None)
+                .Unknown => .None
+            }
+            (said, now.ms < began + a.within_ms)
+        }
+        .Metric { limit, without_data, .. } => {
+            let oldest = acore.Millis { ms: now.ms.saturating_sub(a.within_ms) }
+            f.judges[i].series.forget(oldest)
+            let values: Vec<f64> = []
+            let of: Vec<u64> = []
+            for k in 0..f.judges[i].series.known.len() {
+                if f.judges[i].series.known[k].last is .Some((v, at)) && at.ms >= oldest.ms { values.push(v); of.push(k) }
+            }
+            let (judged, worst) = acore.judge_values(values, limit, without_data, behind)
+            let said: Option<Option<str>> = match judged {
+                .Broken => .Some(.Some(if worst is .Some(w) { f.judges[i].series.known[of[w]].series.over(values[w], limit) } else { "no data for $span" }))
+                .Fine => .Some(.None)
+                .Unknown => .None
+            }
+            (said, false)
+        }
+        .Requests { what, limit, at_least } => {
+            // Nobody listened for a whole window yet, so few requests say nothing.
+            let began = if f.began is .Some(t) { t.ms } else { now.ms }
+            let counts = what == acore.RequestMeasure.PerSecond
+            if counts && now.ms < began + a.within_ms && limit is .Below(_) { return (.None, false) }
+            let (values, of): (Vec<f64>, Vec<str>) = ([], [])
+            for k in 0..f.judges[i].requests.len() {
+                if f.judges[i].requests[k].1.value(now, what, at_least) is .Some(v) { values.push(v); of.push(f.judges[i].requests[k].0.clone()) }
+            }
+            if counts && values.is_empty() && a.service is .Some(s) { values.push(0.0); of.push(s.clone()) }
+            if a.service.is_none() { f.judges[i].requests.retain { r => !r.1.is_empty() } }
+            let (judged, worst) = acore.judge_values(values, limit, false, behind)
+            let said: Option<Option<str>> = match judged {
+                .Broken => .Some(.Some(if worst is .Some(w) { over_requests(what, values[w], limit, of[w], span) } else { "" }))
+                .Fine => .Some(.None)
+                .Unknown => .None
+            }
+            (said, false)
+        }
+        // Not from here, see `judge_errors`.
+        .Errors => (.None, false)
+    }
+}
+
+/// `p95 812 ms above 500 ms (shop, last 5m 0s)`
+priv fn over_requests(what: acore.RequestMeasure, v: f64, limit: acore.Limit, service: str, span: str) -> str {
+    let (word, x) = match limit { .Above(x) => ("above", x), .Below(x) => ("below", x) }
+    let (name, unit) = match what { .P50 => ("p50 ", " ms"), .P95 => ("p95 ", " ms"), .P99 => ("p99 ", " ms"), .FailedPercent => ("", "% failed"), .PerSecond => ("", " requests a second") }
+    shortened("$name${short_number(v)}$unit $word ${short_number(x)}${if what == acore.RequestMeasure.FailedPercent { "%" } else { unit }} (${if service == "" { "no name" } else { plain(service) }}, last $span)")
+}
+
+/// At most `REASON_MAX` characters.
+priv fn shortened(long: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in long.chars() { if n < REASON_MAX { std.text.push_char(mut out, c) }; n += 1 }
+    if n > REASON_MAX { out.push("...") }
+    out
+}
+
+/// Whether an error is new or came back in the window (W10). `None` when that cannot be read.
+priv fn judge_errors(data_dir: str, a: awatch.Alert, now: acore.Millis) -> Option<Option<str>> needs { std.sys.Fs, std.sys.Clock } {
+    let read = try {
+        match move astore.ErrorReader.open(data_dir)? {
+            .None => Vec.new<acore.ErrorGroup>()
+            .Some(r) => {
+                let reader = move r
+                defer reader.close()
+                reader.fresh(acore.Millis { ms: now.ms.saturating_sub(a.within_ms) }, a.service, a.environment)?
+            }
+        }
+    }
+    let .Ok(all) = read else { return .None }
+    if all.is_empty() { return .Some(.None) }
+    // The kind and the service, but never the message.
+    let names: Vec<str> = []
+    for g in all { let name = "${if g.kind == "" { "a log" } else { plain(g.kind) }} in ${if g.service == "" { "(no name)" } else { plain(g.service) }}"; if names.len() < 3 && !names.contains(name) { names.push(name) } }
+    let list = ""
+    for n in names { list.push("${if list == "" { "" } else { ", " }}$n") }
+    .Some(.Some(shortened("${all.len()} new ${if all.len() == 1 { "error" } else { "errors" }} in ${awatch.long(a.within_ms)}: $list${if all.len() > names.len() { ", ..." } else { "" }}")))
+}
+
+/// `27.0/s above 10 (shop method=GET)`
+priv fn Series.over(s: Series, v: f64, limit: acore.Limit) -> str {
+    let (word, x) = match limit { .Above(x) => ("above", x), .Below(x) => ("below", x) }
+    let of = labels(s.newest)
+    shortened("${s.amount(v)} $word ${short_number(x)} (${plain(s.newest.service)}${if of == "" { "" } else { " $of" }})")
+}
+
+/// Judges every alert at its time, until `quit` is set.
+fn Watch.judge_all(w: Watch, config: awatch.Config, data_dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if config.alerts.is_empty() { return }
+    let f = Follower.new(config.alerts)
+    let start = std.sys.Clock.now()
+    let due: Vec<u64> = [start for _ in config.alerts]
+    let trouble = false
+    let more = false
+    let behind_since: Option<u64> = .None
+    let told_behind = false
+    loop {
+        let next = due[0]
+        for d in due { next = std.num.min(next, d) }
+        // Goes on at once while there is more to read.
+        if w.quit.wait_timeout(if more { 0 } else { next.saturating_sub(std.sys.Clock.now()) }) { return }
+        let result = try f.read(data_dir, wall_now())
+        if result is .Err(e) && !trouble { std.sys.Stdio.eprintln("alerts: ${e.message()}; not judging without it") }
+        if result is .Ok(_) && trouble { std.sys.Stdio.eprintln("alerts: reading again") }
+        trouble = result.is_err()
+        more = result is .Ok(left) && left
+        let behind = more || trouble
+        let now = std.sys.Clock.now()
+        if !behind { behind_since = .None } else if behind_since.is_none() { behind_since = .Some(now) }
+        let late = !trouble && behind_since is .Some(t) && now - t > BEHIND_NS
+        if late && !told_behind { std.sys.Stdio.eprintln("alerts: reading is behind what arrives") }
+        if !behind && told_behind { std.sys.Stdio.eprintln("alerts: caught up") }
+        told_behind = if behind { told_behind || late } else { false }
+        if f.damaged > 0 { std.sys.Stdio.eprintln("alerts: ${f.damaged} damaged batches left out"); f.damaged = 0 }
+        for i in 0..due.len() {
+            if due[i] > now { continue }
+            let every = config.alerts[i].every_ms * 1_000_000
+            due[i] += ((now - due[i]) / every + 1) * every
+            if f.judges[i].series.full && !f.judges[i].told_full {
+                f.judges[i].told_full = true
+                std.sys.Stdio.eprintln("alerts: ${plain(config.checks[config.targets.len() + i].name())} looks at the first ${if config.alerts[i].rule is .Requests { .. } { "${acore.MAX_ALERT_SERVICES} services" } else { "${acore.MAX_ALERT_SERIES} series" }} only")
+            }
+            let (said, unsure) = if config.alerts[i].rule is .Errors { (judge_errors(data_dir, config.alerts[i], wall_now()), false) } else { f.judge(i, wall_now(), behind) }
+            let .Some(failure) = said else { continue }
+            let seen = acore.Observation { index: config.targets.len() + i, at: wall_now(), took_ms: 0, failure, unsure }
+            if w.events.send(.Saw(seen)).is_err() { return }
+        }
+    }
+}

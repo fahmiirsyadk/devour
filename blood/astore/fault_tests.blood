@@ -1,0 +1,198 @@
+namespace astore
+
+// The store on the simulated disk of the standard library: power loss at
+// every write and sync, and a disk error at every one. The simulated disk
+// keeps, tears or drops everything that was not synced, chosen by a seed.
+// It cannot show what a real drive does (A2), and it keeps new directories
+// without a sync, so checks/power.blood checks those syncs with strace.
+
+priv const CRASH_SEEDS: u64 = 4
+
+/// Two writer batches; the second one starts a second partition.
+priv fn first_items() -> [acore.Batch; 2] { [item(1, b"a"), item(1, Vec.filled<u8>(9_000, 7u8))] }
+priv fn second_items() -> [acore.Batch; 1] { [item(1, b"c")] }
+priv fn third_items() -> [acore.Batch; 2] { [item(2, b"d"), item(2, b"e")] }
+
+/// The number of batches stored for `day`, 0 without a partition. Fails if
+/// they are not the first ones of `want` in order.
+priv fn count_prefix(day: u32, want: [acore.Batch]) -> u64 needs { std.sys.Fs, std.test.Asserts } {
+    let there = std.sys.Fs.exists(part_path("/data", day)) ?? true
+    if !there { return 0 }
+    // A partition from before its first commit may still have no table.
+    let empty = try {
+        is_int(rows(part_path("/data", day), "SELECT count(*) FROM sqlite_schema")?, 0)
+    } catch { e => { std.test.fail_msg("day $day cannot be read: $e"); return 0 } }
+    if empty { return 0 }
+    match (try bodies("/data", day)) {
+        .Ok(found) => {
+            if found.len() > want.len { std.test.fail_msg("day $day: too many batches"); return 0 }
+            for i in 0..found.len() {
+                if found[i] != want[i].body { std.test.fail_msg("day $day: batch $i is wrong") }
+            }
+            found.len()
+        }
+        .Err(e) => { std.test.fail_msg("day $day cannot be read: $e"); 0 }
+    }
+}
+
+/// How many batches a run reported as stored, per day.
+@derive(Copy)
+priv struct Reported { day1: u64, day2: u64, opened: bool }
+
+priv fn run_until_cut() -> Reported needs { std.sys.Fs, std.sys.Random } {
+    let seen = Reported { day1: 0, day2: 0, opened: false }
+    let _ = try {
+        let store = SqliteStore.open("/data")?
+        defer SqliteStore.close(move store)
+        seen.opened = true
+        put(mut store, first_items())?
+        seen.day1 = 2
+        put(mut store, second_items())?
+        seen.day1 = 3
+        put(mut store, third_items())?
+        seen.day2 = 2
+    }
+    seen
+}
+
+priv fn day1_items() -> Vec<acore.Batch> {
+    [item(1, b"a"), item(1, Vec.filled<u8>(9_000, 7u8)), item(1, b"c")]
+}
+
+test "S1 S2 S3: power loss at every step loses nothing reported and stores no half batch" {
+    let steps: u64 = 0
+    let cut: u64 = 1
+    loop {
+        let hit = true
+        for before in [true, false] {
+            for seed in 0u64..CRASH_SEEDS {
+                provide { std.sim.SimDisk() } {
+                    provide { std.sys.SimFs, std.sys.Random.Live } {
+                        let _ = std.sim.Disk.run(.Cut { at: cut, before })?
+                        let told = run_until_cut()
+                        if std.sim.Disk.run(.CutState)? is .Cut { hit: h, .. } { hit = h }
+                        let _ = std.sim.Disk.run(.CutCrash { seed })?
+                        if told.opened { assert std.sys.Fs.exists("/data")? }
+                        let day1 = count_prefix(1, day1_items())
+                        let day2 = count_prefix(2, third_items())
+                        // I7: nothing reported is gone. S1: no half batch.
+                        assert day1 >= told.day1 && (day1 == 0 || day1 == 2 || day1 == 3)
+                        assert day2 >= told.day2 && (day2 == 0 || day2 == 2)
+                        // A new process can go on where the old one stopped.
+                        let store = SqliteStore.open("/data")?
+                        defer SqliteStore.close(move store)
+                        put(mut store, [item(1, b"after")])?
+                        assert bodies("/data", 1)?.len() == day1 + 1
+                    }
+                }
+            }
+        }
+        if !hit { break }
+        steps += 1
+        cut += 1
+    }
+    // The loop must have reached every step of a real run, not stopped at once.
+    assert steps > 20
+}
+
+/// Writes everything with one injected fault, retrying as the core does,
+/// then loses power. Returns whether the fault was seen by a `write`.
+priv fn fail_retry_crash(f: std.sim.SimFsFaults, seed: u64) -> bool needs { std.sys.Fs, std.sys.Random, std.sim.Disk, std.test.Asserts } fails { StoreError } {
+    let store = SqliteStore.open("/data")?
+    defer SqliteStore.close(move store)
+    std.sim.Disk.faults(f)
+    let failed = false
+    for part in 0u64..3 {
+        let done = false
+        for _ in 0..3 {
+            let r = match part {
+                0 => try put(mut store, first_items())
+                1 => try put(mut store, second_items())
+                _ => try put(mut store, third_items())
+            }
+            if r is .Ok(_) { done = true; break }
+            failed = true
+            // A full disk is over when somebody makes room.
+            if f.space != 0 { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 }) }
+        }
+        if !done { std.test.fail_msg("never recovered: fault at ${f.eio_at}, space ${f.space}, drop ${f.drop_dirty_on_sync_eio}") }
+    }
+    // The fault belongs to the writes, not to the check below.
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    std.sim.Disk.crash(seed)
+    if count_prefix(1, day1_items()) != 3 { std.test.fail_msg("day 1 lost a reported batch: fault at ${f.eio_at}, space ${f.space}, drop ${f.drop_dirty_on_sync_eio}, seed $seed") }
+    if count_prefix(2, third_items()) != 2 { std.test.fail_msg("day 2 lost a reported batch: fault at ${f.eio_at}, space ${f.space}, drop ${f.drop_dirty_on_sync_eio}, seed $seed") }
+    failed
+}
+
+test "S2 S4: a disk error at any write or sync, a retry, then power loss: all stored once" {
+    for drop_dirty in [false, true] {
+        let failures: u64 = 0
+        let failed = false
+        for at in 1u64..200 {
+            failed = false
+            for seed in 0u64..CRASH_SEEDS {
+                provide { std.sim.SimDisk() } {
+                    provide { std.sys.SimFs, std.sys.Random.Live } {
+                        let f = std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: drop_dirty }
+                        failed = fail_retry_crash(f, seed)?
+                    }
+                }
+            }
+            if failed { failures += 1 }
+        }
+        assert failures > 30 // the faults did reach the store
+        assert !failed // and the last ones came after its last write
+    }
+}
+
+test "E3 S1 S4: a full disk stores nothing, and goes on once there is room" {
+    let full: u64 = 0
+    // From no room at all to enough room for everything, in steps smaller
+    // than a page.
+    for step in 0u64..60 {
+        provide { std.sim.SimDisk() } {
+            provide { std.sys.SimFs, std.sys.Random.Live } {
+                let f = std.sim.SimFsFaults { eio_at: 0, space: 1 + step * 12_000 }
+                if fail_retry_crash(f, step)? { full += 1 }
+            }
+        }
+    }
+    assert full > 10 && full < 60
+    provide { std.sim.SimDisk() } {
+        provide { std.sys.SimFs, std.sys.Random.Live } {
+            let store = SqliteStore.open("/data")?
+            defer SqliteStore.close(move store)
+            put(mut store, first_items())?
+            let big = [item(1, b"c"), item(1, Vec.filled<u8>(100_000, 7u8))]
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 80_000 })
+            // bsqlite reports a full disk as an I/O error, not as `.Full`.
+            for _ in 0..3 { assert (try put(mut store, big)) is .Err(.Sqlite { error: .Full, .. }) }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert bodies("/data", 1)?.len() == 2
+            put(mut store, big)?
+            assert bodies("/data", 1)?.len() == 4
+        }
+    }
+}
+
+test "S2: the power loss check sees a store that does not sync (R7)" {
+    let lost: u64 = 0
+    for seed in 0u64..16 {
+        provide { std.sim.SimDisk() } {
+            provide { std.sys.SimFs, std.sys.Random.Live } {
+                let store = SqliteStore.open("/data")?
+                defer SqliteStore.close(move store)
+                put(mut store, first_items())?
+                let part = take_partition(mut store, acore.Day { n: 1 })?
+                let weak = try part.db.exec("PRAGMA synchronous = NORMAL")
+                close_partition(std.mem.replace(mut store.part, .Some(move part)))
+                assert weak is .Ok(_)
+                put(mut store, second_items())?
+                std.sim.Disk.crash(seed)
+                if count_prefix(1, day1_items()) < 3 { lost += 1 }
+            }
+        }
+    }
+    assert lost > 0
+}

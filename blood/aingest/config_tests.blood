@@ -1,0 +1,61 @@
+namespace aingest
+
+priv fn config_ok(listen: str, key: Option<KeyHash>, body: u64, connections: u64, timeout: u64) -> bool fails { std.Malformed } {
+    let address = std.sys.SocketAddr.parse(listen)?
+    try { let _ = ServerConfig.new(address, key, body, connections, timeout)?; true } catch { BadSetting { .. } => false }
+}
+
+test "H5 C7 C8 C9 config is validated" {
+    let key: Option<KeyHash> = .Some(KeyHash.of("k"))
+    let mib: u64 = 1_048_576
+    assert config_ok("127.0.0.1:4318", .None, 1024, 1, 100)?
+    assert config_ok("127.1.2.3:4318", .None, 1024, 1, 100)?
+    assert config_ok("[::1]:4318", .None, 64 * mib, 10_000, 60_000)?
+    assert config_ok("0.0.0.0:4318", key, 1024, 1, 100)?
+    assert !config_ok("0.0.0.0:4318", .None, 1024, 1, 100)?
+    assert !config_ok("[::]:4318", .None, 1024, 1, 100)?
+    assert !config_ok("192.168.1.1:4318", .None, 1024, 1, 100)?
+    assert !config_ok("[::ffff:127.0.0.1]:4318", .None, 1024, 1, 100)?
+    assert !config_ok("127.0.0.1:0", .None, 1023, 1, 100)?
+    assert !config_ok("127.0.0.1:0", .None, 64 * mib + 1, 1, 100)?
+    assert !config_ok("127.0.0.1:0", .None, 1024, 0, 100)?
+    assert !config_ok("127.0.0.1:0", .None, 1024, 10_001, 100)?
+    assert !config_ok("127.0.0.1:0", .None, 1024, 1, 99)?
+    assert !config_ok("127.0.0.1:0", .None, 1024, 1, 60_001)?
+}
+
+priv fn hash_ok(text: str) -> bool {
+    try { let _ = KeyHash.parse(text)?; true } catch { BadSetting { .. } => false }
+}
+
+test "H5 key hash is SHA-256 and round trips" {
+    let hash = KeyHash.of("abc")
+    let text = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hash.hex() == text
+    assert KeyHash.parse(text)?.same(hash)
+    assert !KeyHash.of("abd").same(hash)
+    assert !hash_ok("ba78") && !hash_ok("") && !hash_ok("${text}00")
+    assert !hash_ok("zz7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    // 32 letters of 2 bytes are also 64 bytes.
+    assert !hash_ok("éééééééééééééééééééééééééééééééé")
+    assert std.text.show(hash) == "KeyHash(..)"
+}
+
+test "C10 H9 threads are validated, and share the connection limit" {
+    let config = ServerConfig.new(std.sys.SocketAddr.localhost(0), .None, 1024, 3, 100)?
+    assert config.threads == 1 && config.with_threads(2)?.threads == 2
+    assert config.with_threads(4)?.threads == 3
+    for bad in [0u64, 5] {
+        assert try { let _ = config.with_threads(bad)?; false } catch { BadSetting { .. } => true }
+    }
+    for connections in 1u64..=70 {
+        for threads in 1u64..=std.num.min(connections, MAX_THREADS) {
+            let sum: u64 = 0
+            for i in 0..threads {
+                assert share_of(connections, threads, i) >= 1
+                sum += share_of(connections, threads, i)
+            }
+            assert sum == connections
+        }
+    }
+}

@@ -1,0 +1,155 @@
+/// Checks below HTTP: a port, a name, a certificate (SPEC U3, U8-U10).
+namespace awatch
+
+/// How often a wait looks whether the server is stopping.
+priv const SLICE_NS: u64 = 100_000_000
+
+/// Why it is down, in a few words without the address (U6).
+priv struct Unreached { priv why: str }
+
+priv fn check_time(deadline: u64) -> u64 needs { std.sys.Clock } fails { Unreached } {
+    if std.tasks.scope_cancelled() { fail Unreached { why: "cancelled" } }
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail Unreached { why: "timeout" } }
+    deadline - now
+}
+
+/// The addresses of a name, or the address that `host` is itself.
+priv fn addresses(host: str) -> Vec<str> needs { std.sys.Dns } fails { Unreached } {
+    if http.parse_ip(host) is .Some(_) { return [host.clone()] }
+    try { std.sys.Dns.resolve(host)? } catch {
+        std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } => fail Unreached { why: "the name server does not answer" },
+        _ => fail Unreached { why: "name not found" },
+    }
+}
+
+/// U9
+priv fn look_up(host: str, want: Option<str>) -> Option<str> needs { std.sys.Dns } {
+    let found = try { addresses(host)? } catch { e => return .Some(e.why.clone()) }
+    if found.is_empty() { return .Some("name not found") }
+    if want is .Some(w) && !found.contains(w) { return .Some("another address than expected") }
+    .None
+}
+
+priv fn wait_for(fd: std.os.Fd, flag: std.sys.InterestFlag, deadline: u64) needs { std.sys.Poll, std.sys.Clock } fails { Unreached } { wait_ready(fd.borrow(), flag, deadline)? }
+
+priv fn wait_ready(fd: std.os.BorrowedFd, flag: std.sys.InterestFlag, deadline: u64) needs { std.sys.Poll, std.sys.Clock } fails { Unreached } {
+    let p = try { std.sys.Poll.open()? } catch { _ => fail Unreached { why: "internal: poll" } }
+    defer { std.sys.Poll.close(mut p) ?? () }
+    try { std.sys.Poll.register_fd(mut p, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(flag))? } catch { _ => fail Unreached { why: "internal: poll" } }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let left = check_time(deadline)?
+        let n = try { std.sys.Poll.wait(mut p, mut events, .Some(std.num.min(left, SLICE_NS)))? } catch { _ => fail Unreached { why: "internal: poll" } }
+        if n > 0 { return }
+    }
+}
+
+priv fn connect_one(address: str, port: u16, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unreached } {
+    let to = try { std.sys.SocketAddr.parse_ip(address, port)? } catch { _ => fail Unreached { why: "bad address" } }
+    match move (try std.sys.Net.connect_start(to)) {
+        .Err(_) => fail Unreached { why: "no connection" }
+        .Ok(started) => match move started {
+            .Connected { fd } => move fd
+            .InProgress { fd } => {
+                errdefer std.sys.Net.close_quiet(move fd)
+                wait_for(fd, .Writable, deadline)?
+                try { std.sys.Net.connect_finish(fd)? } catch { _ => fail Unreached { why: "no connection" } }
+                fd
+            }
+        }
+    }
+}
+
+/// The first address that answers (U8). `port` is 1 or more.
+priv fn dial(host: str, port: u16, allow_private: bool, deadline: u64) -> std.os.Fd needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unreached } {
+    let all = addresses(host)?
+    let allowed = [a.clone() for a in all if allow_private || !http.is_private(a)]
+    if allowed.is_empty() { fail Unreached { why: if all.is_empty() { "name not found" } else { "private address, not allowed in the settings" } } }
+    let why = ""
+    for i in 0..allowed.len() {
+        let left = check_time(deadline)?
+        let until = std.sys.Clock.now() + left / (allowed.len() - i)
+        match move (try connect_one(allowed[i], port, until)) {
+            .Ok(fd) => { return move fd }
+            .Err(e) => why = if e.why == "timeout" { "timeout while connecting" } else { e.why.clone() }
+        }
+    }
+    fail Unreached { why }
+}
+
+priv fn trusted() -> tls.TrustStore needs { std.sys.TlsRoots } fails { Unreached } {
+    try { tls.TrustStore.system()? } catch { _ => fail Unreached { why: "internal: no trusted certificates on this computer" } }
+}
+
+priv fn fresh_seed() -> [u8; 32] needs { std.sys.Random } fails { Unreached } {
+    let random = try { std.sys.Random.bytes(32)? } catch { _ => fail Unreached { why: "internal: no random number" } }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0u64..32 { seed[i] = random[i] }
+    seed
+}
+
+/// U10: when the certificate of `host` ends, in seconds since 1970.
+priv fn certificate_end(host: str, port: u16, allow_private: bool, deadline: u64) -> i64 needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Unreached } {
+    let name = try { tls.ServerName.parse(host)? } catch { _ => fail Unreached { why: "bad address" } }
+    let roots = trusted()?
+    let seed = fresh_seed()?
+    let fd = dial(host, port, allow_private, deadline)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(tls.ClientConfig { server_name: name, roots }, seed, std.sys.Clock.wall())) {
+        match move (try hs.step(mut rx, mut tx)) {
+            .Err(e) => fail Unreached { why: why_tls(e) }
+            .Ok(progress) => match move progress {
+                .Established { session, peer } => { session.abort(); break peer.not_after }
+                .NeedMore { hs: waiting } => {
+                    let moved = try exchange(fd, mut rx, mut tx, deadline)
+                    if moved is .Err(e) { let _ = waiting.abort(); fail e }
+                    continue(waiting)
+                }
+            }
+        }
+    }
+}
+
+/// Sends all of `tx`, and waits for more.
+priv fn exchange(fd: std.os.Fd, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unreached } {
+    let sent: u64 = 0
+    while sent < tx.len() {
+        match (try std.sys.Net.send_from(fd, tx, sent)) {
+            .Ok(n) => { if n == 0 { wait_for(fd, .Writable, deadline)? } else { sent += n } }
+            .Err(e) => if e.kind is .WouldBlock { wait_for(fd, .Writable, deadline)? } else { fail Unreached { why: "connection broke off" } }
+        }
+    }
+    tx.clear()
+    loop {
+        wait_for(fd, .Readable, deadline)?
+        match (try std.sys.Net.recv_upto(fd, mut rx, 16_640)) {
+            .Ok(n) => { if n == 0 { fail Unreached { why: "connection broke off" } }; return }
+            .Err(e) => if !(e.kind is .WouldBlock) { fail Unreached { why: "connection broke off" } }
+        }
+    }
+}
+
+/// The same words as for HTTPS.
+priv fn why_tls(e: tls.Error) -> str {
+    match e {
+        .Cert { fault, .. } => match fault {
+            .Expired => "certificate expired",
+            .NotYetValid => "certificate is not valid yet",
+            .NameMismatch => "certificate is for another name",
+            _ => "certificate not trusted",
+        },
+        .Truncated { .. } | .Io { .. } => "connection broke off",
+        _ => "TLS failed (only TLS 1.3 is supported)",
+    }
+}
+
+/// `now_s` and `end_s` in seconds since 1970.
+pub fn judge_certificate(end_s: i64, now_s: i64, days_left: u64) -> Option<str> {
+    let left = std.num.max(end_s - now_s, 0).to_u64()
+    if left >= days_left * 86_400 { return .None }
+    let days = left / 86_400
+    .Some(if days == 0 { "certificate ends in less than a day" } else { "certificate ends in $days day${if days == 1 { "" } else { "s" }}" })
+}

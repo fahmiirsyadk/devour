@@ -1,0 +1,169 @@
+/// One service in detail in `devour tui` (SPEC T19).
+namespace devour
+
+/// The groups in the order in which they are shown.
+pub struct Opened { priv detail: Detail, priv operations: Vec<acore.Group>, priv calls: Vec<acore.Group> }
+
+pub fn Opened.of(move d: Detail) -> Opened { Opened { operations: d.operations.groups(), calls: d.calls.groups(), detail: move d } }
+
+/// From this height on there is a chart, of so many lines.
+priv const CHART_FROM: u64 = 30
+priv const CHART_ROWS: u64 = 8
+
+/// A line under the chart. What can be chosen has a number.
+@derive(Copy)
+priv enum GroupLine { Operations, Calls, Empty, Chosen { at: u64 }, Others { calls: bool } }
+
+priv fn Opened.lines(o: Opened) -> Vec<GroupLine> {
+    let out: Vec<GroupLine> = [.Operations]
+    for i in 0..=o.operations.len() { out.push(.Chosen { at: i }) }
+    if o.detail.operations.rest.count > 0 { out.push(.Others { calls: false }) }
+    if o.calls.is_empty() { return out }
+    out.push(.Empty)
+    out.push(.Calls)
+    for i in 0..o.calls.len() { out.push(.Chosen { at: 1 + o.operations.len() + i }) }
+    if o.detail.calls.rest.count > 0 { out.push(.Others { calls: true }) }
+    out
+}
+
+/// The line of what is chosen.
+priv fn line_of(lines: Vec<GroupLine>, cursor: u64) -> u64 {
+    for i in 0..lines.len() { if lines[i] is .Chosen { at } && at == cursor { return i } }
+    0
+}
+
+/// The service whose page is on top.
+fn Tui.shown_service(t: Tui) -> Option<str> { if t.pages.is_empty() { .None } else { t.pages[t.pages.len() - 1].service.clone() } }
+
+/// How many lines one can move over in the page on top.
+pub fn Tui.top_len(t: Tui) -> u64 {
+    if t.shown_service().is_none() { return page_len(t.pages[t.pages.len() - 1], t.cols) }
+    if t.detail is .Some(o) { 1 + o.operations.len() + o.calls.len() } else { 0 }
+}
+
+/// Where the lines begin.
+priv fn groups_from(rows: u64) -> u64 { if rows >= CHART_FROM { 2 + CHART_ROWS + 2 } else { 2 } }
+
+/// What is at that row of the screen.
+pub fn Tui.group_at(t: Tui, row: u64) -> Option<u64> {
+    let .Some(o) = t.detail else { return .None }
+    let (first, lines) = (groups_from(t.height), o.lines())
+    if row < first || row + 1 >= t.height { return .None }
+    let at = scrolled(0, line_of(lines, t.pages[t.pages.len() - 1].cursor), t.height - 1 - first, lines.len()) + row - first
+    if at < lines.len() && lines[at] is .Chosen { at: n } { .Some(n) } else { .None }
+}
+
+/// Enter: the spans of the chosen group.
+fn Tui.open_group(mut t: Tui) -> Act {
+    let .Some(name) = t.shown_service() else { return .Nothing }
+    let .Some(o) = t.detail else { return .Nothing }
+    let at = t.pages[t.pages.len() - 1].cursor
+    let clue = Clue { kind: "", name: "", contains: "" }
+    if at > 0 {
+        let i = at - 1
+        let n = o.operations.len()
+        if i >= n + o.calls.len() { return .Nothing }
+        clue = (if i < n { o.detail.clue(o.operations[i]) } else { o.detail.clue(o.calls[i - n]) }) ?? clue
+    }
+    t.search = clue.contains.clone()
+    t.attribute = clue.attribute.clone()
+    t.service = .Some(name)
+    t.errors = false
+    t.level = 0
+    t.count_at = 0
+    t.view = .Spans
+    t.pages.clear()
+    t.rows = []
+    t.cursor = 0
+    t.top = 0
+    .Reload
+}
+
+/// Counts the open service, at once when something else is asked, and else at most once a
+/// second, and less often when that takes long.
+priv fn load_detail(mut t: Tui, o: ReadOptions) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let .Some(name) = t.shown_service() else { t.detail = .None; t.detail_for = ""; return }
+    let wanted = "${t.range} ${if t.environment is .Some(e) { "=$e" } else { "" }} $name"
+    let start = std.sys.Clock.now()
+    if t.detail_for == wanted && start < t.detail_at { return }
+    let look = ReadOptions { data_dir: o.data_dir.clone(), since: o.since, until: .Some(start + SEARCH_NS) }
+    look.filter = aingest.Filter { service: .Some(name), environment: t.environment.clone() }
+    t.deploys = find_deploys(look, USUAL_MS)?.all
+    t.show_detail(find_detail(look)?)
+    t.detail_for = wanted
+    let end = std.sys.Clock.now()
+    t.detail_at = end + std.num.max((end - start) * 8, 1_000_000_000)
+}
+
+/// What is chosen stays chosen, wherever it is now.
+pub fn Tui.show_detail(mut t: Tui, move d: Detail) {
+    let next = Opened.of(move d)
+    let n = t.pages.len()
+    if n > 0 {
+        let at = t.pages[n - 1].cursor
+        let now = std.num.min(at, next.operations.len() + next.calls.len())
+        if at > 0 && t.detail is .Some(old) {
+            let calls = at > old.operations.len()
+            let i = if calls { at - 1 - old.operations.len() } else { at - 1 }
+            if calls { for k in 0..next.calls.len() { if i < old.calls.len() && same_group(next.calls[k], old.calls[i]) { now = 1 + next.operations.len() + k } } }
+            else { for k in 0..next.operations.len() { if same_group(next.operations[k], old.operations[i]) { now = 1 + k } } }
+        }
+        t.pages[n - 1].cursor = now
+    }
+    t.detail = .Some(next)
+}
+
+priv fn same_group(a: acore.Group, b: acore.Group) -> bool { a.name == b.name && a.kind == b.kind }
+
+fn Tui.paint_detail_page(mut t: Tui, mut g: terminal.Grid, name: str, cursor: u64) {
+    let title = put_to(mut g, 1, 1, g.cols, if name == "" { "(no name)" } else { plain(name) }, heading()) + 2
+    if t.detail.is_some() && g.rows >= CHART_FROM {
+        let before = t.service.clone()
+        t.service = .Some(name.clone())
+        t.paint_volume(mut g, 1, g.cols - 2, CHART_ROWS)
+        t.service = before
+    }
+    let .Some(o) = t.detail else { put(mut g, 1, 3, g.cols, "Counting.", style(.Soft, false)); return }
+    let about = ""
+    if o.detail.version != "" { about.push("version ${plain(o.detail.version)}   ") }
+    if !o.detail.environments.is_empty() { about.push("in ${plain(std.text.join(o.detail.environments, ", "))}   ") }
+    // Never less than was asked for without a word about it.
+    about.push(if o.detail.stopped { "too much for all: counted from ${clock_at(o.detail.since)}" } else { "since ${clock_at(o.detail.since)}" })
+    put(mut g, title, 1, g.cols, about, style(if o.detail.stopped { .Usual } else { .Soft }, false))
+    let first = groups_from(g.rows)
+    if o.detail.operations.total.count + o.detail.calls.total.count == 0 { put(mut g, 1, first, g.cols, "No requests and no calls in this time.", style(.Soft, false)); return }
+    // As many columns as fit, the first ones first.
+    let cells: u64 = DETAIL_HEAD.len
+    while cells > 1 && 24 + cells * 11 > g.cols { cells -= 1 }
+    let names = g.cols - cells * 11 - 1
+    let lines = o.lines()
+    let room = g.rows - 1 - first
+    let top = scrolled(0, line_of(lines, cursor), room, lines.len())
+    for i in 0..std.num.min(room, lines.len() - top) {
+        let y = first + i
+        let n = o.operations.len()
+        match lines[top + i] {
+            .Empty => ()
+            .Operations => put_heads(mut g, y, names, cells, "OPERATIONS", "REQUESTS")
+            .Calls => put_heads(mut g, y, names, cells, "CALLS", "NUMBER")
+            .Others { calls } => if calls { put_group_line(mut g, y, names, cells, "(others)", o.detail.cells(o.detail.calls.rest, o.detail.calls.total), o.detail.calls.rest, false) }
+                else { put_group_line(mut g, y, names, cells, "(others)", o.detail.cells(o.detail.operations.rest, o.detail.operations.total), o.detail.operations.rest, false) }
+            .Chosen { at } => {
+                if at == 0 { put_group_line(mut g, y, names, cells, "all requests", o.detail.cells(o.detail.operations.total, o.detail.operations.total), o.detail.operations.total, cursor == 0) }
+                else if at <= n { put_group_line(mut g, y, names, cells, group_name(o.operations[at - 1]), o.detail.cells(o.operations[at - 1], o.detail.operations.total), o.operations[at - 1], cursor == at) }
+                else { put_group_line(mut g, y, names, cells, group_name(o.calls[at - 1 - n]), o.detail.cells(o.calls[at - 1 - n], o.detail.calls.total), o.calls[at - 1 - n], cursor == at) }
+            }
+        }
+    }
+}
+
+priv fn put_heads(mut g: terminal.Grid, y: u64, names: u64, cells: u64, title: str, count: str) {
+    put(mut g, 1, y, names, title, style(.Soft, false))
+    for k in 0..cells { right(mut g, names + (k + 1) * 11, y, if k == 0 { count } else { DETAIL_HEAD[k] }, style(.Soft, false)) }
+}
+
+priv fn put_group_line(mut g: terminal.Grid, y: u64, names: u64, cells: u64, name: str, texts: Vec<str>, of: acore.Group, chosen: bool) {
+    if chosen { terminal.clear_rect(mut g, terminal.rect(0, y, g.cols, 1), style(.Usual, true)) }
+    put(mut g, 1, y, names, name, style(.Usual, chosen))
+    for k in 0..cells { right(mut g, names + (k + 1) * 11, y, texts[k], style(if k == 1 && of.failed > 0 { .Bad } else { .Usual }, chosen)) }
+}

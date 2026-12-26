@@ -1,0 +1,145 @@
+/// A page of `/metrics` as a batch (SPEC H16, H17). Its format:
+/// https://prometheus.io/docs/instrumenting/exposition_formats/#text-based-format.
+namespace aingest
+
+/// What was asked for, and what came. The page is `None` when it did not come.
+pub struct Scrape {
+    pub job: str,
+    pub instance: str,
+    /// Added to each point.
+    pub labels: Vec<(str, str)> = [],
+    pub at: acore.Millis,
+    pub took_ms: u64,
+}
+
+/// The batch of one scrape, and what is wrong with the page, if anything. Then the batch says
+/// only that the target is not up.
+pub fn scraped(s: Scrape, page: Option<[u8]>, limit: u64, hide: bool, extra: [str]) -> (Option<acore.Batch>, Option<str>) {
+    let problem: Option<str> = .None
+    if page is .Some(text) {
+        match (try s.batch(text, true, limit, hide, extra)) {
+            .Ok(b) => return (.Some(b), .None),
+            .Err(r) => problem = .Some(r.message),
+        }
+    }
+    (match (try s.batch(b"", false, limit, hide, extra)) { .Ok(b) => .Some(b), .Err(_) => .None }, problem)
+}
+
+priv fn Scrape.batch(s: Scrape, page: [u8], up: bool, limit: u64, hide: bool, extra: [str]) -> acore.Batch fails { Refused } {
+    let g = Gathered { limit }
+    let (job, instance) = (std.bytes.of_str(s.job), std.bytes.of_str(s.instance))
+    let usual = std.bytes.Bytes.new()
+    for (name, value) in s.labels { put_attribute(mut usual, 7, std.bytes.of_str(name), std.bytes.of_str(value)) }
+    let now = ns_of_ms(s.at.ms)
+    let first = Gathered.place(mut g, job, instance, b"up".to_vec(), false)
+    let _ = Gathered.add(mut g, first, usual, (if up { 1.0f64 } else { 0.0 }).to_bits(), now)
+    let second = Gathered.place(mut g, job, instance, b"scrape_duration_seconds".to_vec(), false)
+    let _ = Gathered.add(mut g, second, usual, (s.took_ms.to_f64() / 1000.0).to_bits(), now)
+    // The name and the type of the last `# TYPE`.
+    let (family, kind): (Vec<u8>, Vec<u8>) = ([], [])
+    let (at, line_number) = (0u64, 0u64)
+    while at < page.len() {
+        let end = std.bytes.find_byte(page, at, page.len(), 0x0a)
+        let line = page[at..end].trim_ascii()
+        at = end + 1
+        line_number += 1
+        if line.len() == 0 { continue }
+        if line[0] == '#' {
+            let rest = line[1..line.len()].trim_ascii()
+            if rest.starts_with(b"TYPE ") || rest.starts_with(b"TYPE\t") {
+                let after = rest[5..rest.len()].trim_ascii()
+                let space = word_end(after, 0)
+                family = after[0..space].to_vec()
+                kind = after[space..after.len()].trim_ascii().to_vec()
+            }
+            continue
+        }
+        let .Some(x) = sample_of(line, usual) else { fail Refused { status: 400, message: "line $line_number of the page is not a sample" } }
+        let grows = grows_as(x.name, family, kind)
+        let metric = Gathered.place(mut g, job, instance, x.name, grows)
+        if !Gathered.add(mut g, metric, x.attributes, x.value, if x.ms is .Some(ms) { ns_of_ms(ms) } else { now }) { break }
+    }
+    let body = Gathered.done(g)?.into_vec()
+    let spots = Spots.with_names(hide, extra)
+    let traces = try { check_and_note(.Metrics, .Protobuf, body, mut spots)? } catch { _ => fail Refused { status: 400, message: "the page is not UTF-8" } }
+    mask(.Metrics, .Protobuf, mut body, mut spots)
+    let note = note_of(.Metrics, .Protobuf, body)
+    acore.Batch { received_at: s.at, signal: .Metrics, encoding: .Protobuf, body, traces, note }
+}
+
+/// Whether a sample only goes up, by the type of its family, or else by its name.
+priv fn grows_as(name: [u8], family: [u8], kind: [u8]) -> bool {
+    if family.len() > 0 && name.starts_with(family) {
+        let rest = name[family.len()..name.len()]
+        if kind.eq(b"histogram") || kind.eq(b"summary") { if rest.eq(b"_bucket") || rest.eq(b"_count") || rest.eq(b"_sum") { return true }; if rest.len() == 0 { return false } }
+        if rest.len() == 0 && (kind.eq(b"counter") || kind.eq(b"gauge")) { return kind.eq(b"counter") }
+    }
+    goes_up(name)
+}
+
+priv struct Sample { priv name: Vec<u8>, priv attributes: std.bytes.Bytes, priv value: u64, priv ms: Option<u64> }
+
+priv fn word_end(s: [u8], move at: u64) -> u64 {
+    while at < s.len() && s[at] != ' ' && s[at] != '\t' { at += 1 }
+    at
+}
+
+priv fn skip_space(s: [u8], move at: u64) -> u64 {
+    while at < s.len() && (s[at] == ' ' || s[at] == '\t') { at += 1 }
+    at
+}
+
+priv fn name_end(s: [u8], move at: u64) -> u64 {
+    let from = at
+    while at < s.len() && (std.text.is_ascii_alnum(s[at]) || s[at] == '_' || s[at] == ':') { at += 1 }
+    if at > from && s[from] >= '0' && s[from] <= '9' { return from }
+    at
+}
+
+/// `name{label="value"} 1.5 1700000000000`; the labels and the time can be missing.
+priv fn sample_of(line: [u8], usual: [u8]) -> Option<Sample> {
+    let i = name_end(line, 0)
+    if i == 0 { return .None }
+    let name = line[0..i].to_vec()
+    let attributes = std.bytes.Bytes.new()
+    i = skip_space(line, i)
+    if i < line.len() && line[i] == '{' {
+        i += 1
+        loop {
+            i = skip_space(line, i)
+            if i < line.len() && line[i] == '}' { i += 1; break }
+            let end = name_end(line, i)
+            if end == i { return .None }
+            let label = line[i..end].to_vec()
+            i = skip_space(line, end)
+            if i >= line.len() || line[i] != '=' { return .None }
+            i = skip_space(line, i + 1)
+            if i >= line.len() || line[i] != '"' { return .None }
+            i += 1
+            let value: Vec<u8> = []
+            while i < line.len() && line[i] != '"' {
+                if line[i] == '\\' && i + 1 < line.len() {
+                    i += 1
+                    value.push(if line[i] == 'n' { 10 } else { line[i] })
+                } else { value.push(line[i]) }
+                i += 1
+            }
+            if i >= line.len() { return .None }
+            i = skip_space(line, i + 1)
+            // H16: these two are about the target.
+            let shown: Vec<u8> = if label.eq(b"job") { b"exported_job".to_vec() } else if label.eq(b"instance") { b"exported_instance".to_vec() } else { label }
+            // An empty label is the same as none.
+            if value.len() > 0 { put_attribute(mut attributes, 7, shown, value) }
+            if i < line.len() && line[i] == ',' { i += 1; continue }
+            if i >= line.len() || line[i] != '}' { return .None }
+        }
+        i = skip_space(line, i)
+    }
+    attributes.push_bytes(usual)
+    let end = word_end(line, i)
+    let .Some(value) = float_of(line[i..end]) else { return .None }
+    i = skip_space(line, end)
+    if i == line.len() { return .Some(Sample { name, attributes: move attributes, value: value.to_bits(), ms: .None }) }
+    let .Some(ms) = integer_of(line[i..line.len()]) else { return .None }
+    .Some(Sample { name, attributes: move attributes, value: value.to_bits(), ms: .Some(ms) })
+}

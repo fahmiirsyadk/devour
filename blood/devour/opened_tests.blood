@@ -1,0 +1,4 @@
+namespace devour
+
+/// The line of the page on top that is chosen (used only by TUI tests).
+pub fn Tui.chosen_line(t: Tui) -> u64 { if t.pages.is_empty() { 0 } else { t.pages[t.pages.len() - 1].cursor } }

@@ -1,0 +1,271 @@
+/// Calls without sockets: the client is the other side of the same `http.H2Conn`.
+/// `checks/ingest.blood` uses other programs.
+namespace aingest
+
+priv struct Caller { priv h2: http.H2Conn, priv out: std.bytes.Bytes }
+
+priv fn caller() -> Caller {
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming, max_send_body: 1_000_000, max_send_buffered: 8_000_000 }, mut out)
+    Caller { h2: move h2, out: move out }
+}
+
+priv const LOGS_PATH: str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
+
+priv fn Caller.call(mut c: Caller, path: str, more: Vec<http.H2Field>) -> u32 {
+    let headers: Vec<http.H2Field> = [http.H2Field.new(":method", "POST"), http.H2Field.new(":scheme", "http"), http.H2Field.new(":authority", "x"), http.H2Field.new(":path", path),
+        http.H2Field.new("content-type", "application/grpc"), http.H2Field.new("te", "trailers")]
+    for m in more { headers.push(m.clone()) }
+    c.h2.open_stream(move headers, false, mut c.out) ?? 0
+}
+
+priv fn Caller.send(mut c: Caller, id: u32, bytes: [u8], end: bool) { let _ = try c.h2.send_data(id, bytes, end, mut c.out) }
+
+priv fn message(flag: u8, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(flag)
+    for shift in [24u64, 16, 8, 0] { out.push_byte(((body.len() >> shift) & 0xff).to_u8()) }
+    out.push_bytes(body)
+    out
+}
+
+/// What the server said to each call: `stream:grpc-status`, or `stream:reset`.
+priv fn Caller.exchange(mut c: Caller, mut peer: Peer, config: ServerConfig, ms: u64) -> Vec<str> needs { Intake, std.sys.Clock } {
+    let said: Vec<str> = []
+    while true {
+        let sent = std.mem.replace<std.bytes.Bytes>(mut c.out, std.bytes.Bytes.new())
+        if sent.len() > 0 { feed(mut peer, config, sent, ms) }
+        let back = std.mem.replace<std.bytes.Bytes>(mut peer.conn.tx, std.bytes.Bytes.new())
+        if sent.len() == 0 && back.len() == 0 { return said }
+        if peer.conn.phase() is .Writing { keep: true, .. } { wait_for_more(mut peer, config, ms) }
+        let at: u64 = 0
+        while true {
+            let got = match (try c.h2.receive_stream(back, mut at, mut c.out)) { .Ok(e) => e, .Err(e) => { said.push("client: ${std.text.show(e)}"); return said } }
+            let .Some(event) = got else { break }
+            match event {
+                .Headers { stream, headers, .. } => if field_of(headers, "grpc-status").len() > 0 { said.push("$stream:${std.text.from_utf8_lossy(field_of(headers, "grpc-status"))}") }
+                .Trailers { stream, trailers } => said.push("$stream:${std.text.from_utf8_lossy(field_of(trailers, "grpc-status"))}"),
+                .Reset { stream, code } => if code != 0 { said.push("$stream:reset $code") }
+                .Data { stream, bytes, .. } => { let _ = try c.h2.release_stream_capacity(stream, bytes.len(), mut c.out) }
+                .GoAway { .. } => said.push("goaway"),
+                _ => (),
+            }
+        }
+    }
+    said
+}
+
+/// `{ resource_logs: [{ scope_logs: [{ log_records: [{ body: text }] }] }] }`
+priv fn one_log(text: [u8]) -> std.bytes.Bytes {
+    let (value, record, scope, group, all) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    put_bytes(mut value, 1, text)
+    put_bytes(mut record, 5, value)
+    put_bytes(mut scope, 2, record)
+    put_bytes(mut group, 2, scope)
+    put_bytes(mut all, 1, group)
+    all
+}
+
+priv fn long_text(n: u64) -> Vec<u8> { [('a' + (i % 26).to_u8()) for i in 0..n] }
+
+test "H11 a call is stored whole, however its bytes are cut" {
+    let config = test_config(4096)?
+    let taken = std.sync.Mutex.new(Taken {})
+    let body = one_log(b"over grpc")
+    provide { Fake(taken), At42 } {
+        let c = caller()
+        let id = c.call(LOGS_PATH, [])
+        c.send(id, message(0, body), true)
+        for cut in 1..c.out.len() {
+            let peer = open_peer(config, 0)
+            feed(mut peer, config, c.out.view_range(0, cut), 1)
+            assert taken.with { mut t => t.batches.len() } == cut - 1
+            feed(mut peer, config, c.out.view_range(cut, c.out.len()), 2)
+            assert taken.with { mut t => t.batches.len() } == cut
+        }
+    }
+    for b in std.sync.Mutex.into_inner(move taken).batches {
+        assert b.signal == acore.Signal.Logs && b.encoding == acore.Encoding.Protobuf
+        assert b.body.view_of().eq(body)
+    }
+}
+
+test "H11 every answer has the code that tells a client whether to try again" {
+    let config = test_config(1024)?
+    let closed = ServerConfig.new(std.sys.SocketAddr.localhost(0), .Some(KeyHash.of(b"key")), 1024, 4, 100)?
+    let good = message(0, one_log(b"x"))
+    let zipped = message(1, std.compress.gzip.compress(one_log(b"x")))
+    let bomb = message(1, std.compress.gzip.compress(one_log(long_text(2000))))
+    let (big, empty, broken) = (message(0, one_log(long_text(2000))), message(0, []), message(0, b"\xff\xff"))
+    let taken = std.sync.Mutex.new(Taken {})
+    provide { Fake(taken), At42 } {
+        let trace_path = "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+        let cases: [(bool, str, str, [u8], str); 14] = [
+            (false, LOGS_PATH, "x-nothing 1", good, "1:0"),
+            (false, trace_path, "x-nothing 1", empty, "1:0"),
+            (false, "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export", "x-nothing 1", empty, "1:0"),
+            (false, LOGS_PATH, "grpc-encoding gzip", zipped, "1:0"),
+            (false, LOGS_PATH, "grpc-encoding gzip", good, "1:0"), // may choose per message
+            (false, LOGS_PATH, "x-nothing 1", zipped, "1:3"),
+            (false, LOGS_PATH, "x-nothing 1", broken, "1:3"),
+            (false, LOGS_PATH, "x-nothing 1", b"", "1:3"),
+            (false, LOGS_PATH, "grpc-encoding gzip", bomb, "1:8"),
+            (false, LOGS_PATH, "x-nothing 1", big, "1:8"),
+            (false, LOGS_PATH, "grpc-encoding zstd", good, "1:12"),
+            (false, "/other.Service/Export", "x-nothing 1", good, "1:12"),
+            (true, LOGS_PATH, "x-nothing 1", good, "1:16"),
+            (true, LOGS_PATH, "authorization Bearer key", good, "1:0"),
+        ]
+        for (keyed, path, headers, body, want) in cases {
+            let settings = if keyed { closed.clone() } else { config.clone() }
+            let c = caller()
+            let peer = open_peer(settings, 0)
+            let space = headers.find(" ") ?? 0
+            let id = c.call(path, [http.H2Field.new(headers[0..space], headers[space + 1..headers.len()])])
+            c.send(id, body, true)
+            assert c.exchange(mut peer, settings, 1) == [want.clone()]
+            assert peer.grpc[0].calls.len() == 0
+        }
+        // Two messages in one call are not one request.
+        let c = caller()
+        let peer = open_peer(config, 0)
+        let id = c.call(LOGS_PATH, [])
+        c.send(id, good, false)
+        c.send(id, good, true)
+        assert c.exchange(mut peer, config, 1) == ["1:3"]
+        taken.with { mut t => t.reply = .Backpressure }
+        let id = c.call(LOGS_PATH, [])
+        c.send(id, good, true)
+        assert c.exchange(mut peer, config, 1) == ["3:14"]
+    }
+    let _ = std.sync.Mutex.into_inner(move taken)
+}
+
+test "H12 many large calls at once all arrive, and hold no more than two bodies" {
+    let max: u64 = 1_048_576
+    let config = test_config(max)?
+    let taken = std.sync.Mutex.new(Taken {})
+    provide { Fake(taken), At42 } {
+        let c = caller()
+        let peer = open_peer(config, 0)
+        let _ = c.exchange(mut peer, config, 1)
+        assert calls_for(max) == 4 && calls_for(1024) == 1 && calls_for(67_108_864) == 16
+        let body = message(0, one_log(long_text(900_000)))
+        let said: Vec<str> = []
+        let most: u64 = 0
+        // As many as it takes, the bytes of all calls mixed.
+        for round in 0..3u64 {
+            let ids: Vec<u32> = []
+            for _ in 0..4 { ids.push(c.call(LOGS_PATH, [])) }
+            for id in ids { c.send(id, body, true) }
+            while ids.len() * (round + 1) > said.len() {
+                let sent = std.mem.replace<std.bytes.Bytes>(mut c.out, std.bytes.Bytes.new())
+                assert sent.len() > 0 // else nothing would ever move again
+                feed(mut peer, config, sent, 5)
+                let held: u64 = 0
+                for call in peer.grpc[0].calls { held += call.body.len() }
+                most = std.num.max<u64>(most, held)
+                for s in c.exchange(mut peer, config, 5) { said.push(s.clone()) }
+            }
+        }
+        assert said.len() == 12
+        for s in said { assert s.ends_with(":0") }
+        assert most <= 2 * max
+    }
+    assert std.sync.Mutex.into_inner(move taken).batches.len() == 12
+}
+
+test "H12 a call that stops is answered in time, and the next one gets its own time" {
+    let config = test_config(1_048_576)?
+    let taken = std.sync.Mutex.new(Taken {})
+    provide { Fake(taken), At42 } {
+        let c = caller()
+        let peer = open_peer(config, 0)
+        // Nobody: closed after the usual time.
+        let _ = c.exchange(mut peer, config, 1)
+        assert peer.conn.phase().deadline() == .Some(101)
+        let slow = c.call(LOGS_PATH, [])
+        let next = c.call(LOGS_PATH, [])
+        c.send(slow, [0, 0, 0], false)
+        assert c.exchange(mut peer, config, 10).len() == 0
+        assert peer.conn.phase().deadline() == .Some(110)
+        time_is_over(mut peer, config, at(110))
+        assert c.exchange(mut peer, config, 110) == ["1:4"]
+        assert peer.conn.phase().deadline() == .Some(210)
+        c.send(next, message(0, one_log(b"late")), true)
+        assert c.exchange(mut peer, config, 200) == ["3:0"]
+        // Now it is known, and may be quiet for longer. Then it is told to go.
+        assert peer.conn.phase().deadline() == .Some(200 + QUIET_MS)
+        time_is_over(mut peer, config, at(200 + QUIET_MS))
+        assert peer.conn.phase() is .Writing { keep: false, .. }
+        assert c.exchange(mut peer, config, 200 + QUIET_MS) == ["goaway"]
+    }
+    let _ = std.sync.Mutex.into_inner(move taken)
+}
+
+test "E4 H12 calls that are open when the server stops are answered" {
+    let config = test_config(4096)?
+    let taken = std.sync.Mutex.new(Taken {})
+    provide { Fake(taken), At42 } {
+        let c = caller()
+        let peer = open_peer(config, 0)
+        let id = c.call(LOGS_PATH, [])
+        assert c.exchange(mut peer, config, 1).len() == 0
+        stop_after_this(mut peer, config, 2)
+        assert !peer_is_idle(peer)
+        c.send(id, message(0, one_log(b"x")), true)
+        peer.conn.rx.push_bytes(c.out)
+        c.out.clear()
+        bytes_arrived(mut peer, config, true, at(3))
+        assert c.exchange(mut peer, config, 3) == ["goaway", "1:14"]
+        assert peer_is_idle(peer)
+    }
+    assert std.sync.Mutex.into_inner(move taken).batches.len() == 0
+}
+
+test "H12 random bytes after the preface never break the server" {
+    let config = test_config(4096)?
+    let taken = std.sync.Mutex.new(Taken {})
+    provide { Fake(taken), At42 } {
+        let c = caller()
+        let id = c.call(LOGS_PATH, [])
+        c.send(id, message(0, one_log(b"x")), true)
+        let r = std.rand.seeded(7)
+        for _ in 0..3000 {
+            let peer = open_peer(config, 0)
+            let bytes = c.out.view_of().to_vec()
+            for _ in 0..1 + r.below(4) { let i = 24 + r.below(bytes.len() - 24); bytes[i] = r.below(256).to_u8() }
+            feed(mut peer, config, bytes, 1)
+            assert peer.grpc[0].calls.len() <= 1
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move taken)
+}
+
+test "H18: gRPC calls share the same limit, and give it back however they end" {
+    let config = test_config(1_048_576)?
+    let refused: u64 = 0
+    for most in [100_000u64, 400_000, 1_100_000, 9_000_000] {
+        for ending in 0u64..3 {
+            let shared = std.sync.Mutex.new(Shared { most })
+            provide { Limited(shared), At42 } {
+                let c = caller()
+                let peer = open_peer(config, 0)
+                let _ = c.exchange(mut peer, config, 1)
+                let body = message(0, one_log(long_text(200_000)))
+                let ids = [c.call(LOGS_PATH, []) for _ in 0..4]
+                for id in ids { c.send(id, body.view_range(0, if ending == 1 { 150_000 } else { body.len() }), ending != 1) }
+                let said = c.exchange(mut peer, config, 5)
+                for s in said { if s.ends_with(":14") { refused += 1 } }
+                if most == 9_000_000 && ending != 1 { assert said.len() == 4; for s in said { assert s.ends_with(":0") } }
+                if ending == 2 { forget_all(mut peer.grpc[0]) }
+                after_turn(mut peer, false)
+                if ending == 0 { assert peer.grpc[0].calls.is_empty() && shared.with { mut s => s.held } == 0 }
+                after_turn(mut peer, true)
+            }
+            let s = std.sync.Mutex.into_inner(move shared)
+            assert s.held == 0 && s.peak <= most
+        }
+    }
+    assert refused > 0
+}

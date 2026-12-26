@@ -1,0 +1,231 @@
+/// `errors.db`: the groups of errors and how far they were counted (SPEC K3-K5). The server
+/// adds to it, and `devour errors` marks groups; both in transactions of their own.
+namespace astore
+
+pub const ERRORS_FILE: str = "errors.db"
+priv const ERRORS_VERSION: i64 = 2
+/// Knows no environments.
+priv const PLAIN_ERRORS_VERSION: i64 = 1
+
+/// Most groups, and how long one stays without being seen (K4).
+pub const MAX_GROUPS: u64 = 5_000
+priv const GROUP_DAYS: u64 = 90
+priv const HOUR_DAYS: u64 = 30
+
+priv const ERRORS_SCHEMA: str = "
+CREATE TABLE error (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    first_ms INTEGER NOT NULL,
+    last_ms INTEGER NOT NULL,
+    total INTEGER NOT NULL,
+    resolved_ms INTEGER,
+    back_ms INTEGER,
+    ignored INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX error_last ON error (last_ms);
+CREATE TABLE error_hour (
+    id TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    n INTEGER NOT NULL,
+    PRIMARY KEY (id, hour)
+) STRICT;
+CREATE TABLE counted (
+    day INTEGER PRIMARY KEY,
+    batch INTEGER NOT NULL
+) STRICT;
+PRAGMA user_version = 1;
+"
+
+/// From version 1 on (K1, D14).
+priv const ADD_ENVIRONMENTS: str = "
+ALTER TABLE error ADD COLUMN environment TEXT NOT NULL DEFAULT '';
+PRAGMA user_version = 2;
+"
+
+priv const COLUMNS: str = "id, service, source, kind, message, trace_id, first_ms, last_ms, total, resolved_ms, back_ms, ignored, environment"
+
+/// Up to which batch of a day the errors were counted.
+@derive(Copy, std.Eq, std.Show)
+pub struct Counted { pub day: acore.Day, pub batch: i64 }
+
+/// The connection of the one task that counts. Linear: call `close`.
+pub linear struct ErrorStore { priv path: str, priv db: bsqlite.Database, priv cleaned: u64 }
+
+pub fn ErrorStore.open(dir: str) -> ErrorStore needs { std.sys.Fs } fails { StoreError } {
+    let path = std.path.join(dir, ERRORS_FILE)
+    ErrorStore { path, db: open_errors(path)?, cleaned: 0 }
+}
+
+pub fn ErrorStore.close(move s: ErrorStore) needs { std.sys.Fs } {
+    let ErrorStore { db, .. } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn open_errors(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { StoreError } {
+    let db = try { bsqlite.Database.open_writer_trusted(path, "")? } catch { e => fail StoreError.Sqlite { path: path.clone(), error: e } }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.Duration { ns: BUSY_TIMEOUT_NS })
+    let _ = is_new_errors(mut db, path)? // before anything is changed (S6)
+    // Not FULL: after a power cut the last groups are counted again from the batches, together
+    // with how far it had come.
+    run_sql(mut db, path, "PRAGMA journal_mode = WAL; PRAGMA cache_size = -$CACHE_KIB; PRAGMA synchronous = NORMAL")?
+    if as_int(read(mut db, path, "PRAGMA user_version")?) != ERRORS_VERSION {
+        run_sql(mut db, path, "BEGIN IMMEDIATE")?
+        // Another process may have done it since.
+        if is_new_errors(mut db, path)? { run_sql(mut db, path, ERRORS_SCHEMA)? }
+        if as_int(read(mut db, path, "PRAGMA user_version")?) == PLAIN_ERRORS_VERSION { run_sql(mut db, path, ADD_ENVIRONMENTS)? }
+        run_sql(mut db, path, "COMMIT")?
+    }
+    db
+}
+
+priv fn is_new_errors(mut db: bsqlite.Database, path: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let version = as_int(read(mut db, path, "PRAGMA user_version")?)
+    if version == ERRORS_VERSION || version == PLAIN_ERRORS_VERSION { return false }
+    if version == 0 && as_int(read(mut db, path, "SELECT count(*) FROM sqlite_schema")?) == 0 { return true }
+    fail StoreError.UnknownSchema { path: path.clone(), version }
+}
+
+/// How far it came, the oldest day first.
+pub fn ErrorStore.counted(mut s: ErrorStore) -> Vec<Counted> needs { std.sys.Fs } fails { StoreError } {
+    let rows = ask(mut s.db, s.path, "SELECT day, batch FROM counted ORDER BY day", [])?
+    [Counted { day: acore.Day { n: number_at(rows, i, 0).to_u32() }, batch: int_at(rows, i, 1) } for i in 0..rows.len()]
+}
+
+/// Adds a round and how far it came, all or nothing (K3).
+pub fn ErrorStore.add(mut s: ErrorStore, all: Vec<acore.ErrorDelta>, upto: Vec<Counted>, now: acore.Millis) needs { std.sys.Fs } fails { StoreError } {
+    let hour = now.ms / MS_PER_HOUR
+    run_sql(mut s.db, s.path, "BEGIN IMMEDIATE")?
+    match (try add_all(mut s.db, s.path, all, upto, if hour != s.cleaned { .Some(now) } else { .None })) {
+        .Ok(_) => s.cleaned = hour,
+        .Err(e) => { let _ = try run_sql(mut s.db, s.path, "ROLLBACK"); fail e }
+    }
+}
+
+priv fn add_all(mut db: bsqlite.Database, path: str, all: Vec<acore.ErrorDelta>, upto: Vec<Counted>, clean: Option<acore.Millis>) needs { std.sys.Fs } fails { StoreError } {
+    for d in all {
+        let n: u64 = 0
+        for (_, k) in d.hours { n += k }
+        // `back_ms`: the first time after it was resolved.
+        write(mut db, path, "INSERT INTO error (id, service, source, kind, message, trace_id, first_ms, last_ms, total, environment) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+ON CONFLICT (id) DO UPDATE SET total = total + excluded.total, last_ms = max(last_ms, excluded.last_ms), first_ms = min(first_ms, excluded.first_ms),
+trace_id = CASE WHEN excluded.trace_id = '' THEN trace_id ELSE excluded.trace_id END,
+back_ms = CASE WHEN resolved_ms IS NOT NULL AND back_ms IS NULL AND excluded.last_ms > resolved_ms THEN excluded.last_ms ELSE back_ms END",
+            [text(d.id), text(d.seen.service), text(d.seen.source), text(d.seen.kind), text(d.seen.message), text(d.seen.trace_id), whole(d.first.ms), whole(d.last.ms), whole(n), text(d.seen.environment)])?
+        for (hour, k) in d.hours {
+            write(mut db, path, "INSERT INTO error_hour (id, hour, n) VALUES (?1, ?2, ?3) ON CONFLICT (id, hour) DO UPDATE SET n = n + excluded.n", [text(d.id), whole(hour), whole(k)])?
+        }
+    }
+    for c in upto { write(mut db, path, "INSERT OR REPLACE INTO counted (day, batch) VALUES (?1, ?2)", [.Int(c.day.n.to_i64()), .Int(c.batch)])? }
+    if clean is .Some(now) {
+        forget(mut db, path, "SELECT id FROM error WHERE last_ms < ?1", whole(now.ms.saturating_sub(GROUP_DAYS * 24 * MS_PER_HOUR)))?
+        write(mut db, path, "DELETE FROM error_hour WHERE hour < ?1", [whole((now.ms / MS_PER_HOUR).saturating_sub(HOUR_DAYS * 24))])?
+        write(mut db, path, "DELETE FROM counted WHERE day < (SELECT max(day) - 7 FROM counted)", [])?
+    }
+    let too_many = as_int(read(mut db, path, "SELECT count(*) FROM error")?) - MAX_GROUPS.to_i64()
+    if too_many > 0 { forget(mut db, path, "SELECT id FROM error ORDER BY last_ms LIMIT ?1", .Int(too_many))? }
+    run_sql(mut db, path, "COMMIT")?
+}
+
+/// Deletes the groups that `sql` finds, one after the other by their key: a delete with a
+/// subquery goes through everything for each of them.
+priv fn forget(mut db: bsqlite.Database, path: str, sql: str, move value: bsqlite.OwnedVal) needs { std.sys.Fs } fails { StoreError } {
+    let rows = ask(mut db, path, sql, [value])?
+    for i in 0..rows.len() {
+        for table in ["DELETE FROM error WHERE id = ?1", "DELETE FROM error_hour WHERE id = ?1"] { write(mut db, path, table, [text(text_at(rows, i, 0))])? }
+    }
+}
+
+/// What somebody decides about a group (K5).
+@derive(Copy, std.Eq, std.Show)
+pub enum Mark { Resolved, Ignored, Reopened }
+
+/// False when there is no such group.
+pub fn mark_error(dir: str, id: str, mark: Mark, now: acore.Millis) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let path = std.path.join(dir, ERRORS_FILE)
+    let db = open_errors(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = ask(mut db, path, "SELECT id FROM error WHERE id = ?1", [text(id)])?
+    if rows.len() == 0 { return false }
+    let sql = match mark {
+        .Resolved => "UPDATE error SET resolved_ms = ?2, back_ms = NULL, ignored = 0 WHERE id = ?1",
+        .Ignored => "UPDATE error SET ignored = ?2 > 0 WHERE id = ?1",
+        .Reopened => "UPDATE error SET resolved_ms = NULL, back_ms = NULL, ignored = ?2 < 0 WHERE id = ?1",
+    }
+    write(mut db, path, sql, [text(id), whole(now.ms)])?
+    true
+}
+
+/// Reads while the server may be writing. Linear: call `close`.
+pub linear struct ErrorReader {
+    priv path: str,
+    priv db: bsqlite.Database,
+    /// `COLUMNS`, as far as the file has them: one of version 1 stays so until a server opens it.
+    priv columns: str,
+}
+
+/// `None` when there is no file, so nothing was counted yet.
+pub fn ErrorReader.open(dir: str) -> Option<ErrorReader> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let path = std.path.join(dir, ERRORS_FILE)
+    if !(try { std.sys.Fs.exists(path)? } catch { e => fail StoreError.Io(e) }) { return .None }
+    let db = open_when_free(path)?
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.Duration { ns: BUSY_TIMEOUT_NS })
+    if is_new_errors(mut db, path)? { bsqlite.Database.close(move db); return .None }
+    let old = as_int(read(mut db, path, "PRAGMA user_version")?) == PLAIN_ERRORS_VERSION
+    .Some(ErrorReader { path, db: move db, columns: if old { COLUMNS.replace("ignored, environment", "ignored, ''") } else { COLUMNS.clone() } })
+}
+
+pub fn ErrorReader.close(move r: ErrorReader) needs { std.sys.Fs } {
+    let ErrorReader { db, .. } = move r
+    bsqlite.Database.close(move db)
+}
+
+/// Groups that were seen since then, the last seen first, with how many in that time by whole hours.
+pub fn ErrorReader.groups(mut r: ErrorReader, since: acore.Millis, service: Option<str>, environment: Option<str> = .None) -> Vec<acore.ErrorGroup> needs { std.sys.Fs } fails { StoreError } {
+    let rows = ask(mut r.db, r.path, "SELECT ${r.columns}, (SELECT coalesce(sum(n), 0) FROM error_hour h WHERE h.id = error.id AND h.hour >= ?2) FROM error WHERE last_ms >= ?1 AND (?3 IS NULL OR service = ?3) ORDER BY last_ms DESC, id",
+        [whole(since.ms), whole(since.ms / MS_PER_HOUR), if service is .Some(s) { text(s) } else { .Null }])?
+    of_environment(rows, environment)
+}
+
+priv fn of_environment(rows: bsqlite.RowSet, environment: Option<str>) -> Vec<acore.ErrorGroup> {
+    let out: Vec<acore.ErrorGroup> = []
+    for i in 0..rows.len() { let g = group_at(rows, i); if environment.is_none() || environment == .Some(g.environment.clone()) { out.push(g) } }
+    out
+}
+
+/// Groups whose id begins like this, two at most.
+pub fn ErrorReader.named(mut r: ErrorReader, id: str) -> Vec<acore.ErrorGroup> needs { std.sys.Fs } fails { StoreError } {
+    let rows = ask(mut r.db, r.path, "SELECT ${r.columns}, total FROM error WHERE substr(id, 1, length(?1)) = ?1 LIMIT 2", [text(id)])?
+    [group_at(rows, i) for i in 0..rows.len()]
+}
+
+/// New ones and those that came back since then, that nobody ignores (W10).
+pub fn ErrorReader.fresh(mut r: ErrorReader, since: acore.Millis, service: Option<str>, environment: Option<str> = .None) -> Vec<acore.ErrorGroup> needs { std.sys.Fs } fails { StoreError } {
+    let rows = ask(mut r.db, r.path, "SELECT ${r.columns}, total FROM error WHERE (first_ms >= ?1 OR back_ms >= ?1) AND (resolved_ms IS NULL OR back_ms IS NOT NULL) AND ignored = 0 AND (?2 IS NULL OR service = ?2) ORDER BY last_ms DESC, id",
+        [whole(since.ms), if service is .Some(s) { text(s) } else { .Null }])?
+    of_environment(rows, environment)
+}
+
+/// The hour since 1970, and how many.
+pub fn ErrorReader.hours(mut r: ErrorReader, id: str, from: u64) -> Vec<(u64, u64)> needs { std.sys.Fs } fails { StoreError } {
+    let rows = ask(mut r.db, r.path, "SELECT hour, n FROM error_hour WHERE id = ?1 AND hour >= ?2 ORDER BY hour", [text(id), whole(from)])?
+    [(number_at(rows, i, 0), number_at(rows, i, 1)) for i in 0..rows.len()]
+}
+
+priv fn when_at(rows: bsqlite.RowSet, i: u64, column: u64) -> Option<acore.Millis> {
+    if rows.cell(i, column) is .Some(v) && v is .Int(_) { .Some(acore.Millis { ms: number_at(rows, i, column) }) } else { .None }
+}
+
+priv fn group_at(rows: bsqlite.RowSet, i: u64) -> acore.ErrorGroup {
+    acore.ErrorGroup {
+        id: text_at(rows, i, 0), service: text_at(rows, i, 1), source: text_at(rows, i, 2), kind: text_at(rows, i, 3), message: text_at(rows, i, 4), trace_id: text_at(rows, i, 5),
+        first: acore.Millis { ms: number_at(rows, i, 6) }, last: acore.Millis { ms: number_at(rows, i, 7) }, total: number_at(rows, i, 8),
+        resolved: when_at(rows, i, 9), back: when_at(rows, i, 10), ignored: number_at(rows, i, 11) == 1, environment: text_at(rows, i, 12), count: number_at(rows, i, 13),
+    }
+}

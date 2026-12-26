@@ -1,0 +1,16 @@
+/// Checks the finished `devour` program from outside: over sockets, pipes and a real
+/// terminal. `checks help` lists what it can do.
+Package {
+    name: "checks"
+    entry: "checks.main"
+    deps: [
+        Dep { name: "acore", source: .Path { path: "../acore" }, caps: [] }
+        Dep { name: "astore", source: .Path { path: "../astore" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "awatch", source: .Path { path: "../awatch" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+    ]
+    // Only for the terminal and `std.os`; no C code of our own.
+    ffi: Ffi {}
+}

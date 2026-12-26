@@ -1,0 +1,189 @@
+/// Requests without sockets. `checks/server.blood` tests the same rules
+/// over TCP.
+namespace aingest
+
+/// Keeps the batches and gives a fixed answer.
+priv struct Taken {
+    priv batches: Vec<acore.Batch> = [],
+    priv reply: acore.Admit = .Accepted,
+}
+
+priv layer Fake(taken: view std.sync.Mutex<Taken>): Intake {
+    fn offer(move batch: acore.Batch) -> acore.Admit {
+        // The closure cannot move `batch` out of this function, but can swap.
+        let pending: Option<acore.Batch> = .Some(move batch)
+        taken.with { mut t =>
+            if std.mem.replace<Option<acore.Batch>>(mut pending, .None) is .Some(b) { t.batches.push(move b) }
+            t.reply
+        }
+    }
+}
+
+/// The wall clock says 42 ms after the epoch.
+priv layer At42: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 42_999_999 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn test_config(max_body: u64) -> ServerConfig fails { BadSetting } {
+    ServerConfig.new(std.sys.SocketAddr.localhost(0), .None, max_body, 4, 100)?
+}
+
+priv fn at(ms: u64) -> http.Now {
+    http.Now { ms, date: http.date_header(std.time.Timestamp { ns: 0 }) }
+}
+
+/// Hands bytes to the connection as a read would.
+priv fn feed(mut peer: Peer, config: ServerConfig, bytes: [u8], ms: u64) needs { Intake, std.sys.Clock } {
+    peer.conn.rx.push_bytes(bytes)
+    bytes_arrived(mut peer, config, false, at(ms))
+}
+
+priv fn sent_text(peer: Peer) -> str { peer.conn.tx.to_str() ?? "" }
+
+priv fn starts(peer: Peer, text: str) -> bool {
+    peer.conn.tx.view_of().starts_with(text)
+}
+
+test "H8 a request that is cut off anywhere stores nothing" {
+    let config = test_config(4096)?
+    let whole = "POST /v1/traces HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 20\r\n\r\n{\"resourceSpans\":[]}"
+    let taken = std.sync.Mutex.new(Taken {})
+    provide { Fake(taken), At42 } {
+        for cut in 0..whole.len() {
+            // In two parts, so that every state between them is seen.
+            let peer = open_peer(config, 0)
+            feed(mut peer, config, whole[0..cut], 1)
+            assert peer.conn.tx.is_empty()
+            assert taken.with { mut t => t.batches.len() } == cut
+            feed(mut peer, config, whole[cut..whole.len()], 2)
+            assert starts(peer, "HTTP/1.1 200 ")
+            assert taken.with { mut t => t.batches.len() } == cut + 1
+        }
+    }
+    let got = std.sync.Mutex.into_inner(move taken)
+    for b in got.batches {
+        assert b.received_at == acore.Millis { ms: 42 }
+        assert b.signal == acore.Signal.Traces && b.encoding == acore.Encoding.Json
+        assert b.body.view_of().eq("{\"resourceSpans\":[]}")
+    }
+}
+
+test "H8 E4 answers of the queue" {
+    let config = test_config(4096)?
+    let post = "POST /v1/logs HTTP/1.1\r\ncontent-type: application/json\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}"
+    for (reply, want) in [
+        (acore.Admit.Accepted, "HTTP/1.1 200 "),
+        (acore.Admit.AcceptedDroppedOldest, "HTTP/1.1 200 "),
+        (acore.Admit.Backpressure, "HTTP/1.1 429 "),
+        (acore.Admit.Closed, "HTTP/1.1 503 "),
+    ] {
+        let taken = std.sync.Mutex.new(Taken { reply })
+        provide { Fake(taken), At42 } {
+            let peer = open_peer(config, 0)
+            feed(mut peer, config, post, 1)
+            assert starts(peer, want)
+            assert sent_text(peer).contains("retry-after: 1\r\n") == (want.contains(" 429 ") || want.contains(" 503 "))
+            // After the start of shutdown the queue is not even asked.
+            let late = open_peer(config, 0)
+            late.conn.rx.push_str(post)
+            bytes_arrived(mut late, config, true, at(1))
+            assert starts(late, "HTTP/1.1 503 ") && sent_text(late).contains("connection: close\r\n")
+            assert taken.with { mut t => t.batches.len() } == 1
+        }
+        let _ = std.sync.Mutex.into_inner(move taken)
+    }
+}
+
+test "H6 a stuck body times out" {
+    let config = test_config(4096)?
+    let head = "POST /v1/logs HTTP/1.1\r\ncontent-type: application/json\r\nhost: x\r\ncontent-length: 2\r\n\r\n"
+    let taken = std.sync.Mutex.new(Taken {})
+    provide { Fake(taken), At42 } {
+        let peer = open_peer(config, 0)
+        // The head comes at the end of its time; the body has its own.
+        feed(mut peer, config, head, 99)
+        feed(mut peer, config, "{", 150)
+        assert peer.conn.phase() == http.Phase.Body { until_ms: 199 }
+        time_is_over(mut peer, config, at(199))
+        assert starts(peer, "HTTP/1.1 408 ")
+        assert sent_text(peer).ends_with("{\"message\":\"body took too long\"}")
+        assert peer.conn.phase() == http.Phase.Writing { keep: false, until_ms: 299 }
+        // Nothing to say to a client without a whole head.
+        let quiet = open_peer(config, 0)
+        feed(mut quiet, config, head[0..30], 50)
+        time_is_over(mut quiet, config, at(100))
+        assert quiet.conn.tx.is_empty() && quiet.conn.phase() == http.Phase.Closed
+    }
+    assert std.sync.Mutex.into_inner(move taken).batches.is_empty()
+}
+
+priv fn gunzip_status(compressed: [u8], config: ServerConfig) -> u16 {
+    try { let _ = gunzip(compressed, config)?; 200 } catch { Refused { status, .. } => status }
+}
+
+test "H4 gzip is limited after decompression" {
+    let config = test_config(4096)?
+    let spaces: Vec<u8> = std.bytes.Bytes.zeroed(4096).into_vec()
+    let fits = std.compress.gzip.compress(spaces)
+    assert try { gunzip(fits, config)? } catch { Refused { .. } => [] } == spaces
+    for size in [4097u64, 50_000_000] {
+        let bomb = std.compress.gzip.compress(std.bytes.Bytes.zeroed(size).view_of())
+        // Cut off: unpacking everything would end in 400 instead.
+        if size > 1_000_000 { bomb.truncate(bomb.len() - 1) }
+        assert gunzip_status(bomb, config) == 413
+    }
+    // The limit is for all members together.
+    let two = fits.clone()
+    two.append_copy(std.compress.gzip.compress(b"x"))
+    assert gunzip_status(two, config) == 413
+    let cut = std.compress.gzip.compress(b"{}")
+    cut.truncate(cut.len() - 1)
+    assert gunzip_status(cut, config) == 400
+    assert gunzip_status(b"", config) == 400
+    assert gunzip_status(b"{}", config) == 400
+}
+
+test "H2 errors are a google.rpc.Status" {
+    let long = ""
+    for _ in 0..300u64 { long.push("x") }
+    let body = status_body(.Protobuf, .Some(long.clone()))
+    // Field 2, length 300 as a varint, text.
+    assert body.view_range(0, 3).eq(b"\x12\xac\x02") && body.view_range(3, body.len()).eq(long)
+    assert status_body(.Protobuf, .None).is_empty()
+    assert status_body(.Json, .None).to_str()? == "{}"
+    assert status_body(.Json, .Some("a \"b\"\n")).to_str()? == r#"{"message":"a \"b\"\n"}"#
+}
+
+priv layer Hearing(heard: view std.sync.Mutex<Vec<str>>): Intake {
+    fn offer(move _batch: acore.Batch) -> acore.Admit { .Accepted }
+    fn beat(id: str, failed: bool, at: acore.Millis) -> Heard {
+        if id == "full" { return .Full }
+        if id != "job" && id != "fail" { return .Unknown }
+        heard.with { mut all => all.push("$id $failed ${at.ms}") }
+        .Taken
+    }
+}
+
+test "H10: reports of jobs, and what is no report" {
+    let key = "k"
+    let open = test_config(1_024)?
+    let closed = ServerConfig.new(std.sys.SocketAddr.localhost(0), .Some(KeyHash.of(std.bytes.of_str(key))), 1_024, 4, 100)?
+    for (locked, request, status, want) in [
+        (false, "POST /heartbeat/job HTTP/1.1\r\nhost: x\r\n\r\n", "200", "job false 42"), (false, "POST /heartbeat/job/fail HTTP/1.1\r\nhost: x\r\n\r\n", "200", "job true 42"), (false, "POST /heartbeat/job?x=1 HTTP/1.1\r\nhost: x\r\n\r\n", "200", "job false 42"),
+        // The body does not matter, but its size does.
+        (false, "POST /heartbeat/job HTTP/1.1\r\nhost: x\r\ncontent-type: text/plain\r\ncontent-length: 5\r\n\r\nhello", "200", "job false 42"), (false, "POST /heartbeat/job HTTP/1.1\r\nhost: x\r\ncontent-length: 1025\r\n\r\n", "413", ""),
+        (false, "GET /heartbeat/job HTTP/1.1\r\nhost: x\r\n\r\n", "405", ""), (false, "POST /heartbeat/other HTTP/1.1\r\nhost: x\r\n\r\n", "404", ""), (false, "POST /heartbeat/ HTTP/1.1\r\nhost: x\r\n\r\n", "404", ""), (false, "POST /heartbeat HTTP/1.1\r\nhost: x\r\n\r\n", "404", ""),
+        (false, "POST /heartbeat/job/x HTTP/1.1\r\nhost: x\r\n\r\n", "404", ""), (false, "POST /heartbeat/fail HTTP/1.1\r\nhost: x\r\n\r\n", "200", "fail false 42"), (false, "POST /heartbeat/full HTTP/1.1\r\nhost: x\r\n\r\n", "429", ""),
+        (true, "POST /heartbeat/job HTTP/1.1\r\nhost: x\r\n\r\n", "401", ""), (true, "POST /heartbeat/job HTTP/1.1\r\nhost: x\r\nauthorization: Bearer k\r\n\r\n", "200", "job false 42"),
+    ] {
+        let heard = std.sync.Mutex.new<Vec<str>>([])
+        let config = if locked { closed } else { open }
+        let peer = open_peer(config, 0)
+        provide { Hearing(heard), At42 } { feed(mut peer, config, std.bytes.of_str(request), 1) }
+        let got = std.sync.Mutex.into_inner(move heard)
+        if !starts(peer, "HTTP/1.1 $status") || got != (if want == "" { Vec.new<str>() } else { [want.clone()] }) { std.test.fail_msg("$request: ${sent_text(peer)} ${std.text.show(got)}") }
+    }
+}

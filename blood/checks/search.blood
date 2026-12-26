@@ -1,0 +1,251 @@
+/// Searches of the finished program against going through everything by hand, and the numbers
+/// of its services against the spans themselves (SPEC S11-S13, D3, D11, D12, D14-D16).
+namespace checks
+
+priv const PEOPLE: [str; 4] = ["shop", "pay", "mail", "auth"]
+priv const PLACES: [str; 3] = ["live", "test", ""]
+
+priv fn span_of(at: u64, took_ns: u64, name: str, own: u64, child: bool, kind: u64, status: u64) -> str {
+    let id = std.enc.hex_str(std.rand.stream_bytes(own, 8))
+    "{\"traceId\":\"${std.enc.hex_str(std.rand.stream_bytes(own / 5, 16))}\",\"spanId\":\"$id\",${if child { "\"parentSpanId\":\"1111111111111111\"," } else { "" }}\"name\":\"$name\",\"kind\":$kind,\"startTimeUnixNano\":\"$at\",\"endTimeUnixNano\":\"${at + took_ns}\",\"status\":{\"code\":$status}}"
+}
+
+priv fn send_random(s: Server, mut r: std.rand.Rng, turns: u64) needs { http.Client, std.sys.Clock } fails { Failed } {
+    for n in 0..turns {
+        let service = "${PEOPLE[r.below(4)]}|${PLACES[r.below(3)]}|1.${r.below(2)}"
+        let now = wall_ns()
+        if r.below(2) == 0 {
+            s.send("/v1/logs", logs(service, [log(now + i, [1u64, 9, 9, 9, 13, 17, 21][r.below(7)], ["ok", "slow", "gone"][r.below(3)], "") for i in 0..1 + r.below(6)]))?
+        } else {
+            s.send("/v1/traces", spans(service, [span_of(now + i, std.rand.splitmix_mix(r.next()) >> (34 + r.below(20)).to_u32(), ["GET /", "SELECT"][r.below(2)], n * 100 + i, r.below(2) == 0, r.below(6), if r.below(5) == 0 { 2 } else { 0 }) for i in 0..1 + r.below(6)]))?
+        }
+    }
+}
+
+priv fn asked(program: str, folder: str, words: str) -> std.json.Value needs { std.sys.Process } fails { Failed } {
+    let args = [a.clone() for a in words.split(" ")]
+    for a in ["--json", "--data-dir", folder.clone()] { args.push(a.clone()) }
+    let r = run(program, args, .None)?
+    must(r.code == 0, "$words: ${r.err}")?
+    parsed(r.out)?
+}
+
+priv fn num(v: std.json.Value, path: str) -> u64 { number(text_at(v, path)) ?? 0 }
+priv fn took(e: std.json.Value) -> u64 { num(e, "end_ns") - num(e, "start_ns") }
+
+priv fn alike(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let r = std.rand.seeded(11)
+    let s = Server.start(program, folder)?
+    let middle = {
+        errdefer s.kill()
+        send_random(s, mut r, 250)?
+        pause(1_200)
+        let middle = wall_ns() / 1_000_000
+        pause(1_200)
+        send_random(s, mut r, 250)?
+        middle
+    }
+    s.end()?
+    let (all_logs, all_spans) = (items_at(asked(program, folder, "logs --limit 10000")?, "logs"), items_at(asked(program, folder, "spans --limit 10000")?, "spans"))
+    must(all_logs.len() > 500 && all_spans.len() > 500, "too little to look at")?
+    let half = awatch.time_text(acore.Millis { ms: middle / 1_000 * 1_000 })[0..19].clone()
+    let cut = middle / 1_000 * 1_000_000_000
+    for turn in 0u64..120 {
+        let service = if r.below(2) == 0 { "" } else { PEOPLE[r.below(4)].clone() }
+        let (range, from, to) = [("", 0u64, std.u64.MAX), (" --since $half", cut, std.u64.MAX), (" --until $half", 0, cut)][r.below(3)].clone()
+        let limit = [10_000u64, 7][r.below(2)]
+        let env: Option<str> = if r.below(2) == 0 { .None } else { .Some(PLACES[r.below(3)].clone()) }
+        let words = "${if service == "" { "" } else { " --service $service" }}$range --limit $limit${if env is .Some(e) { " --env $e" } else { "" }}"
+        let want: Vec<str> = []
+        let got: Vec<str> = []
+        if turn % 2 == 0 {
+            let (level, least) = [("trace", 0u64), ("warn", 13), ("error", 17), ("fatal", 21)][r.below(4)].clone()
+            for e in all_logs { if num(e, "severity") >= least && (service == "" || text_at(e, "service") == service) && (env.is_none() || env == .Some(text_at(e, "environment"))) && num(e, "time_ns") >= from && num(e, "time_ns") < to { want.push(std.text.show(e)) } }
+            got = [std.text.show(e) for e in items_at(asked(program, folder, "logs${if least > 0 { " --severity $level" } else { "" }}$words")?, "logs")]
+        } else {
+            let slow = [0u64, 3, 40][r.below(3)]
+            let bad = r.below(2) == 0
+            for e in all_spans { if took(e) >= slow * 1_000_000 && (!bad || text_at(e, "status") == "2") && (service == "" || text_at(e, "service") == service) && (env.is_none() || env == .Some(text_at(e, "environment"))) && num(e, "start_ns") >= from && num(e, "start_ns") < to { want.push(std.text.show(e)) } }
+            got = [std.text.show(e) for e in items_at(asked(program, folder, "spans${if slow > 0 { " --slower-than-ms $slow" } else { "" }}${if bad { " --errors yes" } else { "" }}$words")?, "spans")]
+        }
+        if want.len() > limit { want = want[want.len() - limit..].to_vec() }
+        must(got == want, "D3 S11: search $turn, $words: ${got.len()} found and not ${want.len()}")?
+    }
+    counted(program, folder, all_logs, all_spans, "", 0)?
+    for e in PLACES {
+        counted(program, folder, [x.clone() for x in all_logs if text_at(x, "environment") == e], [x.clone() for x in all_spans if text_at(x, "environment") == e], " --env $e", 0)?
+    }
+    let rows = items_at(asked(program, folder, "services")?, "services")
+    for x in rows { must(text_at(x, "environments") == "[\"live\",\"test\"]" && text_at(x, "version").starts_with("1."), "D12: ${std.text.show(x)}")? }
+    counted(program, folder, all_logs, all_spans, " --since $half", cut)?
+}
+
+/// S12, D12
+priv fn counted(program: str, folder: str, all_logs: Vec<std.json.Value>, all_spans: Vec<std.json.Value>, range: str, from: u64) needs { std.sys.Process } fails { Failed } {
+    let doc = asked(program, folder, "services$range")?
+    let rows = items_at(doc, "services")
+    must([text_at(x, "service") for x in rows] == ["auth", "mail", "pay", "shop"] && at(doc, "partly_counted") is .Null, "D12: ${cut(std.text.show(doc))}")?
+    for row in rows {
+        let name = text_at(row, "service")
+        let (lines, bad_lines, some, failed_spans, failed) = (0u64, 0u64, 0u64, 0u64, 0u64)
+        let times: Vec<u64> = []
+        for e in all_logs { if text_at(e, "service") == name && num(e, "time_ns") >= from { lines += 1; if num(e, "severity") >= 17 { bad_lines += 1 } } }
+        for e in all_spans {
+            if text_at(e, "service") != name || num(e, "start_ns") < from { continue }
+            some += 1
+            let bad = text_at(e, "status") == "2"
+            if bad { failed_spans += 1 }
+            if text_at(e, "parent_id") == "" || text_at(e, "kind") == "2" || text_at(e, "kind") == "5" { times.push(took(e)); if bad { failed += 1 } }
+        }
+        times.sort()
+        for (field, want) in [("logs", lines), ("error_logs", bad_lines), ("spans", some), ("failed_spans", failed_spans), ("requests", times.len()), ("failed", failed)] { must(num(row, field) == want, "S12: $name $field: ${text_at(row, field)} and not $want$range")? }
+        for (field, part) in [("p50_ms_at_most", 50u64), ("p95_ms_at_most", 95), ("p99_ms_at_most", 99)] {
+            let exact = times[std.num.max((times.len() * part + 99) / 100, 1) - 1].to_f64() / 1_000_000.0
+            let got = std.num.parse_f64(text_at(row, field)) ?? -1.0
+            must(got >= exact && got <= exact * 1.126 + 0.001, "S12: $name $field: $got for $exact")?
+        }
+    }
+}
+
+/// D11: what is wrong is said.
+priv fn wrong_times(program: str, folder: str) needs { std.sys.Process } fails { Failed } {
+    for bad in ["", "15", "m", "-5m", "15x", "2026-12-24", "2026-13-01T00:00", "2026-12-24T24:00", "2026-12-24T07:60", "2026-12-24 07:00", "2026-12-24T7:00", "now"] {
+        let r = run(program, ["logs", "--since", bad.clone(), "--data-dir", folder.clone()], .None)?
+        must(r.code == 2 && r.err.contains("--since"), "D11: `$bad`: ${r.code} ${r.err}")?
+    }
+    must(run(program, ["services", "--data-dir", "$folder-none"], .None)?.code == 0, "D12: without a folder")?
+}
+
+/// A version that fails, in one of two environments (D15), and errors, metrics and alerts of one of them.
+priv fn deployed(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let file = "$folder.json"
+    std.sys.Fs.write(file, std.bytes.of_str("{\"alerts\":[{\"name\":\"live\",\"environment\":\"live\",\"severity\":\"error\",\"at_least\":1,\"every_seconds\":1},{\"name\":\"test\",\"environment\":\"test\",\"severity\":\"error\",\"at_least\":1,\"every_seconds\":1},{\"name\":\"requests\",\"environment\":\"test\",\"requests\":\"failed_percent\",\"above\":5,\"every_seconds\":1}]}")) ?? ()
+    let s = Server.start_with(program, folder, ["--uptime", file.clone()])?
+    {
+        errdefer s.kill()
+        let n: u64 = 0
+        for (from, bad) in [("shop|live|2.0", 0u64), ("shop|test|2.0", 0), ("shop|live|2.1", 5), ("shop|test|2.1", 0), ("shop|live|2.0", 0)] {
+            for _ in 0..20 {
+                s.send("/v1/traces", spans(from, [span_of(wall_ns(), 5_000_000, "GET /", n, false, 2, if n % 20 < bad { 2 } else { 1 })]))?
+                n += 1
+            }
+            pause(20)
+        }
+        s.send("/v1/logs", logs("shop|live", [log(wall_ns(), 17, "broken", "")]))?
+        s.send("/v1/metrics", metrics("shop|live", [metric("queue", "", .None, [(wall_ns(), 1)])]))?
+        s.send("/v1/metrics", metrics("shop|test", [metric("queue", "", .None, [(wall_ns(), 2)])]))?
+        pause(4_500)
+        let all = items_at(asked(program, folder, "deploys")?, "deploys")
+        must(["${text_at(d, "environment")} ${text_at(d, "before")}>${text_at(d, "version")} ${text_at(d, "change")}" for d in all] == ["test 2.0>2.1 no_worse", "live 2.0>2.1 fails_more"], "D15: ${std.text.show(all)}")?
+        must(num(all[1], "now.failed") == 5 && num(all[1], "now.requests") == 20 && num(all[1], "then.requests") == 40, "D15: ${std.text.show(all[1])}")?
+        must(text_at(all[1], "text").starts_with("fails more: 25.0% of 20 requests, before 0.0%"), "D15: ${text_at(all[1], "text")}")?
+        must(items_at(asked(program, folder, "deploys --env test")?, "deploys").len() == 1 && items_at(asked(program, folder, "deploys --service pay")?, "deploys").is_empty(), "D14: deploys")?
+        let queues = [text_at(m, "value") for m in items_at(asked(program, folder, "metrics --name queue --env test")?, "metrics")]
+        must(queues == ["2"] && items_at(asked(program, folder, "metrics --name queue")?, "metrics").len() == 2, "D7 D14: ${std.text.show(queues)}")?
+        must(items_at(asked(program, folder, "errors --env live")?, "groups").len() == 2 && items_at(asked(program, folder, "errors --env test")?, "groups").is_empty(), "K1 D14: errors")?
+        let r = run(program, ["uptime", "--json", "--data-dir", folder.clone()], .None)?
+        must(["${text_at(a, "alert")} ${text_at(a, "state")}" for a in items_at(parsed(r.out)?, "alerts")] == ["live firing", "requests ok", "test ok"], "W11: ${r.out}")?
+        let words = run(program, ["deploys", "--data-dir", folder.clone()], .None)?
+        must(words.out.contains("2.0 to 2.1") && run(program, ["services", "--data-dir", folder.clone()], .None)?.out.contains("live, test"), "D12 D15: ${words.out}")?
+    }
+    s.end()?
+}
+
+/// What a span is sent with, and as what it has to be counted (D16).
+priv struct Sort { priv kind: u64, priv child: bool, priv name: str, priv attributes: Vec<(str, str)>, priv operation: str, priv call: str }
+
+priv fn sorts() -> Vec<Sort> {
+    [
+        Sort { kind: 2, child: false, name: "GET /", attributes: [("http.route", "/")], operation: "server GET /", call: "" }
+        Sort { kind: 2, child: true, name: "GET", attributes: [("http.route", "/a/{id}"), ("server.address", "me")], operation: "server GET /a/{id}", call: "" }
+        Sort { kind: 5, child: true, name: "orders", attributes: [("messaging.system", "kafka")], operation: "consumer orders", call: "" }
+        Sort { kind: 1, child: false, name: "tick", attributes: [], operation: "own tick", call: "" }
+        Sort { kind: 1, child: true, name: "inside", attributes: [], operation: "", call: "" }
+        Sort { kind: 3, child: true, name: "SELECT a", attributes: [("db.system.name", "postgresql"), ("db.namespace", "shop")], operation: "", call: "database postgresql shop" }
+        Sort { kind: 3, child: true, name: "SELECT b", attributes: [("db.system", "postgresql"), ("db.name", "shop")], operation: "", call: "database postgresql shop" }
+        Sort { kind: 4, child: true, name: "send", attributes: [("messaging.system", "kafka"), ("messaging.destination.name", "orders")], operation: "", call: "queue kafka orders" }
+        Sort { kind: 3, child: false, name: "POST", attributes: [("url.full", "https://bank.example:8/pay?x=1")], operation: "own POST", call: "service bank.example:8" }
+        Sort { kind: 3, child: true, name: "ask", attributes: [("peer.service", "pay")], operation: "", call: "service pay" }
+    ]
+}
+
+/// One service in detail, against what was sent (D16).
+priv fn one_service(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let r = std.rand.seeded(16)
+    let s = Server.start(program, folder)?
+    let all = sorts()
+    // Service, environment, which sort, how long, and whether it failed.
+    let sent: Vec<(str, str, u64, u64, bool)> = []
+    {
+        errdefer s.kill()
+        for n in 0u64..300 {
+            let (service, place) = (["shop", "pay"][r.below(2)].clone(), ["live", "test"][r.below(2)].clone())
+            let some: Vec<str> = []
+            for i in 0..1 + r.below(8) {
+                let (which, took_ns, failed) = (r.below(all.len()), std.rand.splitmix_mix(r.next()) >> (36 + r.below(18)).to_u32(), r.below(5) == 0)
+                let x = all[which].clone()
+                let attributes = std.text.join(["{\"key\":\"$k\",\"value\":{\"stringValue\":\"$v\"}}" for (k, v) in x.attributes], ",")
+                some.push(span_of(wall_ns(), took_ns, x.name, n * 10 + i, x.child, x.kind, if failed { 2 } else { 0 }).replace("\"status\":", "\"attributes\":[$attributes],\"status\":"))
+                sent.push((service.clone(), place.clone(), which, took_ns, failed))
+            }
+            s.send("/v1/traces", spans("$service|$place|3.1", some))?
+        }
+        pause(1_200)
+    }
+    s.end()?
+    for (service, place, words) in [("shop", "", "service shop"), ("pay", "test", "service pay --env test"), ("shop", "live", "service --service shop --since 1h --env live")] {
+        let doc = asked(program, folder, words)?
+        must(text_at(doc, "version") == "3.1" && text_at(doc, "environments") == (if place == "" { "[\"live\",\"test\"]" } else { "[\"$place\"]" }), "D16: ${cut(std.text.show(doc))}")?
+        for (list, kind) in [("operations", "kind"), ("calls", "to")] {
+            let want: Vec<(str, u64, u64, Vec<u64>)> = []
+            let everything: u64 = 0
+            for (its, at, which, took_ns, failed) in sent {
+                let name = if list == "calls" { all[which].call.clone() } else { all[which].operation.clone() }
+                if its != service || (place != "" && at != place) || name == "" { continue }
+                let i: u64 = 0
+                while i < want.len() && want[i].0 != name { i += 1 }
+                if i == want.len() { want.push((name, 0, 0, [])) }
+                want[i].1 += 1
+                if failed { want[i].2 += 1 }
+                want[i].3.push(took_ns)
+                everything += 1
+            }
+            let got = items_at(doc, list)
+            must(got.len() == want.len() && num(doc, "${list}_in_all.requests") == everything && num(doc, "${list}_not_shown") == 0, "D16: $words: $list: ${std.text.show(got)}")?
+            let before = std.f64.INFINITY
+            for g in got {
+                let part = std.num.parse_f64(text_at(g, "part_of_time")) ?? 9.0
+                must(part <= before, "D16: $words: the order")?
+                before = part
+                let name = "${text_at(g, kind)} ${text_at(g, "name")}"
+                let found = false
+                for (n, count, bad, times) in want {
+                    if n != name { continue }
+                    found = true
+                    let sorted = times.clone()
+                    sorted.sort()
+                    must(num(g, "requests") == count && num(g, "failed") == bad, "D16: $words: $name: ${std.text.show(g)} and not $count, $bad")?
+                    for (field, share) in [("p50_ms_at_most", 50u64), ("p95_ms_at_most", 95), ("p99_ms_at_most", 99)] {
+                        let exact = sorted[std.num.max((count * share + 99) / 100, 1) - 1].to_f64() / 1_000_000.0
+                        let number = std.num.parse_f64(text_at(g, field)) ?? -1.0
+                        must(number >= exact && number <= exact * 1.126 + 0.001, "D16: $name $field: $number for $exact")?
+                    }
+                }
+                must(found, "D16: $words: $name was never sent")?
+            }
+        }
+    }
+    let few = asked(program, folder, "service shop --limit 2")?
+    must(items_at(few, "operations").len() == 2 && num(few, "operations_not_shown") == 3 && num(few, "calls_not_shown") == 2, "D16: the limit: ${cut(std.text.show(few))}")?
+    let words = run(program, ["service", "shop", "--data-dir", folder.clone()], .None)?
+    must(words.code == 0 && words.out.contains("database postgresql shop") && words.out.contains("GET /a/{id}"), "D16: ${words.out}")?
+    must(run(program, ["service", "--data-dir", folder.clone()], .None)?.code == 2 && run(program, ["service", "none", "--data-dir", folder.clone()], .None)?.err.contains("no requests or calls"), "D16: without a name, and an unknown one")?
+}
+
+pub fn check_search(program: str, root: str) -> bool needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let a = told("searches and services, against going through everything", try alike(program, "$root/search"))
+    let b = told("wrong times", try wrong_times(program, "$root/search"))
+    let c = told("environments and deploys", try deployed(program, "$root/deploys"))
+    let d = told("one service in detail", try one_service(program, "$root/detail"))
+    a && b && c && d
+}

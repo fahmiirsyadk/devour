@@ -1,0 +1,126 @@
+/// Judging what was stored (SPEC W1-W3, W5, W6). Pure: the caller brings the data and
+/// the time.
+namespace acore
+
+/// Most alerts (SPEC C13), and most series that one of them looks at (W6).
+pub const MAX_ALERTS: u64 = 50
+pub const MAX_ALERT_SERIES: u64 = 1_000
+/// Shortest and longest window (C13).
+pub const MIN_WINDOW_MS: u64 = 10_000
+pub const MAX_WINDOW_MS: u64 = 3_600_000
+
+/// How many logs that fit were received in the last while, by the second.
+pub struct LogWindow {
+    priv within_ms: u64,
+    /// The second since 1970, and how many.
+    priv seconds: Vec<(u64, u64)>,
+}
+
+pub fn LogWindow.new(within_ms: u64) -> LogWindow { LogWindow { within_ms, seconds: [] } }
+
+/// Usually `at` is the newest; a clock that jumped back is fine too.
+pub fn LogWindow.add(mut w: LogWindow, at: Millis, logs: u64) {
+    if logs == 0 { return }
+    let second = at.ms / 1_000
+    let i = w.seconds.len()
+    while i > 0 {
+        i -= 1
+        if w.seconds[i].0 == second { w.seconds[i].1 += logs; return }
+        if w.seconds[i].0 < second { break }
+    }
+    w.seconds.push((second, logs))
+    w.seconds.sort_by { a, b => a.0.cmp(b.0) }
+}
+
+/// Counts what is not too old, and forgets the rest. What came later than `now` counts,
+/// because only a clock that jumped can bring that.
+pub fn LogWindow.count(mut w: LogWindow, now: Millis) -> u64 {
+    let oldest = now.ms.saturating_sub(w.within_ms) / 1_000
+    w.seconds.retain { x => x.0 >= oldest }
+    let n: u64 = 0
+    for (_, logs) in w.seconds { n += logs }
+    n
+}
+
+/// What a look at the data says. `Unknown` changes nothing (W3).
+@derive(Copy, std.Eq, std.Show)
+pub enum Judged { Fine, Broken, Unknown }
+
+/// `behind`: not everything that is stored was counted, so there may be more (W5).
+pub fn judge_logs(count: u64, at_least: u64, behind: bool) -> Judged {
+    if count >= at_least { .Broken } else if behind { .Unknown } else { .Fine }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Limit { Above(f64), Below(f64) }
+
+pub fn Limit.broken_by(l: Limit, v: f64) -> bool { match l { .Above(x) => v > x, .Below(x) => v < x } }
+
+/// `values` are the last known ones of the series that are not silent. Returns which one
+/// is furthest over the limit, too.
+pub fn judge_values(values: [f64], limit: Limit, without_data: bool, behind: bool) -> (Judged, Option<u64>) {
+    if behind { return (.Unknown, .None) }
+    if values.len() == 0 { return (if without_data { .Broken } else { .Unknown }, .None) }
+    let worst: u64 = 0
+    for i in 0..values.len() {
+        let further = match limit { .Above(_) => values[i] > values[worst], .Below(_) => values[i] < values[worst] }
+        if further { worst = i }
+    }
+    if limit.broken_by(values[worst]) { (.Broken, .Some(worst)) } else { (.Fine, .None) }
+}
+
+/// What an alert can say about requests (W9).
+@derive(Copy, std.Eq, std.Show)
+pub enum RequestMeasure { P50, P95, P99, FailedPercent, PerSecond }
+
+/// Services that one alert looks at.
+pub const MAX_ALERT_SERVICES: u64 = 200
+/// Into how many parts a window is cut.
+priv const WINDOW_PARTS: u64 = 60
+
+priv struct RequestPart { priv part: u64, priv requests: u64 = 0, priv failed: u64 = 0, priv took: Vec<(u64, u64)> = [] }
+
+/// The requests of one service in the last while.
+pub struct RequestWindow { priv within_ms: u64, priv parts: Vec<RequestPart> = [] }
+
+pub fn RequestWindow.new(within_ms: u64) -> RequestWindow { RequestWindow { within_ms } }
+
+priv fn RequestWindow.part_ms(w: RequestWindow) -> u64 { std.num.max(w.within_ms / WINDOW_PARTS, 1_000) }
+
+/// `took` are the counts by `bucket_of`.
+pub fn RequestWindow.add(mut w: RequestWindow, at: Millis, requests: u64, failed: u64, took: [u64]) {
+    if requests == 0 { return }
+    let part = at.ms / w.part_ms()
+    let i = w.parts.len()
+    for k in 0..w.parts.len() { if w.parts[k].part == part { i = k } }
+    if i == w.parts.len() { w.parts.push(RequestPart { part }) }
+    w.parts[i].requests += requests
+    w.parts[i].failed += failed
+    for b in 0..took.len {
+        if took[b] == 0 { continue }
+        let known = false
+        for k in 0..w.parts[i].took.len() { if w.parts[i].took[k].0 == b { w.parts[i].took[k].1 += took[b]; known = true; break } }
+        if !known { w.parts[i].took.push((b, took[b])) }
+    }
+}
+
+/// `None` when there are too few to say something. Forgets what is too old; what seems to come
+/// from later stays, as in `LogWindow.count`.
+pub fn RequestWindow.value(mut w: RequestWindow, now: Millis, what: RequestMeasure, at_least: u64) -> Option<f64> {
+    let oldest = now.ms.saturating_sub(w.within_ms) / w.part_ms()
+    w.parts.retain { p => p.part >= oldest }
+    let (requests, failed) = (0u64, 0u64)
+    for p in w.parts { requests += p.requests; failed += p.failed }
+    let few = requests < std.num.max(at_least, 1)
+    let share: f64 = match what {
+        .PerSecond => return .Some(requests.to_f64() * 1_000.0 / w.within_ms.to_f64()),
+        _ if few => return .None,
+        .FailedPercent => return .Some(failed.to_f64() * 100.0 / requests.to_f64()),
+        .P50 => 0.5, .P95 => 0.95, .P99 => 0.99,
+    }
+    let all = Vec.filled<u64>(BUCKETS, 0u64)
+    for p in w.parts { for (b, n) in p.took { if b < BUCKETS { all[b] += n } } }
+    if took_at_most(all, share) is .Some(ns) { .Some(ns.to_f64() / 1_000_000.0) } else { .None }
+}
+
+pub fn RequestWindow.is_empty(w: RequestWindow) -> bool { w.parts.is_empty() }

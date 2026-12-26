@@ -1,0 +1,104 @@
+namespace devour.tests
+
+const S: u64 = 1_000_000_000
+
+priv fn point(name: str, at: u64, v: f64) -> aingest.PointEntry {
+    aingest.PointEntry { name: name.clone(), service: "shop", time_ns: at * S, start_ns: 5 * S, value: .Some(aingest.float_value(v)), number: v }
+}
+
+/// A growing sum with these points, as they are received: the newest first.
+priv fn growing(points: Vec<(u64, u64, f64)>, delta: bool) -> devour.Series {
+    let all = [aingest.PointEntry { name: "n", start_ns: start * S, time_ns: at * S, kind: .Sum, monotonic: true, temporality: if delta { .Delta } else { .Cumulative }, value: .Some(aingest.float_value(v)), number: v } for (start, at, v) in points]
+    let n = all.len()
+    let s = devour.Series.new(all[n - 1])
+    for i in 1..n { s.add(all[n - 1 - i], 240) }
+    s
+}
+
+test "D9: a rate only where it is sure" {
+    let s = growing([(5, 10, 100.0), (5, 20, 150.0), (5, 20, 150.0), (5, 30, 150.0), (32, 40, 8.0), (32, 50, 28.0), (32, 60, 20.0)], false)
+    // The restart at 32 and the fall at 60 are no rates.
+    assert s.plot() == [(10 * S, .None), (20 * S, .Some(5.0)), (30 * S, .Some(0.0)), (40 * S, .None), (50 * S, .Some(2.0)), (60 * S, .None)]
+    assert s.per_second() is .None
+    assert growing([(5, 10, 100.0), (5, 20, 150.0)], false).per_second() == .Some(5.0)
+    assert growing([(10, 20, 30.0)], true).per_second() == .Some(3.0) && growing([(0, 20, 30.0)], true).per_second() is .None
+    assert growing([(5, 10, 100.0)], false).per_second() is .None
+    let nan = std.f64.INFINITY - std.f64.INFINITY
+    for odd in [nan, std.f64.INFINITY] { assert growing([(5, 10, 1.0), (5, 20, odd)], false).per_second() is .None && growing([(5, 10, odd), (5, 20, 1.0)], false).per_second() is .None && growing([(5, 20, odd)], true).per_second() is .None }
+    let unsaid = growing([(5, 10, 1.0), (5, 20, 2.0)], false)
+    unsaid.newest.temporality = .Unset
+    assert unsaid.per_second() is .None && unsaid.plot() == [(10 * S, .None), (20 * S, .None)]
+}
+
+/// The key of a series whose attributes are named in `names`; a capital has a number.
+priv fn key_with(names: str, name: str, service: str, kind: aingest.MetricType) -> str {
+    let e = aingest.PointEntry { name: name.clone(), service: service.clone(), kind }
+    for c in names.chars() {
+        let key = ""
+        std.text.push_char(mut key, c)
+        e.attributes.push(aingest.Attribute { key: std.text.ascii_lower_str(key), value: aingest.AttributeValue { text: "1", quoted: c >= 'a' } })
+    }
+    devour.series_key(e)
+}
+
+test "D7: a series is the same with its attributes in another order, and no other" {
+    let key = key_with("ab", "n", "shop", .Gauge)
+    assert key == key_with("ba", "n", "shop", .Gauge)
+    for other in [key_with("a", "n", "shop", .Gauge), key_with("aa", "n", "shop", .Gauge), key_with("Ab", "n", "shop", .Gauge), key_with("ab", "m", "shop", .Gauge), key_with("ab", "n", "pay", .Gauge), key_with("ab", "n", "shop", .Sum)] {
+        assert other != key
+    }
+}
+
+test "D10: the bucket with the percentile, and none above the last bound" {
+    let e = aingest.PointEntry { kind: .Histogram, bounds: [10.0, 25.0], counts: [90, 5, 5] }
+    assert e.at_most(0.5) == .Some(10.0) && e.at_most(0.9) == .Some(10.0) && e.at_most(0.95) == .Some(25.0) && e.at_most(0.99) is .None
+    assert aingest.PointEntry { kind: .Histogram, bounds: [10.0], counts: [1] }.at_most(0.5) is .None
+}
+
+test "T11: numbers for the eye" {
+    for (v, want) in [(0.0f64, "0"), (0.0312, "0.0312"), (0.26349774, "0.2635"), (1.0, "1"), (12.5, "12.5"), (99.996, "100"), (1240.0, "1240"), (-3.25, "-3.25"), (52045.0, "52.05k"), (3_210_000.0, "3.21M"), (2.0e9, "2G")] {
+        assert devour.short_number(v) == want
+    }
+    assert devour.amount(241_172_480.0, "By") == "230 MiB" && devour.amount(12.0, "By") == "12 B" && devour.amount(33.9, "ms") == "33.9 ms" && devour.amount(4.0, "{request}") == "4 request" && devour.amount(0.5, "1") == "0.5"
+}
+
+test "T11: small bars, with gaps where nothing is known" {
+    assert devour.spark([(1, .Some(0.0)), (2, .None), (3, .Some(7.0)), (4, .Some(3.5))], 6) == "  ▁ █▅"
+    assert devour.spark([(1, .Some(2.0)), (2, .Some(2.0))], 2) == "▅▅" && devour.spark([], 2) == "  "
+}
+
+priv fn some_series() -> Vec<devour.Series> {
+    let mem = devour.Series.new(point("mem", 60, 9.0))
+    for i in 1u64..60 { mem.add(point("mem", 60 - i, if i % 9 == 4 { 0.0 } else { (i % 7).to_f64() }), 240) }
+    [growing([(5, 10, 1.0), (5, 20, 9.0)], false), devour.Series.new(point("alone", 1, 3.0)), mem]
+}
+
+test "T11: the list, the chosen one, and its chart, at any size" {
+    let t = devour.Tui.new(100, 24)
+    assert t.on_key('3', false) is .Reload && t.view == .Metrics
+    assert has(screen(mut t, 100, 24), "No metrics")
+    t.show_metrics(some_series())
+    let s = screen(mut t, 100, 24)
+    assert s[7].contains("0.8/s") && s[8].contains("alone") && s[9].contains("mem") && s[9].contains("█") && s[23].contains("chart")
+    press(mut t, "jj")
+    // The chosen one stays chosen when others come before it.
+    let more: Vec<devour.Series> = [devour.Series.new(point("aaa", 1, 1.0))]
+    for x in some_series() { if x.newest.name != "alone" { more.push(x.clone()) } }
+    t.show_metrics(more)
+    assert t.cursor == 2 && t.on_key(terminal.KEY_ENTER, false) is .Nothing
+    let chart = screen(mut t, 100, 24)
+    assert chart[1].contains("mem") && chart[3].contains("9") && has(chart, "00:00:01") && has(chart, "00:01:00") && has(chart, "60 points")
+    let lit: u64 = 0
+    for l in chart { for c in l.chars() { if c > 0x2800 && c < 0x2900 { lit += 1 } } }
+    assert lit > 40
+    for which in 0u64..3 {
+        for cols in [40u64, 41, 90, 250] { for rows in [8u64, 9, 12, 60] { for l in screen(mut t, cols, rows) { assert l.str_width() <= cols } } }
+        let _ = t.on_key(terminal.KEY_ESCAPE, false)
+        press(mut t, "k")
+        for cols in [40u64, 41, 90, 250] { for rows in [8u64, 9, 60] { for l in screen(mut t, cols, rows) { assert l.str_width() <= cols } } }
+        let _ = t.on_key(terminal.KEY_ENTER, false)
+    }
+    // Gone meanwhile.
+    t.show_metrics([])
+    assert has(screen(mut t, 100, 24), "nothing in the last hour")
+}

@@ -1,0 +1,146 @@
+namespace acore
+
+/// Largest queue capacity (SPEC C4).
+pub const MAX_QUEUE_CAPACITY: u64 = 1_000_000
+
+/// What happens when an item arrives and the ring is full.
+@derive(Copy, std.Eq, std.Show)
+pub enum OverflowPolicy {
+    /// Refuse the new item. Accepted items are never dropped (Q2). Default.
+    Reject,
+    /// Accept the new item and drop the oldest one, counted (Q3).
+    DropOldest,
+}
+
+/// The text is not an overflow policy (C4).
+@derive(std.Eq, std.Show)
+pub struct UnknownOverflowPolicy { pub text: str }
+
+pub fn UnknownOverflowPolicy.message(e: UnknownOverflowPolicy) -> str {
+    "unknown overflow policy `${e.text}`, expected `reject` or `drop_oldest`"
+}
+
+pub fn OverflowPolicy.default() -> OverflowPolicy { .Reject }
+
+/// Reads the config word: `reject` or `drop_oldest`, nothing else (C4).
+pub fn OverflowPolicy.parse(text: str) -> OverflowPolicy fails { UnknownOverflowPolicy } {
+    if text == "reject" { return .Reject }
+    if text == "drop_oldest" { return .DropOldest }
+    fail UnknownOverflowPolicy { text: text.clone() }
+}
+
+/// The config word for this policy; `parse` reads it back.
+pub fn OverflowPolicy.name(p: OverflowPolicy) -> str {
+    match p { .Reject => "reject", .DropOldest => "drop_oldest" }
+}
+
+/// The capacity is not in `1..=MAX_QUEUE_CAPACITY` (C4).
+@derive(Copy, std.Eq, std.Show)
+pub struct CapacityOutOfRange { pub capacity: u64 }
+
+pub fn CapacityOutOfRange.message(e: CapacityOutOfRange) -> str {
+    "queue capacity ${e.capacity} is outside 1..=${MAX_QUEUE_CAPACITY}"
+}
+
+/// Result of `Ring.push`. Copies only when `T` does.
+@derive(Copy, std.Eq, std.Show)
+pub enum Push<T> {
+    Accepted,
+    /// Full under `Reject`: here is the item back, untouched.
+    Rejected(T),
+    /// Full under `DropOldest`: the new item is in, this one is out.
+    AcceptedDroppedOldest(T),
+}
+
+/// Running totals. `accepted == taken + dropped + len` always holds (Q4).
+@derive(Copy, std.Eq, std.Show)
+pub struct Counters {
+    pub accepted: u64 = 0,
+    pub rejected: u64 = 0,
+    pub dropped: u64 = 0,
+    pub taken: u64 = 0,
+}
+
+/// First-in first-out buffer with a fixed number of slots, all allocated by
+/// `Ring.new` (Q1, P2). Items are moved, never cloned.
+pub struct Ring<T: Discard> {
+    priv slots: Vec<Option<T>>,
+    /// Slot of the oldest item.
+    priv head: u64,
+    priv count: u64,
+    priv policy: OverflowPolicy,
+    priv counters: Counters,
+}
+
+/// `capacity` must be in `1..=MAX_QUEUE_CAPACITY` (C4).
+pub fn Ring.new<T>(capacity: u64, policy: OverflowPolicy) -> Ring<T> fails { CapacityOutOfRange } {
+    if capacity < 1 || capacity > MAX_QUEUE_CAPACITY { fail CapacityOutOfRange { capacity } }
+    let slots = Vec.with_capacity<Option<T>>(capacity)
+    for _ in 0..capacity { slots.push(.None) }
+    Ring { slots, head: 0, count: 0, policy, counters: Counters {} }
+}
+
+/// Adds the newest item; when full, does what the policy says (Q1-Q3).
+pub fn Ring.push<T: std.Storable>(mut r: Ring<T>, move item: T) -> Push<T> {
+    if r.count < r.slots.len() {
+        r.put(move item)
+        return .Accepted
+    }
+    match r.policy {
+        .Reject => {
+            r.counters.rejected += 1
+            .Rejected(item)
+        }
+        .DropOldest => match r.pop_oldest() {
+            .Some(old) => {
+                r.put(move item)
+                r.counters.dropped += 1
+                .AcceptedDroppedOldest(old)
+            }
+            // Cannot happen: a full ring has at least one item.
+            .None => {
+                r.counters.rejected += 1
+                .Rejected(item)
+            }
+        },
+    }
+}
+
+/// Takes the oldest item.
+pub fn Ring.take<T: std.Storable>(mut r: Ring<T>) -> Option<T> {
+    let item = r.pop_oldest()
+    if item.is_some() { r.counters.taken += 1 }
+    item
+}
+
+/// Refuses an item that the caller did not offer, because of its size (Q5).
+pub fn Ring.refuse<T>(mut r: Ring<T>) { r.counters.rejected += 1 }
+
+/// Drops the oldest item to make room for a newer one (Q3, Q5).
+pub fn Ring.discard<T: std.Storable>(mut r: Ring<T>) -> Option<T> {
+    let item = r.pop_oldest()
+    if item.is_some() { r.counters.dropped += 1 }
+    item
+}
+
+pub fn Ring.len<T>(r: Ring<T>) -> u64 { r.count }
+pub fn Ring.is_empty<T>(r: Ring<T>) -> bool { r.count == 0 }
+pub fn Ring.capacity<T>(r: Ring<T>) -> u64 { r.slots.len() }
+pub fn Ring.policy<T>(r: Ring<T>) -> OverflowPolicy { r.policy }
+pub fn Ring.counters<T>(r: Ring<T>) -> Counters { r.counters }
+
+/// Stores an item in the first free slot. The ring must not be full.
+priv fn Ring.put<T: std.Storable>(mut r: Ring<T>, move item: T) {
+    let tail = (r.head + r.count) % r.slots.len()
+    r.slots[tail] = .Some(item)
+    r.count += 1
+    r.counters.accepted += 1
+}
+
+priv fn Ring.pop_oldest<T: std.Storable>(mut r: Ring<T>) -> Option<T> {
+    if r.count == 0 { return .None }
+    let item = std.mem.replace(mut r.slots[r.head], .None)
+    r.head = (r.head + 1) % r.slots.len()
+    r.count -= 1
+    item
+}

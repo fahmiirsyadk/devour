@@ -1,0 +1,154 @@
+/// The metrics view of `devour tui`: a line for each series, and a chart of one (T11).
+namespace devour
+
+/// For the eye: `By` in steps of 1024, everything else in short.
+pub fn amount(v: f64, unit: str) -> str {
+    if unit == "By" {
+        let x = v
+        for name in ["B", "KiB", "MiB", "GiB"] {
+            if x < 1024.0 && x > -1024.0 { return "${short_number(x)} $name" }
+            x = x / 1024.0
+        }
+        return "${short_number(x)} TiB"
+    }
+    "${short_number(v)}${unit_text(unit)}"
+}
+
+/// What the chart shows of `v`: a rate for a growing sum.
+fn Series.amount(s: Series, v: f64) -> str { if grows(s.newest) { "${amount(v, s.newest.unit)}/s" } else { amount(v, s.newest.unit) } }
+
+priv fn last_known(plot: Vec<(u64, Option<f64>)>) -> Option<f64> {
+    for i in 0..plot.len() { let (_, v) = plot[plot.len() - 1 - i]; if v.is_some() { return v } }
+    .None
+}
+
+/// The least and the most; both the same for a flat line.
+priv fn extent(plot: Vec<(u64, Option<f64>)>) -> Option<(f64, f64)> {
+    let out: Option<(f64, f64)> = .None
+    for (_, v) in plot {
+        let .Some(x) = v else { continue }
+        out = if out is .Some((low, high)) { .Some((if x < low { x } else { low }, if x > high { x } else { high })) } else { .Some((x, x)) }
+    }
+    out
+}
+
+/// Where `v` is between `low` and `high`, 0 to 1.
+priv fn place(v: f64, low: f64, high: f64) -> f64 { if high > low { (v - low) / (high - low) } else { 0.5 } }
+
+/// The last `cells` points as small bars.
+pub fn spark(plot: Vec<(u64, Option<f64>)>, cells: u64) -> str {
+    let from = plot.len().saturating_sub(cells)
+    let shown = plot[from..].to_vec()
+    let out = ""
+    for _ in shown.len()..cells { out.push(" ") }
+    let .Some((low, high)) = extent(shown) else { for _ in shown { out.push(" ") }; return out }
+    let bars: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    for (_, v) in shown {
+        if v is .Some(x) { out.push(bars[std.num.min((place(x, low, high) * 7.0 + 0.5).to_u64(), 7)]) } else { out.push(" ") }
+    }
+    out
+}
+
+/// `method=GET code=200`
+priv fn labels(e: aingest.PointEntry) -> str {
+    let out = ""
+    for a in e.attributes { out.push("${if out == "" { "" } else { " " }}${plain(a.key)}=${plain(a.value.text)}") }
+    out
+}
+
+fn Tui.paint_metrics(mut t: Tui, mut g: terminal.Grid) {
+    if t.metrics.is_empty() {
+        put(mut g, 1, 2, g.cols, if t.search != "" { "Nothing found." } else if t.stopped { "Nothing found yet, and not all was searched." } else { "No metrics in the last hour." }, style(.Soft, false))
+        return
+    }
+    let room = t.room()
+    t.top = scrolled(t.top, t.cursor, room, t.metrics.len())
+    let cols = g.cols
+    let cells = std.num.min(cols / 5, 30)
+    let values = cols - cells - 2
+    let names = values.saturating_sub(if cols >= 70 { 19 } else { 13 })
+    for i in 0..std.num.min(room, t.metrics.len() - t.top) {
+        let s = t.metrics[t.top + i].clone()
+        let y = 2 + i
+        let chosen = t.top + i == t.cursor
+        if chosen { terminal.clear_rect(mut g, terminal.rect(0, y, cols, 1), style(.Usual, true)) }
+        let plot = s.plot()
+        let x = put_to(mut g, 1, y, names, plain(s.newest.name), style(.Usual, chosen)) + 1
+        x = put_to(mut g, x, y, names, labels(s.newest), style(.Soft, chosen)) + 1
+        if cols >= 90 { put(mut g, x, y, names, plain(s.newest.service), style(.Soft, chosen)) }
+        let now = if last_known(plot) is .Some(v) { s.amount(v) } else { "-" }
+        put(mut g, std.num.max(names + 1, values.saturating_sub(now.str_width() + 1)), y, values, now, style(.Usual, chosen))
+        put(mut g, values, y, cols, spark(plot, cells), style(.Usual, chosen))
+    }
+}
+
+priv fn paint_chart_page(s: Series, mut g: terminal.Grid) {
+    let e = s.newest.clone()
+    let plot = s.plot()
+    let cols = g.cols
+    let x = put_to(mut g, 1, 1, cols, plain(e.name), style(.Bold, false)) + 2
+    put(mut g, x, 1, cols, "${plain(e.service)}  ${labels(e)}", style(.Soft, false))
+    // Below the chart: when, what it is, and all of the newest point.
+    let below = std.num.min(g.rows.saturating_sub(6), 4)
+    let high = g.rows - 4 - below
+    if extent(plot) is .Some((low, most)) && high >= 2 {
+        let (top, bottom) = (s.amount(most), s.amount(low))
+        let left = std.num.min(std.num.max(top.str_width(), bottom.str_width()) + 2, cols / 3)
+        put(mut g, 1, 3, left, top, style(.Soft, false))
+        if most > low { put(mut g, 1, 2 + high, left, bottom, style(.Soft, false)) }
+        paint_line(mut g, plot, low, most, left, 3, cols - left - 1, high)
+        let (from, _) = plot[0]
+        let (until, _) = plot[plot.len() - 1]
+        put(mut g, left, 3 + high, cols, seconds_text(from), style(.Soft, false))
+        let end = seconds_text(until)
+        if cols > left + 20 { put(mut g, cols - 1 - end.str_width(), 3 + high, cols, end, style(.Soft, false)) }
+    } else {
+        put(mut g, 1, 3, cols, if grows(e) { "A rate needs two points, and there is one." } else { "No value to draw yet." }, style(.Soft, false))
+    }
+    let y = 4 + high
+    let kind = "${e.kind.text()}${if e.temporality is .Unset { "" } else { ", ${e.temporality.text()}" }}"
+    let lines: [(str, Ink); 3] = [("${s.plotted()}, ${plot.len()} points, $kind", .Soft), (point_value(e), .Usual), (plain(e.description), .Soft)]
+    for i in 0..3u64 { if i + 1 < below { let (text, ink) = lines[i].clone(); put(mut g, 1, y + i, cols, text, style(ink, false)) } }
+}
+
+/// `14:05:12`
+priv fn seconds_text(ns: u64) -> str { let all = time_text(ns); if all.len() < 20 { all } else { all[11..19].clone() } }
+
+/// The points as an edge with a field of dots under it (T11). Where nothing is known there is
+/// nothing.
+priv fn paint_line(mut g: terminal.Grid, plot: Vec<(u64, Option<f64>)>, low: f64, high: f64, x: u64, y: u64, cols: u64, rows: u64) {
+    let (w, h) = (cols * 2, rows * 4)
+    let cells = Vec.filled<u32>(cols * rows, 0u32)
+    let (from, _) = plot[0]
+    let (until, _) = plot[plot.len() - 1]
+    let all = std.num.max(until.saturating_sub(from), 1).to_f64()
+    let last: Option<(f64, f64)> = .None
+    let heights: Vec<(u64, u64)> = [(0, 0) for _ in 0..w]
+    for (at, v) in plot {
+        let .Some(value) = v else { last = .None; continue }
+        let px = if until == from { (w / 2).to_f64() } else { at.saturating_sub(from).to_f64() / all * (w - 1).to_f64() }
+        let py = (1.0 - place(value, low, high)) * (h - 1).to_f64()
+        let (bx, by) = last ?? (px, py)
+        let far = std.num.max(distance(px, bx), distance(py, by))
+        for i in 0..=far {
+            let k = if far == 0 { 1.0 } else { i.to_f64() / far.to_f64() }
+            let dx = std.num.min((bx + (px - bx) * k + 0.5).to_u64(), w - 1)
+            let dy = std.num.min((by + (py - by) * k + 0.5).to_u64(), h - 1)
+            heights[dx] = (std.num.max(heights[dx].0, h - dy), 0)
+            let cell = dy / 4 * cols + dx / 2
+            cells[cell] = cells[cell] | dot(dx % 2, dy % 4)
+        }
+        last = .Some((px, py))
+    }
+    // The field, and the edge over it where it is steep.
+    for i in 0..cells.len() {
+        for dx in 0u64..2 { for dy in 0u64..4 {
+            let (px, py) = (i % cols * 2 + dx, i / cols * 4 + dy)
+            let high = heights[px].0
+            if h - py < high && lit(px, py, 0.12 + 0.55 * (h - py).to_f64() / high.to_f64()) { cells[i] = cells[i] | dot(dx, dy) }
+        } }
+        if cells[i] != 0 { terminal.put_char(mut g, x + i % cols, y + i / cols, std.text.Char(0x2800 + cells[i]), style(.Usual, false)) }
+    }
+}
+
+priv fn distance(a: f64, b: f64) -> u64 { (if a > b { a - b } else { b - a }).to_u64() + 1 }

@@ -1,0 +1,237 @@
+/// Reads metrics back from stored requests (SPEC D7-D10).
+namespace aingest
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MetricType { Gauge, Sum, Histogram, ExponentialHistogram, Summary }
+
+pub fn MetricType.text(t: MetricType) -> str {
+    match t { .Gauge => "gauge", .Sum => "sum", .Histogram => "histogram", .ExponentialHistogram => "exponential_histogram", .Summary => "summary" }
+}
+
+/// Whether each point counts from its start, or only since the one before.
+@derive(Copy, std.Eq, std.Show)
+pub enum Temporality { Unset, Delta, Cumulative }
+
+pub fn Temporality.text(t: Temporality) -> str { match t { .Unset => "", .Delta => "delta", .Cumulative => "cumulative" } }
+
+/// One point of one series.
+pub struct PointEntry {
+    pub time_ns: u64 = 0,
+    pub start_ns: u64 = 0,
+    pub service: str = "",
+    pub environment: str = "",
+    pub version: str = "",
+    pub name: str = "",
+    pub unit: str = "",
+    pub description: str = "",
+    pub kind: MetricType = .Gauge,
+    pub temporality: Temporality = .Unset,
+    /// The sum can only grow.
+    pub monotonic: bool = false,
+    /// Of a gauge or a sum, as it was sent. `None` when the sender had no value (D8).
+    pub value: Option<AttributeValue> = .None,
+    /// The same for calculating.
+    pub number: f64 = 0.0,
+    /// Of the other types.
+    pub count: u64 = 0,
+    pub sum: Option<f64> = .None,
+    pub min: Option<f64> = .None,
+    pub max: Option<f64> = .None,
+    /// `counts` has one more: what is above the last bound.
+    pub bounds: Vec<f64> = [],
+    pub counts: Vec<u64> = [],
+    /// Of a summary: which part of all values is at most how much.
+    pub quantiles: Vec<(f64, f64)> = [],
+    pub attributes: Vec<Attribute> = [],
+}
+
+/// The points in one stored request that `filter` keeps, in the order in which they were
+/// sent.
+pub fn read_points(encoding: acore.Encoding, body: [u8], filter: Filter) -> Vec<PointEntry> fails { Invalid } {
+    let out: Vec<PointEntry> = []
+    match to_protobuf_if_json(.Metrics, encoding, body)? {
+        .Some(m) => try { metric_groups(m, filter, mut out)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } },
+        .None => try { metric_groups(body, filter, mut out)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } },
+    }
+    out
+}
+
+priv fn metric_groups(m: [u8], filter: Filter, mut out: Vec<PointEntry>) fails { Why } {
+    let at: u64 = 0
+    while next_part(m, mut at, m.len)? is .Some(group) {
+        if group.number != 1 || group.wire != LENGTH { continue }
+        let from = group_origin(m, group)?
+        if filter.service is .Some(want) && want != from.service { continue }
+        let inner = group.from
+        while next_part(m, mut inner, group.to)? is .Some(scope) {
+            if scope.number != 2 || scope.wire != LENGTH { continue }
+            let metric = scope.from
+            while next_part(m, mut metric, scope.to)? is .Some(p) {
+                if p.number == 2 && p.wire == LENGTH { metric_points(m, p, from, filter, mut out)? }
+            }
+        }
+    }
+}
+
+/// The fields of a metric that hold its points.
+priv fn type_of(number: u32) -> Option<MetricType> {
+    match number { 5 => .Some(.Gauge), 7 => .Some(.Sum), 9 => .Some(.Histogram), 10 => .Some(.ExponentialHistogram), 11 => .Some(.Summary), _ => .None }
+}
+
+priv fn metric_points(m: [u8], metric: Part, from: Origin, filter: Filter, mut out: Vec<PointEntry>) fails { Why } {
+    let common = PointEntry { service: from.service.clone(), environment: from.environment.clone(), version: from.version.clone() }
+    // A metric holds one of the types: the last one.
+    let data: Option<Part> = .None
+    let at = metric.from
+    while next_part(m, mut at, metric.to)? is .Some(p) {
+        match p.number {
+            1 => common.name = text_of(m, p)?,
+            2 => common.description = text_of(m, p)?,
+            3 => common.unit = text_of(m, p)?,
+            n => if type_of(n) is .Some(kind) { common.kind = kind; data = .Some(p) },
+        }
+    }
+    let .Some(d) = data else { return }
+    if filter.name is .Some(want) && want != common.name { return }
+    if filter.contains is .Some(part) && !common.name.contains(part) { return }
+    at = d.from
+    while next_part(m, mut at, d.to)? is .Some(p) {
+        if p.number == 2 { common.temporality = match p.value { 1 => .Delta, 2 => .Cumulative, _ => .Unset } }
+        if p.number == 3 { common.monotonic = p.value != 0 }
+    }
+    at = d.from
+    while next_part(m, mut at, d.to)? is .Some(p) {
+        if p.number != 1 || p.wire != LENGTH { continue }
+        let e = common.clone()
+        match common.kind {
+            .Gauge | .Sum => number_point(m, p, mut e)?,
+            .Histogram => histogram_point(m, p, mut e)?,
+            .ExponentialHistogram => exponential_point(m, p, mut e)?,
+            .Summary => summary_point(m, p, mut e)?,
+        }
+        if e.environment == "" { e.environment = environment_of(e.attributes) }
+        if filter.environment is .Some(want) && want != e.environment { continue }
+        out.push(move e)
+    }
+}
+
+/// The sender had nothing to report at this time (bit 0 of the flags).
+priv const NO_VALUE: u64 = 1
+
+priv fn number_point(m: [u8], point: Part, mut e: PointEntry) fails { Why } {
+    let flags: u64 = 0
+    let at = point.from
+    while next_part(m, mut at, point.to)? is .Some(p) {
+        match p.number {
+            2 => e.start_ns = p.value,
+            3 => e.time_ns = p.value,
+            4 => {
+                e.number = std.f64.from_bits(p.value)
+                e.value = .Some(float_value(e.number))
+            }
+            6 => {
+                e.number = signed(p.value)
+                e.value = .Some(integer_value(p.value))
+            }
+            7 => e.attributes.push(attribute(m, p)?),
+            8 => flags = p.value,
+            _ => (),
+        }
+    }
+    if flags & NO_VALUE != 0 { e.value = .None }
+}
+
+priv fn histogram_point(m: [u8], point: Part, mut e: PointEntry) fails { Why } {
+    let at = point.from
+    while next_part(m, mut at, point.to)? is .Some(p) {
+        match p.number {
+            2 => e.start_ns = p.value,
+            3 => e.time_ns = p.value,
+            4 => e.count = p.value,
+            5 => e.sum = .Some(std.f64.from_bits(p.value)),
+            6 => eights(m, p, mut e.counts),
+            7 => {
+                let bits: Vec<u64> = []
+                eights(m, p, mut bits)
+                for b in bits { e.bounds.push(std.f64.from_bits(b)) }
+            }
+            9 => e.attributes.push(attribute(m, p)?),
+            11 => e.min = .Some(std.f64.from_bits(p.value)),
+            12 => e.max = .Some(std.f64.from_bits(p.value)),
+            _ => (),
+        }
+    }
+}
+
+priv fn exponential_point(m: [u8], point: Part, mut e: PointEntry) fails { Why } {
+    let at = point.from
+    while next_part(m, mut at, point.to)? is .Some(p) {
+        match p.number {
+            1 => e.attributes.push(attribute(m, p)?),
+            2 => e.start_ns = p.value,
+            3 => e.time_ns = p.value,
+            4 => e.count = p.value,
+            5 => e.sum = .Some(std.f64.from_bits(p.value)),
+            12 => e.min = .Some(std.f64.from_bits(p.value)),
+            13 => e.max = .Some(std.f64.from_bits(p.value)),
+            _ => (),
+        }
+    }
+}
+
+priv fn summary_point(m: [u8], point: Part, mut e: PointEntry) fails { Why } {
+    let at = point.from
+    while next_part(m, mut at, point.to)? is .Some(p) {
+        match p.number {
+            2 => e.start_ns = p.value,
+            3 => e.time_ns = p.value,
+            4 => e.count = p.value,
+            5 => e.sum = .Some(std.f64.from_bits(p.value)),
+            6 => {
+                let (part, value) = (0.0f64, 0.0f64)
+                let inner = p.from
+                while next_part(m, mut inner, p.to)? is .Some(q) {
+                    if q.number == 1 { part = std.f64.from_bits(q.value) }
+                    if q.number == 2 { value = std.f64.from_bits(q.value) }
+                }
+                e.quantiles.push((part, value))
+            }
+            7 => e.attributes.push(attribute(m, p)?),
+            _ => (),
+        }
+    }
+}
+
+/// Numbers of eight bytes, one by one or packed together.
+priv fn eights(m: [u8], p: Part, mut out: Vec<u64>) {
+    if p.wire != LENGTH { out.push(p.value); return }
+    let at = p.from
+    while at + 8 <= p.to { out.push(std.bytes.load_u64_le(m, at)); at += 8 }
+}
+
+priv fn signed(bits: u64) -> f64 { if bits > 0x7fff_ffff_ffff_ffff { -(0u64.wrapping_sub(bits)).to_f64() } else { bits.to_f64() } }
+
+/// A number as JSON has it (D2): text when it is not exact there, or NaN.
+priv fn from_json(out: std.bytes.Bytes) -> AttributeValue {
+    let text = std.bytes.to_str(out) ?? ""
+    if text.len() >= 2 && text.byte(0) == '"' { return AttributeValue { text: text[1..text.len() - 1].clone(), quoted: true } }
+    AttributeValue { text, quoted: false }
+}
+
+pub fn float_value(v: f64) -> AttributeValue { let out = std.bytes.Bytes.new(); put_float(mut out, v); from_json(out) }
+
+pub fn integer_value(bits: u64) -> AttributeValue { let out = std.bytes.Bytes.new(); put_integer(mut out, bits); from_json(out) }
+
+/// The upper bound of the bucket that holds the value below which `part` of all values
+/// are (D10). `None` without buckets, or when it is above the last bound.
+pub fn PointEntry.at_most(e: PointEntry, part: f64) -> Option<f64> {
+    let all: u64 = 0
+    for c in e.counts { all = all.saturating_add(c) }
+    if all == 0 || e.counts.len() != e.bounds.len() + 1 { return .None }
+    let below: u64 = 0
+    for i in 0..e.bounds.len() {
+        below = below.saturating_add(e.counts[i])
+        if below.to_f64() >= part * all.to_f64() { return .Some(e.bounds[i]) }
+    }
+    .None
+}

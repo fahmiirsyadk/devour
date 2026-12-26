@@ -1,0 +1,35 @@
+namespace devour.tests
+
+priv const MIB: u64 = 1_048_576
+
+priv fn opened_with(words: str) -> Option<devour.Options> { let args = [w.clone() for w in words.split(" ") if w != ""]; try { .Some(devour.Options.parse(args)?) } catch { _ => .None } }
+
+test "C19: the parts are never more than the whole, and each is large enough" {
+    let usual = opened_with("") ?? { assert false; return }
+    assert usual.memory == 64 * MIB
+    let refused: u64 = 0
+    for body in [1_024u64, 1_048_576, 4_194_304, 33_554_432] {
+        for threads in 1u64..5 {
+            for connections in [4u64, 64, 10_000] {
+                for memory in ["", " --memory 16", " --memory 64", " --memory 700"] {
+                    let words = "--batch 8 --max-body $body --threads $threads --max-connections $connections$memory"
+                    let .Some(o) = opened_with(words) else { assert memory != ""; refused += 1; continue }
+                    let aside = (3 * threads + 2) * body + connections * aingest.FREE_ROOM
+                    assert o.room.arriving + o.room.queued + aside == o.memory
+                    assert o.room.arriving >= body && o.room.arriving <= o.room.queued && o.room.queued >= 2 * o.room.largest && o.room.largest > body
+                    if memory == "" { assert o.memory >= 64 * MIB }
+                }
+            }
+        }
+    }
+    assert refused > 10
+    for bad in ["--memory 15", "--memory 65537", "--memory many", "--memory 16"] { assert opened_with(bad) is .None }
+}
+
+test "H18: what is arriving never goes beyond its limit, and comes back" {
+    let q = devour.IngestQueue.within(4, .Reject, devour.Room { arriving: 100, queued: 1_000, largest: 10 })?
+    assert q.reserve(60) && !q.reserve(41) && q.reserve(40) && !q.reserve(1) && q.arriving() == 100
+    q.give_back(40)
+    assert q.reserve(40) && !q.reserve(std.u64.MAX) && q.arriving() == 100
+    q.release()
+}

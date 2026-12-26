@@ -1,0 +1,150 @@
+/// `devour update` and `release/install.sh`, against releases that are served from here (SPEC V1-V4).
+namespace checks
+
+/// Paths and what is there.
+priv struct Shelf { files: Vec<(str, str)> = [], asked: Vec<str> = [], hang: bool = false, over: bool = false }
+
+priv fn serve_shelf(shelf: std.sync.Mutex<Shelf>, port: std.sync.Channel<u16>) needs { std.sys.Net, std.sys.Clock } {
+    let .Some(listener) = move open_local(port) else { return }
+    defer std.sys.Net.close_quiet(move listener)
+    while !(shelf.with { mut s => s.over }) {
+        let accepted = try std.sys.Net.accept(listener)
+        match move accepted {
+            .Ok(fd) => {
+                std.sys.Net.set_nonblocking(fd, true) ?? ()
+                let input = std.bytes.Bytes.new()
+                let limit = std.sys.Clock.now() + 2_000_000_000
+                while std.sys.Clock.now() < limit && !std.text.from_utf8_lossy(input.view_of()).contains("\r\n\r\n") { if (std.sys.Net.recv_upto(fd, mut input, 65_536) ?? 0) == 0 { pause(2) } }
+                if (shelf.with { mut s => s.hang }) {
+                    let until = std.sys.Clock.now() + 3_000_000_000
+                    while std.sys.Clock.now() < until && !(shelf.with { mut s => s.over }) { pause(20) }
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let words = [w.clone() for w in std.text.from_utf8_lossy(input.view_of()).split(" ")]
+                let path = if words.len() > 1 { words[1].clone() } else { "" }
+                let page = shelf.with { mut s =>
+                    s.asked.push(path.clone())
+                    let found: Option<str> = .None
+                    for (name, text) in s.files { if name == path { found = .Some(text.clone()) } }
+                    found
+                }
+                let text = if page is .Some(p) { "HTTP/1.1 200 OK\r\ncontent-length: ${p.len()}\r\nconnection: close\r\n\r\n$p" } else { "HTTP/1.1 404 x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n" }
+                std.sys.Net.send(fd, std.bytes.of_str(text)) ?? ()
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => pause(5)
+        }
+    }
+}
+
+priv fn asset() -> str { if std.os.host_cpu() is .Aarch64 { "devour-linux-arm64" } else { "devour-linux-x86_64" } }
+
+/// A release whose program is a script that says `says`. `sums` is its checksum list, or the right one.
+priv fn release_of(version: str, says: str, sums: Option<str>) -> Vec<(str, str)> {
+    let program = "#!/bin/sh\necho 'devour $says'\n"
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(program)))
+    let list = if sums is .Some(s) { s.clone() } else { "${std.text.repeat("0", 64)}  install.sh\n$digest  ${asset()}\n" }
+    [("/latest/download/VERSION", "$version\n"), ("/download/v$version/SHA256SUMS", list), ("/download/v$version/${asset()}", program)]
+}
+
+priv fn put_out(shelf: std.sync.Mutex<Shelf>, move files: Vec<(str, str)>) { shelf.with { mut s => s.files = files.clone(); s.asked.clear() } }
+
+priv fn updates(program: str, root: str, shelf: std.sync.Mutex<Shelf>, from: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let folder = "$root/update"
+    std.sys.Fs.make_dir_all(folder) ?? ()
+    let me = "$folder/devour"
+    let _ = std.sys.Fs.copy_file(program, me) ?? 0
+    let own = run(me, ["version"], .None)?.out.trim()["devour ".len()..].clone()
+    let size = (std.sys.Fs.read(me) ?? []).len()
+    must(size > 1_000_000, "no copy of the program")?
+    // Built from source, so it does not know where to look. Other places are refused.
+    let r = run(me, ["update"], .None)?
+    must(r.code == 1 && r.err.contains("built from source"), "V1: ${r.err}")?
+    for bad in ["http://example.com", "ftp://127.0.0.1", "", "http://127.0.0.1.example.com/"] { must(run(me, ["update", "--from", bad.clone()], .None)?.code == 2, "V2: $bad")? }
+    for bad in ["1", "1.2", "1.2.x", "01.2.3", "1.2.3.4", "../1.2.3"] { must(run(me, ["update", "--from", from.clone(), "--version", bad.clone()], .None)?.code == 2, "V1: version $bad")? }
+    for bad in ["0", "601", "x"] { must(run(me, ["update", "--from", from.clone(), "--timeout", bad.clone()], .None)?.code == 2, "V2: timeout $bad")? }
+    // A hanging server hits the download time limit and leaves the program intact (V2, V3).
+    shelf.with { mut s => s.hang = true }
+    let t0 = std.sys.Clock.now()
+    let hung = run(me, ["update", "--from", from.clone(), "--timeout", "1"], .None)?
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+    shelf.with { mut s => s.hang = false }
+    must(hung.code == 1 && hung.err.contains("cannot download") && elapsed_ms < 5_000, "V2: download timeout: ${hung.code} in ${elapsed_ms} ms: ${hung.err}")?
+    must((std.sys.Fs.read(me) ?? []).len() == size, "V3: program after timeout")?
+    // Nothing to do, or only a question.
+    put_out(shelf, release_of(own, own, .None))
+    must(run(me, ["update", "--from", from.clone()], .None)?.out.contains("up to date"), "V1: the same version")?
+    put_out(shelf, release_of("0.0.1", "0.0.1", .None))
+    must(run(me, ["update", "--from", from.clone()], .None)?.out.contains("newer than the release"), "V1: an older one is not taken")?
+    put_out(shelf, release_of("9.10.1", "9.10.1", .None))
+    must(run(me, ["update", "--check", "yes", "--from", from.clone()], .None)?.out.contains("9.10.1 is there"), "V1: --check")?
+    must(shelf.with { mut s => s.asked.clone() } == ["/latest/download/VERSION"], "V1: --check asks only for the version")?
+    // Whatever is wrong, the program stays, and nothing is left beside it.
+    let zeros = std.text.repeat("0", 64)
+    let wrong: Vec<(str, Vec<(str, str)>)> = [
+        ("checksum is wrong", release_of("9.10.1", "9.10.1", .Some("$zeros  ${asset()}\n"))),
+        ("no single checksum", release_of("9.10.1", "9.10.1", .Some("$zeros  other\n"))),
+        ("no single checksum", release_of("9.10.1", "9.10.1", .Some("$zeros  ${asset()}\n$zeros  ${asset()}\n"))),
+        ("does not run here", release_of("9.10.1", "9.9.9", .None)),
+        ("cannot download", [("/latest/download/VERSION", "9.10.1\n")]),
+        ("does not say its version", [("/latest/download/VERSION", "<html>")]),
+        ("cannot download", []),
+    ]
+    for (why, files) in wrong {
+        put_out(shelf, files.clone())
+        let r = run(me, ["update", "--from", from.clone()], .None)?
+        must(r.code == 1 && r.err.contains(why), "V2 V3: $why: ${r.code} ${r.out}${r.err}")?
+        must((std.sys.Fs.read(me) ?? []).len() == size && run(me, ["version"], .None)?.code == 0, "V3: the program after `$why`")?
+        for e in std.sys.Fs.list(folder) ?? [] { must(e.name == "devour", "V3: ${e.name} is left after `$why`")? }
+    }
+    // And a good one, also while the old one runs.
+    let running = Child.start(me, ["serve", "--listen", "127.0.0.1:0", "--data-dir", "$folder/data"])?
+    {
+        errdefer running.kill()
+        let _ = running.line()?
+        put_out(shelf, release_of("9.10.1", "9.10.1", .None))
+        let r = run(me, ["update", "--from", from.clone()], .None)?
+        must(r.code == 0 && r.out.contains("to 9.10.1") && r.out.contains("Restart"), "V4: ${r.out}${r.err}")?
+        must(run(me, ["version"], .None)?.out.trim() == "devour 9.10.1" && run("$me.old", ["version"], .None)?.out.trim() == "devour $own", "V4: both programs")?
+    }
+    running.signal(15)
+    must(running.end()?.code == 0, "V4: the running one")?
+}
+
+priv fn installs(root: str, shelf: std.sync.Mutex<Shelf>, from: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let script = std.sys.Fs.resolve("../release/install.sh") ?? { fail Failed { message: "run this in the folder blood" } }
+    let folder = "$root/bin"
+    let install = "DEVOUR_DIR=$folder DEVOUR_FROM=$from sh $script"
+    let r = run("sh", ["-c", "sh $script"], .None)?
+    must(r.code == 1 && r.err.contains("does not know where"), "V1: ${r.err}")?
+    for (why, files) in [("checksum is wrong", release_of("9.10.1", "9.10.1", .Some("${std.text.repeat("0", 64)}  ${asset()}\n"))), ("it is 'devour 9.9.9'", release_of("9.10.1", "9.9.9", .None)), ("cannot download", []), ("not a version", [("/latest/download/VERSION", "1; rm x\n")])] {
+        put_out(shelf, files.clone())
+        let r = run("sh", ["-c", install.clone()], .None)?
+        must(r.code == 1 && r.err.contains(why), "V3: $why: ${r.out}${r.err}")?
+        must((std.sys.Fs.list(folder) ?? []).is_empty(), "V3: something is left after `$why`")?
+    }
+    put_out(shelf, release_of("9.10.1", "9.10.1", .None))
+    for _ in 0..2 {
+        let r = run("sh", ["-c", install.clone()], .None)?
+        must(r.code == 0 && r.out.contains("Installed $folder/devour") && r.out.contains("Add it to your PATH"), "V4: ${r.out}${r.err}")?
+    }
+    must(run("$folder/devour", ["version"], .None)?.out.trim() == "devour 9.10.1" && (std.sys.Fs.list(folder) ?? []).len() == 1, "V4: installed")?
+}
+
+pub fn check_update(program: str, root: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let shelf = std.sync.Mutex.new(Shelf {})
+    let port = std.sync.Channel.new<u16>(1)
+    defer std.sync.Channel.release(move port)
+    let good = scope {
+        let serving = fork { serve_shelf(shelf, port) }
+        let from = "http://127.0.0.1:${port.recv() ?? 0}"
+        let a = told("updates", try updates(program, root, shelf, from))
+        let b = told("the installer", try installs(root, shelf, from))
+        shelf.with { mut s => s.over = true }
+        serving.join_ok()
+        a && b
+    }
+    let _ = std.sync.Mutex.into_inner(move shelf)
+    good
+}

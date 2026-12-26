@@ -1,0 +1,475 @@
+/// Checks request bodies against the OTLP schema (SPEC H3), without decoding
+/// them into memory: a few megabytes of empty messages would otherwise become
+/// hundreds of megabytes of structs.
+///
+/// `schema.blood` describes the messages for both encodings.
+namespace aingest
+
+/// Same limit as the official protobuf implementations.
+priv const MAX_DEPTH: u32 = 100
+
+/// Why a body is not a valid export request.
+@derive(Copy, std.Eq, std.Show)
+pub struct Invalid {
+    pub encoding: acore.Encoding,
+    pub why: Why,
+}
+
+/// The first thing that is wrong with a body.
+@derive(Copy, std.Eq, std.Show)
+pub enum Why {
+    CutOff,
+    NumberTooLong,
+    FieldNumber,
+    WireType,
+    WrongType,
+    NotUtf8,
+    TooDeep,
+    EndOfGroup,
+    /// Not JSON, at this byte.
+    Syntax { at: u64 },
+    /// JSON, but the value of a field that ends before this byte has the wrong type.
+    Expected { what: Expected, at: u64 },
+}
+
+/// The JSON type that a field needs.
+@derive(Copy, std.Eq, std.Show)
+pub enum Expected { Integer, Bool, Number, Text, Base64, Hex, Object, Array }
+
+pub fn Invalid.message(e: Invalid) -> str {
+    let encoding = match e.encoding {
+        .Protobuf => "protobuf",
+        .Json => "JSON",
+    }
+    let why = match e.why {
+        .CutOff => "cut off",
+        .NumberTooLong => "number too long",
+        .FieldNumber => "invalid field number",
+        .WireType => "invalid wire type",
+        .WrongType => "wrong type for a field",
+        .NotUtf8 => "text is not UTF-8",
+        .TooDeep => "nested too deeply",
+        .EndOfGroup => "unexpected end of group",
+        .Syntax { at } => "syntax error at byte ${at}",
+        .Expected { what, at } => "expected ${expected_text(what)} before byte ${at}",
+    }
+    "invalid $encoding: $why"
+}
+
+priv fn expected_text(e: Expected) -> str {
+    match e {
+        .Integer => "an integer",
+        .Bool => "true or false",
+        .Number => "a number",
+        .Text => "a string",
+        .Base64 => "a base64 string",
+        .Hex => "a hexadecimal string",
+        .Object => "an object",
+        .Array => "an array",
+    }
+}
+
+/// Check that `body` is an export request for `signal` (SPEC H3).
+pub fn check(signal: acore.Signal, encoding: acore.Encoding, body: [u8]) fails { Invalid } {
+    let seen: Vec<u64> = []
+    let spots = Spots.new(false)
+    walk(signal, encoding, body, mut seen, mut spots)?
+}
+
+/// More changes of trace than this in one body are not collected, so that the memory
+/// for it has a limit. Then the filter is the unknown one.
+pub const MAX_TRACES: u64 = 65_536
+
+/// Like `check`, and gives the filter of the traces that its spans or logs belong to
+/// (S9), and prepares `mask` (G1).
+pub fn check_and_note(signal: acore.Signal, encoding: acore.Encoding, body: [u8], mut spots: Spots) -> Vec<u8> fails { Invalid } {
+    let seen: Vec<u64> = []
+    walk(signal, encoding, body, mut seen, mut spots)?
+    if seen.len() > MAX_TRACES { return acore.unknown_filter() }
+    acore.trace_filter(move seen)
+}
+
+priv fn walk(signal: acore.Signal, encoding: acore.Encoding, body: [u8], mut seen: Vec<u64>, mut spots: Spots) fails { Invalid } {
+    let message = message_of(signal)
+    try {
+        match encoding {
+            .Protobuf => {
+                let at: u64 = 0
+                check_protobuf(message, body, mut at, body.len(), MAX_DEPTH, false, mut seen, mut spots)?
+            }
+            .Json => check_json(message, body, mut seen)?,
+        }
+    } catch {
+        w => fail Invalid { encoding, why: w }
+    }
+}
+
+/// Whether this field is the id of the trace that a span or a log belongs to.
+priv fn is_own_trace(message: Msg, field: Shape) -> bool {
+    match message { .Span => field.number == 1, .LogRecord => field.number == 9, _ => false }
+}
+
+/// Spans of a trace mostly come together, so many repeats end here.
+priv fn note_trace(mut seen: Vec<u64>, id: [u8]) {
+    if seen.len() > MAX_TRACES { return }
+    let .Some(h) = acore.trace_hash(id) else { return }
+    if seen.len() == 0 || seen[seen.len() - 1] != h { seen.push(h) }
+}
+
+// Protobuf: https://protobuf.dev/programming-guides/encoding/
+//
+// Every function reads from `input[at..end]` and moves `at` forward.
+
+priv const VARINT: u32 = 0
+priv const EIGHT_BYTES: u32 = 1
+priv const LENGTH: u32 = 2
+priv const GROUP_START: u32 = 3
+priv const GROUP_END: u32 = 4
+priv const FOUR_BYTES: u32 = 5
+
+/// Most keys and lengths are one byte.
+@inline
+priv fn varint(input: [u8], mut at: u64, end: u64) -> u64 fails { Why } {
+    if at < end && input[at] < 0x80 {
+        at += 1
+        return input[at - 1].to_u64()
+    }
+    long_varint(input, mut at, end)?
+}
+
+priv fn long_varint(input: [u8], mut at: u64, end: u64) -> u64 fails { Why } {
+    let value: u64 = 0
+    for i in 0u32..10 {
+        if at >= end { fail Why.CutOff }
+        let byte = input[at]
+        at += 1
+        if i == 9 && byte > 1 { break }
+        value = value | ((byte & 0x7f).to_u64() << (7 * i))
+        if byte < 0x80 { return value }
+    }
+    fail Why.NumberTooLong
+}
+
+priv fn skip_bytes(mut at: u64, end: u64, len: u64) fails { Why } {
+    if len > end - at { fail Why.CutOff }
+    at += len
+}
+
+/// Reads a length and gives where the content ends.
+priv fn length_delimited(input: [u8], mut at: u64, end: u64) -> u64 fails { Why } {
+    let len = varint(input, mut at, end)?
+    if len > end - at { fail Why.CutOff }
+    at + len
+}
+
+/// Field number and wire type.
+priv fn key(input: [u8], mut at: u64, end: u64) -> (u32, u32) fails { Why } {
+    let key = varint(input, mut at, end)?
+    if key > 0xffff_ffff || key < 8 { fail Why.FieldNumber }
+    let wire = (key & 7).to_u32()
+    if wire > FOUR_BYTES { fail Why.WireType }
+    ((key >> 3).to_u32(), wire)
+}
+
+priv fn deeper(depth: u32) -> u32 fails { Why } {
+    if depth == 0 { fail Why.TooDeep }
+    depth - 1
+}
+
+/// With `secret`, all text and bytes in here belong to a secret.
+priv fn check_protobuf(message: Msg, input: [u8], mut at: u64, end: u64, depth: u32, secret: bool, mut seen: Vec<u64>, mut spots: Spots) fails { Why } {
+    if spots.wanted && message is .KeyValue && !secret { return check_pair(input, mut at, end, depth, mut seen, mut spots)? }
+    while at < end {
+        let (number, wire) = key(input, mut at, end)?
+        match field_by_number(message, number) {
+            .Some(field) => check_field(message, field, wire, input, mut at, end, depth, secret, mut seen, mut spots)?,
+            .None => skip_field(number, wire, input, mut at, end, depth)?,
+        }
+    }
+}
+
+/// An attribute: its key says whether the value is secret (G2).
+priv fn check_pair(input: [u8], mut at: u64, end: u64, depth: u32, mut seen: Vec<u64>, mut spots: Spots) fails { Why } {
+    let begin = at
+    let known = spots.found.len()
+    let secret = false
+    // A value came before the key.
+    let early = false
+    while at < end {
+        let (number, wire) = key(input, mut at, end)?
+        let .Some(field) = field_by_number(.KeyValue, number) else {
+            skip_field(number, wire, input, mut at, end, depth)?
+            continue
+        }
+        let start = at
+        check_field(.KeyValue, field, wire, input, mut at, end, depth, secret, mut seen, mut spots)?
+        if number == 1 && !secret {
+            let _ = length_delimited(input, mut start, end)?
+            secret = !(name_of_with(input, start, at, spots.extra) is .Plain)
+        } else if number == 2 && !secret {
+            early = true
+        }
+    }
+    if secret && early {
+        // Each place once, however deep this is nested.
+        spots.found.truncate(known)
+        note_whole(.KeyValue, input, begin, end, mut spots.found)
+    }
+}
+
+priv fn wire_of(kind: Kind) -> u32 {
+    match kind {
+        .Int | .Bool => VARINT,
+        .Fixed64 | .Double => EIGHT_BYTES,
+        .Fixed32 => FOUR_BYTES,
+        .Text | .Bytes | .Id | .Message { .. } => LENGTH,
+    }
+}
+
+priv fn check_field(message: Msg, field: Shape, wire: u32, input: [u8], mut at: u64, end: u64, depth: u32, secret: bool, mut seen: Vec<u64>, mut spots: Spots) fails { Why } {
+    let expected = wire_of(field.kind)
+    if wire == LENGTH && expected != LENGTH && field.repeated {
+        let packed_end = length_delimited(input, mut at, end)?
+        while at < packed_end { scalar(expected, input, mut at, packed_end)? }
+        return
+    }
+    if wire != expected { fail Why.WrongType }
+    if expected != LENGTH {
+        scalar(expected, input, mut at, end)?
+        return
+    }
+    let content_end = length_delimited(input, mut at, end)?
+    match field.kind {
+        .Message { of } => check_protobuf(of, input, mut at, content_end, deeper(depth)?, secret, mut seen, mut spots)?,
+        .Text => {
+            try { std.bytes.validate_utf8(input[at..content_end])? } catch {
+                std.Malformed { .. } => fail Why.NotUtf8
+            }
+            if spots.wanted && !(message is .KeyValue) {
+                if secret { note(mut spots.found, at, content_end) } else { find_in_text(input, at, content_end, spots.extra, mut spots.found) }
+            }
+            at = content_end
+        }
+        _ => {
+            if secret && field.kind is .Bytes { note_zeros(mut spots.found, at, content_end) }
+            if is_own_trace(message, field) { note_trace(mut seen, input[at..content_end]) }
+            at = content_end
+        }
+    }
+}
+
+priv fn scalar(wire: u32, input: [u8], mut at: u64, end: u64) fails { Why } {
+    if wire == VARINT {
+        let _ = varint(input, mut at, end)?
+    } else if wire == EIGHT_BYTES {
+        skip_bytes(mut at, end, 8)?
+    } else {
+        skip_bytes(mut at, end, 4)?
+    }
+}
+
+/// Skip a field that is not in the schema.
+priv fn skip_field(number: u32, wire: u32, input: [u8], mut at: u64, end: u64, depth: u32) fails { Why } {
+    if wire == LENGTH {
+        at = length_delimited(input, mut at, end)?
+    } else if wire == GROUP_START {
+        let inside = deeper(depth)?
+        while true {
+            let (inner, inner_wire) = key(input, mut at, end)?
+            if inner_wire == GROUP_END && inner == number { return }
+            skip_field(inner, inner_wire, input, mut at, end, inside)?
+        }
+    } else if wire == GROUP_END {
+        fail Why.EndOfGroup
+    } else {
+        scalar(wire, input, mut at, end)?
+    }
+}
+
+// JSON: https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding
+// `null` stands for a missing field, as in every protobuf JSON mapping.
+//
+// `std.json.Pull` reads the text once, builds no tree, checks the grammar and
+// UTF-8 also in skipped values, and refuses more than 128 levels.
+
+priv fn check_json(message: Msg, body: [u8], mut seen: Vec<u64>) fails { Why } {
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    // Only grows for escaped text in numbers, ids and bytes, and is reused.
+    let scratch = std.bytes.Bytes.new()
+    try {
+        json_message(message, mut p, mut scratch, mut seen)?
+    } catch {
+        std.json.Bad { .. } => fail Why.Syntax { at: p.offset() },
+        w => fail w,
+    }
+    if !p.at_end() { fail Why.Syntax { at: p.offset() } }
+}
+
+priv fn wrong(p: std.json.Pull, what: Expected) -> Why { Why.Expected { what, at: p.offset() } }
+
+priv fn json_message(message: Msg, mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mut seen: Vec<u64>) fails { Why, std.json.Bad } {
+    if !(p.peek_kind()? is .Object) { fail wrong(p, .Object) }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        match field_by_name(message, raw) {
+            .Some(field) => {
+                if field.repeated {
+                    json_list(field.kind, mut p, mut scratch, mut seen)?
+                } else {
+                    json_value(field.kind, is_own_trace(message, field), mut p, mut scratch, mut seen)?
+                }
+            }
+            .None => p.skip_value()?,
+        }
+    }
+}
+
+priv fn json_list(kind: Kind, mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mut seen: Vec<u64>) fails { Why, std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => p.read_null()?,
+        .Array => {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { json_value(kind, false, mut p, mut scratch, mut seen)? }
+        }
+        _ => fail wrong(p, .Array),
+    }
+}
+
+priv fn json_value(kind: Kind, own_trace: bool, mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mut seen: Vec<u64>) fails { Why, std.json.Bad } {
+    let found = p.peek_kind()?
+    if found is .Null {
+        p.read_null()?
+        return
+    }
+    match kind {
+        .Message { of } => json_message(of, mut p, mut scratch, mut seen)?,
+        .Text => {
+            if !(found is .Str) { fail wrong(p, .Text) }
+            p.skip_value()?
+        }
+        .Bool => {
+            if !(found is .Bool) { fail wrong(p, .Bool) }
+            p.skip_value()?
+        }
+        // 64-bit integers are strings in this encoding.
+        .Int | .Fixed64 | .Fixed32 => {
+            let ok = match found {
+                .Number => is_whole(p.read_f64()?),
+                .Str => is_integer_text(p.read_str_bytes(mut scratch)?),
+                _ => false,
+            }
+            if !ok { fail wrong(p, .Integer) }
+        }
+        // Text also covers "NaN" and "Infinity".
+        .Double => {
+            let ok = match found {
+                .Number => { let _ = p.read_f64()?; true }
+                .Str => is_number_text(p.read_str_bytes(mut scratch)?),
+                _ => false,
+            }
+            if !ok { fail wrong(p, .Number) }
+        }
+        .Bytes => {
+            if !(found is .Str) || !is_base64(p.read_str_bytes(mut scratch)?) { fail wrong(p, .Base64) }
+        }
+        .Id => {
+            if !(found is .Str) { fail wrong(p, .Hex) }
+            let text = p.read_str_bytes(mut scratch)?
+            if !is_hex(text) { fail wrong(p, .Hex) }
+            if own_trace && text.len() == 32 {
+                let id: [u8; 16] = [0; 16]
+                for i in 0u64..16 { id[i] = nibble(text[2 * i]) << 4 | nibble(text[2 * i + 1]) }
+                note_trace(mut seen, id)
+            }
+        }
+    }
+}
+
+/// `v` has no fraction. From 2^53 on, no `f64` has one.
+priv fn is_whole(v: f64) -> bool {
+    if v >= 9007199254740992.0 || v <= -9007199254740992.0 { return true }
+    v.to_i64().to_f64() == v
+}
+
+priv fn digits_from(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && std.text.is_ascii_digit(text[at]) { at += 1 }
+    at
+}
+
+priv fn after_sign(text: [u8], at: u64) -> u64 {
+    if at < text.len() && (text[at] == '+' || text[at] == '-') { at + 1 } else { at }
+}
+
+/// Decimal digits with an optional sign, that fit in 128 bits.
+priv fn is_integer_text(text: [u8]) -> bool {
+    let from = after_sign(text, 0)
+    if from == text.len() || digits_from(text, from) != text.len() { return false }
+    while from < text.len() && text[from] == '0' { from += 1 }
+    let digits = text[from..text.len()]
+    if digits.len() != 39 { return digits.len() < 39 }
+    let limit: [u8; 39] = if text[0] == '-' {
+        b"170141183460469231731687303715884105728"
+    } else {
+        b"170141183460469231731687303715884105727"
+    }
+    !(std.bytes.cmp(digits, limit) is .Greater)
+}
+
+/// The numbers that are read: "1", "-1.5e3", ".5", "nan", "Infinity".
+priv fn is_number_text(text: [u8]) -> bool {
+    let from = after_sign(text, 0)
+    let word = text[from..text.len()]
+    if is_word(word, b"nan") || is_word(word, b"inf") || is_word(word, b"infinity") { return true }
+    let at = digits_from(text, from)
+    let digits = at - from
+    if at < text.len() && text[at] == '.' {
+        let fraction = at + 1
+        at = digits_from(text, fraction)
+        digits += at - fraction
+    }
+    if digits == 0 { return false }
+    if at < text.len() && (text[at] == 'e' || text[at] == 'E') {
+        let exponent = after_sign(text, at + 1)
+        at = digits_from(text, exponent)
+        if at == exponent { return false }
+    }
+    at == text.len()
+}
+
+/// Same letters, in any case.
+priv fn is_word(text: [u8], word: [u8]) -> bool {
+    if text.len() != word.len() { return false }
+    for i in 0..word.len() {
+        if std.text.ascii_lower(text[i]) != word[i] { return false }
+    }
+    true
+}
+
+/// Normal or URL-safe alphabet, with or without padding.
+priv fn is_base64(text: [u8]) -> bool {
+    let len = text.len()
+    while len > 0 && text[len - 1] == '=' { len -= 1 }
+    if text.len() - len > 2 || len % 4 == 1 { return false }
+    for i in 0..len {
+        let b = text[i]
+        let ok = std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || b == '+' || b == '/' || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Of a hexadecimal digit.
+priv fn nibble(digit: u8) -> u8 {
+    let low = std.text.ascii_lower(digit)
+    if low >= 'a' { low - 'a' + 10 } else { low - '0' }
+}
+
+priv fn is_hex(text: [u8]) -> bool {
+    if text.len() % 2 != 0 { return false }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_hexdigit(text[i]) { return false }
+    }
+    true
+}

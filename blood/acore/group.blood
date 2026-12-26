@@ -1,0 +1,67 @@
+/// Requests or calls counted by what they are, for one service in detail (SPEC D16).
+namespace acore
+
+/// Kept apart; the rest is counted together.
+pub const MAX_GROUPS: u64 = 500
+
+pub struct Group {
+    /// Of what sort it is, such as `database`, and its name.
+    pub kind: str,
+    pub name: str,
+    pub count: u64 = 0,
+    pub failed: u64 = 0,
+    /// All of their time.
+    pub took_ns: u64 = 0,
+    /// How many took how long, by `bucket_of`.
+    pub took: Vec<u64> = [],
+}
+
+pub fn Group.add(mut g: Group, took_ns: u64, failed: bool) {
+    if g.took.is_empty() { g.took = Vec.filled<u64>(BUCKETS, 0u64) }
+    g.count += 1
+    if failed { g.failed += 1 }
+    g.took_ns = g.took_ns.saturating_add(took_ns)
+    g.took[bucket_of(took_ns)] += 1
+}
+
+/// Senders choose the names, so they are kept in order and not in a `Map`.
+pub struct GroupBook {
+    /// By name and kind.
+    priv all: Vec<Group> = [],
+    pub total: Group = Group { kind: "", name: "" },
+    /// Those that came when there were `MAX_GROUPS` already.
+    pub rest: Group = Group { kind: "", name: "" },
+}
+
+pub fn GroupBook.new() -> GroupBook { GroupBook {} }
+
+/// Gives whether it is the first of a group.
+pub fn GroupBook.add(mut b: GroupBook, kind: str, name: str, took_ns: u64, failed: bool) -> bool { b.add_all(kind, name, [took_ns], failed) }
+
+/// The same for several of one group.
+pub fn GroupBook.add_all(mut b: GroupBook, kind: str, name: str, took: Vec<u64>, failed: bool) -> bool {
+    for ns in took { b.total.add(ns, failed) }
+    let (from, to) = (0u64, b.all.len())
+    while from < to {
+        let middle = (from + to) / 2
+        let order = b.all[middle].name.cmp(name)
+        if order is .Equal { order = b.all[middle].kind.cmp(kind) }
+        match order {
+            .Equal => { for ns in took { b.all[middle].add(ns, failed) }; return false }
+            .Less => from = middle + 1,
+            .Greater => to = middle,
+        }
+    }
+    if b.all.len() >= MAX_GROUPS { for ns in took { b.rest.add(ns, failed) }; return false }
+    let g = Group { kind: kind.clone(), name: name.clone() }
+    for ns in took { g.add(ns, failed) }
+    b.all.insert(from, g) ?? ()
+    true
+}
+
+/// Those that took the most time in all first.
+pub fn GroupBook.groups(b: GroupBook) -> Vec<Group> {
+    let out = b.all.clone()
+    out.sort_by { x, y => y.took_ns.cmp(x.took_ns) }
+    out
+}

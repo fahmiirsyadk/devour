@@ -1,0 +1,75 @@
+<section id="alerts">
+<h2>Alerts</h2>
+<p>An alert watches the data that Devour has already stored. It fires when a rule is broken, and it is resolved when the rule is no longer broken. An alert rule is an entry in the <code>alerts</code> list of the settings file for <code>devour serve --uptime</code>. There are four kinds of rule: logs, metrics, requests and errors.</p>
+
+<h3 id="alerts-kinds">The four kinds</h3>
+<table>
+<thead>
+<tr><th>Kind</th><th>Fields</th><th>Fires when</th></tr>
+</thead>
+<tbody>
+<tr><td>Logs</td><td><code>service</code>, <code>severity</code>, <code>contains</code>, <code>at_least</code>, <code>within_seconds</code></td><td>at least <code>at_least</code> matching logs were received in the last <code>within_seconds</code></td></tr>
+<tr><td>Metrics</td><td><code>metric</code>, <code>service</code>, <code>above</code> or <code>below</code>, <code>alert_without_data</code></td><td>any series of the metric is above or below the number</td></tr>
+<tr><td>Requests</td><td><code>requests</code>, <code>service</code>, <code>above</code> or <code>below</code>, <code>at_least</code></td><td>a request value of the service is above or below the number</td></tr>
+<tr><td>Errors</td><td><code>errors: "new"</code></td><td>a new error group appears, or a resolved one comes back</td></tr>
+</tbody>
+</table>
+<p>The request values are <code>p50_ms</code>, <code>p95_ms</code>, <code>p99_ms</code>, <code>failed_percent</code> and <code>per_second</code>. The percentiles are upper bounds, as in <a href="#services">services</a>. A request alert is judged only when the service had at least <code>at_least</code> requests in that time. The default is 10.</p>
+<p>Every alert also has these settings:</p>
+<table>
+<thead>
+<tr><th>Setting</th><th>Default</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>every_seconds</code></td><td>10</td><td>How often the rule is judged.</td></tr>
+<tr><td><code>within_seconds</code></td><td>300</td><td>How far back the rule looks. It must not be less than <code>every_seconds</code>.</td></tr>
+<tr><td><code>fail_after</code></td><td>1</td><td>The alert fires after this many judgments in a row that break the rule.</td></tr>
+<tr><td><code>recover_after</code></td><td>1</td><td>The alert is resolved after this many judgments in a row that do not break it.</td></tr>
+</tbody>
+</table>
+
+<h3 id="alerts-example">Example</h3>
+<p>This file has one alert of each kind. The <code>within_seconds</code> is one hour here, so that the rules find the example data. Save it as <code>alerts.json</code>:</p>
+<pre>{
+  "alerts": [
+    { "name": "payment errors", "service": "pay", "severity": "error",
+      "at_least": 2, "within_seconds": 3600 },
+    { "name": "queue high", "metric": "queue.size", "above": 10,
+      "within_seconds": 3600 },
+    { "name": "slow shop", "service": "shop", "requests": "p95_ms",
+      "above": 50, "within_seconds": 3600, "at_least": 1 },
+    { "name": "failures", "requests": "failed_percent", "above": 5,
+      "within_seconds": 3600, "at_least": 1 },
+    { "name": "new errors", "errors": "new", "within_seconds": 3600 }
+  ],
+  "allow_private_addresses": true
+}</pre>
+<p>Start the server with it, and run <code>devour uptime</code> after a few seconds:</p>
+<pre>devour serve --uptime alerts.json</pre>
+<p>The server prints a line for each alert that fires:</p>
+<pre>uptime: ALERT: queue high (42 above 10 (shop)) since 2026-12-24T13:59:15.618Z
+uptime: ALERT: slow shop (p95 106.5 ms above 50 ms (shop, last 1h 0m)) since 2026-12-24T13:59:15.618Z
+uptime: ALERT: failures (100% failed above 5% (pay, last 1h 0m)) since 2026-12-24T13:59:15.618Z
+uptime: ALERT: new errors (1 new error in 1h 0m: a log in pay) since 2026-12-24T13:59:15.619Z</pre>
+<p>The table of <code>devour uptime</code> shows each alert with its state and its last look:</p>
+<pre>ALERT           STATE    LAST LOOK
+failures        firing   2026-12-24T13:59:25.616Z  100% failed above 5% (pay, last 1h 0m)
+new errors      firing   2026-12-24T13:59:25.617Z  1 new error in 1h 0m: a log in pay
+payment errors  firing   2026-12-24T13:59:25.616Z  2 logs in 1h 0m, limit 2
+queue high      firing   2026-12-24T13:59:25.616Z  42 above 10 (shop)
+slow shop       firing   2026-12-24T13:59:25.616Z  p95 106.5 ms above 50 ms (shop, last 1h 0m)</pre>
+<p>A firing alert makes <code>devour uptime</code> exit with code <code>3</code>.</p>
+
+<h3 id="alerts-without-data">When there is no data</h3>
+<ul>
+<li>A metric rule with no value in <code>within_seconds</code> does not change the alert. A firing alert stays firing, and a quiet one stays quiet.</li>
+<li>Set <code>"alert_without_data": true</code> on a metric rule to count silence as a breach. The alert then fires when the metric stops reporting.</li>
+<li>A log rule counts logs, so zero matching logs is a known count of zero, not missing data. The rule fires when the count reaches <code>at_least</code>. After a start, a firing log alert is not resolved until Devour has been running for one <code>within_seconds</code>.</li>
+<li>A request rule needs at least <code>at_least</code> requests. With fewer, it is not judged.</li>
+</ul>
+
+<h3 id="alerts-notice">What a notice looks like</h3>
+<p>When an alert fires, and when it is resolved, Devour sends a notice to every destination in the same settings file, as in <a href="#uptime-webhook">uptime</a>. You can also <a href="#uptime-pause">pause notices</a>. In the <code>json</code> format, a notice looks like this:</p>
+<pre>{"event":"alert","id":"queue high@1798120900278","check":"queue high","since":"2026-12-24T14:01:40.278Z","reason":"42 above 10 (shop)","text":"ALERT: queue high (42 above 10 (shop)) since 2026-12-24T14:01:40.278Z"}</pre>
+<p>The event of a resolved alert is <code>resolved</code>. A notice never contains the text of a log, only the name of the rule, the number, and the limit.</p>
+</section>

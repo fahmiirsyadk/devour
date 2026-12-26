@@ -1,0 +1,172 @@
+namespace acore.tests
+
+priv fn ring_of(from: u64, to: u64) -> acore.Ring<u64> fails { acore.CapacityOutOfRange } {
+    let r = acore.Ring.new<u64>(100, .Reject)?
+    for i in from..=to { let _ = r.push(i) }
+    r
+}
+
+test "C5: batch size limits" {
+    for bad in [0u64, acore.MAX_BATCH + 1, std.u64.MAX] {
+        assert (try acore.BatchWriter.new<u8>(bad)) is .Err(_)
+    }
+    for good in [1u64, acore.MAX_BATCH] {
+        assert (try acore.BatchWriter.new<u8>(good)) is .Ok(_)
+    }
+}
+
+test "S3, S4: a failed batch stays the same until it is durable" {
+    let queue = ring_of(1, 5)?
+    let w = acore.BatchWriter.new<u64>(3)?
+    assert w.fill(mut queue)
+    assert w.pending() == [1u64, 2, 3]
+    assert w.failed() == 100 && w.failures() == 1
+    assert w.fill(mut queue)
+    assert w.pending() == [1u64, 2, 3] && queue.len() == 2
+    assert w.synced() == 3 && w.failures() == 0
+    assert w.fill(mut queue)
+    assert w.pending() == [4u64, 5]
+    assert w.synced() == 2
+    assert !w.fill(mut queue)
+    assert w.synced() == 0
+}
+
+test "S4: the delay doubles up to the limit and starts again after a success" {
+    let w = acore.BatchWriter.new<u64>(1)?
+    for want in [100u64, 200, 400, 800, 1_600, 3_200, 5_000, 5_000] { assert w.failed() == want }
+    let _ = w.synced()
+    assert w.failed() == acore.FIRST_RETRY_MS
+}
+
+test "batches reach the writer by move, and are read through a view" {
+    let queue = acore.Ring.new<acore.Batch>(4, .Reject)?
+    for id in 1u8..=3 { let _ = queue.push(batch(id)) }
+    let w = acore.BatchWriter.new<acore.Batch>(2)?
+    assert w.fill(mut queue)
+    let ids: Vec<u8> = []
+    for b in w.pending() { ids.push(b.body[0]) }
+    assert ids == [1u8, 2]
+    assert w.synced() == 2 && queue.len() == 1
+}
+
+/// Moves items from a queue to a writer that already has its memory.
+@budget(max_heap_allocs: 0)
+priv fn fill_without_heap(mut w: acore.BatchWriter<acore.Batch>, mut queue: acore.Ring<acore.Batch>) -> bool {
+    w.fill(mut queue)
+}
+
+test "P2: filling a batch allocates nothing" {
+    let queue = acore.Ring.new<acore.Batch>(4, .Reject)?
+    for id in 1u8..=4 { let _ = queue.push(batch(id)) }
+    let w = acore.BatchWriter.new<acore.Batch>(4)?
+    assert fill_without_heap(mut w, mut queue)
+    assert w.pending().len() == 4
+}
+
+/// What the writer check drives: the real writer, or one with a planted bug.
+pub trait WriterUnderTest {
+    fn take_from(mut w: Self, mut queue: acore.Ring<u64>) -> bool;
+    fn write_failed(mut w: Self);
+    fn write_done(mut w: Self) -> u64;
+    fn held(w: Self) -> [u64];
+}
+
+impl WriterUnderTest for acore.BatchWriter<u64> {
+    fn take_from(mut w: Self, mut queue: acore.Ring<u64>) -> bool { w.fill(mut queue) }
+    fn write_failed(mut w: Self) { let _ = w.failed() }
+    fn write_done(mut w: Self) -> u64 { w.synced() }
+    fn held(w: Self) -> [u64] { w.pending() }
+}
+
+/// Runs one order of 8 operations, two bits each: offer, fill, failed, synced.
+/// Accepted ids are 0, 1, 2, ...; ids below `stored` are durable.
+priv fn writer_order<W: WriterUnderTest>(mut w: W, mut queue: acore.Ring<u64>, batch_max: u64, order: u64) fails { Broken } {
+    let (accepted, stored) = (0u64, 0u64)
+    for step in 0u64..8 {
+        let before = WriterUnderTest.held(w).len()
+        let queued = queue.len()
+        match (order >> (2 * step)) & 3 {
+            0 => if queue.push(accepted) is .Accepted { accepted += 1 },
+            1 => {
+                let some = WriterUnderTest.take_from(mut w, mut queue)
+                let want = if before > 0 { before } else { std.num.min(queued, batch_max) }
+                if WriterUnderTest.held(w).len() != want || some != (want > 0) {
+                    fail Broken { why: "S4: fill holds ${WriterUnderTest.held(w).len()}, wanted ${want}" }
+                }
+            }
+            2 => {
+                WriterUnderTest.write_failed(mut w)
+                if WriterUnderTest.held(w).len() != before { fail Broken { why: "S4: a failed batch changed size" } }
+            }
+            _ => {
+                stored += WriterUnderTest.write_done(mut w)
+                if WriterUnderTest.held(w).len() != 0 { fail Broken { why: "a durable batch is still pending" } }
+            }
+        }
+        // Pending is exactly the next ids after the durable ones.
+        let next = stored
+        for id in WriterUnderTest.held(w) {
+            if id != next { fail Broken { why: "S3: pending has ${id}, wanted ${next}" } }
+            next += 1
+        }
+        if accepted != next + queue.len() { fail Broken { why: "Q4: an accepted id is missing or doubled" } }
+    }
+}
+
+test "S3, S4, Q4: every order of 8 operations, capacity and batch 1 to 3" {
+    for capacity in 1u64..=3 {
+        for batch_max in 1u64..=3 {
+            for order in 0u64..65_536 {
+                let queue = acore.Ring.new<u64>(capacity, .Reject)?
+                let w = acore.BatchWriter.new<u64>(batch_max)?
+                writer_order(mut w, mut queue, batch_max, order)?
+            }
+        }
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WriterBug { TakesMoreWhilePending, ForgetsFailedBatch, WrongOrder, ReportsTooMany }
+
+pub struct BrokenWriter { held: Vec<u64>, batch_max: u64, bug: WriterBug }
+
+impl WriterUnderTest for BrokenWriter {
+    fn take_from(mut w: Self, mut queue: acore.Ring<u64>) -> bool {
+        if w.held.is_empty() || w.bug == WriterBug.TakesMoreWhilePending {
+            for _ in 0..w.batch_max {
+                if queue.take() is .Some(id) { w.held.push(id) }
+            }
+            if w.bug == WriterBug.WrongOrder { w.held.reverse() }
+        }
+        !w.held.is_empty()
+    }
+    fn write_failed(mut w: Self) { if w.bug == WriterBug.ForgetsFailedBatch { w.held.clear() } }
+    fn write_done(mut w: Self) -> u64 {
+        let n = w.held.len()
+        w.held.clear()
+        if w.bug == WriterBug.ReportsTooMany && n > 0 { n + 1 } else { n }
+    }
+    fn held(w: Self) -> [u64] { w.held.view_of() }
+}
+
+priv fn writer_complaint(bug: WriterBug) -> str fails { acore.CapacityOutOfRange } {
+    for order in 0u64..65_536 {
+        let queue = acore.Ring.new<u64>(3, .Reject)?
+        let w = BrokenWriter { held: [], batch_max: 2, bug }
+        try { writer_order(mut w, mut queue, 2, order)? } catch { Broken { why } => return why }
+    }
+    "nothing"
+}
+
+test "non-vacuity: the writer check catches every planted bug" {
+    let expected: Vec<(WriterBug, str)> = [
+        (.TakesMoreWhilePending, "S4: fill"),
+        (.ForgetsFailedBatch, "S4: a failed batch"),
+        (.WrongOrder, "S3:"),
+        (.ReportsTooMany, "Q4:"),
+    ]
+    for pair in expected {
+        let said = writer_complaint(pair.0)?
+        std.test.assert_msg(said.starts_with(pair.1), "${pair.0}: wanted `${pair.1}`, got `${said}`")
+    }
+}

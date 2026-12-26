@@ -1,0 +1,76 @@
+/// How much alerts cost while logs pour in: `checks alert-load`. Not part of `check.sh`,
+/// because the numbers depend on the computer.
+namespace checks
+
+priv const ROUND_NS: u64 = 6_000_000_000
+priv const LOGS: u64 = 512
+
+priv fn pour(url: str, body: str, until: u64) -> u64 needs { http.Client, std.sys.Clock } {
+    let n: u64 = 0
+    while std.sys.Clock.now() < until { if (post(url, "/v1/logs", body) ?? 0) == 200 { n += LOGS } }
+    n
+}
+
+/// CPU time of a process in ms.
+priv fn cpu_ms(pid: u64) -> u64 needs { std.sys.Fs } { ticks(pid) * 10 }
+
+/// Logs a second, CPU per million logs in ms, most memory in KiB, and with alerts how long
+/// after the flood one more log took to fire, in ms.
+priv fn round(program: str, folder: str, settings: Option<str>, hook: std.sync.Mutex<Hook>) -> (u64, u64, u64, u64) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { Failed } {
+    let more: Vec<str> = if settings is .Some(file) { ["--uptime", file.clone()] } else { [] }
+    let s = Server.start_with(program, folder, more)?
+    let out = {
+        errdefer s.kill()
+        let now = wall_ns()
+        let body = logs("shop", [log(now + i, 9, "GET /api/orders/${i * 7_919} answered in ${i % 90} ms", std.enc.hex_str(std.rand.stream_bytes(i, 16))) for i in 0..LOGS])
+        let start = std.sys.Clock.now()
+        let (before, until, url) = (cpu_ms(s.child.pid()), start + ROUND_NS, s.url.clone())
+        let sent = scope {
+            let a = fork { pour(url, body, until) }
+            let b = fork { pour(url, body, until) }
+            let c = fork { pour(url, body, until) }
+            let d = pour(url, body, until)
+            let more = 0u64
+            for x in [a.join(), b.join(), c.join()] { if x is .Ok(n) { more += n } }
+            d + more
+        }
+        let fired: u64 = 0
+        if settings.is_some() {
+            let begun = std.sys.Clock.now()
+            s.send("/v1/logs", logs("shop", [log(now, 21, "the end", "")]))?
+            let _ = hook_has(hook, hook_count(hook) + 1, 60_000)?
+            fired = (std.sys.Clock.now() - begun) / 1_000_000
+        } else { pause(1_000) }
+        (sent * 1_000_000_000 / ROUND_NS, (cpu_ms(s.child.pid()) - before) * 1_000_000 / std.num.max(sent, 1), memory_kib(s.child.pid(), "VmHWM"), fired)
+    }
+    s.end()?
+    let _ = try std.os.remove_all(folder)
+    out
+}
+
+priv fn rounds(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Failed } {
+    let file = "$root/load.json"
+    let one = "\"at_least\":1,\"severity\":\"fatal\",\"every_seconds\":1"
+    std.sys.Fs.write(file, std.bytes.of_str("{\"alerts\":[{\"name\":\"a\",$one}],\"webhook\":{\"url\":\"http://127.0.0.1:$port/\"},\"allow_private_addresses\":true}")) ?? ()
+    for turn in 0u64..3 {
+        for with in [turn % 2 == 0, turn % 2 == 1] {
+            let (rate, cpu, memory, fired) = round(program, "$root/load$turn$with", if with { .Some(file.clone()) } else { .None }, hook)?
+            std.sys.Stdio.eprintln("${if with { "alerts" } else { "none  " }}  $rate logs/s  $cpu ms CPU per million  ${memory / 1_024} MiB${if with { "  fired after $fired ms" } else { "" }}")
+        }
+    }
+}
+
+pub fn alert_load(program: str, root: str) -> bool needs { http.Client, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    let hook = std.sync.Mutex.new(Hook {})
+    let port = std.sync.Channel.new<u16>(1)
+    let result = scope {
+        let listening = fork { listen(hook, port) }
+        let result = try rounds(program, root, hook, port.recv() ?? 0)
+        hook.with { mut h => h.over = true }
+        listening.join_ok()
+        result
+    }
+    let _ = std.sync.Mutex.into_inner(move hook)
+    std.sync.Channel.release(move port)
+    told("the load", result)
+}

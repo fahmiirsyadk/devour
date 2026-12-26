@@ -1,0 +1,78 @@
+namespace acore.tests
+
+priv fn sized(id: u64, bytes: u64) -> acore.Batch { acore.Batch { received_at: at(id), signal: .Logs, encoding: .Json, body: Vec.filled<u8>(bytes, 7u8) } }
+
+/// What the queue should hold, kept as plain lists of ids and sizes.
+priv struct Plain { waiting: Vec<(u64, u64)> = [], writing: Vec<(u64, u64)> = [], stored: Vec<u64> = [], accepted: u64 = 0, dropped: u64 = 0, rejected: u64 = 0 }
+
+priv fn total(all: Vec<(u64, u64)>) -> u64 { let n: u64 = 0; for (_, size) in all { n += size }; n }
+
+/// Q1 to Q5 for one random run. `wrong` is a planted mistake of the queue: 1 forgets what is
+/// being written, 2 refuses under drop_oldest. Gives whether the run is as it has to be.
+priv fn follows(seed: u64, wrong: u64, mut filled: u64, mut bumped: u64) -> bool {
+    let r = std.rand.seeded(seed)
+    let policy = [acore.OverflowPolicy.Reject, acore.OverflowPolicy.DropOldest][r.below(2)]
+    let (capacity, most, largest) = (1 + r.below(12), 20_000 + r.below(20_000), 6_000u64)
+    let q = acore.SizedRing.new(capacity, policy, most, largest + 256) ?? { return false }
+    let w = acore.BatchWriter.new<acore.Batch>(1 + r.below(6)) ?? { return false }
+    let m = Plain {}
+    for id in 0u64..300 {
+        if r.below(3) > 0 {
+            let bytes = if r.below(4) == 0 { largest } else { r.below(largest) }
+            let size = bytes + 256
+            let answer = q.push(sized(id, bytes))
+            let held = total(m.waiting) + (if wrong == 1 { 0 } else { total(m.writing) })
+            let full = m.waiting.len() == capacity || (held > 0 && held + size > most)
+            if full && (policy is .Reject || wrong == 2) {
+                m.rejected += 1
+                filled += 1
+                if !(answer is .Rejected(_)) { return false }
+            } else {
+                while !m.waiting.is_empty() && (m.waiting.len() == capacity || total(m.waiting) + total(m.writing) + size > most) { let _ = try m.waiting.remove(0); m.dropped += 1; bumped += 1 }
+                m.waiting.push((id, size))
+                m.accepted += 1
+                if answer is .Rejected(_) { return false }
+            }
+        } else {
+            // The writer comes back, sometimes after a failure that keeps its batches.
+            if r.below(3) > 0 { for (n, _) in m.writing { m.stored.push(n) }; m.writing.clear(); let _ = w.synced() }
+            let some = q.fill(mut w)
+            for b in w.pending()[m.writing.len()..] {
+                if m.waiting.is_empty() || m.waiting[0].0 != b.received_at.ms { return false }
+                m.writing.push(m.waiting[0])
+                let _ = try m.waiting.remove(0)
+            }
+            if some == m.writing.is_empty() || (m.writing.len() > 1 && total(m.writing) > most / 2) { return false }
+        }
+        let held = total(m.waiting) + total(m.writing)
+        if q.held() != held || q.len() != m.waiting.len() || (held > most && m.waiting.len() + m.writing.len() > 1) { return false }
+        let c = q.counters()
+        if c.accepted != m.accepted || c.dropped != m.dropped || c.rejected != m.rejected || c.accepted != c.taken + c.dropped + q.len() { return false }
+    }
+    for i in 1..m.stored.len() { if m.stored[i] <= m.stored[i - 1] { return false } }
+    true
+}
+
+test "Q1 Q2 Q3 Q4 Q5: random sizes, against plain lists" {
+    let (filled, bumped): (u64, u64) = (0, 0)
+    for seed in 0u64..600 { assert follows(seed, 0, mut filled, mut bumped) }
+    assert filled > 1_000 && bumped > 1_000
+}
+
+test "Q5: the check sees a queue that counts wrongly" {
+    for wrong in 1u64..3 {
+        let (seen, a, b): (u64, u64, u64) = (0, 0, 0)
+        for seed in 0u64..60 { if !follows(seed, wrong, mut a, mut b) { seen += 1 } }
+        assert seen > 10
+    }
+}
+
+test "Q5: an empty queue takes a batch of any size, and only that one" {
+    let q = acore.SizedRing.new(9, .Reject, 1_000, 500)?
+    assert q.push(sized(1, 9_000)) is .Accepted && !q.has_room()
+    assert q.push(sized(2, 1)) is .Rejected(_)
+    let w = acore.BatchWriter.new<acore.Batch>(9)?
+    assert q.fill(mut w) && q.push(sized(3, 1)) is .Rejected(_)
+    let _ = w.synced()
+    assert !q.fill(mut w) && q.held() == 0 && q.push(sized(4, 1)) is .Accepted
+}

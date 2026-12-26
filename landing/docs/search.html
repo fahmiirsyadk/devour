@@ -1,0 +1,57 @@
+<section id="search">
+<h2>Search logs, spans and metrics</h2>
+<p>Three commands read the stored data: <code>devour logs</code>, <code>devour spans</code> and <code>devour metrics</code>. They show the last received matches in order of time, the newest at the end, and they can run while the server runs. Each command shows up to <code>--limit</code> results. The default is 50 for logs and spans, and 1000 series or 50 points for metrics. A limit can be from 1 to 10000.</p>
+
+<h3 id="search-filters">Filters</h3>
+<table>
+<thead>
+<tr><th>Filter</th><th>Works with</th><th>Example</th></tr>
+</thead>
+<tbody>
+<tr><td><code>--contains &lt;text&gt;</code></td><td>logs, spans, metrics</td><td><code>devour logs --contains "user 77"</code></td></tr>
+<tr><td><code>--severity &lt;level&gt;</code></td><td>logs</td><td><code>devour logs --severity error</code></td></tr>
+<tr><td><code>--service &lt;name&gt;</code></td><td>logs, spans, metrics</td><td><code>devour spans --service shop</code></td></tr>
+<tr><td><code>--trace &lt;id&gt;</code></td><td>logs, spans</td><td><code>devour logs --trace 0af7651916cd43dd8448eb211c80319c</code></td></tr>
+<tr><td><code>--where &lt;key&gt;=&lt;value&gt;</code></td><td>logs, spans</td><td><code>devour logs --where http.method=GET</code></td></tr>
+<tr><td><code>--errors yes</code></td><td>spans</td><td><code>devour spans --errors yes</code></td></tr>
+<tr><td><code>--slower-than-ms &lt;ms&gt;</code></td><td>spans</td><td><code>devour spans --slower-than-ms 500</code></td></tr>
+<tr><td><code>--name &lt;name&gt;</code></td><td>metrics</td><td><code>devour metrics --name queue.size</code></td></tr>
+<tr><td><code>--points yes</code></td><td>metrics</td><td><code>devour metrics --name queue.size --points yes</code></td></tr>
+<tr><td><code>--day &lt;YYYY-MM-DD&gt;</code></td><td>logs, spans, metrics</td><td><code>devour logs --day 2026-12-24</code></td></tr>
+<tr><td><code>--since</code>, <code>--until</code></td><td>logs, spans, metrics</td><td><code>devour logs --since 2h</code></td></tr>
+</tbody>
+</table>
+<p>The severity levels are <code>trace</code>, <code>debug</code>, <code>info</code>, <code>warn</code>, <code>error</code> and <code>fatal</code>. <code>--severity error</code> also shows the levels above it. <code>--day</code> uses the UTC day.</p>
+
+<h3 id="search-time">Time: <code>--since</code> and <code>--until</code></h3>
+<p>Both take a time ago, such as <code>15m</code>, <code>2h</code> or <code>7d</code>, or a time in UTC with the hour, such as <code>2026-12-24T07:00</code>. A date alone, such as <code>2026-12-24</code>, is not accepted. Use <code>--day</code> for a whole day.</p>
+<pre>devour logs --since 2h --until 10m
+devour logs --since 2026-12-24T13:00 --until 2026-12-24T14:00</pre>
+<p>The times refer to when Devour received the data, not to the time inside the log.</p>
+
+<h3 id="search-example">Example</h3>
+<p>Find the logs of the <code>pay</code> service with level error or higher, from the last hour:</p>
+<pre>devour logs --service pay --severity error --since 1h</pre>
+<p>The output is:</p>
+<pre>2026-12-24T13:56:12.854877781Z ERROR pay: payment failed for user 42 at 10.0.0.5 trace=0af7651916cd43dd8448eb211c80319c span=5555555555555555
+2026-12-24T13:56:12.854877781Z ERROR pay: payment failed for user 77 at 10.0.0.9
+2 logs; newest data received 2026-12-24T13:56:13.001Z</pre>
+<p>Attributes are shown after the message. Values that look like passwords or tokens are shown as <code>*</code>. See <a href="#storage">storage</a>.</p>
+
+<h3 id="search-json">JSON output</h3>
+<p>Add <code>--json</code> to get one JSON document instead of text. It is useful in scripts and for the agents in <a href="#agents">agents</a>:</p>
+<pre>devour logs --severity warn --limit 1 --json</pre>
+<p>The result has the list of logs, a field <code>more</code> that is <code>true</code> when there are more matches than the limit, and the time of the newest data received.</p>
+
+<h3 id="search-exit">Exit codes</h3>
+<table>
+<thead>
+<tr><th>Code</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>0</code></td><td>The command ran.</td></tr>
+<tr><td><code>1</code></td><td>Some stored data could not be read.</td></tr>
+<tr><td><code>2</code></td><td>An option was wrong, for example a bad time or level. The command shows what is allowed.</td></tr>
+</tbody>
+</table>
+</section>

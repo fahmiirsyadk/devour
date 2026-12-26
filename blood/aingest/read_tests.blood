@@ -1,0 +1,144 @@
+namespace aingest
+
+priv const LOGS_JSON: str = r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1766480000123456789","severityNumber":17,"severityText":"ERROR","body":{"stringValue":"disk \"full\" é"},"traceId":"5B8EFFF798038103D269B633813FC60C","spanId":"eee19b7ec3c1b174","attributes":[{"key":"big","value":{"intValue":"-9223372036854775808"}},{"key":"n","value":{"intValue":42}},{"key":"list","value":{"arrayValue":{"values":[{"boolValue":true},{"doubleValue":1.5},{"stringValue":"a\"b"},{}]}}},{"key":"map","value":{"kvlistValue":{"values":[{"key":"k","value":{"doubleValue":"NaN"}}]}}},{"key":"raw","value":{"bytesValue":"AP-_"}}]},{"observedTimeUnixNano":7,"severityNumber":5,"body":{"intValue":3}}]}],"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"shop"}}]}}]}"#
+
+priv fn value_of(e: LogEntry, key: str) -> str {
+    for a in e.attributes { if a.key == key { return "${if a.value.quoted { "text " } else { "" }}${a.value.text}" } }
+    "missing"
+}
+
+test "D2: a log in JSON is read exactly, also when the resource comes last" {
+    let all = read_logs(.Json, LOGS_JSON, Filter {})?
+    assert all.len() == 2
+    let e = all[0]
+    assert e.time_ns == 1_766_480_000_123_456_789 && e.severity == 17 && e.severity_text == "ERROR"
+    assert e.service == "shop" && e.body.text == "disk \"full\" é" && e.body.quoted
+    assert e.trace_id == "5b8efff798038103d269b633813fc60c" && e.span_id == "eee19b7ec3c1b174"
+    assert value_of(e, "big") == "text -9223372036854775808"
+    assert value_of(e, "n") == "42"
+    assert value_of(e, "list") == r#"[true,1.5,"a\"b",null]"#
+    assert value_of(e, "map") == r#"{"k":"NaN"}"#
+    assert value_of(e, "raw") == "text AP+/"
+    assert all[1].at_ns() == 7 && all[1].time_ns == 0 && all[1].body.text == "3" && !all[1].body.quoted && all[1].trace_id == ""
+}
+
+test "D3: filters keep what matches" {
+    let count = 0u64
+    for (f, want) in [
+        (Filter { severity: 17 }, 1u64), (Filter { severity: 5 }, 2), (Filter { severity: 18 }, 0),
+        (Filter { service: .Some("shop") }, 2), (Filter { service: .Some("sho") }, 0),
+        (Filter { contains: .Some("full") }, 1), (Filter { contains: .Some("Full") }, 0),
+        (Filter { trace_id: .Some("5b8efff798038103d269b633813fc60c") }, 1),
+    ] {
+        assert read_logs(.Json, LOGS_JSON, f)?.len() == want
+        count += 1
+    }
+    assert count == 8
+    let spans = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"ok","startTimeUnixNano":"1000","endTimeUnixNano":"5000"},{"name":"bad","startTimeUnixNano":"9","endTimeUnixNano":"3","status":{"code":2,"message":"no"}}]}]}]}"#
+    assert read_spans(.Json, spans, Filter {})?.len() == 2
+    let bad = read_spans(.Json, spans, Filter { errors: true })?
+    // It ends before it starts.
+    assert bad.len() == 1 && bad[0].name == "bad" && bad[0].status_message == "no" && bad[0].took_ns() == 0
+    let slow = read_spans(.Json, spans, Filter { took_ns: 4_000 })?
+    assert slow.len() == 1 && slow[0].name == "ok"
+}
+
+/// A damaged disk can give any bytes. The answer may be an error or nonsense, but
+/// never the end of the program.
+test "D3: damaged requests never stop the reader" (seed: u64) {
+    let good = to_protobuf(.Logs, LOGS_JSON)?.into_vec()
+    assert read_logs(.Protobuf, good, Filter {})?.len() == 2
+    let state = seed * 2 + 1
+    let refused: u64 = 0
+    for round in 0..4_000u64 {
+        let bytes = if round % 2 == 0 { good.clone() } else { std.bytes.of_str(LOGS_JSON) }
+        for _ in 0..1 + round % 4 {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+            let at = (state >> 33) % bytes.len()
+            bytes[at] = ((state >> 20) & 0xff).to_u8()
+        }
+        let encoding: acore.Encoding = if round % 2 == 0 { .Protobuf } else { .Json }
+        if (try read_logs(encoding, bytes, Filter {})) is .Err(_) { refused += 1 }
+        let _ = try read_spans(encoding, bytes, Filter {})
+    }
+    assert refused > 500
+}
+
+/// A request with random spans: few or many names, with fields left out, sent twice, and in any order.
+priv fn random_spans(mut r: std.rand.Rng) -> std.bytes.Bytes {
+    let all = std.bytes.Bytes.new()
+    let names = [2u64, 9, 400][r.below(3)]
+    for _ in 0..1 + r.below(3) {
+        let (group, scope) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        for _ in 0..r.below(120) {
+            let span = std.bytes.Bytes.new()
+            if r.below(9) > 0 { put_bytes(mut span, 1, Vec.filled<u8>(16, r.below(3).to_u8())) }
+            if r.below(2) == 0 { put_bytes(mut span, 4, Vec.filled<u8>(8 * r.below(2), 1u8)) }
+            for _ in 0..1 + r.below(8) / 7 { put_bytes(mut span, 5, std.bytes.of_str("n${r.below(names)}")) }
+            if r.below(5) > 0 { span.push_bytes([0x30, r.below(6).to_u8()]) }
+            for _ in 0..r.below(3) {
+                let (pair, value) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+                put_bytes(mut pair, 1, std.bytes.of_str(["http.route", "user.id", "db.system"][r.below(3)]))
+                put_bytes(mut value, 1, std.bytes.of_str("v${r.below(names)}"))
+                put_bytes(mut pair, 2, value)
+                put_bytes(mut span, 9, pair)
+            }
+            for (number, ns) in [(7u8, r.below(1_000)), (8, r.below(5_000))] { span.push_byte(number << 3 | 1); for i in 0u32..8 { span.push_byte(((ns >> (8 * i)) & 255).to_u8()) } }
+            if r.below(3) == 0 { put_bytes(mut span, 15, [0x18, r.below(3).to_u8()]) }
+            put_bytes(mut scope, 2, span)
+        }
+        put_bytes(mut group, 2, scope)
+        put_bytes(mut all, 1, group)
+    }
+    all
+}
+
+/// Everything but the times, and the ids, which a shape does not have.
+priv fn shape_text(e: SpanEntry) -> str { "${e.service}|${e.name}|${e.kind}|${e.status}|${e.parent_id != ""}|${std.text.join([ "${a.key}=${a.value.text}" for a in e.attributes], ",")}" }
+
+test "D16: spans by their shape are the same spans" {
+    let (spans, shapes): (u64, u64) = (0, 0)
+    for seed in 0u64..400 {
+        let r = std.rand.seeded(seed)
+        let body = random_spans(mut r)
+        let filter = Filter { only_keys: ["http.route", "db.system"] }
+        let (plain, short) = (read_spans(.Protobuf, body, filter)?, read_shapes(.Protobuf, body, filter)?)
+        assert plain.len() == short.spans.len()
+        for i in 0..plain.len() {
+            let (shape, ns) = short.spans[i]
+            assert shape_text(plain[i]) == shape_text(short.all[shape]) && plain[i].took_ns() == ns
+        }
+        spans += short.spans.len()
+        shapes += short.all.len()
+    }
+    assert spans > 10_000 && shapes + 1_000 < spans
+}
+
+test "D3: looking first at what costs little keeps the same spans and logs" {
+    let kept: u64 = 0
+    for seed in 0u64..300 {
+        let r = std.rand.seeded(seed)
+        let body = random_spans(mut r)
+        let all = read_spans(.Protobuf, body, Filter {})?
+        for _ in 0..6 {
+            let f = Filter { errors: r.below(3) == 0, took_ns: [0u64, 0, 700, 4_000][r.below(4)] }
+            if r.below(3) == 0 { f.contains = .Some(["n1", "", "n", "none"][r.below(4)].clone()) }
+            if r.below(3) == 0 { f.trace_id = .Some([std.text.repeat("01", 16), "", std.text.repeat("02", 16), "02"][r.below(4)].clone()) }
+            let got = [shape_text(e) for e in read_spans(.Protobuf, body, f)?]
+            let want = [shape_text(e) for e in all if (!f.errors || e.status == 2) && e.took_ns() >= f.took_ns && (f.contains is .None || (f.contains is .Some(c) && e.name.contains(c))) && (f.trace_id is .None || f.trace_id == .Some(e.trace_id.clone()))]
+            assert got == want
+            kept += got.len()
+        }
+    }
+    assert kept > 5_000
+    for (f, want) in [(Filter { contains: .Some("3") }, 1u64), (Filter { contains: .Some("full"), severity: 17 }, 1), (Filter { trace_id: .Some("5b8efff798038103d269b633813fc60c"), contains: .Some("\"") }, 1), (Filter { trace_id: .Some("") }, 1)] { assert read_logs(.Json, LOGS_JSON, f)?.len() == want }
+}
+
+test "T3: search_attributes matches attribute keys and values in logs and spans" {
+    let json = std.bytes.of_str("{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\"hello\"},\"attributes\":[{\"key\":\"http.route\",\"value\":{\"stringValue\":\"/checkout\"}},{\"key\":\"http.status_code\",\"value\":{\"intValue\":\"502\"}}]}]}]}]}")
+    assert read_logs(.Json, json, Filter { contains: .Some("/checkout") })?.len() == 0
+    assert read_logs(.Json, json, Filter { contains: .Some("/checkout"), search_attributes: true })?.len() == 1
+    assert read_logs(.Json, json, Filter { contains: .Some("http.route"), search_attributes: true })?.len() == 1
+    assert read_logs(.Json, json, Filter { contains: .Some("502"), search_attributes: true })?.len() == 1
+    assert read_logs(.Json, json, Filter { contains: .Some("absent"), search_attributes: true })?.len() == 0
+}

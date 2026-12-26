@@ -1,0 +1,260 @@
+/// `devour` for Blood: `serve` receives and stores telemetry, `logs`, `spans`
+/// and `metrics` show it, `uptime` shows how the checks stand, `mcp` lets agents search, `tui`
+/// shows it all live, `key` makes an ingest key.
+namespace devour
+
+pub const VERSION: str = "0.1.0"
+
+/// Time to finish after SIGTERM (SPEC E4): first the clients, then the storage.
+priv const DRAIN_MS: u64 = 2_000
+priv const FLUSH_MS: u64 = 8_000
+
+priv const HEALTH_INTERVAL_NS: u64 = 500_000_000
+
+priv struct Failed { priv message: str }
+
+priv layer Queued(queue: view IngestQueue, watch: view Watch): aingest.Intake {
+    fn offer(move batch: acore.Batch) -> acore.Admit { queue.offer_packed(move batch) }
+    fn beat(id: str, failed: bool, at: acore.Millis) -> aingest.Heard { watch.beat(id, failed, at) }
+    fn reserve(bytes: u64) -> bool { queue.reserve(bytes) }
+    fn give_back(bytes: u64) { queue.give_back(bytes) }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    // Nobody may be reading; that is no reason to stop storing.
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? ()
+}
+
+priv fn io_text(e: std.sys.IoError) -> str { "${e.path}: ${std.sys.IoKind.message(e.kind)}" }
+
+/// Prints every change in the health of the storage until `over`.
+priv fn report_health(writer: Writer, watch: Watch, limit_ms: u64, over: std.sync.WaitFlag) needs { std.sys.Clock, std.sys.Stdio } {
+    let last = "ok"
+    let watch_stalled = false
+    while !over.wait_timeout(HEALTH_INTERVAL_NS) {
+        let (name, detail) = match writer.health(limit_ms) {
+            .Healthy => ("ok", ""),
+            .Retrying { error, .. } => ("retrying", ": $error"),
+            .Stalled { for_ms } => ("stalled", " for $for_ms ms"),
+        }
+        if name != last {
+            std.sys.Stdio.eprintln("storage: $name$detail")
+            last = name
+        }
+        let stalled = watch.stalled_ms(limit_ms)
+        if stalled is .Some(ms) && !watch_stalled { std.sys.Stdio.eprintln("uptime: storage stalled for $ms ms") }
+        watch_stalled = stalled.is_some()
+    }
+}
+
+/// The writer task. Opens the storage itself, because a database connection
+/// stays with the thread that made it, and first tells `opened` how that went:
+/// `None`, or what is wrong.
+priv fn write_all(
+    writer: Writer, queue: IngestQueue, data_dir: str, retention_days: Option<u32>, opened: std.sync.Channel<Option<str>>,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let result = try astore.SqliteStore.open(data_dir)
+    match move result {
+        .Err(e) => { let _ = opened.try_send(.Some(e.message())) }
+        .Ok(store) => {
+            let _ = opened.try_send(.None)
+            let keeper = Keeper.new(retention_days)
+            writer.busy(true)
+            tell(keeper.tidy(store, writer))
+            writer.busy(false)
+            let started = writer.start()
+            if move started is .Some(batch) {
+                while writer.next(queue, mut batch) {
+                    tell(keeper.tidy(store, writer))
+                    let error = store_batches(mut store, mut batch.pending_mut())
+                    if !writer.wrote(mut batch, error) { break }
+                }
+                writer.end()
+            }
+            store.close()
+        }
+    }
+}
+
+priv fn tell(t: Tidied) needs { std.sys.Stdio } {
+    if t.last is .Some(day) { std.sys.Stdio.eprintln("retention: ${t.deleted} old days deleted, up to ${day.iso()}") }
+    if t.problem is .Some(text) { std.sys.Stdio.eprintln("retention: $text") }
+}
+
+priv fn store_batches(mut store: astore.SqliteStore, mut batches: [acore.Batch]) -> Option<str> needs { std.sys.Fs } {
+    try { store.write(mut batches)?; .None } catch { e => .Some(e.message()) }
+}
+
+/// One more server thread (H9). It has its own `Queued`, because a layer that
+/// borrows cannot be shared by threads; the queue behind it is the same.
+priv fn serve_more(helpers: aingest.Helpers, queue: IngestQueue, watch: Watch) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let served = provide { Queued(queue, watch) } { try helpers.run(DRAIN_MS) }
+    if served is .Err(e) { std.sys.Stdio.eprintln("devour serve: ${io_text(e)}") }
+    served.is_ok()
+}
+
+priv fn check_uptime(watch: Watch, config: Option<awatch.Config>, data_dir: str, opened: std.sync.Channel<Option<str>>) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(c) = config else { let _ = opened.try_send(.None); watch.finish(); return }
+    watch.run(c, data_dir, opened)
+}
+
+priv fn read_uptime(file: str) -> awatch.Config needs { std.sys.Fs } fails { Failed } {
+    let data = try { std.sys.Fs.read(file)? } catch { e => fail Failed { message: io_text(e) } }
+    try { awatch.Config.parse(data)? } catch { e => fail Failed { message: "$file: ${e.message}" } }
+}
+
+/// Returns the exit code.
+priv fn run(options: Options, uptime: Option<awatch.Config>) -> u8 needs { http.Client, std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Failed } {
+    let queue = IngestQueue.within(options.queue, options.overflow, options.room) ?? { fail Failed { message: "queue" } }
+    defer queue.release()
+    let writer = Writer.new(options.batch) ?? { fail Failed { message: "batch" } }
+    defer writer.release()
+    let opened = std.sync.Channel.new<Option<str>>(1)
+    defer std.sync.Channel.release(move opened)
+    let watch = if uptime is .Some(c) { Watch.hearing(c) } else { Watch.new() }
+    defer watch.release()
+    let watch_opened = std.sync.Channel.new<Option<str>>(1)
+    defer std.sync.Channel.release(move watch_opened)
+    let over = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move over)
+    // Before the other tasks start: they inherit how signals are handled.
+    let server = try { aingest.Server.bind(options.server)? } catch { e => fail Failed { message: "listen: ${io_text(e)}" } }
+    let addresses = server.addresses()
+    scope {
+        let writing = fork { write_all(writer, queue, options.data_dir, options.retention_days, opened) }
+        let checking = fork { check_uptime(watch, uptime, options.data_dir, watch_opened) }
+        let watching = fork { report_health(writer, watch, options.write_timeout_ms, over) }
+        let sources: Vec<awatch.Source> = if uptime is .Some(c) { c.sources.clone() } else { [] }
+        let grouping = fork { watch.group_errors(options.data_dir) }
+        let secret_names = options.server.secret_names()
+        let scraping = fork { watch.scrape_all(sources, queue, options.server.max_body(), options.server.masks(), secret_names) }
+        let code: u8 = 1
+        let problem = opened.recv() ?? .Some("the writer did not start")
+        let writer_runs = problem.is_none()
+        if writer_runs { problem = watch_opened.recv() ?? .Some("the uptime checks did not start") }
+        if problem is .Some(message) {
+            std.sys.Stdio.eprintln("devour serve: $message")
+            server.close()
+            watch.stop()
+            // A writer that did not start has ended already.
+            if writer_runs { let _ = writer.shutdown(queue, FLUSH_MS) }
+        } else {
+            for a in addresses { say("listening on http://${a.text()}") }
+            say("storing in ${options.data_dir}, using at most ${(options.memory + 1_048_575) / 1_048_576} MiB for telemetry in memory")
+            say(if options.retention_days is .Some(n) { "keeping $n days that have data, deleting older ones" } else { "keeping all data (see --retention-days)" })
+            if uptime is .Some(c) && !c.sources.is_empty() { say("fetching metrics from ${c.sources.len()} targets") }
+            if uptime is .Some(c) { say("watching ${c.targets.len()} checks and ${c.alerts.len()} alerts${if c.destinations.is_empty() { ", without a webhook" } else { "" }}") }
+            let helpers = server.helpers()
+            let good = scope {
+                let a = fork { serve_more(helpers, queue, watch) }
+                let b = fork { serve_more(helpers, queue, watch) }
+                let c = fork { serve_more(helpers, queue, watch) }
+                let served = provide { Queued(queue, watch) } { try server.run(DRAIN_MS) }
+                if served is .Err(e) { std.sys.Stdio.eprintln("devour serve: ${io_text(e)}") }
+                let (a, b, c) = (a.join_ok(), b.join_ok(), c.join_ok())
+                served.is_ok() && a && b && c
+            }
+            helpers.release()
+            say("stopping")
+            watch.stop()
+            let flushed = writer.shutdown(queue, FLUSH_MS)
+            say("stored ${flushed.stored} batches, lost ${flushed.lost}")
+            if flushed.lost == 0 && good { code = 0 }
+            // A write that hangs would keep the process alive.
+            if !flushed.ended { std.os.exit(1) }
+            if !watch.wait_done(DRAIN_MS) { std.sys.Stdio.eprintln("uptime: the storage hangs"); std.os.exit(1) }
+        }
+        over.notify_all()
+        writing.join_ok()
+        watching.join_ok()
+        checking.join_ok()
+        scraping.join_ok()
+        grouping.join_ok()
+        code
+    }
+}
+
+priv fn serve(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
+    for a in args { if a == "--help" { say(SERVE_HELP.trim()); return 0 } }
+    let options = try { Options.parse(args)? } catch {
+        e => { std.sys.Stdio.eprintln("devour serve: ${e.message}\nRun `devour serve --help`."); return 2 }
+    }
+    let uptime: Option<awatch.Config> = .None
+    if options.uptime is .Some(file) {
+        uptime = try { .Some(read_uptime(file)?) } catch { e => { std.sys.Stdio.eprintln("devour serve: ${e.message}"); return 2 } }
+    }
+    let private = uptime is .Some(c) && c.allow_private
+    // Out here, because a task cannot make layers that use the system.
+    provide { http.DnsLookup } {
+        provide { http.Client.Reactor(awatch.client_config(private)) } {
+            try { run(options, uptime)? } catch { e => { std.sys.Stdio.eprintln("devour serve: ${e.message}"); 1 } }
+        }
+    }
+}
+
+/// Makes a random key. Only its hash is needed by the server (SPEC H5).
+priv fn key(json: bool) -> u8 needs { std.sys.Host } {
+    let random = std.sys.Random.bytes(32) ?? {
+        std.sys.Stdio.eprintln("devour key: no random number from the system")
+        return 1
+    }
+    let key = std.enc.hex_str(random)
+    let hash = aingest.KeyHash.of(std.bytes.of_str(key)).hex()
+    if json {
+        say("{\"key\":\"$key\",\"hash\":\"$hash\"}")
+    } else {
+        say("key  : $key")
+        say("hash : $hash")
+        say("Give the key to your applications: OTEL_EXPORTER_OTLP_HEADERS=\"authorization=Bearer%20<key>\"")
+        say("Give the hash to the server: devour serve --ingest-key-hash <hash>")
+    }
+    0
+}
+
+priv const HELP: str = "
+USAGE: devour <command> [--json]
+
+COMMANDS:
+  serve     receive OpenTelemetry data and store it (see `devour serve --help`)
+  services  show how each service does (see `devour services --help`)
+  service   show one service in detail (see `devour service --help`)
+  deploys   show when new versions began (see `devour deploys --help`)
+  logs      show stored logs (see `devour logs --help`)
+  spans     show stored spans (see `devour spans --help`)
+  metrics   show stored metrics (see `devour metrics --help`)
+  errors    show errors in groups, and mark them (see `devour errors --help`)
+  uptime    show uptime checks and incidents (see `devour uptime --help`)
+  tui       show it all live in the terminal (see `devour tui --help`)
+  web       read-only HTTP JSON API (see `devour web --help`)
+  mcp       let AI agents search the data (see `devour mcp --help`)
+  update    replace this program with the newest release (see `devour update --help`)
+  key       create an ingest key and its hash
+  version   print version
+  help      this text"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let args = std.os.args()
+        let json = args.contains("--json")
+        let command = if args.len() > 0 { args[0].clone() } else { "help" }
+        match command {
+            "serve" => serve(args.view_of()[1..]),
+            "services" => services_command(args.view_of()[1..], json),
+            "service" => service_command(args.view_of()[1..], json),
+            "deploys" => deploys_command(args.view_of()[1..], json),
+            "logs" => read_command(.Logs, args.view_of()[1..], json),
+            "spans" => read_command(.Spans, args.view_of()[1..], json),
+            "metrics" => read_command(.Metrics, args.view_of()[1..], json),
+            "errors" => errors_command(args.view_of()[1..], json),
+            "uptime" => uptime_command(args.view_of()[1..], json),
+            "tui" => provide { terminal.HostSys, std.os.ExitCleanup } { tui_command(args.view_of()[1..]) }
+            "web" => web_command(args.view_of()[1..]),
+            "update" => update_command(args.view_of()[1..]),
+            "mcp" => mcp_command(args.view_of()[1..]),
+            "key" => key(json),
+            "version" => { say(if json { "{\"name\":\"devour\",\"version\":\"$VERSION\"}" } else { "devour $VERSION" }); 0 }
+            "help" => { say("devour $VERSION: lightweight observability and uptime monitoring\n$HELP"); 0 }
+            _ => { std.sys.Stdio.eprintln("devour: unknown command `$command`. Run `devour help`."); 2 }
+        }
+    }
+}

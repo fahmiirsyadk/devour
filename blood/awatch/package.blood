@@ -1,0 +1,9 @@
+/// Uptime checks over the network and notices to a webhook (SPEC section 4).
+Package {
+    name: "awatch"
+    deps: [
+        Dep { name: "acore", source: .Path { path: "../acore" }, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

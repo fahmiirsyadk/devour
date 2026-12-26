@@ -1,0 +1,61 @@
+// Deleting old partitions (SPEC R1-R8).
+namespace astore
+
+/// What SQLite keeps beside a database, in the order in which it goes (R7).
+priv const BESIDE: [str; 3] = ["-wal", "-shm", "-journal"]
+
+/// The days that `retention_days` lets go, oldest first. The day that is open
+/// for writing is never among them, whatever the clock says (R7).
+pub fn SqliteStore.expired(store: SqliteStore, today: acore.Day, retention_days: u32) -> Vec<acore.Day> needs { std.sys.Fs } fails { StoreError } {
+    let gone = acore.partitions_to_delete(stored_days(store.dir)?, today, retention_days)
+    let open: Option<acore.Day> = if store.part is .Some(p) { .Some(p.day) } else { .None }
+    [d for d in gone if open != .Some(d)]
+}
+
+/// Removes what late readers left of days before `today`: SQLite's shared index,
+/// which holds no data of its own, without its database. Never a log: it could be
+/// all that is left of a database that somebody moved.
+pub fn SqliteStore.sweep(store: SqliteStore, today: acore.Day) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        for e in std.sys.Fs.list(store.dir)? {
+            let name = std.text.strip_suffix(e.name, "-shm") ?? { continue }
+            let .Some(day) = parse_partition_file_name(name) else { continue }
+            if day.n < today.n && is_gone(store.dir, day) { let _ = remove_if_there(std.path.join(store.dir, e.name))? }
+        }
+    } catch { e => fail StoreError.Io(e) }
+}
+
+/// Deletes one day. After an error, or when the process dies in between, some of
+/// it may be left; the partition file goes last, so `expired` finds it again.
+pub fn SqliteStore.delete_day(store: SqliteStore, day: acore.Day) needs { std.sys.Fs } fails { StoreError } {
+    if store.part is .Some(p) && p.day == day { return }
+    try {
+        let path = std.path.join(store.dir, partition_file_name(day))
+        let any = false
+        for end in BESIDE { if remove_if_there("$path$end")? { any = true } }
+        // A log that outlives its database could be read into a new one with the
+        // same name. So the logs must be gone for good first.
+        if any { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(store.dir))? }
+        let _ = remove_if_there(path)?
+        // A reader that came in between may have made its own again. The day is gone
+        // already, so if this fails, `sweep` has another turn.
+        for end in BESIDE { let _ = try remove_if_there("$path$end") }
+    } catch { e => fail StoreError.Io(e) }
+}
+
+/// Whether there was something to remove. Never removes a directory.
+priv fn remove_if_there(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kind = try { std.sys.Fs.stat_os(std.path.OsPath.from_str(path))?.kind } catch {
+        e => { if e.kind is .NotFound { return false }; fail e }
+    }
+    if kind is .Dir { fail std.sys.io(.IsDir, path) }
+    // Readers remove their own files beside the database when they close it, so it
+    // can be gone by now.
+    try { std.sys.Fs.remove(path)? } catch { e => if !(e.kind is .NotFound) { fail e } }
+    true
+}
+
+/// Whether the day is not stored, or not any more (D6).
+pub fn is_gone(dir: str, day: acore.Day) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(std.path.join(dir, partition_file_name(day)))) is .Ok(there) && !there
+}

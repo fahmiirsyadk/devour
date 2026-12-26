@@ -1,0 +1,104 @@
+/// When a new version of a service began, and whether it does worse (SPEC D15). Pure.
+namespace acore
+
+/// A version that comes back after this long was deployed again.
+pub const AGAIN_MS: u64 = 300_000
+pub const MAX_DEPLOYS: u64 = 1_000
+
+pub struct Deploy {
+    pub service: str,
+    pub environment: str,
+    pub version: str,
+    /// When its first data was received.
+    pub at: Millis,
+    pub last: Millis,
+    /// The one before, with an empty name when none was seen.
+    pub before: str = "",
+    /// Its own requests, and those of the one before.
+    pub total: Tally,
+    pub previous: Tally,
+}
+
+/// How a version does against the one before.
+@derive(Copy, std.Eq, std.Show)
+pub enum Change { FailsMore, Slower, Same, TooEarly }
+
+/// One time that a version ran.
+struct Stay { service: str, environment: str, version: str, at: Millis, last: Millis, total: Tally, before: Option<u64> }
+
+/// Takes tallies in the order in which they were received.
+pub struct DeployBook {
+    priv all: Vec<Stay>,
+    /// By service, environment and version: its last stay.
+    priv places: Map<str, u64>,
+    /// By service and environment: the stay that began last.
+    priv newest: Map<str, u64>,
+    /// Older ones were left out.
+    pub cut: bool,
+}
+
+pub fn DeployBook.new() -> DeployBook { DeployBook { all: [], places: Map.new<str, u64>(), newest: Map.new<str, u64>(), cut: false } }
+
+pub fn DeployBook.add(mut b: DeployBook, t: Tally, at: Millis) {
+    if t.version == "" { return }
+    let of = "${t.service}\u{0}${t.environment}"
+    let key = "$of\u{0}${t.version}"
+    let newest = b.newest.get_cloned(of)
+    if b.places.get_cloned(key) is .Some(i) {
+        // Still the newest, or the old one that ends while the new one begins.
+        if newest == .Some(i) || at.ms < b.all[i].last.ms.saturating_add(AGAIN_MS) {
+            b.all[i].last = Millis { ms: std.num.max(b.all[i].last.ms, at.ms) }
+            b.all[i].total.add(t)
+            return
+        }
+    }
+    // Twice as many, so that this is not done for each one.
+    if b.all.len() >= MAX_DEPLOYS * 2 { b.forget() }
+    let i = b.all.len()
+    b.all.push(Stay { service: t.service.clone(), environment: t.environment.clone(), version: t.version.clone(), at, last: at, total: t.clone(), before: b.newest.get_cloned(of) })
+    b.places.insert(key, i)
+    b.newest.insert(of, i)
+}
+
+/// Keeps the newer half. What was before the oldest of them is not known any more.
+priv fn DeployBook.forget(mut b: DeployBook) {
+    let gone = b.all.len() - MAX_DEPLOYS
+    b.cut = true
+    let kept: Vec<Stay> = []
+    for i in gone..b.all.len() {
+        let s = b.all[i].clone()
+        s.before = if s.before is .Some(k) && k >= gone { .Some(k - gone) } else { .None }
+        kept.push(s)
+    }
+    b.all = kept
+    b.places = Map.new<str, u64>()
+    b.newest = Map.new<str, u64>()
+    for i in 0..b.all.len() {
+        let s = b.all[i].clone()
+        b.places.insert("${s.service}\u{0}${s.environment}\u{0}${s.version}", i)
+        b.newest.insert("${s.service}\u{0}${s.environment}", i)
+    }
+}
+
+/// The deploys, oldest first. The versions that were there from the beginning are none.
+pub fn DeployBook.deploys(b: DeployBook) -> Vec<Deploy> {
+    let out: Vec<Deploy> = []
+    for s in b.all {
+        let .Some(k) = s.before else { continue }
+        out.push(Deploy {
+            service: s.service.clone(), environment: s.environment.clone(), version: s.version.clone(), at: s.at, last: s.last,
+            before: b.all[k].version.clone(), total: s.total.clone(), previous: b.all[k].total.clone(),
+        })
+    }
+    let over = out.len().saturating_sub(MAX_DEPLOYS)
+    [out[i].clone() for i in over..out.len()]
+}
+
+pub fn Deploy.change(d: Deploy) -> Change {
+    let (now, then) = (d.total.clone(), d.previous.clone())
+    if now.requests < 10 || then.requests < 10 { return .TooEarly }
+    // Without fractions: now/then, and at least 1%.
+    if now.failed >= 3 && now.failed * 100 >= now.requests && now.failed.to_f64() * then.requests.to_f64() >= 2.0 * then.failed.to_f64() * now.requests.to_f64() { return .FailsMore }
+    if took_at_most(now.took, 0.95) is .Some(a) && took_at_most(then.took, 0.95) is .Some(b) && a.to_f64() >= 1.5 * b.to_f64() { return .Slower }
+    .Same
+}

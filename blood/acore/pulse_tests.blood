@@ -1,0 +1,41 @@
+namespace acore.tests
+
+test "U11: each turn without a report counts once, whenever one looks" {
+    for seed in 0u64..300 {
+        let r = std.rand.seeded(seed)
+        let (every, grace) = (60_000 + r.below(5) * 30_000, r.below(3) * 45_000)
+        let now = r.below(1_000_000)
+        let p = acore.Pulse.new(every, grace, now, .None)
+        // By hand: when the last report or the start was, and how many turns were told since.
+        let last = now
+        let told: u64 = 0
+        let any_late = false
+        for _ in 0u64..300 {
+            now += r.below(40_000)
+            if r.below(12) == 0 { p.beat(now); last = now; told = 0; continue }
+            let over = now - last
+            // The first is due after `every + grace`, the others `every` later each.
+            let due = if over < every + grace { 0u64 } else { (over - every - grace) / every + 1 }
+            assert p.late(now) == (due > told)
+            any_late = any_late || due > told
+            told = due
+        }
+        assert any_late
+    }
+}
+
+test "U12: after a restart the time goes on, but nobody is blamed for what was not heard" {
+    for (since, left) in [(Option<u64>.None, 90_000u64), (.Some(0), 90_000), (.Some(60_000), 30_000), (.Some(89_999), 1), (.Some(90_000), 90_000), (.Some(9_000_000), 90_000)] {
+        let p = acore.Pulse.new(60_000, 30_000, 500, since)
+        assert !p.late(500 + left - 1) && p.late(500 + left) && !p.late(500 + left)
+    }
+}
+
+test "C14: how long a turn may be" {
+    for (every, grace, good) in [(59_999u64, 0u64, false), (60_000, 0, true), (40 * 86_400_000, 7 * 86_400_000, true), (40 * 86_400_000 + 1, 0, false), (60_000, 7 * 86_400_000 + 1, false), (std.u64.MAX, std.u64.MAX, false)] {
+        let made = try acore.CheckConfig.heartbeat("a", every, grace, 1, 1)
+        assert made.is_ok() == good
+        if made is .Ok(c) { assert c.interval_ms() == every }
+    }
+    assert (try acore.CheckConfig.heartbeat(" ", 60_000, 0, 1, 1)).is_err() && (try acore.CheckConfig.heartbeat("a", 60_000, 0, 0, 1)).is_err()
+}

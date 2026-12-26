@@ -1,0 +1,9 @@
+/// Storage adapter (SPEC section 5, S1-S6): one SQLite file per UTC day.
+Package {
+    name: "astore"
+    deps: [
+        Dep { name: "acore", source: .Path { path: "../acore" }, caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    test_caps: [.Clock, .Env, .Fs, .Random]
+}

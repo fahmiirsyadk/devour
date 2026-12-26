@@ -1,0 +1,312 @@
+namespace devour.tests
+
+/// Services as they are counted: `shop` with failures, `pay` with error logs.
+priv fn some_services() -> devour.Services {
+    let s = devour.Services { since: acore.Millis { ms: 0 }, until: acore.Millis { ms: 900_000 }, logs: [Vec.filled<u64>(acore.LEVEL_KINDS, 0u64) for _ in 0..devour.SLOTS] }
+    for (name, failed, wrong) in [("shop", 5u64, 0u64), ("pay", 0, 7), ("漢字漢字漢字漢字漢字漢字漢字漢字漢字", 1, 1), ("", 0, 0)] {
+        let total = acore.Tally { service: name.clone(), requests: 100, failed, logs: [0, 0, 60, 0, wrong, 0, 0] }
+        s.rows.push(devour.ServiceRow { total, slots: [devour.Slot { requests: i % 7, failed: if i % 7 > 2 && failed > 0 { 1 } else { 0 }, logs: i, error_logs: if i > 50 { wrong } else { 0 } } for i in 0..devour.SLOTS] })
+    }
+    s
+}
+
+priv fn wide() -> devour.Tui {
+    let t = devour.Tui.new(140, 40)
+    t.show_rows(some_rows(100))
+    t.services = .Some(some_services())
+    t
+}
+
+test "T12: the services, a chart, the list and the chosen entry are there at once" {
+    let t = wide()
+    let s = screen(mut t, 140, 40)
+    assert s[2].contains("p95") && s[2].contains("error logs") && s[3].contains(">all services") && s[4].contains("shop") && s[7].contains("(no name)")
+    assert s[2].contains("logs  ") && s[2].contains("errors") && s[10].contains("00:00:00") && s[10].contains("00:15:00")
+    assert s[11].contains("TIME") && s[11].contains("MESSAGE") && has(s, "entry 99") && has(s, "entry 85")
+    assert s[31].contains("This log") && s[32].contains("message ····") && s[32].contains("entry 99")
+    press(mut t, "k")
+    let after = screen(mut t, 140, 40)
+    assert after[32].contains("entry 98") && t.cursor == 98
+    // Smaller screens have only the list, as before.
+    for (cols, rows) in [(99u64, 40u64), (140, 19)] { let small = screen(mut t, cols, rows); assert !has(small, "all services") && has(small, "entry 9") }
+}
+
+test "T12 T13: the keys go beside the list and back, and choose a service" {
+    let t = wide()
+    let _ = screen(mut t, 140, 40)
+    assert t.on_key(terminal.KEY_TAB, false) is .Nothing && t.beside
+    assert t.on_key(terminal.KEY_DOWN, false) is .Reload && t.service == .Some("shop")
+    t.show_rows(some_rows(4))
+    assert screen(mut t, 140, 40)[0].contains("service shop")
+    press(mut t, "jj")
+    assert t.service == .Some("漢字漢字漢字漢字漢字漢字漢字漢字漢字") && t.cursor == 3
+    press(mut t, "jjjj")
+    assert t.service == .Some("")
+    press(mut t, "kkkkkk")
+    assert t.service.is_none()
+    let _ = t.on_key(terminal.KEY_ENTER, false)
+    assert !t.beside
+    press(mut t, "k")
+    assert t.cursor == 2 && t.service.is_none()
+}
+
+test "T13: level, time, stopping, and only what is like this" {
+    let t = wide()
+    let _ = screen(mut t, 140, 40)
+    let seen: Vec<u64> = []
+    for _ in 0..5 { assert t.on_key(0x6cu32, false) is .Reload; seen.push(t.level) }
+    assert seen == [9, 13, 17, 0, 9]
+    assert screen(mut t, 140, 40)[0].contains("info or worse")
+    press(mut t, "e")
+    assert t.errors && t.level == 17 && screen(mut t, 140, 40)[0].contains("only errors")
+    press(mut t, "e")
+    assert !t.errors && t.level == 0
+    assert t.on_key(0x74u32, false) is .Reload && screen(mut t, 140, 40)[0].contains("last 15 minutes")
+    press(mut t, " ")
+    assert t.held && !t.follows() && screen(mut t, 140, 40)[0].contains("stopped")
+    assert t.on_key(0x20u32, false) is .Reload && t.follows()
+    // An attribute, as it was sent and not as it is shown.
+    let r = row("hello", false, "")
+    r.fields.push(("k\\u001b", "v"))
+    r.attributes = [("k\u{1b}", "v")]
+    t.show_rows([r.clone()])
+    let _ = t.on_key(terminal.KEY_ENTER, false)
+    assert t.on_key(0x66u32, false) is .Reload && t.search == "hello" && t.attribute.is_none()
+    t.show_rows([r])
+    let _ = t.on_key(terminal.KEY_ENTER, false)
+    let _ = t.on_key(terminal.KEY_END, false)
+    assert t.on_key(0x66u32, false) is .Reload && t.attribute == .Some(("k\u{1b}", "v"))
+    for l in screen(mut t, 140, 40) { assert !l.contains("\u{1b}") }
+    for _ in 0..3 { let _ = t.on_key(terminal.KEY_ESCAPE, false) }
+    assert t.attribute.is_none() && t.search == ""
+}
+
+test "T14: the mouse chooses what is under it, in every size" {
+    let t = wide()
+    let lines = screen(mut t, 140, 40)
+    for y in 0..lines.len() {
+        if !lines[y].contains("entry 9") || y > 29 { continue }
+        assert t.on_mouse(terminal.MOUSE_PRESS, 0, 60, y) is .Nothing
+        assert lines[y].contains("entry ${t.cursor}")
+    }
+    // Once more on the same opens it.
+    let at = t.cursor
+    t.cursor = at - 1
+    let now = screen(mut t, 140, 40)
+    for y in 12..30 { if now[y].contains("entry ${at - 1} ") || now[y].ends_with("entry ${at - 1}") { let _ = t.on_mouse(terminal.MOUSE_PRESS, 0, 60, y) } }
+    assert has(screen(mut t, 140, 40), "message") && !has(screen(mut t, 140, 40), "all services")
+    let _ = t.on_key(terminal.KEY_ESCAPE, false)
+    assert t.on_mouse(terminal.MOUSE_PRESS, 0, 5, 4) is .Reload && t.service == .Some("shop") && t.beside
+    let before = t.cursor
+    let _ = t.on_mouse(terminal.MOUSE_SCROLL_UP, 0, 60, 14)
+    assert t.cursor == before - 3 && t.service == .Some("shop")
+    let head = screen(mut t, 140, 40)[0]
+    for (word, view) in [("metrics", devour.View.Metrics), ("uptime", .Uptime), ("services", .Services), ("spans", .Spans), ("logs", .Logs)] {
+        let col = head.find(word)?
+        let _ = t.on_mouse(terminal.MOUSE_PRESS, 0, col, 0)
+        assert t.view == view
+    }
+}
+
+/// Cells with dots right of the lanes.
+priv fn dotted(line: str) -> u64 {
+    let (n, at) = (0u64, 0u64)
+    for c in line.chars() { if at > 59 && c > 0x2800 && c < 0x2900 { n += 1 }; at += 1 }
+    n
+}
+
+test "T16: the best service has the star, and the others a trail as long as their number" {
+    let t = wide()
+    t.measure = .Errors
+    let s = screen(mut t, 140, 40)
+    // shop and the one without a name have none, pay has the most.
+    assert s[4].contains("✦") && s[7].contains("✦") && !s[5].contains("✦") && s[5].contains(" 7 ")
+    press(mut t, "m")
+    assert t.measure == .P95
+    press(mut t, "mm")
+    // All had as many requests, and all of them won.
+    let same = screen(mut t, 140, 40)
+    for y in 4..8 { assert same[y].contains("✦") }
+    // Without any number there is nothing to win.
+    t.measure = .P95
+    for y in 4..8 { let l = screen(mut t, 140, 40)[y]; assert !l.contains("✦") && l.contains(" - ") }
+}
+
+test "T15: requests by time and length, with what failed, and what is different lately" {
+    let t = wide()
+    t.view = .Spans
+    t.show_rows(some_rows(60))
+    let l = devour.Lens { since: acore.Millis { ms: 0 }, until: acore.Millis { ms: 180_000 }, took: [Vec.filled<u64>(acore.BUCKETS, 0u64) for _ in 0..devour.LENS_COLUMNS], failed_took: [Vec.new<u64>() for _ in 0..devour.LENS_COLUMNS], failed: Vec.filled<u64>(devour.LENS_COLUMNS, 0u64) }
+    for c in 0..devour.LENS_COLUMNS { l.took[c][acore.bucket_of(5_000_000)] = 9; if c >= 90 { l.took[c][acore.bucket_of(900_000_000)] = 1 } }
+    l.failed[120] = 1
+    l.failed_took[120] = Vec.filled<u64>(acore.BUCKETS, 0u64)
+    l.failed_took[120][acore.bucket_of(900_000_000)] = 1
+    t.lens = .Some(l)
+    t.lately = .Some(devour.Story { text: "pay: 5 of 9 requests failed", bad: true, service: "pay" })
+    let s = screen(mut t, 140, 40)
+    assert s[2].contains("p95") && s[2].contains("1710 requests") && s[2].contains("1 failed") && s[10].contains("lately ! pay: 5 of 9")
+    // Long ones above, and only in the later half; short ones all the time.
+    let (long, short) = (dotted(s[3]), dotted(s[9]))
+    assert long >= 34 && long <= 37 && short == 71 && dotted(s[6]) == 0
+    // Too low for it: only how many.
+    t.services = .Some(some_services())
+    assert !has(screen(mut t, 140, 25), "lately")
+}
+
+test "T5 T9 T12 T14: any size, any keys and any clicks stay within the screen" {
+    for seed in 0u64..60 {
+        let r = std.rand.seeded(seed)
+        let t = wide()
+        for _ in 0..60 {
+            let (cols, rows) = ([1u64, 39, 40, 80, 99, 100, 101, 119, 120, 147, 200, 301][r.below(12)], [1u64, 7, 8, 19, 20, 25, 26, 33, 34, 35, 70][r.below(11)])
+            for l in screen(mut t, cols, rows) { assert l.str_width() <= cols }
+            match r.below(4) {
+                0 => { let _ = t.on_mouse([terminal.MOUSE_PRESS, terminal.MOUSE_SCROLL_UP, terminal.MOUSE_SCROLL_DOWN][r.below(3)], 0, r.below(310), r.below(75)) }
+                1 => press(mut t, "12345jkltefm /x?G gv"[r.below(20)..20].clone())
+                2 => { let _ = t.on_key([terminal.KEY_TAB, terminal.KEY_ENTER, terminal.KEY_ESCAPE, terminal.KEY_LEFT, terminal.KEY_RIGHT, terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_PAGE_DOWN, terminal.KEY_HOME][r.below(9)], false) }
+                _ => t.show_rows(some_rows(r.below(80)))
+            }
+            // What is chosen can be seen.
+            t.resize(cols, rows)
+            if t.layout().lanes > 0 && t.view == .Logs && t.cursor < t.rows.len() { assert has(screen(mut t, cols, rows), t.rows[t.cursor].text) }
+        }
+    }
+}
+
+test "T17: the key goes through the environments and back to all of them" {
+    let t = wide()
+    let seen: Vec<str> = []
+    for _ in 0..5 {
+        assert t.on_key('v', false) is .Reload && t.turn_environment
+        t.next_environment(["test", "live", "stage"])
+        seen.push(t.environment.clone() ?? "all")
+    }
+    assert seen == ["live", "stage", "test", "all", "live"] && !t.turn_environment
+    assert screen(mut t, 140, 40)[0].contains("env live")
+    // One that is gone, and none at all.
+    t.environment = .Some("old")
+    t.next_environment(["live", "test"])
+    assert t.environment == .Some("test")
+    t.next_environment([])
+    assert t.environment.is_none()
+    t.environment = .Some("live")
+    assert t.on_key(terminal.KEY_ESCAPE, false) is .Reload && t.environment.is_none()
+}
+
+test "T18: a deploy is a line with its version, only for the service that is shown" {
+    let t = wide()
+    let tally = acore.Tally { service: "shop", requests: 5 }
+    t.deploys = [acore.Deploy { service: "shop", environment: "live", version: "2.4.1", before: "2.4.0", at: acore.Millis { ms: 450_000 }, last: acore.Millis { ms: 500_000 }, total: tally.clone(), previous: tally }]
+    let s = screen(mut t, 140, 40)
+    assert s[3].contains("│2.4.1") && !has(screen(mut wide(), 140, 40), "2.4.1")
+    t.service = .Some("pay")
+    assert !has(screen(mut t, 140, 40), "2.4.1")
+    t.service = .Some("shop")
+    assert has(screen(mut t, 140, 40), "2.4.1")
+}
+
+/// Operations `op 0` and on, and calls to `peer 0` and on, each with as many spans as given.
+priv fn some_detail(operations: Vec<u64>, calls: Vec<u64>) -> devour.Detail {
+    let d = devour.Detail.new("shop", acore.Millis { ms: 0 }, acore.Millis { ms: 900_000 })
+    for i in 0..operations.len() { for k in 0..operations[i] { d.add(aingest.SpanEntry { kind: 2, name: "op $i", version: "2.4.1", environment: "live", end_ns: 1_000_000, status: if k == 0 && i == 1 { 2 } else { 0 } }) } }
+    for i in 0..calls.len() { for _ in 0..calls[i] { d.add(aingest.SpanEntry { kind: 3, parent_id: "11", name: "ask", end_ns: 1_000_000, attributes: [aingest.Attribute { key: "peer.service", value: aingest.AttributeValue { text: "peer $i", quoted: true } }] }) } }
+    d
+}
+
+priv fn opened() -> devour.Tui {
+    let t = wide()
+    let _ = t.on_key('5', false)
+    t.services = .Some(some_services())
+    let _ = t.on_key(terminal.KEY_HOME, false)
+    let _ = t.on_key(terminal.KEY_ENTER, false)
+    t.show_detail(some_detail([30, 20, 10], [5, 9]))
+    t
+}
+
+/// The line of the chosen one has no other mark in text, so it is found by what Enter does.
+priv fn after(keys: str) -> devour.Tui {
+    let t = opened()
+    press(mut t, keys)
+    let _ = t.on_key(terminal.KEY_ENTER, false)
+    t
+}
+
+test "T19: a service in detail, and from there its spans" {
+    let t = opened()
+    let s = screen(mut t, 140, 40)
+    assert s[1].contains("shop  version 2.4.1   in live") && s[2].contains("requests") && s[12].contains("OPERATIONS") && s[12].contains("P95")
+    assert s[13].contains("all requests") && s[14].contains("op 0") && s[14].contains("50%") && s[15].contains("op 1") && s[15].contains("5.00%") && s[16].contains("op 2")
+    assert s[18].contains("CALLS") && s[19].contains("service peer 1") && s[20].contains("service peer 0")
+    // Without room there is no chart, and the first columns stay.
+    let small = screen(mut t, 60, 14)
+    assert small[2].contains("OPERATIONS") && small[2].contains("P50") && !small[2].contains("TIME") && small[4].contains("op 0")
+    for (keys, search, attribute) in [("", "", ""), ("j", "op 0", ""), ("jjj", "op 2", ""), ("jjjj", "", "peer 1"), ("G", "", "peer 0")] {
+        let a = after(keys)
+        assert a.view == .Spans && a.service == .Some("shop") && a.search == search
+        assert a.attribute == (if attribute == "" { .None } else { .Some(("peer.service", attribute.clone())) })
+        assert a.layout().lanes > 0
+    }
+    // A click chooses, and the second one opens.
+    assert t.on_mouse(terminal.MOUSE_PRESS, 0, 5, 12) is .Nothing
+    let _ = screen(mut t, 140, 40)
+    assert t.on_mouse(terminal.MOUSE_PRESS, 0, 5, 20) is .Nothing && t.view == .Services
+    assert t.on_mouse(terminal.MOUSE_PRESS, 0, 5, 20) is .Reload && t.attribute == .Some(("peer.service", "peer 0"))
+}
+
+test "T19: what is chosen stays chosen when the order changes, and time and environment can change" {
+    let t = opened()
+    press(mut t, "jj")
+    t.show_detail(some_detail([1, 90, 3, 200], [5]))
+    let _ = t.on_key(terminal.KEY_ENTER, false)
+    assert t.search == "op 1"
+    let t = opened()
+    press(mut t, "G")
+    t.show_detail(some_detail([1], [90, 3, 5]))
+    let _ = t.on_key(terminal.KEY_ENTER, false)
+    assert t.attribute == .Some(("peer.service", "peer 0"))
+    let t = opened()
+    press(mut t, "G")
+    t.show_detail(some_detail([1], []))
+    assert t.on_key('t', false) is .Reload && t.range == 1 && t.on_key('v', false) is .Reload && t.turn_environment
+    let _ = t.on_key(terminal.KEY_ENTER, false)
+    assert t.search == "op 0"
+    let t = opened()
+    let _ = t.on_key(terminal.KEY_ESCAPE, false)
+    assert t.view == .Services && has(screen(mut t, 140, 40), "pay")
+}
+
+test "T19: when not all was counted, the page says from when" {
+    let t = opened()
+    let d = some_detail([3], [])
+    d.stopped = true
+    d.since = acore.Millis { ms: 60_000 }
+    t.show_detail(d)
+    assert screen(mut t, 140, 40)[1].contains("counted from 00:01:00")
+}
+
+test "T5 T19: any size, any keys and any clicks on a service stay within the screen" {
+    let looked: u64 = 0
+    for seed in 0u64..60 {
+        let r = std.rand.seeded(seed)
+        let t = opened()
+        for _ in 0..40 {
+            let (cols, rows) = ([1u64, 40, 57, 80, 100, 200][r.below(6)], [1u64, 8, 9, 20, 29, 30, 31, 60][r.below(8)])
+            t.resize(cols, rows)
+            match r.below(4) {
+                0 => { let _ = t.on_mouse([terminal.MOUSE_PRESS, terminal.MOUSE_SCROLL_UP, terminal.MOUSE_SCROLL_DOWN][r.below(3)], 0, r.below(210), 1 + r.below(65)) }
+                1 => press(mut t, "jkGgtv"[r.below(6)..6].clone())
+                2 => t.show_detail(some_detail([r.below(9) for _ in 0..r.below(40)], [r.below(9) for _ in 0..r.below(20)]))
+                _ => { let _ = t.on_key([terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_PAGE_DOWN, terminal.KEY_HOME][r.below(4)], false) }
+            }
+            let s = screen(mut t, cols, rows)
+            for l in s { assert l.str_width() <= cols }
+            if t.view != .Services { t = opened(); continue }
+            if cols < 40 || rows < 8 { continue }
+            // What is chosen can be seen: a click on its line opens it.
+            let seen = false
+            for y in 2..rows - 1 { if t.group_at(y) == .Some(t.chosen_line()) { seen = true } }
+            if t.top_len() > 1 { assert seen; looked += 1 }
+        }
+    }
+    assert looked > 500
+}

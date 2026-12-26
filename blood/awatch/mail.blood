@@ -1,0 +1,268 @@
+/// Notices by email over SMTP (SPEC N7, L3). `Letter.answer` decides what to say and does no
+/// I/O; `Mail.send` carries it over the network.
+namespace awatch
+
+/// Longest time for one letter, with all the servers' answers (L3).
+priv const MAIL_MS: u64 = 30_000
+/// Longest answer that is read, with all its lines.
+priv const MAX_REPLY: u64 = 65_536
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Cover {
+    /// TLS from the first byte.
+    Whole,
+    /// Plain until STARTTLS, which must be offered.
+    Start,
+    Off,
+}
+
+/// Where letters go. The password is never shown (U6).
+pub struct Mail {
+    pub host: str, pub port: u16, pub cover: Cover, pub from: str, pub to: Vec<str>,
+    priv login: Option<(str, str)>, priv allow_private: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Stage { Greeting, Hello, StartTls, Login, From, To { n: u64 }, Data, Text }
+
+/// What to do next.
+@derive(std.Eq, std.Show)
+pub enum Turn { Say(str), StartTls, Sent, Failed(str) }
+
+/// One conversation with a server.
+pub struct Letter { priv mail: Mail, priv text: str, priv stage: Stage, priv secure: bool, priv sent: bool }
+
+pub fn Letter.new(move mail: Mail, move text: str) -> Letter {
+    let secure = mail.cover == Cover.Whole
+    Letter { mail, text, stage: .Greeting, secure, sent: false }
+}
+
+/// TLS runs now, and everything the server said before does not count.
+pub fn Letter.secured(mut l: Letter) -> str {
+    l.secure = true
+    l.stage = .Hello
+    HELLO
+}
+
+priv const HELLO: str = "EHLO devour\r\n"
+
+/// The server said `code` with these lines.
+pub fn Letter.answer(mut l: Letter, code: u32, lines: Vec<str>) -> Turn {
+    match l.stage {
+        .Greeting => {
+            if code != 220 { return .Failed("the mail server refused with $code") }
+            l.stage = .Hello
+            .Say(HELLO)
+        }
+        .Hello => {
+            if code != 250 { return .Failed("the mail server refused the greeting with $code") }
+            if !l.secure && l.mail.cover == Cover.Start {
+                if !offers(lines, "STARTTLS", "") { return .Failed("the mail server does not offer STARTTLS") }
+                l.stage = .StartTls
+                return .Say("STARTTLS\r\n")
+            }
+            let .Some((user, password)) = l.mail.login.clone() else { return l.begin() }
+            // Settings with a password and without TLS are refused before (C18).
+            if !l.secure { return .Failed("internal: no TLS for the password") }
+            if !offers(lines, "AUTH", "PLAIN") { return .Failed("the mail server does not offer AUTH PLAIN") }
+            l.stage = .Login
+            .Say("AUTH PLAIN ${std.enc.base64_str(std.bytes.of_str("\u{0}$user\u{0}$password"), .Standard)}\r\n")
+        }
+        .StartTls => if code == 220 { .StartTls } else { .Failed("the mail server refused STARTTLS with $code") }
+        .Login => if code == 235 { l.begin() } else { .Failed("the mail server refused the login with $code") }
+        .From => if code == 250 { l.recipient(0) } else { .Failed("the mail server refused the sender with $code") }
+        .To { n } => {
+            if code != 250 && code != 251 { return .Failed("the mail server refused recipient ${n + 1} with $code") }
+            if n + 1 < l.mail.to.len() { return l.recipient(n + 1) }
+            l.stage = .Data
+            .Say("DATA\r\n")
+        }
+        .Data => {
+            if code != 354 { return .Failed("the mail server refused the message with $code") }
+            l.stage = .Text
+            .Say("${l.text}.\r\n")
+        }
+        .Text => if code == 250 { l.sent = true; .Sent } else { .Failed("the mail server refused the message with $code") }
+    }
+}
+
+priv fn Letter.begin(mut l: Letter) -> Turn {
+    l.stage = .From
+    .Say("MAIL FROM:<${l.mail.from}>\r\n")
+}
+
+priv fn Letter.recipient(mut l: Letter, n: u64) -> Turn {
+    l.stage = .To { n }
+    .Say("RCPT TO:<${l.mail.to[n]}>\r\n")
+}
+
+/// Whether a line of the answer to EHLO is this word, with `value` among what follows it.
+priv fn offers(lines: Vec<str>, word: str, value: str) -> bool {
+    for i in 1..lines.len() {
+        let words = std.text.ascii_upper_str(lines[i].trim()).split(" ")
+        if words.len() == 0 || words[0] != word { continue }
+        if value == "" { return true }
+        for k in 1..words.len() { if words[k] == value { return true } }
+    }
+    false
+}
+
+/// Takes one whole answer from the front of `input`: its code, and its lines without it. `None`
+/// while something is missing.
+pub fn take_reply(mut input: std.bytes.Bytes) -> Option<(u32, Vec<str>)> fails { BadConfig } {
+    let all = std.text.from_utf8_lossy(input.view_of())
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    let bytes = input.view_of()
+    for i in 0..bytes.len {
+        if bytes[i] != 0x0a { continue }
+        let line = std.text.from_utf8_lossy(bytes[start..i])
+        start = i + 1
+        let line = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line }
+        let code = if line.len() >= 3 && line.is_char_boundary(3) { std.num.parse_u64(line[0..3]) ?? 0 } else { 0 }
+        if code < 200 || code > 599 || (line.len() > 3 && line.byte(3) != ' ' && line.byte(3) != '-') { fail BadConfig { message: "this is not a mail server" } }
+        lines.push(if line.len() > 4 { line[4..line.len()].clone() } else { "" })
+        if line.len() == 3 || line.byte(3) == ' ' {
+            input.consume(start)
+            return .Some((code.to_u32(), lines))
+        }
+    }
+    if all.len() > MAX_REPLY { fail BadConfig { message: "the mail server says too much" } }
+    .None
+}
+
+/// The whole message, with lines that are short and hold only ASCII.
+pub fn Mail.letter(m: Mail, n: acore.Notice, now: acore.Millis) -> str {
+    let text = sentence(n, n.check)
+    let to = ""
+    for a in m.to { if to != "" { to.push(",\r\n ") }; to.push("<$a>") }
+    let day = now.ms / 86_400_000
+    let date = acore.day_of(now).iso()
+    let month = std.num.parse_u64(date[5..7]) ?? 1
+    let s = now.ms / 1_000
+    let when = "${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][(day + 4) % 7]}, ${date[8..10]} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][month - 1]} ${date[0..4]} ${two(s / 3_600 % 24)}:${two(s / 60 % 60)}:${two(s % 60)} +0000"
+    // The same for a repeat, so that mail programs show it once (N1).
+    let id = "${std.enc.hex_str(std.bytes.of_str(notice_key(n)))}.${if n.until.is_none() { "0" } else { "1" }}@devour"
+    let body = ""
+    let packed = std.enc.base64_str(std.bytes.of_str("$text\n"), .Standard)
+    let at: u64 = 0
+    while at < packed.len() { let end = std.num.min(at + 76, packed.len()); body.push("${packed[at..end]}\r\n"); at = end }
+    "From: Devour <${m.from}>\r\nTo: $to\r\nSubject:${header_text(text)}\r\nDate: $when\r\nMessage-ID: <$id>\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n$body"
+}
+
+/// Any text as the value of a header (RFC 2047), so that nothing in it can begin a new line.
+priv fn header_text(text: str) -> str {
+    let out = ""
+    let part = ""
+    for c in text.chars() {
+        let one = ""
+        one.push_char(c)
+        if part.len() + one.len() > 45 { out.push("${if out == "" { "" } else { "\r\n" }} =?utf-8?B?${std.enc.base64_str(std.bytes.of_str(part), .Standard)}?="); part = "" }
+        part.push(one)
+    }
+    "$out${if out == "" { "" } else { "\r\n" }} =?utf-8?B?${std.enc.base64_str(std.bytes.of_str(part), .Standard)}?="
+}
+
+/// One attempt. `None` when the server took it for everybody, otherwise why not.
+fn Mail.send(m: Mail, n: acore.Notice, now: acore.Millis) -> Option<str> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let letter = Letter.new(m.clone(), m.letter(n, now))
+    match (try m.deliver(mut letter, std.sys.Clock.now() + MAIL_MS * 1_000_000)) { .Ok(_) => .None, .Err(e) => .Some(e.why.clone()) }
+}
+
+priv fn Mail.deliver(m: Mail, mut letter: Letter, deadline: u64) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Unreached } {
+    let fd = dial(m.host, m.port, m.allow_private, deadline)?
+    if m.cover != Cover.Whole {
+        let plain = try m.speak_plainly(fd, mut letter, deadline)
+        if !(plain is .Ok(true)) { std.sys.Net.close_quiet(move fd); let _ = plain?; return }
+    }
+    let first = if m.cover == Cover.Start { letter.secured() } else { "" }
+    let s = m.cover_up(move fd, deadline)?
+    let (stream, result) = speak_covered(move s, mut letter, first, deadline)
+    let _ = stream.shutdown_write().close()
+    result?
+}
+
+/// True when TLS begins now, and false when the letter is sent.
+priv fn Mail.speak_plainly(m: Mail, fd: std.os.Fd, mut letter: Letter, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unreached } {
+    let input = std.bytes.Bytes.new()
+    let output = std.bytes.Bytes.new()
+    loop {
+        while next_reply(mut input)? is .Some((code, lines)) {
+            match letter.answer(code, lines) {
+                .Say(text) => { output.push_str(text); break }
+                .StartTls => {
+                    // Whoever is in between could have put words into the server's mouth (N7).
+                    if input.len() > 0 { fail Unreached { why: "the mail server spoke before TLS began" } }
+                    return true
+                }
+                .Sent => { output.push_str("QUIT\r\n"); let _ = try std.sys.Net.send_from(fd, output, 0); return false }
+                .Failed(why) => fail Unreached { why }
+            }
+        }
+        exchange(fd, mut input, mut output, deadline)?
+    }
+    false
+}
+
+priv fn next_reply(mut input: std.bytes.Bytes) -> Option<(u32, Vec<str>)> fails { Unreached } {
+    try { take_reply(mut input)? } catch { e => fail Unreached { why: e.message.clone() } }
+}
+
+/// The certificate must be valid for the name in the settings.
+priv fn Mail.cover_up(m: Mail, move fd: std.os.Fd, deadline: u64) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Unreached } {
+    let made = try {
+        let name = try { tls.ServerName.parse(m.host)? } catch { _ => fail Unreached { why: "bad address" } }
+        (name, trusted()?, fresh_seed()?)
+    }
+    let (server_name, roots, seed) = match move made { .Ok(x) => move x, .Err(e) => { std.sys.Net.close_quiet(move fd); fail e } }
+    loop (hs: tls.io.Handshake = tls.io.Handshake.client_manual(tls.ClientConfig { server_name, roots }, move fd, seed, std.sys.Clock.wall())) {
+        match move (try { hs.advance()? } catch { e => fail Unreached { why: why_tls(e) } }) {
+            .Open { stream } => break stream
+            .Waiting { hs: next } => {
+                let waited = try wait_ready(next.borrow_fd(), if next.wants_write() { .Writable } else { .Readable }, deadline)
+                if waited is .Err(e) { next.close(); fail e }
+                continue(next)
+            }
+        }
+    }
+}
+
+priv fn speak_covered(move s: tls.io.Stream, mut letter: Letter, first: str, deadline: u64) -> (tls.io.Stream, Result<(), Unreached>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let input = std.bytes.Bytes.new()
+    let output = std.bytes.Bytes.new()
+    output.push_str(first)
+    loop (stream: tls.io.Stream = s) {
+        let turn: Result<bool, Unreached> = try {
+            while next_reply(mut input)? is .Some((code, lines)) {
+                match letter.answer(code, lines) {
+                    .Say(text) => { output.push_str(text); break }
+                    .Sent => { output.push_str("QUIT\r\n"); break }
+                    .StartTls => fail Unreached { why: "internal: TLS twice" }
+                    .Failed(why) => fail Unreached { why }
+                }
+            }
+            letter.sent
+        }
+        let sent = match turn { .Ok(done) => done, .Err(e) => return (stream, .Err(e)) }
+        if output.len() > 0 {
+            let (next, flow) = stream.write(output.view_of())
+            stream = next
+            if flow is .Moved { .. } { output.clear() } else if flow is .Failed { .. } { return (stream, .Err(Unreached { why: "connection broke off" })) }
+        }
+        // Whether the last word arrives does not matter: the letter is taken.
+        if sent { return (stream, .Ok(())) }
+        if !stream.wants_write() {
+            let (next, flow) = stream.read(mut input)
+            stream = next
+            match flow {
+                .Moved { .. } => continue(stream)
+                .Ended | .Failed { .. } => return (stream, .Err(Unreached { why: "connection broke off" }))
+                .Blocked => ()
+            }
+        }
+        let waited = try wait_ready(stream.borrow_fd(), if stream.wants_write() { .Writable } else { .Readable }, deadline)
+        if waited is .Err(e) { return (stream, .Err(e)) }
+        if stream.wants_write() { let _ = stream.flush() }
+        continue(stream)
+    }
+}

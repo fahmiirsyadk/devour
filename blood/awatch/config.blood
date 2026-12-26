@@ -1,0 +1,468 @@
+/// The settings file of the uptime checks, alerts and scrapes (SPEC C1-C3, C12-C14, C16, C18, U6).
+namespace awatch
+
+pub struct BadConfig { pub message: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct FileJson {
+    priv checks: Vec<CheckJson> = [],
+    priv alerts: Vec<AlertJson> = [],
+    priv scrape: Vec<ScrapeJson> = [],
+    priv webhook: Option<WebhookJson> = .None,
+    priv notify: Vec<NotifyJson> = [],
+    priv allow_private_addresses: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CheckJson {
+    priv name: str,
+    /// One of these five says what is checked.
+    priv url: Option<str> = .None,
+    priv tcp: Option<str> = .None,
+    priv dns: Option<str> = .None,
+    priv certificate: Option<str> = .None,
+    priv heartbeat: Option<str> = .None,
+    priv every_seconds: Option<u64> = .None,
+    priv timeout_ms: Option<u64> = .None,
+    priv fail_after: Option<u32> = .None,
+    priv recover_after: u32 = 1,
+    priv expect_status: Option<u16> = .None,
+    priv expect_address: Option<str> = .None,
+    priv days_left: Option<u64> = .None,
+    priv grace_seconds: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AlertJson {
+    priv name: str,
+    /// Of what is counted or measured.
+    priv service: Option<str> = .None,
+    priv environment: Option<str> = .None,
+    /// With one of these three it is an alert on that, otherwise on logs.
+    priv metric: Option<str> = .None,
+    priv requests: Option<str> = .None,
+    priv errors: Option<str> = .None,
+    priv above: Option<f64> = .None,
+    priv below: Option<f64> = .None,
+    priv alert_without_data: Option<bool> = .None,
+    priv severity: Option<str> = .None,
+    priv contains: Option<str> = .None,
+    priv at_least: Option<u64> = .None,
+    priv within_seconds: u64 = 300,
+    priv every_seconds: u64 = 10,
+    priv fail_after: u32 = 1,
+    priv recover_after: u32 = 1,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScrapeJson {
+    priv name: str,
+    priv url: str,
+    priv every_seconds: u64 = 15,
+    priv timeout_ms: Option<u64> = .None,
+    priv labels: Map<str, str> = Map.new<str, str>(),
+    priv bearer: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WebhookJson {
+    priv url: str,
+    priv format: str = "json",
+}
+
+/// Which of these go with which type is said in C18.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NotifyJson {
+    priv r#type: str,
+    priv name: Option<str> = .None,
+    priv url: Option<str> = .None,
+    priv token: Option<str> = .None,
+    priv chat: Option<str> = .None,
+    priv key: Option<str> = .None,
+    priv server: Option<str> = .None,
+    priv tls: Option<str> = .None,
+    priv from: Option<str> = .None,
+    priv to: Vec<str> = [],
+    priv user: Option<str> = .None,
+    priv password: Option<str> = .None,
+}
+
+pub enum Kind { Json, Slack, Discord, Teams, Telegram { chat: str }, PagerDuty { key: str }, Email(Mail) }
+
+/// Somebody to tell (N5, N6).
+pub struct Destination {
+    /// Empty for the one of `webhook`.
+    pub name: str,
+    pub kind: Kind,
+    priv url: str,
+}
+
+/// What it is called on screen.
+pub fn Destination.title(d: Destination) -> str { if d.name == "" { "webhook" } else { d.name.clone() } }
+
+pub const MAX_DESTINATIONS: u64 = 10
+priv const MAX_RECIPIENTS: u64 = 20
+
+/// What one check looks at.
+pub enum What {
+    Url { url: str, expect: Option<u16> },
+    Tcp { host: str, port: u16 },
+    Dns { host: str, expect: Option<str> },
+    Certificate { host: str, port: u16, days_left: u64 },
+    /// The job calls, and nobody looks (U11).
+    Heartbeat { id: str, grace_ms: u64 },
+}
+
+/// Where one check looks. The rest of it is in `acore.CheckConfig`.
+pub struct Target { pub what: What, priv timeout_ms: u64, pub every_ms: u64, priv allow_private: bool }
+
+/// The names of severities, and the least number that has each.
+pub const LEVELS: [(str, u64); 6] = [("trace", 1), ("debug", 5), ("info", 9), ("warn", 13), ("error", 17), ("fatal", 21)]
+
+/// What an alert looks for (SPEC W1, W2).
+@derive(std.Eq, std.Show)
+pub enum Rule {
+    /// `severity` is 0 for any.
+    Logs { severity: u64, contains: Option<str>, at_least: u64 },
+    Metric { name: str, limit: acore.Limit, without_data: bool },
+    /// W9
+    Requests { what: acore.RequestMeasure, limit: acore.Limit, at_least: u64 },
+    /// W10
+    Errors,
+}
+
+/// What `requests` of an alert can be.
+pub const MEASURES: [(str, acore.RequestMeasure); 5] = [("p50_ms", acore.RequestMeasure.P50), ("p95_ms", acore.RequestMeasure.P95), ("p99_ms", acore.RequestMeasure.P99), ("failed_percent", acore.RequestMeasure.FailedPercent), ("per_second", acore.RequestMeasure.PerSecond)]
+
+@derive(std.Eq, std.Show)
+pub struct Alert { pub service: Option<str>, pub environment: Option<str> = .None, pub rule: Rule, pub within_ms: u64, pub every_ms: u64 }
+
+/// A page of metrics to fetch again and again (SPEC H16).
+pub struct Source {
+    pub name: str,
+    /// Host and port, without the rest of the URL, which can hold a secret (U6).
+    pub instance: str,
+    pub labels: Vec<(str, str)>,
+    pub every_ms: u64,
+    priv url: str,
+    priv timeout_ms: u64,
+    priv bearer: Option<str>,
+}
+
+pub const MAX_SOURCES: u64 = 50
+priv const MAX_LABELS: u64 = 20
+
+pub struct Config {
+    /// First one for each of `targets`, then one for each of `alerts`, in order.
+    pub checks: Vec<acore.CheckConfig>,
+    pub targets: Vec<Target>,
+    pub alerts: Vec<Alert>,
+    pub sources: Vec<Source>,
+    pub destinations: Vec<Destination>,
+    pub allow_private: bool,
+}
+
+/// Messages never contain a URL, which can hold a secret (U6).
+pub fn Config.parse(data: [u8]) -> Config fails { BadConfig } {
+    let file = try { std.json.decode_bytes<FileJson>(data)? } catch { e => fail BadConfig { message: e.format_in(data) } }
+    if file.checks.is_empty() && file.alerts.is_empty() && file.scrape.is_empty() { fail BadConfig { message: "there is nothing in `checks`, `alerts` or `scrape`" } }
+    if file.checks.len() > acore.MAX_CHECKS { fail BadConfig { message: "${file.checks.len()} checks, at most ${acore.MAX_CHECKS} are possible" } }
+    let checks: Vec<acore.CheckConfig> = []
+    let targets: Vec<Target> = []
+    for c in file.checks {
+        let name = c.name.clone()
+        if !name_ok(name) { fail BadConfig { message: "a check name must have 1 to 100 characters, without control characters or spaces at its ends" } }
+        for other in checks { if other.name() == name { fail BadConfig { message: "two checks are called $name" } } }
+        let what = c.what()?
+        for other in targets { if other.what is .Heartbeat { id: a, .. } && what is .Heartbeat { id: b, .. } && a == b { fail c.mistake("another check has the heartbeat $b") } }
+        let every_ms = (c.every_seconds ?? if what is .Certificate { .. } { 3_600 } else { 60 }).saturating_mul(1_000)
+        let timeout_ms = c.timeout_ms ?? 10_000
+        checks.push(try {
+            if what is .Heartbeat { grace_ms, .. } { acore.CheckConfig.heartbeat(name.clone(), every_ms, grace_ms, c.fail_after ?? 1, c.recover_after)? }
+            else { acore.CheckConfig.new(name.clone(), every_ms, timeout_ms, c.fail_after ?? 3, c.recover_after)? }
+        } catch { e => fail c.mistake(e.message()) })
+        targets.push(Target { what, timeout_ms, every_ms, allow_private: file.allow_private_addresses })
+    }
+    if file.alerts.len() > acore.MAX_ALERTS { fail BadConfig { message: "${file.alerts.len()} alerts, at most ${acore.MAX_ALERTS} are possible" } }
+    let alerts: Vec<Alert> = []
+    for a in file.alerts {
+        let name = a.name.clone()
+        if !name_ok(name) { fail BadConfig { message: "an alert name must have 1 to 100 characters, without control characters or spaces at its ends" } }
+        for other in checks { if other.name() == name { fail BadConfig { message: "two checks or alerts are called $name" } } }
+        let every_ms = a.every_seconds.saturating_mul(1_000)
+        checks.push(try { acore.CheckConfig.new(name.clone(), every_ms, 1, a.fail_after, a.recover_after)? } catch {
+            e => fail BadConfig { message: "alert $name: ${e.message()}" }
+        }.as_alert())
+        alerts.push(a.checked(every_ms)?)
+    }
+    if file.scrape.len() > MAX_SOURCES { fail BadConfig { message: "${file.scrape.len()} targets in scrape, at most $MAX_SOURCES are possible" } }
+    let sources: Vec<Source> = []
+    for s in file.scrape {
+        for other in sources { if other.name == s.name { fail s.mistake("another target has this name") } }
+        sources.push(s.checked()?)
+    }
+    let destinations: Vec<Destination> = []
+    if file.webhook is .Some(w) {
+        let kind = match w.format {
+            "json" => Kind.Json, "slack" => Kind.Slack, "discord" => Kind.Discord,
+            _ => fail BadConfig { message: "webhook: format must be json, slack or discord" },
+        }
+        if !url_ok(w.url, file.allow_private_addresses) { fail BadConfig { message: "webhook: the url must begin with https:// and name a host" } }
+        destinations.push(Destination { name: "", kind, url: w.url.clone() })
+    }
+    if file.notify.len() > MAX_DESTINATIONS { fail BadConfig { message: "${file.notify.len()} destinations in notify, at most $MAX_DESTINATIONS are possible" } }
+    for n in file.notify {
+        let made = n.checked(file.allow_private_addresses)?
+        for other in destinations { if other.name == made.name { fail n.mistake("another destination has this name") } }
+        destinations.push(made)
+    }
+    Config { checks, targets, alerts, sources, destinations, allow_private: file.allow_private_addresses }
+}
+
+priv fn NotifyJson.title(n: NotifyJson) -> str { n.name.clone() ?? n.r#type.clone() }
+
+priv fn NotifyJson.mistake(n: NotifyJson, why: str) -> BadConfig { BadConfig { message: "notify: ${if name_ok(n.title()) { "${n.title()}: " } else { "" }}$why" } }
+
+/// C18
+priv fn NotifyJson.checked(n: NotifyJson, allow_private: bool) -> Destination fails { BadConfig } {
+    let allowed: Vec<str> = match n.r#type {
+        "json" | "slack" | "discord" | "teams" => ["url"]
+        "telegram" => ["url", "token", "chat"]
+        "pagerduty" => ["url", "key"]
+        "email" => ["server", "tls", "from", "to", "user", "password"]
+        _ => fail BadConfig { message: "notify: type must be json, slack, discord, teams, telegram, pagerduty or email" }
+    }
+    if !name_ok(n.title()) { fail n.mistake("a name must have 1 to 100 characters, without control characters or spaces at its ends") }
+    let given: Vec<(str, bool)> = [("url", n.url.is_some()), ("token", n.token.is_some()), ("chat", n.chat.is_some()), ("key", n.key.is_some()), ("server", n.server.is_some()), ("tls", n.tls.is_some()),
+        ("from", n.from.is_some()), ("to", !n.to.is_empty()), ("user", n.user.is_some()), ("password", n.password.is_some())]
+    for (field, there) in given { if there && !allowed.contains(field) { fail n.mistake("$field does not go with ${n.r#type}") } }
+    if n.r#type == "email" { return Destination { name: n.title(), kind: .Email(n.mail(allow_private)?), url: "" } }
+    let (kind, usual): (Kind, str) = match n.r#type {
+        "json" => (.Json, ""), "slack" => (.Slack, ""), "discord" => (.Discord, ""), "teams" => (.Teams, ""),
+        "telegram" => (.Telegram { chat: n.chat.clone() ?? "" }, "https://api.telegram.org"),
+        _ => (.PagerDuty { key: n.key.clone() ?? "" }, "https://events.pagerduty.com/v2/enqueue"),
+    }
+    let url = n.url.clone() ?? usual
+    if url == "" { fail n.mistake("needs a url") }
+    if !url_ok(url, allow_private) { fail n.mistake("the url must begin with https:// and name a host") }
+    if kind is .Telegram { chat } {
+        let token = n.token.clone() ?? ""
+        if chat == "" || !plain_word(chat) { fail n.mistake("needs chat, the number of a chat or @ and the name of a channel, as text") }
+        if token == "" || !plain_word(token) || token.contains("/") || token.contains("?") || token.contains("#") { fail n.mistake("needs token, the one that BotFather gave") }
+        url = "${if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }}/bot$token/sendMessage"
+    }
+    if kind is .PagerDuty { key } && (key == "" || !plain_word(key)) { fail n.mistake("needs key, the integration key of a service") }
+    Destination { name: n.title(), kind, url }
+}
+
+priv fn NotifyJson.mail(n: NotifyJson, allow_private: bool) -> Mail fails { BadConfig } {
+    let .Some((host, .Some(port))) = place_of(n.server.clone() ?? "") else { fail n.mistake("needs server, as host:port") }
+    let cover = match n.tls.clone() ?? if port == 465 { "implicit" } else { "starttls" } {
+        "implicit" => Cover.Whole, "starttls" => Cover.Start, "off" => Cover.Off,
+        _ => fail n.mistake("tls must be implicit, starttls or off"),
+    }
+    if cover == Cover.Off && !allow_private { fail n.mistake("tls off needs allow_private_addresses") }
+    if cover == Cover.Off && n.password.is_some() { fail n.mistake("tls off would show the password to others") }
+    if cover != Cover.Off && (try tls.ServerName.parse(host)).is_err() { fail n.mistake("needs server, as host:port") }
+    let from = n.from.clone() ?? ""
+    if !address_ok(from) { fail n.mistake("needs from, an email address") }
+    if n.to.is_empty() || n.to.len() > MAX_RECIPIENTS { fail n.mistake("needs to, a list of 1 to $MAX_RECIPIENTS email addresses") }
+    for a in n.to { if !address_ok(a) { fail n.mistake("to has something that is not an email address") } }
+    let login: Option<(str, str)> = match (n.user.clone(), n.password.clone()) {
+        (.Some(user), .Some(password)) => {
+            if user == "" || password == "" || user.contains("\u{0}") || password.contains("\u{0}") { fail n.mistake("user or password is empty") }
+            .Some((user, password))
+        }
+        (.None, .None) => .None
+        _ => fail n.mistake("user and password go together")
+    }
+    Mail { host, port, cover, from, to: n.to.clone(), login, allow_private }
+}
+
+/// Only visible ASCII.
+priv fn plain_word(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) <= 0x20 || text.byte(i) >= 0x7f { return false } }
+    true
+}
+
+/// Not every address that is possible, but nothing that could end a command or a header (N4).
+priv fn address_ok(a: str) -> bool {
+    let at: u64 = 0
+    for i in 0..a.len() { if a.byte(i) == '@' { at += 1 }; for bad in ["<", ">", ",", ";", ":", "\"", "\\", "(", ")", "[", "]"] { if a.byte(i) == bad.byte(0) { return false } } }
+    at == 1 && a.len() >= 3 && a.len() <= 254 && plain_word(a) && !a.starts_with("@") && !a.ends_with("@")
+}
+
+/// C16
+priv fn ScrapeJson.checked(s: ScrapeJson) -> Source fails { BadConfig } {
+    if !name_ok(s.name) { fail BadConfig { message: "a scrape name must have 1 to 100 characters, without control characters or spaces at its ends" } }
+    let url = try { http.parse_url(s.url)? } catch { _ => fail s.mistake("the url must begin with http:// or https:// and name a host") }
+    if url.host == "" { fail s.mistake("the url must begin with http:// or https:// and name a host") }
+    if s.every_seconds < 5 || s.every_seconds > 3_600 { fail s.mistake("every_seconds ${s.every_seconds} is outside 5..=3600") }
+    let every_ms = s.every_seconds * 1_000
+    let timeout_ms = s.timeout_ms ?? std.num.min<u64>(10_000, every_ms / 2)
+    if timeout_ms == 0 || timeout_ms >= every_ms { fail s.mistake("timeout_ms must be more than 0 and less than every_seconds") }
+    if s.labels.len() > MAX_LABELS { fail s.mistake("more than $MAX_LABELS labels") }
+    let labels: Vec<(str, str)> = []
+    for name in s.labels.keys() {
+        let value = s.labels.get_cloned(name) ?? ""
+        if !label_ok(name) { fail s.mistake("a label must be letters, digits and _, not begin with a digit, and not be job or instance") }
+        labels.push((name.clone(), value.clone()))
+    }
+    if s.bearer is .Some(key) { for i in 0..key.len() { if key.byte(i) <= 0x20 || key.byte(i) >= 0x7f { fail s.mistake("bearer has a character that a key cannot have") } } }
+    Source { name: s.name.clone(), instance: "${url.host}:${url.port}", labels, every_ms, url: s.url.clone(), timeout_ms, bearer: s.bearer.clone() }
+}
+
+priv fn ScrapeJson.mistake(s: ScrapeJson, why: str) -> BadConfig { BadConfig { message: "scrape ${s.name}: $why" } }
+
+priv fn label_ok(name: str) -> bool {
+    for i in 0..name.len() { let b = name.byte(i); if !(std.text.is_ascii_alnum(b) || b == '_') { return false } }
+    name.len() > 0 && !(name.byte(0) >= '0' && name.byte(0) <= '9') && name != "job" && name != "instance"
+}
+
+priv fn CheckJson.mistake(c: CheckJson, why: str) -> BadConfig { BadConfig { message: "check ${c.name}: $why" } }
+
+/// Exactly one thing to look at, and only fields that go with it (C12, C14).
+priv fn CheckJson.what(c: CheckJson) -> What fails { BadConfig } {
+    let kinds: u64 = 0
+    for there in [c.url.is_some(), c.tcp.is_some(), c.dns.is_some(), c.certificate.is_some(), c.heartbeat.is_some()] { if there { kinds += 1 } }
+    if kinds != 1 { fail c.mistake("needs exactly one of url, tcp, dns, certificate and heartbeat") }
+    if c.expect_status.is_some() && c.url.is_none() { fail c.mistake("expect_status needs a url") }
+    if c.expect_address.is_some() && c.dns.is_none() { fail c.mistake("expect_address needs dns") }
+    if c.days_left.is_some() && c.certificate.is_none() { fail c.mistake("days_left needs a certificate") }
+    if c.grace_seconds.is_some() && c.heartbeat.is_none() { fail c.mistake("grace_seconds needs a heartbeat") }
+    if c.url is .Some(url) {
+        if !url_ok(url, true) { fail c.mistake("the url must begin with http:// or https:// and name a host") }
+        if c.expect_status is .Some(s) && (s < 100 || s > 599) { fail c.mistake("expect_status $s is outside 100..=599") }
+        return .Url { url: url.clone(), expect: c.expect_status }
+    }
+    if c.tcp is .Some(text) {
+        let .Some((host, .Some(port))) = place_of(text) else { fail c.mistake("tcp must be host:port") }
+        return .Tcp { host, port }
+    }
+    if c.dns is .Some(host) {
+        if !host_ok(host) || http.parse_ip(host).is_some() { fail c.mistake("dns must be the name of a host") }
+        if c.expect_address is .Some(a) && http.parse_ip(a).is_none() { fail c.mistake("expect_address must be an IP address") }
+        return .Dns { host: host.clone(), expect: c.expect_address.clone() }
+    }
+    if c.certificate is .Some(text) {
+        let .Some((host, port)) = place_of(text) else { fail c.mistake("certificate must be host or host:port") }
+        if (try tls.ServerName.parse(host)).is_err() { fail c.mistake("certificate must be host or host:port") }
+        let days_left = c.days_left ?? 14
+        if days_left < 1 || days_left > 365 { fail c.mistake("days_left $days_left is outside 1..=365") }
+        return .Certificate { host, port: port ?? 443, days_left }
+    }
+    let id = c.heartbeat.clone() ?? ""
+    if !id_ok(id) { fail c.mistake("a heartbeat must have 1 to 64 small letters, digits, - or _") }
+    if c.every_seconds.is_none() { fail c.mistake("a heartbeat needs every_seconds") }
+    if c.timeout_ms.is_some() { fail c.mistake("a heartbeat has no timeout_ms") }
+    .Heartbeat { id, grace_ms: (c.grace_seconds ?? 300).saturating_mul(1_000) }
+}
+
+priv fn id_ok(id: str) -> bool {
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false }
+    }
+    id.len() >= 1 && id.len() <= 64
+}
+
+/// Names in private networks can have an underscore.
+priv fn host_ok(host: str) -> bool {
+    if http.parse_ip(host).is_some() { return true }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') { return false }
+    }
+    host.len() >= 1 && host.len() <= 253 && !host.starts_with(".") && !host.contains("..")
+}
+
+/// `host`, `host:port`, `[::1]` or `[::1]:port`.
+priv fn place_of(text: str) -> Option<(str, Option<u16>)> {
+    let host = text.clone()
+    let port: Option<u16> = .None
+    let colon: Option<u64> = .None
+    for i in 0..text.len() { if text.byte(i) == ':' { colon = .Some(i) } }
+    let bracket = text.starts_with("[")
+    if colon is .Some(i) && !(bracket && text.ends_with("]")) {
+        host = text[0..i].clone()
+        let n = try { std.num.parse_u64(text[i + 1..text.len()])? } catch { _ => return .None }
+        if n < 1 || n > 65_535 { return .None }
+        port = .Some(n.to_u16())
+    }
+    if bracket {
+        if !host.ends_with("]") { return .None }
+        host = host[1..host.len() - 1].clone()
+        if !host.contains(":") { return .None }
+    } else if host.contains(":") { return .None }
+    if host_ok(host) { .Some((host, port)) } else { .None }
+}
+
+/// Fields that would do nothing are refused, because whoever wrote them expects something.
+priv fn AlertJson.checked(a: AlertJson, every_ms: u64) -> Alert fails { BadConfig } {
+    let within_ms = a.within_seconds.saturating_mul(1_000)
+    if within_ms < acore.MIN_WINDOW_MS || within_ms > acore.MAX_WINDOW_MS { fail a.mistake("within_seconds ${a.within_seconds} is outside 10..=3600") }
+    if within_ms < every_ms { fail a.mistake("within_seconds must not be less than every_seconds, or some data is never looked at") }
+    let kinds: u64 = 0
+    for there in [a.metric.is_some(), a.requests.is_some(), a.errors.is_some()] { if there { kinds += 1 } }
+    if kinds > 1 { fail a.mistake("needs only one of metric, requests and errors") }
+    let rule: Rule = if a.requests is .Some(word) { a.on_requests(word)? } else if a.errors is .Some(word) {
+        if word != "new" { fail a.mistake("errors can only be new") }
+        if a.severity.is_some() || a.contains.is_some() || a.at_least.is_some() || a.above.is_some() || a.below.is_some() || a.alert_without_data.is_some() { fail a.mistake("errors goes only with service, within_seconds and every_seconds") }
+        .Errors
+    } else if a.metric is .Some(metric) {
+        if a.severity.is_some() || a.contains.is_some() || a.at_least.is_some() { fail a.mistake("severity, contains and at_least are for logs, not for a metric") }
+        if metric == "" { fail a.mistake("metric is empty") }
+        let limit: acore.Limit = if a.above is .Some(x) && a.below.is_none() { .Above(x) } else if a.below is .Some(x) && a.above.is_none() { .Below(x) } else { fail a.mistake("a metric needs either above or below") }
+        .Metric { name: metric.clone(), limit, without_data: a.alert_without_data ?? false }
+    } else {
+        if a.above.is_some() || a.below.is_some() || a.alert_without_data.is_some() { fail a.mistake("above, below and alert_without_data need a metric") }
+        let .Some(at_least) = a.at_least else { fail a.mistake("needs at_least, for logs, or one of metric, requests and errors") }
+        if at_least == 0 { fail a.mistake("at_least must be 1 or more") }
+        let severity: u64 = 0
+        if a.severity is .Some(want) {
+            for (level, least) in LEVELS { if want == level { severity = least } }
+            if severity == 0 { fail a.mistake("severity must be trace, debug, info, warn, error or fatal") }
+        }
+        .Logs { severity, contains: a.contains.clone(), at_least }
+    }
+    Alert { service: a.service.clone(), environment: a.environment.clone(), rule, within_ms, every_ms }
+}
+
+/// C17
+priv fn AlertJson.on_requests(a: AlertJson, word: str) -> Rule fails { BadConfig } {
+    let what: Option<acore.RequestMeasure> = .None
+    for (name, m) in MEASURES { if name == word { what = .Some(m) } }
+    let .Some(what) = what else { fail a.mistake("requests must be p50_ms, p95_ms, p99_ms, failed_percent or per_second") }
+    if a.severity.is_some() || a.contains.is_some() || a.alert_without_data.is_some() { fail a.mistake("severity, contains and alert_without_data do not go with requests") }
+    let limit: acore.Limit = if a.above is .Some(x) && a.below.is_none() { .Above(x) } else if a.below is .Some(x) && a.above.is_none() { .Below(x) } else { fail a.mistake("requests needs either above or below") }
+    let counts = what == acore.RequestMeasure.PerSecond
+    if counts && a.at_least.is_some() { fail a.mistake("at_least does not go with per_second") }
+    if counts && a.below.is_some() && a.service.is_none() { fail a.mistake("per_second with below needs a service, because one that is silent has no name") }
+    let at_least = a.at_least ?? 10
+    if at_least < 1 || at_least > 1_000_000 { fail a.mistake("at_least $at_least is outside 1..=1000000") }
+    .Requests { what, limit, at_least }
+}
+
+priv fn AlertJson.mistake(a: AlertJson, why: str) -> BadConfig { BadConfig { message: "alert ${a.name}: $why" } }
+
+priv fn name_ok(name: str) -> bool {
+    let n: u64 = 0
+    for c in name.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { return false }
+        n += 1
+    }
+    n >= 1 && n <= 100 && name.trim() == name
+}
+
+priv fn url_ok(url: str, plain: bool) -> bool {
+    match (try http.parse_url(url)) {
+        .Ok(u) => u.host != "" && (plain || u.scheme is .Https)
+        .Err(_) => false
+    }
+}

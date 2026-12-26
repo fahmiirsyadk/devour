@@ -1,0 +1,53 @@
+/// Fetches pages of `/metrics` for people without Prometheus (SPEC H16, H17). One task for
+/// each target, so that one that hangs does not hold up the others.
+namespace devour
+
+/// Runs until `Watch.stop`, which also ends the requests that still run.
+pub fn Watch.scrape_all(w: Watch, sources: [awatch.Source], queue: IngestQueue, limit: u64, hide: bool, secret_names: [str]) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if sources.len == 0 { return }
+    scope {
+        let fetching = fork { w.scrape_again_and_again(sources[0], queue, limit, hide, secret_names) }
+        if sources.len > 1 { w.scrape_all(sources[1..sources.len], queue, limit, hide, secret_names) } else { while !w.quit.wait_timeout(3_600_000_000_000) { () } }
+        fetching.cancel()
+    }
+}
+
+priv fn Watch.scrape_again_and_again(w: Watch, s: awatch.Source, queue: IngestQueue, limit: u64, hide: bool, secret_names: [str]) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let every = s.every_ms * 1_000_000
+    // Not all in the same moment, but always at the same place for a name.
+    let due = std.sys.Clock.now() + start_place(s.name) % std.num.min<u64>(every, 5_000_000_000)
+    let trouble = ""
+    loop {
+        if w.quit.wait_timeout(due.saturating_sub(std.sys.Clock.now())) { return }
+        let (start, at) = (std.sys.Clock.now(), wall_now())
+        let page = try s.fetch(limit)
+        // A request that was cancelled says nothing about the target.
+        if w.quit.is_set() { return }
+        let end = std.sys.Clock.now()
+        let job = aingest.Scrape { job: s.name.clone(), instance: s.instance.clone(), labels: s.labels.clone(), at, took_ms: (end - start) / 1_000_000 }
+        let (batch, wrong) = match page {
+            .Ok(text) => aingest.scraped(job, .Some(text), limit, hide, secret_names)
+            .Err(e) => { let (b, _) = aingest.scraped(job, .None, limit, hide, secret_names); (b, Option<str>.Some(e.why.clone())) }
+        }
+        let now = wrong ?? ""
+        if batch is .Some(b) {
+            match queue.offer_packed(move b) {
+                .Accepted | .AcceptedDroppedOldest => ()
+                .Backpressure => if now == "" { now = "the queue is full, so this was not stored" }
+                .Closed => return
+            }
+        }
+        if now != trouble { std.sys.Stdio.eprintln(if now == "" { "scrape ${plain(s.name)}: works again" } else { "scrape ${plain(s.name)}: ${plain(now)}" }) }
+        trouble = now
+        due += every
+        // Turns that were missed are not made up for (U2).
+        if due < end { due += (end - due + every - 1) / every * every }
+    }
+}
+
+/// Always the same number for a name.
+priv fn start_place(name: str) -> u64 {
+    let n: u64 = 7
+    for b in std.bytes.of_str(name) { n = std.rand.splitmix_mix(n ^ b.to_u64()) }
+    n
+}

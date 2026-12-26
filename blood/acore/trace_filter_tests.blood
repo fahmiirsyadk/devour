@@ -1,0 +1,50 @@
+namespace acore.tests
+
+priv fn random_id(mut r: Rng) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0u32..16 { out.push(r.below(256).to_u8()) }
+    out
+}
+
+priv fn hash_of(id: [u8]) -> u64 { acore.trace_hash(id) ?? 0 }
+
+test "S9: a filter never denies a trace that is there" {
+    let r = Rng.new(7)
+    for size in 0u64..400 {
+        let hashes: Vec<u64> = [hash_of(random_id(mut r)) for _ in 0u64..size]
+        let filter = acore.trace_filter(hashes.clone())
+        assert filter.len() % 8 == 0 && filter.len() <= size * 2 + 8
+        for h in hashes { assert acore.may_contain(filter, h) }
+    }
+}
+
+test "S9: it denies nearly all others, also when ids only count up" {
+    let r = Rng.new(8)
+    for counting in [false, true] {
+        let next: u64 = 0
+        let wrong: u64 = 0
+        for _ in 0u32..100 {
+            let hashes: Vec<u64> = []
+            for _ in 0u32..86 { hashes.push(if counting { counted(mut next) } else { hash_of(random_id(mut r)) }) }
+            let filter = acore.trace_filter(move hashes)
+            for _ in 0u32..1_000 { if acore.may_contain(filter, if counting { counted(mut next) } else { hash_of(random_id(mut r)) }) { wrong += 1 } }
+        }
+        assert wrong < 200 // of 100,000
+    }
+}
+
+/// Ids like 0, 1, 2, ... as a bad generator makes them.
+priv fn counted(mut n: u64) -> u64 {
+    n += 1
+    let id = Vec.filled<u8>(16, 0u8)
+    for i in 0u64..8 { id[15 - i] = ((n >> (8 * i).to_u32()) & 0xff).to_u8() }
+    hash_of(id)
+}
+
+test "S9: repeats do not make it larger, no trace fits nothing, and unknown fits all" {
+    let h = hash_of(Vec.filled<u8>(16, 9u8))
+    assert acore.trace_filter(Vec.filled<u64>(5_000, h)) == acore.trace_filter([h])
+    assert acore.trace_filter([]) == Vec.filled<u8>(8, 0u8) && !acore.may_contain(acore.trace_filter([]), h)
+    assert acore.may_contain(acore.unknown_filter(), h)
+    for size in [0u64, 8, 15, 17, 32] { assert acore.trace_hash(Vec.filled<u8>(size, 1u8)) == Option<u64>.None }
+}

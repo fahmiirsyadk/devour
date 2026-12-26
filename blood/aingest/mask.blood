@@ -1,0 +1,565 @@
+/// Overwrites secrets with `*` in a request that `check` has accepted (SPEC G1-G7).
+///
+/// Everything happens in place: lengths, ids, times and numbers stay, so the body needs
+/// no second check.
+namespace aingest
+
+priv const STAR: u8 = 0x2a
+/// Never a byte of UTF-8. Marks what to cover in text whose escapes were taken out.
+priv const MARK: u8 = 0xff
+
+/// A part of the body to cover. A body has less than 2^31 bytes (C7).
+@derive(Copy)
+priv struct Spot { priv from: u32, priv end: u32, priv zeros: bool = false }
+
+/// The secrets of a body, found while it is checked.
+pub struct Spots { priv wanted: bool, priv extra: Vec<str> = [], priv found: Vec<Spot> = [] }
+
+/// Nothing is looked for when not `wanted`.
+pub fn Spots.new(wanted: bool) -> Spots { Spots { wanted } }
+
+/// Like `Spots.new`, with extra normalized custom secret names (G2).
+pub fn Spots.with_names(wanted: bool, extra: [str]) -> Spots {
+    let names: Vec<str> = []
+    if wanted { for n in extra { names.push(n.clone()) } }
+    Spots { wanted, extra: names }
+}
+
+priv fn note(mut out: Vec<Spot>, from: u64, end: u64) { if from < end { out.push(Spot { from: from.to_u32(), end: end.to_u32() }) } }
+
+priv fn cover_all(mut s: [u8], spots: Vec<Spot>, with: u8) {
+    for p in spots { for i in p.from.to_u64()..p.end.to_u64() { s[i] = if p.zeros { 0 } else { with } } }
+}
+
+/// Covers the secrets of `body`, which must have passed `check_and_note` with these
+/// `spots`.
+pub fn mask(signal: acore.Signal, encoding: acore.Encoding, mut body: [u8], mut spots: Spots) {
+    if !spots.wanted { return }
+    match encoding {
+        .Protobuf => cover_all(mut body, spots.found, STAR),
+        // JSON is slower to check anyway, and escapes make places harder to note.
+        .Json => {
+            let scratch = std.bytes.Bytes.new()
+            let at = after_space(body, 0)
+            mask_object(message_of(signal), mut body, mut at, false, spots.extra, mut scratch, mut spots.found)
+        }
+    }
+}
+
+priv fn message_of(signal: acore.Signal) -> Msg {
+    match signal { .Traces => .Traces, .Logs => .Logs, .Metrics => .Metrics }
+}
+
+// ---- names ------------------------------------------------------------------
+
+/// What a name says about its value.
+@derive(Copy, std.Eq, std.Show)
+priv enum Name {
+    Plain,
+    /// The next word is secret.
+    Secret,
+    /// So is this, but people also write it in sentences: "unexpected token: comma".
+    Wordy,
+    /// The rest of the line is.
+    Line,
+}
+
+/// Whether `s[from..end]` ends in `word`, in any case and with any `_`, `-` or `.` in
+/// between. With `whole`, a new word must begin there.
+priv fn name_ends(s: [u8], from: u64, end: u64, word: [u8], whole: bool) -> bool {
+    let at = end
+    let left = word.len
+    while left > 0 {
+        if at == from { return false }
+        at -= 1
+        let c = s[at]
+        if c == '_' || c == '-' || c == '.' {
+            if left == word.len { return false }
+            continue
+        }
+        left -= 1
+        if std.text.ascii_lower(c) != word[left] { return false }
+    }
+    if !whole || at == from { return true }
+    let before = s[at - 1]
+    !is_alnum(before) || (is_lower(before) && !is_lower(s[at]))
+}
+
+priv fn name_of(s: [u8], from: u64, end: u64) -> Name {
+    if end - from < 3 { return .Plain }
+    match std.text.ascii_lower(s[end - 1]) {
+        'd' => if name_ends(s, from, end, b"password", false) || name_ends(s, from, end, b"passwd", false) || name_ends(s, from, end, b"pwd", true) { .Secret } else { .Plain },
+        't' => if name_ends(s, from, end, b"secret", false) { .Wordy } else { .Plain },
+        'n' => if name_ends(s, from, end, b"token", false) { .Wordy } else if name_ends(s, from, end, b"authorization", false) { .Line } else if name_ends(s, from, end, b"ssn", true) { .Secret } else { .Plain },
+        'y' => if name_ends(s, from, end, b"apikey", false) || name_ends(s, from, end, b"accesskey", false) || name_ends(s, from, end, b"secretkey", false) || name_ends(s, from, end, b"privatekey", false) { .Secret } else { .Plain },
+        'e' => if name_ends(s, from, end, b"cookie", false) { .Line } else if name_ends(s, from, end, b"passphrase", false) { .Secret } else { .Plain },
+        'l' => if name_ends(s, from, end, b"credential", false) { .Wordy } else { .Plain },
+        's' => if name_ends(s, from, end, b"credentials", false) { .Wordy } else { .Plain },
+        'v' => if name_ends(s, from, end, b"cvv", true) { .Secret } else { .Plain },
+        'c' => if name_ends(s, from, end, b"cvc", true) { .Secret } else { .Plain },
+        _ => .Plain,
+    }
+}
+
+priv fn name_of_with(s: [u8], from: u64, end: u64, extra: [str]) -> Name {
+    let base = name_of(s, from, end)
+    if !(base is .Plain) || extra.len == 0 || end - from < 3 { return base }
+    for w in extra {
+        if name_ends(s, from, end, std.bytes.of_str(w), false) { return .Secret }
+    }
+    .Plain
+}
+
+// ---- text -------------------------------------------------------------------
+
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_alnum(c: u8) -> bool { is_lower(c) || is_digit(c) || (c >= 'A' && c <= 'Z') }
+
+/// Which bytes can end the beginning of a secret: 1 a separator, 2 a space, 3 `_` or `-`,
+/// 4 a letter of a known token, 5 `@`, 6 a digit. All others are passed over quickly.
+priv const CLASS: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 1, 0, 0, 1, 0, 0,
+    5, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// Finds the secrets in one text (G3). Runs over every text that arrives, so what is
+/// frequent and harmless ends here.
+@overflow(wrap)
+priv fn find_in_text(s: [u8], from: u64, end: u64, extra: [str], mut out: Vec<Spot>) {
+    // The shortest secret with its beginning: `pwd=x`.
+    if end - from < 5 || end > s.len { return }
+    let i = from
+    while i < end {
+        let c = s[i]
+        let class = CLASS[c]
+        if class == 0 { i += 1; continue }
+        if class == 6 {
+            let start = i
+            i += 1
+            while i < end && (is_digit(s[i]) || s[i] == ' ' || s[i] == '-') { i += 1 }
+            if i - start >= 15 { card(s, from, start, end, mut out) }
+            // The last one may be the space after a scheme or a prefix.
+            if !is_digit(s[i - 1]) { i -= 1 }
+            continue
+        }
+        let before = if i > from { s[i - 1] } else { 0 }
+        let maybe = match c {
+            ' ' => before == 'r' || before == 'c' || before == 'R' || before == 'C',
+            '_' => before == 'p' || before == 'o' || before == 'u' || before == 's' || before == 'r' || before == 't' || before == 'm' || before == 'e' || before == 'c',
+            '-' => before == 'k' || before == 't' || before == 'b' || before == 'p' || before == 'a' || before == 'r' || before == 's' || before == '-',
+            'J' => before == 'y',
+            'I' => before == 'K' || before == 'S',
+            'z' => before == 'I',
+            _ => i > from,
+        }
+        if !maybe { i += 1; continue }
+        i = match class {
+            1 => after_name(s, from, i, end, extra, mut out),
+            2 => after_scheme(s, from, i, end, mut out),
+            5 => before_at(s, from, i, mut out),
+            _ => after_prefix(s, from, i, end, mut out),
+        }
+    }
+}
+
+/// `s[from..at]` ends in `word`, in these letters, and no other word goes on into it.
+priv fn word_before(s: [u8], from: u64, at: u64, word: [u8]) -> bool {
+    if at - from < word.len { return false }
+    let start = at - word.len
+    for i in 0..word.len { if s[start + i] != word[i] { return false } }
+    start == from || !is_alnum(s[start - 1])
+}
+
+/// The end of a token: letters, digits, `_`, `-`, and `.` if `dots`.
+priv fn token_end(s: [u8], at: u64, end: u64, dots: bool) -> u64 {
+    let i = at
+    while i < end && (is_alnum(s[i]) || s[i] == '_' || s[i] == '-' || (dots && s[i] == '.')) { i += 1 }
+    i
+}
+
+priv fn ends_word(c: u8) -> bool {
+    c <= 0x20 || c == ',' || c == ';' || c == '&' || c == '"' || c == '\'' || c == ')' || c == ']' || c == '}' || c == '<' || c == '>' || c == '|' || c == '\\'
+}
+
+/// A word that people do not write: long, and with a digit.
+priv fn looks_random(s: [u8], from: u64, end: u64) -> bool {
+    if end - from < 8 { return false }
+    for i in from..end { if is_digit(s[i]) { return true } }
+    false
+}
+
+/// `Bearer`, `Basic` and the like, in any case. The secret comes after it.
+priv fn is_scheme(s: [u8], from: u64, end: u64) -> bool {
+    let word = s[from..end]
+    is_word(word, b"bearer") || is_word(word, b"basic") || is_word(word, b"token") || is_word(word, b"apikey")
+}
+
+/// At a `=` or `:`. Covers the value if the name before it is that of a secret.
+priv fn after_name(s: [u8], from: u64, at: u64, end: u64, extra: [str], mut out: Vec<Spot>) -> u64 {
+    let stop = at
+    // `"name": `, `\"name\":`, `name = `
+    while stop > from && at - stop < 4 && (s[stop - 1] == ' ' || s[stop - 1] == '"' || s[stop - 1] == '\'' || s[stop - 1] == '\\') { stop -= 1 }
+    let start = stop
+    while start > from && stop - start < 64 && (is_alnum(s[start - 1]) || s[start - 1] == '_' || s[start - 1] == '-' || s[start - 1] == '.') { start -= 1 }
+    let name = name_of_with(s, start, stop, extra)
+    if name is .Plain { return at + 1 }
+    let i = at + 1
+    // `:=`, `=>`
+    if i < end && (s[i] == '=' || s[i] == '>') { i += 1 }
+    let spaced = i < end && s[i] == ' '
+    while i < end && s[i] == ' ' { i += 1 }
+    let value = i
+    while i < end && s[i] == '\\' { i += 1 }
+    if i < end && (s[i] == '"' || s[i] == '\'') {
+        // Up to the same quote. One with as many `\` before it belongs to it.
+        let quote = s[i]
+        let depth = i - value
+        i += 1
+        let first = i
+        while i < end {
+            if s[i] == quote {
+                let slashes: u64 = 0
+                while i - slashes > first && s[i - slashes - 1] == '\\' { slashes += 1 }
+                if slashes <= depth { i -= slashes; break }
+            }
+            i += 1
+        }
+        note(mut out, first, i)
+        return i
+    }
+    i = value
+    if name is .Line {
+        while i < end && s[i] != '\n' && s[i] != '\r' && s[i] != '"' && s[i] != '\'' && s[i] != '\\' { i += 1 }
+        note(mut out, value, i)
+        return std.num.max(i, at + 1)
+    }
+    while i < end && !ends_word(s[i]) { i += 1 }
+    if i < end && s[i] == ' ' && is_scheme(s, value, i) {
+        value = i + 1
+        i = value
+        while i < end && !ends_word(s[i]) { i += 1 }
+    } else if spaced && name is .Wordy && !looks_random(s, value, i) {
+        return at + 1
+    }
+    note(mut out, value, i)
+    std.num.max(i, at + 1)
+}
+
+/// At a space: `Bearer abc`.
+priv fn after_scheme(s: [u8], from: u64, at: u64, end: u64, mut out: Vec<Spot>) -> u64 {
+    let start = at
+    while start > from && at - start < 7 && is_alnum(s[start - 1]) { start -= 1 }
+    if !is_word(s[start..at], b"bearer") && !is_word(s[start..at], b"basic") { return at + 1 }
+    let i = at + 1
+    while i < end && !ends_word(s[i]) { i += 1 }
+    if !looks_random(s, at + 1, i) { return at + 1 }
+    note(mut out, at + 1, i)
+    i
+}
+
+/// Behind the beginning of a known kind of token. The beginning stays, so that one can
+/// see which key has to be replaced.
+priv fn after_prefix(s: [u8], from: u64, at: u64, end: u64, mut out: Vec<Spot>) -> u64 {
+    let next = at + 1
+    let least: u64 = match s[at] {
+        '_' => if word_before(s, from, next, b"ghp_") || word_before(s, from, next, b"gho_") || word_before(s, from, next, b"ghu_") || word_before(s, from, next, b"ghs_") || word_before(s, from, next, b"ghr_") || word_before(s, from, next, b"github_pat_") || word_before(s, from, next, b"npm_") { 20 }
+               else if word_before(s, from, next, b"sk_live_") || word_before(s, from, next, b"sk_test_") || word_before(s, from, next, b"rk_live_") || word_before(s, from, next, b"rk_test_") || word_before(s, from, next, b"whsec_") { 10 } else { 0 },
+        '-' => {
+            if word_before(s, from, next, b"-----BEGIN ") { 0 }
+            else if word_before(s, from, next, b"sk-") || word_before(s, from, next, b"glpat-") { 16 }
+            else if word_before(s, from, next, b"xoxb-") || word_before(s, from, next, b"xoxp-") || word_before(s, from, next, b"xoxa-") || word_before(s, from, next, b"xoxr-") || word_before(s, from, next, b"xoxs-") || word_before(s, from, next, b"xapp-") { 10 }
+            else { return private_key(s, from, at, end, mut out) }
+        }
+        'I' => {
+            // AKIA and ASIA, then 16 capitals and digits.
+            if next < end && s[next] == 'A' && (word_before(s, from, next, b"AKI") || word_before(s, from, next, b"ASI")) {
+                let i = token_end(s, next + 1, end, false)
+                if i - next == 17 { note(mut out, next + 1, i); return i }
+            }
+            0
+        }
+        'z' => {
+            if next < end && s[next] == 'a' && word_before(s, from, next, b"AIz") {
+                let i = token_end(s, next + 1, end, false)
+                if i - next > 30 { note(mut out, next + 1, i); return i }
+            }
+            0
+        }
+        _ => {
+            // A JWT: three parts, and the first begins with `{"`.
+            if !word_before(s, from, next, b"eyJ") { return next }
+            let i = token_end(s, next, end, true)
+            let dots: u64 = 0
+            for k in next..i { if s[k] == '.' { dots += 1 } }
+            if dots < 2 || i - next < 20 { return i }
+            note(mut out, next, i)
+            return i
+        }
+    }
+    if least == 0 { return next }
+    let i = token_end(s, next, end, false)
+    // Not `next`: the rest of the word would be read again for every beginning in it.
+    if i - next < least || !looks_random(s, next, i) { return i }
+    note(mut out, next, i)
+    i
+}
+
+/// At the last `-` of `-----BEGIN RSA PRIVATE KEY-----`: covers up to `-----END`, or all
+/// the rest.
+priv fn private_key(s: [u8], from: u64, at: u64, end: u64, mut out: Vec<Spot>) -> u64 {
+    if at - from < 20 || s[at - 1] != '-' || !(at + 1 == end || s[at + 1] != '-') { return at + 1 }
+    let line = b"PRIVATE KEY-----"
+    if at + 1 - from < line.len { return at + 1 }
+    let start = at + 1 - line.len
+    for i in 0..line.len { if s[start + i] != line[i] { return at + 1 } }
+    let begin = start
+    while begin > from && start - begin < 20 && s[begin - 1] != '-' { begin -= 1 }
+    if start - begin >= 20 || end - begin < 6 { return at + 1 }
+    for i in 0u64..6 { if s[begin + i] != b"BEGIN "[i] { return at + 1 } }
+    let i = at + 1
+    while i < end && !(s[i] == '-' && i + 8 < end && s[i + 1] == '-' && s[i + 5] == 'E' && s[i + 6] == 'N' && s[i + 7] == 'D') { i += 1 }
+    note(mut out, at + 1, i)
+    i
+}
+
+/// At an `@`: `scheme://user:password@host`.
+priv fn before_at(s: [u8], from: u64, at: u64, mut out: Vec<Spot>) -> u64 {
+    let i = at
+    let colon = at
+    while i > from && at - i < 256 {
+        let c = s[i - 1]
+        if c == '/' {
+            // The colon of the scheme is not the one of the password.
+            if colon < at && i >= from + 3 && s[i - 2] == '/' && s[i - 3] == ':' { note(mut out, colon, at) }
+            return at + 1
+        }
+        if c <= 0x20 || c == '"' || c == '<' || c == '>' || c == '@' { return at + 1 }
+        if c == ':' { colon = i }
+        i -= 1
+    }
+    at + 1
+}
+
+/// A digit after this is not the first of a number.
+priv fn is_glued(c: u8) -> bool { is_alnum(c) || c == '_' || c == '.' || c == '-' || c == MARK }
+
+/// At a digit: a card number that passes the Luhn check, with single spaces or `-` in it
+/// or not. Its last four digits stay.
+priv fn card(s: [u8], from: u64, at: u64, end: u64, mut out: Vec<Spot>) {
+    let digits: [u8; 16] = [0; 16]
+    let n: u64 = 0
+    let i = at
+    let last = at
+    while i < end {
+        let c = s[i]
+        if is_digit(c) {
+            if n < 16 { digits[n] = c - '0' }
+            n += 1
+            last = i + 1
+        } else if !((c == ' ' || c == '-') && i + 1 < end && is_digit(s[i + 1])) {
+            break
+        }
+        i += 1
+    }
+    if n < 15 || n > 16 || (at > from && is_glued(s[at - 1])) || (last < end && (is_alnum(s[last]) || s[last] == '_' || s[last] == '-')) { return }
+    let two = digits[0] * 10 + digits[1]
+    let four = two.to_u64() * 100 + (digits[2] * 10 + digits[3]).to_u64()
+    let known = if n == 15 { two == 34 || two == 37 } else {
+        digits[0] == 4 || (two >= 51 && two <= 55) || (four >= 2221 && four <= 2720) || four == 6011 || two == 65 || two == 35
+    }
+    if !known { return }
+    let sum: u64 = 0
+    for k in 0..n {
+        let d = digits[n - 1 - k].to_u64()
+        if k % 2 == 1 { d *= 2; if d > 9 { d -= 9 } }
+        sum += d
+    }
+    if sum % 10 != 0 { return }
+    let left = n - 4
+    for k in at..last { if left > 0 && is_digit(s[k]) { note(mut out, k, k + 1); left -= 1 } }
+}
+
+// ---- protobuf ---------------------------------------------------------------
+
+/// A value whose key came after it and is that of a secret: notes every text and byte in
+/// `body[from..end]`, a checked message.
+priv fn note_whole(message: Msg, body: [u8], from: u64, end: u64, mut out: Vec<Spot>) {
+    let at = from
+    while (next_part(body, mut at, end) ?? .None) is .Some(p) {
+        if p.wire != LENGTH { continue }
+        let .Some(field) = field_by_number(message, p.number) else { continue }
+        match field.kind {
+            .Message { of } => note_whole(of, body, p.from, p.to, mut out),
+            .Text => if !(message is .KeyValue) { note(mut out, p.from, p.to) },
+            .Bytes => note_zeros(mut out, p.from, p.to),
+            _ => (),
+        }
+    }
+}
+
+priv fn note_zeros(mut out: Vec<Spot>, from: u64, end: u64) { if from < end { out.push(Spot { from: from.to_u32(), end: end.to_u32(), zeros: true }) } }
+
+// ---- JSON -------------------------------------------------------------------
+//
+// `check` has read the grammar, so this only finds its way. Every function starts at the
+// first byte of a value and leaves `at` behind it.
+
+priv fn after_space(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len && b[i] <= 0x20 { i += 1 }
+    i
+}
+
+/// Gives where the content of the string at `at` ends, and whether it has escapes.
+priv fn pass_string(b: [u8], mut at: u64) -> (u64, bool) {
+    let escaped = false
+    at += 1
+    while at < b.len && b[at] != '"' {
+        if b[at] == '\\' { escaped = true; at += 1 }
+        at += 1
+    }
+    let end = std.num.min(at, b.len)
+    at = std.num.min(at + 1, b.len)
+    (end, escaped)
+}
+
+/// A value of no interest.
+priv fn pass_value(b: [u8], mut at: u64) {
+    let open: u64 = 0
+    while at < b.len {
+        match b[at] {
+            '"' => { pass_string(b, mut at); if open == 0 { return }; continue }
+            '{' | '[' => open += 1,
+            '}' | ']' => {
+                if open == 0 { return } // the end of what a number was in
+                open -= 1
+                if open == 0 { at += 1; return }
+            }
+            ',' => if open == 0 { return },
+            _ => (),
+        }
+        at += 1
+    }
+}
+
+priv fn mask_object(message: Msg, mut b: [u8], mut at: u64, all: bool, extra: [str], mut scratch: std.bytes.Bytes, mut spots: Vec<Spot>) {
+    let secret = all
+    let begin = at
+    // A value came before its key.
+    let early = false
+    at += 1
+    while true {
+        at = after_space(b, at)
+        if at < b.len && b[at] == ',' { at = after_space(b, at + 1) }
+        if at >= b.len || b[at] != '"' { break }
+        let from = at + 1
+        let (end, _) = pass_string(b, mut at)
+        let field = field_by_name(message, b[from..end])
+        at = after_space(b, after_space(b, at) + 1) // behind the colon
+        let .Some(f) = field else { pass_value(b, mut at); continue }
+        if message is .KeyValue && f.number == 1 {
+            let start = at
+            pass_value(b, mut at)
+            if !secret && b[start] == '"' && secret_key(b, start + 1, at - 1, extra, mut scratch) {
+                secret = true
+                if early {
+                    at = begin
+                    mask_object(message, mut b, mut at, true, extra, mut scratch, mut spots)
+                    return
+                }
+            }
+            continue
+        }
+        if message is .KeyValue && !secret { early = true }
+        mask_value(f.kind, f.repeated, mut b, mut at, if message is .KeyValue { secret } else { all }, extra, mut scratch, mut spots)
+    }
+    at = std.num.min(at + 1, b.len)
+}
+
+priv fn secret_key(b: [u8], from: u64, end: u64, extra: [str], mut scratch: std.bytes.Bytes) -> bool {
+    if std.bytes.find_byte(b, from, end, '\\') == end { return !(name_of_with(b, from, end, extra) is .Plain) }
+    unescape(b, from, end, mut scratch)
+    !(name_of_with(scratch, 0, scratch.len(), extra) is .Plain)
+}
+
+priv fn mask_value(kind: Kind, repeated: bool, mut b: [u8], mut at: u64, all: bool, extra: [str], mut scratch: std.bytes.Bytes, mut spots: Vec<Spot>) {
+    if at >= b.len { return }
+    if repeated && b[at] == '[' {
+        at += 1
+        while true {
+            at = after_space(b, at)
+            if at < b.len && b[at] == ',' { at = after_space(b, at + 1) }
+            if at >= b.len || b[at] == ']' { break }
+            mask_value(kind, false, mut b, mut at, all, extra, mut scratch, mut spots)
+        }
+        at = std.num.min(at + 1, b.len)
+        return
+    }
+    match kind {
+        .Message { of } if b[at] == '{' => mask_object(of, mut b, mut at, all, extra, mut scratch, mut spots),
+        .Text if b[at] == '"' => {
+            let from = at + 1
+            let (end, escaped) = pass_string(b, mut at)
+            if all { for i in from..end { b[i] = STAR }; return }
+            spots.clear()
+            if !escaped {
+                find_in_text(b, from, end, extra, mut spots)
+                cover_all(mut b, spots, STAR)
+                return
+            }
+            unescape(b, from, end, mut scratch)
+            find_in_text(scratch, 0, scratch.len(), extra, mut spots)
+            if spots.is_empty() { return }
+            cover_all(mut scratch, spots, MARK)
+            cover_marked(mut b, from, end, scratch)
+        }
+        .Bytes if all && b[at] == '"' => {
+            let i = at + 1
+            let (end, _) = pass_string(b, mut at)
+            while i < end {
+                let size = unit(b, i)
+                // Zeros in base64. A `\/` stays, because it has no other form of its length.
+                if size == 1 && b[i] != '=' { b[i] = 'A' }
+                let padding = size == 6 && b[i + 4] == '3' && (b[i + 5] == 'd' || b[i + 5] == 'D')
+                if size == 6 && !padding { b[i + 2] = '0'; b[i + 3] = '0'; b[i + 4] = '4'; b[i + 5] = '1' }
+                i += size
+            }
+        }
+        _ => pass_value(b, mut at),
+    }
+}
+
+/// How many bytes of JSON text make the next byte or escape.
+priv fn unit(b: [u8], at: u64) -> u64 { if b[at] != '\\' { 1 } else if b[at + 1] == 'u' { 6 } else { 2 } }
+
+/// One byte in `out` for each `unit`. An escape that is not ASCII gives a byte that no
+/// rule knows.
+priv fn unescape(b: [u8], from: u64, end: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    let i = from
+    while i < end {
+        let size = unit(b, i)
+        out.push_byte(match size {
+            1 => b[i],
+            2 => match b[i + 1] { 'n' => '\n', 'r' => '\r', 't' => '\t', 'b' => 0x08, 'f' => 0x0c, c => c },
+            _ => if b[i + 2] == '0' && b[i + 3] == '0' && b[i + 4] < '8' { nibble(b[i + 4]) << 4 | nibble(b[i + 5]) } else { 0x80 },
+        })
+        i += size
+    }
+}
+
+priv fn cover_marked(mut b: [u8], from: u64, end: u64, plain: [u8]) {
+    let i = from
+    for n in 0..plain.len {
+        let size = unit(b, i)
+        if plain[n] == MARK { for k in i..i + size { b[k] = STAR } }
+        i += size
+    }
+}

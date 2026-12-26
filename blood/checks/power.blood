@@ -1,0 +1,155 @@
+/// What the storage calls stored is on the disk (SPEC I7, S1-S4): `atools.store_writer` is killed
+/// again and again, and its system calls are read. The writer can also be wrong on purpose, to
+/// show that these checks can fail (AGENTS.md R7). Needs strace.
+namespace checks
+
+priv const WRITTEN: u64 = 16
+priv const PARTITION: str = "telemetry-2026-12-22.db"
+
+/// The body that the writer makes for batch `n`.
+priv fn body_of(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(3_000)
+    out.push_u64_be(n)
+    for i in 8u64..3_000 { out.push(((n * 7 + i) % 256).to_u8()) }
+    out
+}
+
+/// How many batches each run stored, in order. Every body must be whole and in its place.
+priv fn runs_in(folder: str) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Failed } {
+    sound("$folder/$PARTITION")?
+    let days = try { astore.stored_days(folder)? } catch { e => fail Failed { message: e.message() } }
+    must(days.len() == 1, "${days.len()} partitions")?
+    let r = try { astore.Reader.open(folder, days[0])? } catch { e => fail Failed { message: e.message() } }
+    defer r.close()
+    let out: Vec<u64> = []
+    let after: i64 = 0
+    while next_log_body(mut r, mut after)? is .Some(body) {
+        // Each run counts from 0.
+        if body == body_of(0) { out.push(0) }
+        must(out.len() > 0 && body == body_of(out[out.len() - 1]), "S3 S4: a gap, a duplicate or a wrong order at $after")?
+        out[out.len() - 1] += 1
+    }
+    out
+}
+
+/// `reported`: the last report of each run.
+priv fn compare(found: Vec<u64>, reported: Vec<u64>) fails { Failed } {
+    must(found.len() == reported.len(), "${reported.len()} runs wrote, ${found.len()} found")?
+    for i in 0..found.len() {
+        must(found[i] >= reported[i], "I7: ${reported[i]} reported, ${found[i]} found")?
+        must(found[i] <= reported[i] + WRITTEN && found[i] % WRITTEN == 0, "S1 S2: ${found[i]} stored, ${reported[i]} reported")?
+    }
+}
+
+/// Starts a writer, kills it after `ms` and gives its last whole report.
+priv fn killed_writer(writer: str, folder: str, mode: str, ms: i64, wait: bool) -> u64 needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    let c = Child.start(writer, [folder.clone(), mode.clone(), "0"])?
+    let seen = std.bytes.Bytes.new()
+    if wait { let first = { errdefer c.kill(); c.line()? }; seen.push_str("$first\n") }
+    pause(ms)
+    c.signal(9)
+    let r = c.end()?
+    must(r.code == -9, "the writer ended by itself: ${r.code} ${cut(r.err)}")?
+    seen.push_str(r.out)
+    let text = std.text.from_utf8_lossy(seen.view_of())
+    let last: u64 = 0
+    // The last piece has no line end, so it may be cut.
+    let lines = [l.clone() for l in text.split("\n")]
+    for i in 0..lines.len() - 1 { last = number(lines[i]["stored ".len()..lines[i].len()].clone()) ?? { fail Failed { message: "unknown output ${lines[i]}" } } }
+    last
+}
+
+priv fn kills(writer: str, folder: str, mode: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let reported: Vec<u64> = []
+    let nothing: u64 = 0
+    // First after a report, then at any time, also while it opens the partition.
+    for i in 0u64..50 {
+        let last = killed_writer(writer, folder, mode, if i < 25 { (i % 8).to_i64() } else { (i - 25).to_i64() * 2 }, i < 25)?
+        let found = try runs_in(folder)
+        // Killed before it made the table: the next one has to cope with that file.
+        if last == 0 && (found is .Err(_) || found is .Ok(f) && f.len() == reported.len()) { nothing += 1; continue }
+        reported.push(last)
+        match found {
+            .Ok(f) => compare(f, reported)?
+            .Err(e) => fail Failed { message: "I7: $last reported, and then: ${e.message}" }
+        }
+    }
+    let total: u64 = 0
+    for n in reported { total += n }
+    (total, nothing)
+}
+
+/// S2 in a trace of strace: at every report the log was written and synced since the one before,
+/// and the names of all new files and folders are on the disk. Gives the number of reports.
+priv fn read_trace(text: str, folder: str) -> u64 fails { Failed } {
+    let main = "$folder/$PARTITION"
+    let wal = "$main-wal"
+    let (reports, written, dirty_log, dirty_main) = (0u64, false, false, false)
+    let unnamed: Vec<str> = []
+    let made: u64 = 0
+    for line in text.split("\n") {
+        if line == "" || line.contains("+++ exited") || line.contains("--- SIG") { continue }
+        must(!line.contains("unfinished") && !line.contains("resumed"), "cannot read this trace: $line")?
+        let open = line.find("(") ?? { continue }
+        let front = line[0..open].clone()
+        let call = ""
+        for w in front.split_whitespace() { call = w.clone() }
+        let failed = line.contains(" = -1 ")
+        // `5</path/of/it>`
+        let path = match (try line.find("<")) { .Ok(a) => match (try line.find(">")) { .Ok(b) => if b > a { line[a + 1..b].clone() } else { "" }, .Err(_) => "" }, .Err(_) => "" }
+        if call == "fsync" || call == "fdatasync" {
+            must(!failed, "a sync failed: $line")?
+            if path == wal { dirty_log = false }
+            if path == main { dirty_main = false }
+            unnamed = [n.clone() for n in unnamed if (std.path.parent(n) ?? "") != path]
+        } else if failed { continue } else if call == "openat" || call == "open" || call == "mkdir" || call == "mkdirat" {
+            if call.starts_with("open") && !line.contains("O_CREAT") { continue }
+            let parts = [p.clone() for p in line.split("\"")]
+            if parts.len() > 1 && (parts[1] == main || parts[1] == wal || call.starts_with("mkdir")) { made += 1; unnamed.push(parts[1].clone()) }
+        } else if line.contains("\"stored ") {
+            must(written, "S2: a report without a write to the log")?
+            must(!dirty_log, "S2: a report before the log is synced")?
+            must(made >= 3 && unnamed.is_empty(), "S2: a report before a folder is synced: ${std.text.show(unnamed)}")?
+            written = false
+            reports += 1
+        } else if path == wal {
+            must(!(dirty_main && line.contains(", 0) = ")), "the log is used again before the main file is synced")?
+            dirty_log = true
+            if call != "ftruncate" { written = true }
+        } else if path == main { dirty_main = true }
+    }
+    reports
+}
+
+priv fn trace(writer: str, root: str, mode: str, count: u64) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    // Three new folders, so that their names count too.
+    let (folder, log) = ("$root/trace-$mode/a/b", "$root/$mode.log")
+    let r = run("strace", ["-f", "-y", "-s", "64", "-o", log.clone(), "-e", "trace=openat,open,mkdir,mkdirat,write,writev,pwrite64,pwritev,pwritev2,ftruncate,fsync,fdatasync", writer.clone(), folder.clone(), mode.clone(), "$count"], .None)?
+    must(r.code == 0, "strace or the writer: ${r.code} ${cut(r.err)}")?
+    (std.sys.Fs.read_text(log) ?? { fail Failed { message: "no trace" } }, folder)
+}
+
+priv fn order_of_calls(writer: str, root: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let (text, folder) = trace(writer, root, "store", 100)?
+    let n = read_trace(text, folder)?
+    must(n == 100, "$n of 100 reports in the trace")?
+    // The same trace without the syncs of one folder, and two writers that are wrong.
+    for place in [root.clone(), "$root/trace-store/a", folder.clone()] {
+        let less = std.text.join([l.clone() for l in text.split("\n") if !(l.contains("sync(") && l.contains("<$place>"))], "\n")
+        must(less.len() < text.len(), "$place was never synced")?
+        must((try read_trace(less, folder)) is .Err(e) && e.message.starts_with("S2"), "blind: no sync of $place")?
+    }
+    for mode in ["normal", "early"] {
+        let (text, folder) = trace(writer, root, mode, 20)?
+        must((try read_trace(text, folder)) is .Err(e) && e.message.starts_with("S2"), "blind: the writer that is wrong ($mode) passes")?
+    }
+}
+
+pub fn check_power(writer: str, root: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let real = try kills(writer, "$root/kills", "store")
+    let a = told("50 kills of the writer", match real { .Ok(r) => try must(r.0 > 1_000 && r.1 > 0 && r.1 < 25, "${r.0} batches reported, ${r.1} kills before the first commit"), .Err(e) => fail_with(e.message) })
+    let early = try kills(writer, "$root/early", "early")
+    let b = told("a writer that reports too early is caught", try must(early is .Err(e) && e.message.starts_with("I7"), if early is .Err(e) { e.message.clone() } else { "it is not" }))
+    let c = told("what is reported is synced", try order_of_calls(writer, root))
+    a && b && c
+}

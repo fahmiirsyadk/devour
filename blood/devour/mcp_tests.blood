@@ -1,0 +1,21 @@
+namespace devour.tests
+
+priv const ASK: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_logs\",\"arguments\":{},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+
+test "M6: a search without time left ends at once, and says that it did not see everything" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        for day in 2u64..4 { let b = one(day); store.write(mut b)? }
+        for (ms, early) in [(0u64, true), (60_000u64, false)] {
+            let m = devour.Mcp.new(tmp.path(), ms)
+            let .Some(a) = m.answer(std.bytes.of_str(ASK)) else { assert false; return }
+            let text = a.into_str_lossy()
+            assert text.contains("\"isError\":false")
+            assert text.contains("\\\"stopped_early\\\":true") == early
+            assert text.contains("\\\"more\\\":true") == early
+        }
+    }
+}

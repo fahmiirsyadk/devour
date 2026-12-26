@@ -1,0 +1,70 @@
+namespace acore.tests
+
+/// The error `CheckConfig.new` gives, or none when it accepts.
+priv fn refusal(name: str, interval: u64, timeout: u64, fails: u32, recovers: u32) -> Option<acore.ConfigError> {
+    match (try acore.CheckConfig.new(name.clone(), interval, timeout, fails, recovers)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "accepts a sane config and keeps its values" {
+    let c = acore.CheckConfig.new("api", 30_000, 5_000, 3, 2)?
+    assert c.name() == "api"
+    assert c.interval_ms() == 30_000 && c.timeout_ms() == 5_000
+    assert c.fail_threshold() == 3 && c.recover_threshold() == 2
+}
+
+test "C1-C3: refuses bad configs with the reason" {
+    assert refusal(" ", 30_000, 5_000, 3, 2) == .Some(acore.ConfigError.EmptyName)
+    assert refusal("a", 10, 5, 3, 2) == .Some(acore.ConfigError.IntervalOutOfRange { interval_ms: 10 })
+    assert refusal("a", 30_000, 30_000, 3, 2)
+        == .Some(acore.ConfigError.TimeoutNotBelowInterval { timeout_ms: 30_000, interval_ms: 30_000 })
+    assert refusal("a", 30_000, 0, 3, 2)
+        == .Some(acore.ConfigError.TimeoutNotBelowInterval { timeout_ms: 0, interval_ms: 30_000 })
+    assert refusal("a", 30_000, 5_000, 0, 2)
+        == .Some(acore.ConfigError.ThresholdOutOfRange { field: .Fail, value: 0 })
+    assert refusal("a", 30_000, 5_000, 3, 101)
+        == .Some(acore.ConfigError.ThresholdOutOfRange { field: .Recover, value: 101 })
+}
+
+test "messages name the field and the limit" {
+    assert acore.ConfigError.EmptyName.message() == "check name must not be empty"
+    assert acore.ConfigError.IntervalOutOfRange { interval_ms: 10 }.message()
+        == "interval 10 ms is outside 1000..=86400000 ms"
+    assert acore.ConfigError.TimeoutNotBelowInterval { timeout_ms: 9, interval_ms: 8 }.message()
+        == "timeout 9 ms must be greater than 0 and less than interval 8 ms"
+    assert acore.ConfigError.ThresholdOutOfRange { field: .Recover, value: 101 }.message()
+        == "recover_threshold = 101 is outside 1..=100"
+}
+
+/// Compares `accepts` with C1-C3 at every combination of the values around
+/// each limit. These are chosen points, not all inputs.
+priv fn config_mismatches(accepts: |u64, u64, u32, u32| -> bool) -> u64 {
+    let intervals: Vec<u64> = [0, 1, 999, 1_000, 1_001, 86_399_999, 86_400_000, 86_400_001, std.u64.MAX]
+    let timeouts: Vec<u64> =
+        [0, 1, 998, 999, 1_000, 1_001, 86_399_998, 86_399_999, 86_400_000, 86_400_001, std.u64.MAX]
+    let thresholds: Vec<u32> = [0, 1, 2, 99, 100, 101, std.u32.MAX]
+    let wrong = 0u64
+    for i in intervals {
+        for t in timeouts {
+            for f in thresholds {
+                for r in thresholds {
+                    let allowed = i >= 1_000 && i <= 86_400_000 && t > 0 && t < i
+                        && f >= 1 && f <= 100 && r >= 1 && r <= 100
+                    if accepts(i, t, f, r) != allowed { wrong += 1 }
+                }
+            }
+        }
+    }
+    wrong
+}
+
+test "C1-C3: accepts exactly the allowed configs at every limit" {
+    assert config_mismatches() { i, t, f, r => refusal("c", i, t, f, r).is_none() } == 0
+}
+
+test "non-vacuity: the limit check catches a check that is one off" {
+    assert config_mismatches() { i, t, f, r => refusal("c", i, t, f, r).is_none() || t == i } > 0
+    assert config_mismatches() { i, t, f, r => refusal("c", i, t, f, r).is_none() && r < 100 } > 0
+}

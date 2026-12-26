@@ -1,0 +1,93 @@
+/// A program in a real terminal: a pseudo-terminal, read by the terminal emulator of
+/// Blood (`vt`), which shares no code with what `devour tui` draws with.
+namespace checks
+
+pub linear struct Term { priv p: pty.Pty, pub screen: vt.Terminal, pub raw: std.bytes.Bytes, pub rows: u64, pub cols: u64 }
+
+/// What a person has, without what would turn the terminal view off, and `more`.
+pub fn clean_env(more: Vec<(str, str)>) -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin"), ("HOME", std.sys.Env.var("HOME") ?? "/")]
+    for (k, v) in more { out.push((k.clone(), v.clone())) }
+    out
+}
+
+pub fn Term.start(program: str, args: Vec<str>, cols: u64, rows: u64, more: Vec<(str, str)>) -> Term needs { pty.PtySys, std.sys.Env } fails { Failed } {
+    let options = pty.SpawnOptions { env: .Clear(clean_env(more)), size: pty.WinSize.new(rows.to_u16(), cols.to_u16()) }
+    let p = try { pty.Pty.spawn(program, args, options)? } catch { e => fail Failed { message: "no terminal: ${std.sys.IoKind.message(e.kind)}" } }
+    Term { p: move p, screen: vt.Terminal.new(rows, cols), raw: std.bytes.Bytes.new(), rows, cols }
+}
+
+pub fn Term.pid(t: Term) -> u64 { t.p.process_id().raw().to_u64() }
+
+pub fn Term.size(mut t: Term, cols: u64, rows: u64) needs { pty.PtySys } {
+    t.rows = rows
+    t.cols = cols
+    t.screen.resize(rows, cols)
+    t.p.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16())) ?? ()
+}
+
+/// Shows what comes within `ms`. Gives whether the program is still there.
+pub fn Term.pump(mut t: Term, ms: u64) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while true {
+        let now = std.sys.Clock.now()
+        let new = std.bytes.Bytes.new()
+        let got = try { t.p.read_within(mut new, std.time.nanos(end.saturating_sub(now)))? } catch { _ => 0 }
+        if got > 0 { t.screen.feed(new); t.raw.push_bytes(new) }
+        if t.p.is_eof() { return false }
+        if now >= end { return true }
+    }
+    true
+}
+
+pub fn Term.lines(t: Term) -> Vec<str> { [t.screen.row_text(y).trim_end() for y in 0..t.rows] }
+
+/// Waits until the screen is as wanted, and gives how many milliseconds that took.
+pub fn Term.until(mut t: Term, what: str, good: |Vec<str>| -> bool) -> u64 needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Failed } {
+    let begin = std.sys.Clock.now()
+    while !good(t.lines()) {
+        let there = t.pump(5)
+        if !there && good(t.lines()) { break }
+        if !there || std.sys.Clock.now() - begin > 5_000_000_000 {
+            let seen = ""
+            for l in t.lines() { seen.push("\n  |$l") }
+            fail Failed { message: "$what does not come${if there { "" } else { ", the program ended" }}:$seen" }
+        }
+    }
+    (std.sys.Clock.now() - begin) / 1_000_000
+}
+
+pub fn Term.sees(mut t: Term, what: str) -> u64 needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Failed } { t.until(what) { l => any_has(l, what) }? }
+
+pub fn Term.keys(mut t: Term, keys: str) needs { pty.PtySys, std.os.Libc } { t.p.write_all(std.bytes.of_str(keys)) ?? () }
+
+pub fn Term.bytes(mut t: Term, keys: [u8]) needs { pty.PtySys, std.os.Libc } { t.p.write_all(keys) ?? () }
+
+/// Waits for the end and gives the exit code, a signal as a negative number.
+pub fn Term.wait(mut t: Term) -> i64 needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Failed } {
+    let limit = std.sys.Clock.now() + 5_000_000_000
+    while true {
+        let there = t.pump(20)
+        if t.p.try_wait() is .Some(e) { return match e { .Exited(c) => c.to_i64(), .Signaled(n) => -n.to_i64(), .Unknown => -1_000 } }
+        must(std.sys.Clock.now() < limit, "it does not end")?
+        if !there { pause(10) }
+    }
+    0
+}
+
+pub fn Term.kill(move t: Term) needs { pty.PtySys, std.os.Libc } { let Term { p, .. } = move t; let _ = pty.Pty.kill_and_close(move p) }
+
+/// Hangs up, as when a window is closed.
+pub fn Term.close(move t: Term) needs { pty.PtySys, std.os.Libc } { let Term { p, .. } = move t; let _ = pty.Pty.close(move p) }
+
+pub fn any_has(lines: Vec<str>, what: str) -> bool { for l in lines { if l.contains(what) { return true } }; false }
+
+/// The first line with `what`, or nothing.
+pub fn line_with(lines: Vec<str>, what: str) -> str { for l in lines { if l.contains(what) { return l.clone() } }; "" }
+
+/// How many cells are drawn with dots, as the mouth and the charts are.
+pub fn dots(lines: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for l in lines { for c in l.chars() { if c > '⠀' && c <= '⣿' { n += 1 } } }
+    n
+}

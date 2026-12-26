@@ -1,0 +1,228 @@
+namespace devour.tests
+
+priv struct Disk {
+    /// First byte of every stored body, in order.
+    priv stored: Vec<u8> = [],
+    /// The next writes that fail; `forever` fails all.
+    priv fail_next: u64 = 0,
+    priv forever: bool = false,
+    /// What the failed write contained; the next must be the same (S4).
+    priv owed: Vec<u8> = [],
+    priv mismatches: u64 = 0,
+    priv calls: u64 = 0,
+    /// Every write takes this long.
+    priv slow_ms: i64 = 0,
+    /// Zero: no pauses. Otherwise writes and producers pause for random times,
+    /// so that each seed gives another order of tasks.
+    priv seed: u64 = 0,
+}
+
+/// What a storage does with a write; the text is an error.
+priv fn store(disk: std.sync.Mutex<Disk>, batches: [acore.Batch]) -> Option<str> needs { std.sys.Clock } {
+    let slow = disk.with { mut d => d.slow_ms }
+    if slow > 0 { std.sys.Clock.sleep(std.time.millis(slow)) }
+    pause(disk.with { mut d => next(mut d.seed) })
+    let ids: Vec<u8> = [b.body[0] for b in batches]
+    disk.with { mut d =>
+        if d.owed.len() > 0 && d.owed != ids { d.mismatches += 1 }
+        d.calls += 1
+        if d.forever || d.fail_next > 0 {
+            d.fail_next = d.fail_next.saturating_sub(1)
+            d.owed = ids.clone()
+            Option.Some("disk full")
+        } else {
+            d.owed = []
+            for id in ids { d.stored.push(id) }
+            .None
+        }
+    }
+}
+
+priv fn write_all(writer: devour.Writer, queue: devour.IngestQueue, disk: std.sync.Mutex<Disk>) needs { std.sys.Clock } {
+    let started = writer.start()
+    if move started is .Some(batch) {
+        while writer.next(queue, mut batch) {
+            if !writer.wrote(mut batch, store(disk, batch.pending())) { break }
+        }
+        writer.end()
+    }
+}
+
+priv fn batch(id: u8) -> acore.Batch {
+    acore.Batch { received_at: acore.Millis { ms: 0 }, signal: .Logs, encoding: .Json, body: [id] }
+}
+
+/// A small generator of random numbers (xorshift); zero stays zero.
+priv fn next(mut seed: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    seed
+}
+
+/// A third of the pauses are zero, so tasks also meet at the same moment.
+priv fn pause(random: u64) needs { std.sys.Clock } {
+    if random % 3 != 0 { std.sys.Clock.sleep(std.time.millis((random / 3 % 40).to_i64())) }
+}
+
+priv struct Seen { priv closed: bool, priv flushed: devour.Flushed, priv disk: Disk, priv accepted: u64, priv counters: acore.Counters }
+
+/// Two producers offer `each` batches, then the queue shuts down.
+priv fn play(move disk: Disk, capacity: u64, policy: acore.OverflowPolicy, each: u8, deadline_ms: u64) -> Seen needs { std.tasks.Tasks, std.sys.Clock } fails { acore.CapacityOutOfRange, acore.BatchSizeOutOfRange } {
+    let writer = devour.Writer.new(3)?
+    errdefer writer.release()
+    let queue = devour.IngestQueue.new(capacity, policy)?
+    let seed = disk.seed
+    let disk = std.sync.Mutex.new(move disk)
+    let (flushed, accepted, closed) = scope {
+        let w = fork { write_all(writer, queue, disk) }
+        let a = fork { produce(queue, 0, each, seed) }
+        let b = fork { produce(queue, 100, each, seed * 31) }
+        let accepted = a.join_ok() + b.join_ok()
+        let flushed = writer.shutdown(queue, deadline_ms)
+        let closed = queue.offer(batch(255)) is .Closed
+        w.join_ok()
+        (flushed, accepted, closed)
+    }
+    let counters = queue.counters()
+    writer.release()
+    queue.release()
+    Seen { closed, flushed, disk: std.sync.Mutex.into_inner(move disk), accepted, counters }
+}
+
+priv fn produce(queue: devour.IngestQueue, first: u8, count: u8, move seed: u64) -> u64 needs { std.sys.Clock } {
+    let accepted: u64 = 0
+    for i in 0..count {
+        pause(next(mut seed))
+        match queue.offer(batch(first + i)) {
+            .Accepted | .AcceptedDroppedOldest => accepted += 1,
+            .Backpressure | .Closed => (),
+        }
+    }
+    accepted
+}
+
+/// S3 for each producer: what it sent is stored in the order it sent it.
+priv fn in_order(stored: Vec<u8>) -> bool {
+    let a: i64 = -1
+    let b: i64 = -1
+    for id in stored {
+        let n = id.to_i64()
+        if id < 100 { if n <= a { return false }; a = n } else { if n <= b { return false }; b = n }
+    }
+    true
+}
+
+priv fn check_all(seed: u64) needs { std.tasks.Tasks, std.sys.Clock } fails { acore.CapacityOutOfRange, acore.BatchSizeOutOfRange } {
+    for policy in [acore.OverflowPolicy.Reject, acore.OverflowPolicy.DropOldest] {
+        for failing in 0..3u64 {
+            let s = play(Disk { fail_next: failing, seed }, 4, policy, 20, 60_000)?
+            assert s.closed && s.flushed.ended && s.flushed.lost == 0
+            assert s.disk.mismatches == 0 && in_order(s.disk.stored)
+            assert s.disk.stored.len() == s.flushed.stored
+            assert s.counters.accepted == s.accepted
+            assert s.flushed.stored + s.counters.dropped == s.accepted
+        }
+    }
+}
+
+test "S1 S3 S4 E4: nothing accepted is lost, for each order of tasks" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { check_all(seed + 1)? }
+}
+
+test "S1 S3 S4 E4: the same with real threads" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } { check_all(0)?; check_all(7)? }
+}
+
+test "E3 E4: a storage that always fails is given up at the deadline, and the loss is counted" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let start = std.sys.Clock.now()
+        let s = play(Disk { forever: true }, 4, .Reject, 3, 700)?
+        let ms = (std.sys.Clock.now() - start) / 1_000_000
+        assert ms >= 700 && ms < 1500
+        assert s.accepted > 0
+        assert s.flushed.stored == 0 && s.flushed.lost == s.accepted
+        assert s.disk.mismatches == 0 && s.disk.calls > 3
+    }
+}
+
+test "L1: the writer sleeps until a batch comes, and stores it without a shutdown" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let writer = devour.Writer.new(3)?
+        errdefer writer.release()
+        let queue = devour.IngestQueue.new(4, .Reject)?
+        let disk = std.sync.Mutex.new(Disk {})
+        scope {
+            let w = fork { write_all(writer, queue, disk) }
+            for i in 1..=5u8 {
+                std.sys.Clock.sleep(std.time.millis(20))
+                assert queue.offer(batch(i)) is .Accepted
+                std.sys.Clock.sleep(std.time.millis(80))
+                assert disk.with { mut d => d.stored.len() } == i.to_u64()
+            }
+            let _ = writer.shutdown(queue, 1000)
+            w.join_ok()
+        }
+        let _ = std.sync.Mutex.into_inner(move disk)
+        writer.release()
+        queue.release()
+    }
+}
+
+test "L2 C6: a slow write shows as stalled, a failed one as retrying" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let writer = devour.Writer.new(3)?
+        errdefer writer.release()
+        let queue = devour.IngestQueue.new(4, .Reject)?
+        let disk = std.sync.Mutex.new(Disk { slow_ms: 300, fail_next: 1 })
+        scope {
+            let w = fork { write_all(writer, queue, disk) }
+            assert writer.health(100) is .Healthy
+            let _ = queue.offer(batch(1))
+            std.sys.Clock.sleep(std.time.millis(200))
+            assert writer.health(100) is .Stalled { .. }
+            std.sys.Clock.sleep(std.time.millis(150))
+            assert writer.health(5000) == devour.Health.Retrying { failures: 1, error: "disk full" }
+            let f = writer.shutdown(queue, 2000)
+            assert f.stored == 1 && f.lost == 0 && f.ended
+            assert writer.health(100) is .Healthy
+            w.join_ok()
+        }
+        let _ = std.sync.Mutex.into_inner(move disk)
+        writer.release()
+        queue.release()
+    }
+}
+
+test "S7: the server compresses only when the writer is behind, and the writer does the rest" {
+    provide { std.sys.Clock.Live } {
+        let long = Vec.filled<u8>(5_000, 7u8)
+        let queue = devour.IngestQueue.new(8, .Reject)?
+        defer queue.release()
+        let writer = devour.Writer.new(20)?
+        defer writer.release()
+        for i in 0..10u64 {
+            let b = acore.Batch { received_at: acore.Millis { ms: i }, signal: .Logs, encoding: .Json, body: long.clone() }
+            assert (queue.offer_packed(move b) is .Accepted) == (i < 8)
+        }
+        let taken = acore.BatchWriter.new<acore.Batch>(20)?
+        assert queue.wait_fill(mut taken)
+        for i in 0..8u64 {
+            let b = taken.pending()[i]
+            assert b.received_at.ms == i && (b.packing is .Deflate) == (i >= devour.PACK_AT)
+        }
+        let _ = taken.synced()
+        // Through the writer task's own way in, all are compressed, once.
+        for i in 0..3u64 {
+            assert queue.offer_packed(acore.Batch { received_at: acore.Millis { ms: i }, signal: .Logs, encoding: .Json, body: long.clone() }) is .Accepted
+        }
+        let .Some(work) = move writer.start() else { fail acore.BatchSizeOutOfRange { batch_max: 0 } }
+        assert writer.next(queue, mut work)
+        assert work.pending().len == 3
+        for b in work.pending() { assert b.packing is .Deflate && acore.unpack(b.packing, b.body, 5_000)? == long }
+        let first = work.pending()[0].body.clone()
+        // A retry brings the same bytes (S4).
+        let _ = work.failed()
+        assert writer.next(queue, mut work) && work.pending()[0].body == first
+    }
+}

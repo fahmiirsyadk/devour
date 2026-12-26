@@ -1,0 +1,292 @@
+/// Pauses and destinations of the finished program, and letters over real TLS (SPEC N1, N5-N9).
+namespace checks
+
+/// What a mail server of this computer got.
+struct Office { letters: Vec<str> = [], over: bool = false }
+
+/// Lines from `fd`, one at a time.
+struct Talk { fd: std.os.Fd, input: std.bytes.Bytes }
+
+priv fn Talk.line(mut t: Talk) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let limit = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < limit {
+        let end = std.bytes.find_byte(t.input, 0, t.input.len(), 0x0a)
+        if end < t.input.len() {
+            let line = std.text.from_utf8_lossy(t.input.view_range(0, end))
+            t.input.consume(end + 1)
+            return .Some(line.trim().clone())
+        }
+        if (std.sys.Net.recv_upto(t.fd, mut t.input, 65_536) ?? 0) == 0 { pause(2) }
+    }
+    .None
+}
+
+priv fn Talk.say(t: Talk, text: str) needs { std.sys.Net } { std.sys.Net.send(t.fd, std.bytes.of_str(text)) ?? () }
+
+/// A mail server without TLS. Keeps each letter with its envelope.
+priv fn post_office(office: std.sync.Mutex<Office>, port: std.sync.Channel<u16>) needs { std.sys.Net, std.sys.Clock } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) ?? { let _ = port.try_send(0); return }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let _ = port.try_send(std.sys.Net.local_port(listener) ?? 0)
+    while !(office.with { mut o => o.over }) {
+        match move (try std.sys.Net.accept(listener)) {
+            .Ok(fd) => {
+                std.sys.Net.set_nonblocking(fd, true) ?? ()
+                let t = Talk { fd: move fd, input: std.bytes.Bytes.new() }
+                if serve_letter(mut t) is .Some(letter) { office.with { mut o => o.letters.push(letter) } }
+                let Talk { fd, .. } = move t
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => pause(5)
+        }
+    }
+}
+
+priv fn serve_letter(mut t: Talk) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    t.say("220 test\r\n")
+    let all = ""
+    while t.line() is .Some(line) {
+        all.push("$line\n")
+        if line.starts_with("EHLO") { t.say("250-test\r\n250 8BITMIME\r\n") } else if line == "DATA" {
+            t.say("354 go\r\n")
+            while t.line() is .Some(text) { if text == "." { break }; all.push("$text\n") }
+            t.say("250 taken\r\n")
+            return .Some(all)
+        } else { t.say("250 ok\r\n") }
+    }
+    .None
+}
+
+/// The body of a letter, as people read it.
+priv fn letter_body(letter: str) -> str {
+    let packed = ""
+    let inside = false
+    for line in letter.split("\n") { if inside { packed.push(line.clone()) } else if line == "" { inside = true } }
+    std.text.from_utf8_lossy(std.enc.base64_decode_vec(packed, .Standard) ?? [])
+}
+
+priv fn uptime_says(program: str, folder: str, args: Vec<str>) -> Ran needs { std.sys.Process } fails { Failed } {
+    let all: Vec<str> = ["uptime", "--data-dir", folder.clone()]
+    for a in args { all.push(a.clone()) }
+    run(program, all, .None)?
+}
+
+priv fn does(program: str, folder: str, args: Vec<str>) needs { std.sys.Process } fails { Failed } {
+    let r = uptime_says(program, folder, args)?
+    must(r.code == 0, "N8: ${std.text.show(args)}: ${r.code} ${r.out}${r.err}")?
+}
+
+priv fn report(s: Server, path: str) needs { http.Client } fails { Failed } { must(post(s.url, "/heartbeat/$path", "")? == 200, "a report of the job")? }
+
+priv fn event_of(body: str) -> str fails { Failed } { text_at(parsed(body)?, "event") }
+
+priv fn story_of_pauses(program: str, root: str, hook: std.sync.Mutex<Hook>, slow: std.sync.Mutex<Hook>, office: std.sync.Mutex<Office>, ports: (u16, u16, u16)) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let folder = "$root/pauses"
+    let file = "$root/pauses.json"
+    let (json, telegram, mail) = ports
+    std.sys.Fs.write(file, std.bytes.of_str("{\"checks\":[{\"name\":\"job\",\"heartbeat\":\"job\",\"every_seconds\":60},{\"name\":\"other\",\"heartbeat\":\"other\",\"every_seconds\":60}],\"allow_private_addresses\":true,\"notify\":[{\"type\":\"json\",\"url\":\"http://127.0.0.1:$json/s3cret\"},{\"type\":\"telegram\",\"url\":\"http://127.0.0.1:$telegram\",\"token\":\"s3cret\",\"chat\":\"-1\"},{\"type\":\"email\",\"server\":\"127.0.0.1:$mail\",\"tls\":\"off\",\"from\":\"devour@a.example\",\"to\":[\"x@b.example\",\"y@b.example\"]}]}")) ?? ()
+    let more: Vec<str> = ["--uptime", file.clone()]
+    // Telegram is broken for a while, and nobody else waits for it (N5).
+    slow.with { mut h => h.status = 500 }
+    let s = Server.start_with(program, folder, more)?
+    {
+        errdefer s.kill()
+        report(s, "job")?
+        report(s, "other")?
+        report(s, "job/fail")?
+        must(event_of(hook_has(hook, 1, 4_000)?[0])? == "down", "N5: the first notice")?
+        report(s, "job")?
+        must(event_of(hook_has(hook, 2, 4_000)?[1])? == "recovered", "N5: the second notice")?
+        // An incident inside a pause is never told, but others are (N8).
+        must(uptime_says(program, folder, ["--pause", "nobody", "--for", "1h"])?.code == 1, "N8: a name that does not exist")?
+        for wrong in [["--pause", "job"], ["--for", "2h"], ["--pause-all", "--resume-all"]] { must(uptime_says(program, folder, [w.clone() for w in wrong])?.code == 2, "N8: ${wrong[0]}")? }
+        for time in ["59s", "0m", "31d", "x", "99999999999999999999d"] { must(uptime_says(program, folder, ["--pause", "job", "--for", time.clone()])?.code == 2, "N9: --for $time")? }
+        does(program, folder, ["--pause", "job", "--for", "1h"])?
+        pause(2_000)
+        report(s, "job/fail")?
+        pause(1_100)
+        report(s, "job")?
+        report(s, "other/fail")?
+        let got = hook_has(hook, 3, 4_000)?
+        must(text_at(parsed(got[2])?, "check") == "other", "N8: ${got[2]}")?
+        let shown = parsed(uptime_says(program, folder, ["--json"])?.out)?
+        must(text_at(shown, "checks.0.paused_until_ms") != "null" && text_at(shown, "checks.1.paused_until_ms") == "null" && items_at(shown, "incidents").len() == 3, "N8: ${cut(std.text.show(shown))}")?
+        must(uptime_says(program, folder, [])?.out.contains("(paused until "), "N9: the pause is not shown")?
+        // One that is open when the pause ends is told then.
+        report(s, "job/fail")?
+        pause(1_500)
+        must(hook_count(hook) == 3, "N8: told during the pause")?
+        does(program, folder, ["--resume", "job"])?
+        let got = hook_has(hook, 4, 3_000)?
+        must(event_of(got[3])? == "down" && text_at(parsed(got[3])?, "check") == "job", "N8: ${got[3]}")?
+        // Everything is paused, also over a kill -9, and what was told before is ended after it (N9).
+        does(program, folder, ["--pause-all", "--for", "1h"])?
+        pause(2_000)
+    }
+    s.kill()
+    let s = Server.start_with(program, folder, more)?
+    {
+        errdefer s.kill()
+        report(s, "job")?
+        report(s, "other")?
+        pause(2_500)
+        must(hook_count(hook) == 4, "N9: told during a pause after a restart")?
+        does(program, folder, ["--resume-all"])?
+        let got = hook_has(hook, 6, 3_000)?
+        must(event_of(got[4])? == "recovered" && event_of(got[5])? == "recovered", "N9: ${got[4]} ${got[5]}")?
+        // Telegram comes back, and gets the same story in the same order.
+        slow.with { mut h => h.status = 200; h.got = [] }
+        let late = hook_has(slow, 6, 70_000)?
+        for name in ["job", "other"] {
+            let want = [text_at(parsed(b)?, "text") for b in got if text_at(parsed(b)?, "check") == name]
+            let have = [text_at(parsed(b)?, "text") for b in late if text_at(parsed(b)?, "text").contains(": $name ")]
+            must(have == want, "N5: Telegram got ${std.text.show(have)} and not ${std.text.show(want)}")?
+        }
+        let limit = std.sys.Clock.now() + 5_000_000_000
+        while (office.with { mut o => o.letters.len() }) < 6 { must(std.sys.Clock.now() < limit, "N7: letters are missing")?; pause(20) }
+        let letters = office.with { mut o => o.letters.clone() }
+        must(letters.len() == 6 && letters[0].contains("RCPT TO:<x@b.example>\nRCPT TO:<y@b.example>\nDATA\n") && letter_body(letters[0]) == "${text_at(parsed(got[0])?, "text")}\n", "N7: ${letters[0]}")?
+    }
+    let r = s.end_with()?
+    must(!r.err.contains("s3cret") && r.err.contains("telegram works again"), "U6: ${r.err}")?
+    for e in std.sys.Fs.list(folder) ?? [] { must(!std.text.from_utf8_lossy(std.sys.Fs.read("$folder/${e.name}") ?? []).contains("s3cret"), "U6: a secret in ${e.name}")? }
+}
+
+// ---- TLS ---------------------------------------------------------------------
+
+/// How the server behaves before TLS.
+@derive(Copy, std.Eq, std.Show)
+priv enum Manner { Good, NoOffer, Refuses, SpeaksEarly }
+
+priv fn visitor(door: std.os.Fd, limit: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    while std.sys.Clock.now() < limit { match move (try std.sys.Net.accept(door)) { .Ok(fd) => { return .Some(move fd) }, .Err(_) => pause(5) } }
+    .None
+}
+
+/// Speaks plainly until STARTTLS, and then only carries bytes to the TLS server at `inner`.
+/// Gives all that the client said before.
+priv fn front_desk(outer: std.os.Fd, inner: u16, manner: Manner) -> str needs { std.sys.Net, std.sys.Clock } {
+    let limit = std.sys.Clock.now() + 8_000_000_000
+    let .Some(fd) = move visitor(outer, limit) else { return "nobody came" }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let t = Talk { fd: move fd, input: std.bytes.Bytes.new() }
+    let said = ""
+    t.say("220 test\r\n")
+    said.push("${t.line() ?? "?"}\n")
+    t.say(if manner == Manner.NoOffer { "250-test\r\n250 AUTH PLAIN\r\n" } else { "250-test\r\n250-STARTTLS\r\n250 AUTH PLAIN\r\n" })
+    if manner != Manner.NoOffer {
+        said.push("${t.line() ?? "?"}\n")
+        t.say(match manner { .Refuses => "454 no\r\n", .SpeaksEarly => "220 go\r\n250 AUTH PLAIN\r\n", _ => "220 go\r\n" })
+    }
+    let Talk { fd, input } = move t
+    if manner == Manner.Good { carry(fd, inner, limit) } else {
+        // Whatever else it says would be said without TLS.
+        let end = std.sys.Clock.now() + 500_000_000
+        while std.sys.Clock.now() < end { if (std.sys.Net.recv_upto(fd, mut input, 65_536) ?? 0) == 0 { pause(5) } }
+        said.push(std.text.from_utf8_lossy(input.view_of()))
+    }
+    std.sys.Net.close_quiet(move fd)
+    said
+}
+
+priv fn carry(fd: std.os.Fd, inner: u16, limit: u64) needs { std.sys.Net, std.sys.Clock } {
+    let to = std.sys.Net.connect(std.sys.SocketAddr.localhost(inner), .None) ?? { return }
+    defer std.sys.Net.close_quiet(move to)
+    std.sys.Net.set_nonblocking(to, true) ?? ()
+    while std.sys.Clock.now() < limit {
+        let .Some(forth) = pass_on(fd, to) else { return }
+        let .Some(back) = pass_on(to, fd) else { return }
+        if !forth && !back { pause(2) }
+    }
+}
+
+/// Whether there was something. `None` when the other side is gone.
+priv fn pass_on(from: std.os.Fd, to: std.os.Fd) -> Option<bool> needs { std.sys.Net } {
+    let part = std.bytes.Bytes.new()
+    match (try std.sys.Net.recv_upto(from, mut part, 65_536)) {
+        .Ok(n) => { if n == 0 { return .None }; std.sys.Net.send(to, part.view_of()) ?? (); .Some(true) }
+        .Err(e) => if e.kind is .WouldBlock { .Some(false) } else { .None }
+    }
+}
+
+/// Sends one letter to `port`, with a login.
+priv fn send_letter(port: u16, cover: str) -> Option<str> needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
+    let c = try { awatch.Config.parse(std.bytes.of_str("{\"checks\":[{\"name\":\"a\",\"tcp\":\"a.example:1\"}],\"allow_private_addresses\":true,\"notify\":[{\"type\":\"email\",\"server\":\"localhost:$port\",\"tls\":\"$cover\",\"user\":\"u\",\"password\":\"s3cret\",\"from\":\"devour@a.example\",\"to\":[\"x@b.example\"]}]}"))? } catch { e => fail Failed { message: e.message.clone() } }
+    let now = acore.Millis { ms: wall_ns() / 1_000_000 }
+    c.destinations[0].send(acore.Notice { check: "shop", since: now, until: .None, reason: "status 503" }, now)
+}
+
+/// Plays the mail server inside TLS, on the pipes of `openssl s_server`. Gives what the client said.
+priv fn clerk(mut c: Child, starttls: bool) -> str needs { std.sys.Clock } fails { Failed } {
+    let said = ""
+    if !starttls { c.write(b"220 test\r\n")? }
+    let letter = false
+    loop {
+        let line = c.line()?.trim().clone()
+        said.push("$line\n")
+        if letter { if line == "." { c.write(b"250 taken\r\n")?; break }; continue }
+        if line.starts_with("EHLO") { c.write(b"250-test\r\n250 AUTH PLAIN\r\n")? } else if line.starts_with("AUTH") { c.write(b"235 ok\r\n")? } else if line == "DATA" { letter = true; c.write(b"354 go\r\n")? } else { c.write(b"250 ok\r\n")? }
+    }
+    said
+}
+
+priv fn letters_in_tls(root: str) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.TlsRoots.TestControl, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    for (cover, manner, trusted, want) in [("implicit", Manner.Good, true, ""), ("starttls", Manner.Good, true, ""), ("implicit", Manner.Good, false, "certificate not trusted"), ("starttls", Manner.Good, false, "certificate not trusted"),
+        ("starttls", Manner.NoOffer, true, "the mail server does not offer STARTTLS"), ("starttls", Manner.Refuses, true, "the mail server refused STARTTLS with 454"), ("starttls", Manner.SpeaksEarly, true, "the mail server spoke before TLS began")] {
+        let place = "$cover ${std.text.show(manner)} $trusted"
+        let inner = free_port()?
+        let c = Child.start("openssl", ["s_server", "-accept", "$inner", "-key", "$root/leaf.key", "-cert", if trusted { "$root/good.pem" } else { "$root/self.pem" }, "-quiet"])?
+        let outcome = try one_letter(mut c, inner, cover, manner, want)
+        c.kill()
+        let (got, plain, inside) = match outcome { .Ok(x) => x.clone(), .Err(e) => fail Failed { message: "$place: ${e.message}" } }
+        must(got == want, "N7: $place: `$got` and not `$want`")?
+        must(!plain.contains("AUTH") && !plain.contains("MAIL"), "N7: $place: said without TLS: $plain")?
+        if want == "" { must(inside.contains("AUTH PLAIN AHUAczNjcmV0\n") && inside.contains("RCPT TO:<x@b.example>\n") && inside.contains("Subject: =?utf-8?B?"), "N7: $place: $inside")? }
+    }
+}
+
+/// What the sender said about it, and what the client said before TLS and in it.
+priv fn one_letter(mut c: Child, inner: u16, cover: str, manner: Manner, want: str) -> (str, str, str) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Failed } {
+    // It serves one after the other, so nobody may knock before.
+    pause(400)
+    let start = cover == "starttls"
+    let outer = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch { _ => fail Failed { message: "no port" } }
+    defer std.sys.Net.close_quiet(move outer)
+    std.sys.Net.set_nonblocking(outer, true) ?? ()
+    let port = std.sys.Net.local_port(outer) ?? 0
+    let (got, plain, inside) = scope {
+        let desk = fork { if start { front_desk(outer, inner, manner) } else { "" } }
+        let sending = fork { try send_letter(if start { port } else { inner }, cover) }
+        let inside: Result<str, Failed> = if want == "" { try clerk(mut c, start) } else { .Ok("") }
+        (sending.join_ok(), desk.join_ok(), inside)
+    }
+    (got? ?? "", plain, inside?)
+}
+
+pub fn check_notices(program: str, root: str) -> bool needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let made = told("certificates of openssl", try {
+        certificates(root)?
+        openssl(["req", "-x509", "-key", "$root/leaf.key", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-days", "30", "-out", "$root/self.pem"])?
+    })
+    let pem = std.sys.Fs.read("$root/ca.pem") ?? []
+    let a = provide { std.sys.TlsRoots.Test } { std.sys.TlsRoots.Test.set_pem(pem); told("letters inside TLS", try letters_in_tls(root)) }
+    let (hook, slow, office) = (std.sync.Mutex.new(Hook {}), std.sync.Mutex.new(Hook {}), std.sync.Mutex.new(Office {}))
+    let (one, two, three) = (std.sync.Channel.new<u16>(1), std.sync.Channel.new<u16>(1), std.sync.Channel.new<u16>(1))
+    let result = scope {
+        let first = fork { listen(hook, one) }
+        let second = fork { listen(slow, two) }
+        let third = fork { post_office(office, three) }
+        let result = try story_of_pauses(program, root, hook, slow, office, (one.recv() ?? 0, two.recv() ?? 0, three.recv() ?? 0))
+        hook.with { mut h => h.over = true }
+        slow.with { mut h => h.over = true }
+        office.with { mut o => o.over = true }
+        first.join_ok(); second.join_ok(); third.join_ok()
+        result
+    }
+    let _ = std.sync.Mutex.into_inner(move hook)
+    let _ = std.sync.Mutex.into_inner(move slow)
+    let _ = std.sync.Mutex.into_inner(move office)
+    std.sync.Channel.release(move one); std.sync.Channel.release(move two); std.sync.Channel.release(move three)
+    told("pauses, and three destinations", result) && made && a
+}

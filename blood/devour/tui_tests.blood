@@ -1,0 +1,137 @@
+namespace devour.tests
+
+priv fn row(text: str, bad: bool, trace: str) -> devour.Row {
+    devour.Row { time: "14:05:11.123", mark: if bad { "ERROR" } else { "INFO" }, bad, service: "shop", text: text.clone(), trace_id: trace.clone(), fields: [("message", text.clone()), ("trace", trace.clone())] }
+}
+
+priv fn some_rows(n: u64) -> Vec<devour.Row> { [row("entry $i", i % 10 == 3, if i % 2 == 0 { "aa" } else { "" }) for i in 0..n] }
+
+/// The screen as lines of text.
+priv fn screen(mut t: devour.Tui, cols: u64, rows: u64) -> Vec<str> {
+    let g = terminal.new_grid(cols, rows)
+    t.resize(cols, rows)
+    t.paint(mut g)
+    let out: Vec<str> = []
+    for y in 0..rows {
+        let line = ""
+        for x in 0..cols { if terminal.cell_width(g, x, y) > 0 { let c = terminal.cell_text(g, x, y); line.push(if c == "" { " " } else { c }) } }
+        out.push(line.trim_end())
+    }
+    out
+}
+
+priv fn press(mut t: devour.Tui, keys: str) { for k in keys.chars() { let _ = t.on_key(k, false) } }
+
+priv fn has(lines: Vec<str>, part: str) -> bool { lines.any { l => l.contains(part) } }
+
+test "T2 T3: the newest is at the bottom, and an older choice stays where it is" {
+    let t = devour.Tui.new(80, 24)
+    t.show_rows(some_rows(100))
+    let s = screen(mut t, 80, 24)
+    assert s[0].contains("DEVOUR") && s[0].contains("live") && s[22].contains("entry 99") && s[2].contains("entry 79") && s[23].contains("q: quit")
+    assert t.follows()
+    press(mut t, "kkk")
+    assert !t.follows() && t.cursor == 96
+    assert screen(mut t, 80, 24) != s && screen(mut t, 80, 24)[2..23] == s[2..23]
+    let _ = t.on_key(terminal.KEY_HOME, false)
+    assert screen(mut t, 80, 24)[2].contains("entry 0")
+    let _ = t.on_key(terminal.KEY_PAGE_DOWN, false)
+    let _ = t.on_key(terminal.KEY_DOWN, false)
+    assert t.cursor == 21 && screen(mut t, 80, 24)[22].contains("entry 21")
+    let _ = t.on_key(terminal.KEY_END, false)
+    assert t.follows() && screen(mut t, 80, 24)[22].contains("entry 99")
+    // A shorter list, as after a search, is seen whole.
+    t.show_rows(some_rows(5))
+    assert screen(mut t, 80, 24)[2].contains("entry 0") && screen(mut t, 80, 24)[6].contains("entry 4")
+}
+
+test "T2: a narrow screen also says what is shown" {
+    let t = devour.Tui.new(40, 10)
+    t.show_rows(some_rows(3))
+    assert screen(mut t, 40, 10)[1].ends_with("live")
+    assert t.on_key('e', false) is .Reload && screen(mut t, 40, 10)[1].contains("only errors")
+}
+
+test "T2: an entry, its trace, and back" {
+    let t = devour.Tui.new(80, 24)
+    t.show_rows(some_rows(9))
+    assert t.on_key(terminal.KEY_ENTER, false) is .Nothing
+    assert has(screen(mut t, 80, 24), "message") && has(screen(mut t, 80, 24), "  entry 8")
+    assert t.on_key(terminal.KEY_ENTER, false) is .OpenTrace { id: "aa" }
+    let _ = t.on_key(terminal.KEY_ESCAPE, false)
+    assert t.follows()
+    press(mut t, "k")
+    let _ = t.on_key(terminal.KEY_ENTER, false)
+    // Without a trace there is nothing to open.
+    assert t.on_key(terminal.KEY_ENTER, false) is .Nothing
+}
+
+test "T2: typing a search, changing it, and leaving it" {
+    let t = devour.Tui.new(80, 24)
+    press(mut t, "/aqé")
+    assert screen(mut t, 80, 24)[23] == " /aqé"
+    let _ = t.on_key(terminal.KEY_BACKSPACE, false)
+    assert t.on_key(terminal.KEY_ENTER, false) is .Reload && t.search == "aq"
+    assert screen(mut t, 80, 24)[0].contains("/aq") && has(screen(mut t, 80, 24), "Nothing found.")
+    press(mut t, "/x")
+    assert t.on_key(terminal.KEY_ESCAPE, false) is .Nothing && t.search == "aq"
+    assert t.on_key(terminal.KEY_ESCAPE, false) is .Reload && t.search == ""
+    assert t.on_key('e', false) is .Reload && t.errors
+    assert t.on_key('4', false) is .Reload && t.on_key('4', false) is .Nothing
+    assert t.on_key('c', true) is .Quit && t.on_key('q', false) is .Quit
+}
+
+test "T5 T8 T9: any size and any text stay within the screen, and errors have a word" {
+    let t = devour.Tui.new(80, 24)
+    let long = ""
+    for _ in 0..200 { long.push("漢字é😀 ") }
+    t.show_rows([row(long, true, "aa"), row("", false, ""), row("last", true, "aa")])
+    for cols in [1u64, 5, 39, 40, 41, 69, 70, 71, 200] {
+        for rows in [1u64, 2, 7, 8, 9, 50] {
+            for keys in ["", "g", "?"] {
+                press(mut t, keys)
+                let s = screen(mut t, cols, rows)
+                assert s.len() == rows
+                for l in s { assert l.str_width() <= cols }
+                if cols >= 40 && rows >= 8 && keys == "" { assert s[0].contains("DEVOUR") && has(s, "ERROR") && has(s, "last") && s[rows - 1].contains("open") }
+                if keys == "?" { press(mut t, "x") }
+            }
+            let _ = t.on_key(terminal.KEY_HOME, false)
+            let _ = t.on_key(terminal.KEY_ENTER, false)
+            for l in screen(mut t, cols, rows) { assert l.str_width() <= cols }
+            let _ = t.on_key(terminal.KEY_ESCAPE, false)
+            let _ = t.on_key(terminal.KEY_END, false)
+        }
+    }
+}
+
+test "T10: the mouth moves first, any key goes past it, and it waits while there is nothing" {
+    let t = devour.Tui.new(80, 24)
+    t.intro = true
+    let seen: Vec<Vec<str>> = []
+    for i in 0u64..20 {
+        t.clock = i.to_f32() * 0.1
+        let s = screen(mut t, 80, 24)
+        assert s.len() == 24 && !has(s, "logs")
+        if i >= 6 { assert s[4..20].any { l => l != "" } && !seen.contains(s) }
+        seen.push(s)
+    }
+    t.show_rows(some_rows(3))
+    assert t.moves() && t.on_key('k', false) is .Nothing && !t.moves() && t.cursor == 1
+    assert has(screen(mut t, 80, 24), "entry 2")
+    t.show_rows([])
+    assert t.moves() && has(screen(mut t, 80, 24), "Nothing stored yet")
+    t.still = true
+    assert !t.moves()
+    let first = screen(mut t, 80, 24)
+    t.clock = 9.0
+    assert screen(mut t, 80, 24) == first
+    // Small, wide and tall ones too.
+    for cols in [40u64, 41, 300] { for rows in [8u64, 9, 12, 90] { for l in screen(mut t, cols, rows) { assert l.str_width() <= cols } } }
+}
+
+test "T2: short times" {
+    for (ns, want) in [(0u64, "0 us"), (870_999, "870 us"), (12_480_000, "12.4 ms"), (99_999_999, "99.9 ms"), (870_000_000, "870 ms"), (3_209_000_000, "3.20 s"), (75_000_000_000, "75.00 s")] {
+        assert devour.took_text(ns) == want
+    }
+}

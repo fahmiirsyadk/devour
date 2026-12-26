@@ -1,0 +1,144 @@
+namespace awatch.tests
+
+priv fn parsed(text: str) -> awatch.Config fails { awatch.BadConfig } { awatch.Config.parse(std.bytes.of_str(text))? }
+
+priv fn problem(text: str) -> str { match (try parsed(text)) { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+test "C12: defaults and everything that can be set" {
+    let c = parsed("{\"checks\":[{\"name\":\"shop\",\"url\":\"https://shop.example/x?key=s3cret\"},{\"name\":\"b\",\"url\":\"http://b.example\",\"every_seconds\":5,\"timeout_ms\":900,\"fail_after\":2,\"recover_after\":4,\"expect_status\":204}],\"webhook\":{\"url\":\"https://h.example/s3cret\",\"format\":\"slack\"}}")?
+    assert c.checks.len() == 2 && c.targets.len() == 2 && !c.allow_private
+    assert c.checks[0].interval_ms() == 60_000 && c.checks[0].timeout_ms() == 10_000 && c.checks[0].fail_threshold() == 3 && c.checks[0].recover_threshold() == 1
+    assert c.checks[1].interval_ms() == 5_000 && c.checks[1].timeout_ms() == 900 && c.checks[1].fail_threshold() == 2 && c.checks[1].recover_threshold() == 4
+    assert c.destinations.len() == 1 && c.destinations[0].kind is .Slack && c.destinations[0].title() == "webhook"
+}
+
+/// One check with more fields.
+priv fn one(fields: str) -> str { "{\"checks\":[{\"name\":\"a\",\"url\":\"https://a.example/s3cret\"$fields}]}" }
+
+test "C12 U6: every mistake is refused, and no message holds a secret" {
+    let bad: Vec<str> = [
+        "", "[]", "{}", "{\"checks\":[]}", "{\"checks\":[{\"name\":\"a\"}]}",
+        one(",\"evry_seconds\":5"), one(",\"every_seconds\":0"), one(",\"every_seconds\":86401"), one(",\"timeout_ms\":60000"), one(",\"timeout_ms\":0"),
+        one(",\"fail_after\":0"), one(",\"fail_after\":101"), one(",\"recover_after\":0"), one(",\"expect_status\":99"), one(",\"expect_status\":600"), one(",\"every_seconds\":18446744073709551615"),
+        "{\"checks\":[{\"name\":\"\",\"url\":\"https://a.example\"}]}", "{\"checks\":[{\"name\":\" a\",\"url\":\"https://a.example\"}]}",
+        "{\"checks\":[{\"name\":\"a\\u001b[2J\",\"url\":\"https://a.example\"}]}",
+        "{\"checks\":[{\"name\":\"a\",\"url\":\"ftp://s3cret.example\"}]}", "{\"checks\":[{\"name\":\"a\",\"url\":\"s3cret\"}]}", "{\"checks\":[{\"name\":\"a\",\"url\":\"https:///s3cret\"}]}",
+        "{\"checks\":[{\"name\":\"a\",\"url\":\"https://a.example\"},{\"name\":\"a\",\"url\":\"https://b.example\"}]}",
+        "{\"checks\":[{\"name\":\"a\",\"url\":\"https://a.example\"}],\"webhook\":{\"url\":\"http://h.example/s3cret\"}}",
+        "{\"checks\":[{\"name\":\"a\",\"url\":\"https://a.example\"}],\"webhook\":{\"url\":\"https://h.example/s3cret\",\"format\":\"mail\"}}",
+    ]
+    for text in bad {
+        let said = problem(text)
+        if said == "" || said.contains("s3cret") { std.test.fail_msg("accepted, or told a secret: $text: $said") }
+    }
+    let many = "{\"checks\":["
+    for i in 0u64..51 { many.push("${if i > 0 { "," } else { "" }}{\"name\":\"c$i\",\"url\":\"https://a.example\"}") }
+    many.push("]}")
+    assert problem(many).starts_with("51 checks")
+}
+
+/// One alert with these fields.
+priv fn alert(fields: str) -> str { "{\"alerts\":[{\"name\":\"a\",$fields}]}" }
+
+test "C13: alerts on logs and on metrics" {
+    let c = parsed("{\"checks\":[{\"name\":\"shop\",\"url\":\"https://a.example\"}],\"alerts\":[{\"name\":\"errors\",\"at_least\":3},{\"name\":\"q\",\"metric\":\"queue.size\",\"service\":\"shop\",\"below\":2,\"alert_without_data\":true,\"within_seconds\":60,\"every_seconds\":5,\"fail_after\":2,\"recover_after\":3}]}")?
+    assert c.checks.len() == 3 && c.targets.len() == 1 && c.alerts.len() == 2 && !c.checks[0].is_alert() && c.checks[1].is_alert() && c.checks[2].is_alert()
+    assert c.alerts[0] == awatch.Alert { service: .None, rule: .Logs { severity: 0, contains: .None, at_least: 3 }, within_ms: 300_000, every_ms: 10_000 }
+    assert c.alerts[1] == awatch.Alert { service: .Some("shop"), rule: .Metric { name: "queue.size", limit: .Below(2.0), without_data: true }, within_ms: 60_000, every_ms: 5_000 }
+    assert c.checks[2].name() == "q" && c.checks[2].interval_ms() == 5_000 && c.checks[2].fail_threshold() == 2 && c.checks[2].recover_threshold() == 3
+    assert parsed(alert("\"at_least\":1,\"severity\":\"error\",\"contains\":\"x\""))?.alerts[0].rule == .Logs { severity: 17, contains: .Some("x"), at_least: 1 }
+}
+
+test "C13: every mistake in an alert is refused" {
+    for (fields, part) in [
+        ("\"service\":\"x\"", "at_least"), ("\"at_least\":0", "at_least"), ("\"at_least\":-1", "at_least"), ("\"at_least\":1,\"severity\":\"loud\"", "severity"), ("\"at_least\":1,\"above\":2", "above"), ("\"at_least\":1,\"alert_without_data\":false", "alert_without_data"),
+        ("\"metric\":\"m\"", "above"), ("\"metric\":\"m\",\"above\":1,\"below\":2", "either"), ("\"metric\":\"\",\"above\":1", "empty"), ("\"metric\":\"m\",\"above\":1,\"severity\":\"error\"", "severity"), ("\"metric\":\"m\",\"above\":1,\"at_least\":1", "at_least"), ("\"metric\":\"m\",\"above\":\"1\"", "above"),
+        ("\"at_least\":1,\"within_seconds\":9", "within_seconds"), ("\"at_least\":1,\"within_seconds\":3601", "within_seconds"), ("\"at_least\":1,\"within_seconds\":18446744073709551615", "within_seconds"), ("\"at_least\":1,\"within_seconds\":10,\"every_seconds\":11", "every_seconds"),
+        ("\"at_least\":1,\"every_seconds\":0", "interval"), ("\"at_least\":1,\"fail_after\":0", "fail_threshold"), ("\"at_least\":1,\"fail_after\":101", "fail_threshold"), ("\"at_least\":1,\"url\":\"x\"", "url"),
+    ] {
+        let said = problem(alert(fields))
+        if !said.contains(part) { std.test.fail_msg("$fields: $said") }
+    }
+    assert problem("{\"checks\":[{\"name\":\"a\",\"url\":\"https://a.example\"}],\"alerts\":[{\"name\":\"a\",\"at_least\":1}]}").contains("called a")
+    let many = "{\"alerts\":["
+    for i in 0u64..51 { many.push("${if i > 0 { "," } else { "" }}{\"name\":\"c$i\",\"at_least\":1}") }
+    many.push("]}")
+    assert problem(many).starts_with("51 alerts")
+}
+
+test "W8 N4: an alert has its own words, and mentions nobody" {
+    let n = acore.Notice { check: "<!channel> x", since: acore.Millis { ms: 60_000 }, until: .None, reason: "3 logs in 5m 0s, limit 3", alert: true }
+    let c = parsed(alert("\"at_least\":1").replace("}]}", "}],\"webhook\":{\"url\":\"https://h.example/x\",\"format\":\"slack\"}}"))?
+    assert c.destinations[0].body(n) == "{\"text\":\"ALERT: &lt;!channel&gt; x (3 logs in 5m 0s, limit 3) since 1970-01-01T00:01:00.000Z\"}"
+    assert awatch.sentence(acore.Notice { until: .Some(acore.Millis { ms: 125_000 }), ..n }, "x") == "RESOLVED: x after 1m 5s, since 1970-01-01T00:01:00.000Z"
+}
+
+/// One check that is not a URL.
+priv fn other(fields: str) -> str { "{\"checks\":[{\"name\":\"a\",$fields}]}" }
+
+test "C14: ports, names, certificates and heartbeats" {
+    for (text, host, port) in [("db.internal:5432", "db.internal", 5432u16), ("127.0.0.1:1", "127.0.0.1", 1), ("[::1]:65535", "::1", 65535), ("my_db:80", "my_db", 80)] {
+        let c = parsed(other("\"tcp\":\"$text\""))?
+        assert c.targets[0].what is .Tcp { host: h, port: p } && h == host && p == port && c.checks[0].interval_ms() == 60_000 && c.checks[0].fail_threshold() == 3
+    }
+    let d = parsed(other("\"dns\":\"example.com\",\"expect_address\":\"::1\""))?
+    assert d.targets[0].what is .Dns { host, expect } && host == "example.com" && expect == .Some("::1")
+    for (text, host, port, days) in [("\"example.com\"", "example.com", 443u16, 14u64), ("\"example.com:8443\",\"days_left\":30", "example.com", 8443, 30), ("\"[::1]\"", "::1", 443, 14)] {
+        let c = parsed(other("\"certificate\":$text"))?
+        assert c.targets[0].what is .Certificate { host: h, port: p, days_left } && h == host && p == port && days_left == days && c.checks[0].interval_ms() == 3_600_000
+    }
+    let h = parsed(other("\"heartbeat\":\"backup-1_x\",\"every_seconds\":604800"))?
+    assert h.targets[0].what is .Heartbeat { id, grace_ms } && id == "backup-1_x" && grace_ms == 300_000 && h.checks[0].interval_ms() == 604_800_000 && h.checks[0].fail_threshold() == 1
+}
+
+test "C14: every mistake is refused" {
+    for (fields, part) in [
+        ("\"every_seconds\":60", "exactly one"), ("\"tcp\":\"a:1\",\"dns\":\"a\"", "exactly one"), ("\"tcp\":\"a:1\",\"url\":\"https://a.example\"", "exactly one"),
+        ("\"tcp\":\"a\"", "host:port"), ("\"tcp\":\"a:0\"", "host:port"), ("\"tcp\":\"a:65536\"", "host:port"), ("\"tcp\":\":80\"", "host:port"), ("\"tcp\":\"a b:80\"", "host:port"), ("\"tcp\":\"::1:80\"", "host:port"), ("\"tcp\":\"[a]:80\"", "host:port"), ("\"tcp\":\"[::1]\"", "host:port"), ("\"tcp\":\"http://a:80\"", "host:port"), ("\"tcp\":\"a:80\",\"expect_status\":200", "expect_status"),
+        ("\"dns\":\"\"", "dns"), ("\"dns\":\"1.2.3.4\"", "dns"), ("\"dns\":\"a..b\"", "dns"), ("\"dns\":\"a\",\"expect_address\":\"b\"", "expect_address"), ("\"tcp\":\"a:1\",\"expect_address\":\"1.2.3.4\"", "expect_address"),
+        ("\"certificate\":\"\"", "certificate"), ("\"certificate\":\"a:x\"", "certificate"), ("\"certificate\":\"a\",\"days_left\":0", "days_left"), ("\"certificate\":\"a\",\"days_left\":366", "days_left"), ("\"dns\":\"a\",\"days_left\":3", "days_left"),
+        ("\"heartbeat\":\"a\"", "every_seconds"), ("\"heartbeat\":\"\",\"every_seconds\":60", "heartbeat"), ("\"heartbeat\":\"A\",\"every_seconds\":60", "small"), ("\"heartbeat\":\"a/b\",\"every_seconds\":60", "small"), ("\"heartbeat\":\"a\",\"every_seconds\":59", "every_seconds"), ("\"heartbeat\":\"a\",\"every_seconds\":3456001", "every_seconds"),
+        ("\"heartbeat\":\"a\",\"every_seconds\":60,\"grace_seconds\":604801", "grace_seconds"), ("\"heartbeat\":\"a\",\"every_seconds\":60,\"timeout_ms\":5", "timeout_ms"), ("\"dns\":\"a\",\"grace_seconds\":5", "grace_seconds"),
+    ] {
+        let said = problem(other(fields))
+        if !said.contains(part) { std.test.fail_msg("$fields: $said") }
+    }
+    assert problem("{\"checks\":[{\"name\":\"a\",\"heartbeat\":\"x\",\"every_seconds\":60},{\"name\":\"b\",\"heartbeat\":\"x\",\"every_seconds\":60}]}").contains("another check")
+}
+
+test "U10: how long a certificate still holds" {
+    let day: i64 = 86_400
+    assert awatch.judge_certificate(14 * day, 0, 14).is_none() && awatch.judge_certificate(14 * day - 1, 0, 14) == .Some("certificate ends in 13 days")
+    assert awatch.judge_certificate(day, 0, 14) == .Some("certificate ends in 1 day") && awatch.judge_certificate(5, 9, 1) == .Some("certificate ends in less than a day")
+}
+
+test "C16 U6: targets to fetch, their defaults, and every mistake" {
+    let c = parsed("{\"scrape\":[{\"name\":\"node\",\"url\":\"http://db.example:9100/metrics?key=s3cret\"},{\"name\":\"b\",\"url\":\"https://b.example/m\",\"every_seconds\":60,\"timeout_ms\":59000,\"labels\":{\"env\":\"x\"},\"bearer\":\"s3cret\"}]}")?
+    assert c.checks.is_empty() && c.sources.len() == 2
+    assert c.sources[0].instance == "db.example:9100" && c.sources[0].every_ms == 15_000 && c.sources[0].labels.is_empty()
+    assert c.sources[1].instance == "b.example:443" && c.sources[1].every_ms == 60_000 && c.sources[1].labels == [("env", "x")]
+    let bad: Vec<str> = [
+        "\"url\":\"ftp://s3cret.example\"", "\"url\":\"s3cret\"", "\"url\":\"http://a.example/s3cret\",\"every_seconds\":4", "\"url\":\"http://a.example\",\"every_seconds\":3601",
+        "\"url\":\"http://a.example\",\"timeout_ms\":15000", "\"url\":\"http://a.example\",\"timeout_ms\":0", "\"url\":\"http://a.example\",\"labels\":{\"job\":\"s3cret\"}",
+        "\"url\":\"http://a.example\",\"labels\":{\"a-b\":\"\"}", "\"url\":\"http://a.example\",\"labels\":{\"9\":\"\"}", "\"url\":\"http://a.example\",\"bearer\":\"s3cret\\r\\nx: y\"", "\"url\":\"http://a.example\",\"evry\":1",
+    ]
+    for fields in bad {
+        let said = problem("{\"scrape\":[{\"name\":\"a\",$fields}]}")
+        assert said != "" && !said.contains("s3cret")
+    }
+    assert problem("{\"scrape\":[{\"name\":\"a\",\"url\":\"http://a.example\"},{\"name\":\"a\",\"url\":\"http://b.example\"}]}").contains("this name")
+}
+
+test "C17: alerts on requests and on errors, and every mistake" {
+    let c = parsed("{\"alerts\":[{\"name\":\"a\",\"requests\":\"p95_ms\",\"above\":500,\"service\":\"shop\"},{\"name\":\"b\",\"requests\":\"failed_percent\",\"above\":5,\"at_least\":50},{\"name\":\"c\",\"requests\":\"per_second\",\"below\":1,\"service\":\"shop\"},{\"name\":\"d\",\"errors\":\"new\",\"within_seconds\":600}]}")?
+    assert c.alerts[0].rule == .Requests { what: .P95, limit: .Above(500.0), at_least: 10 } && c.alerts[1].rule == .Requests { what: .FailedPercent, limit: .Above(5.0), at_least: 50 }
+    assert c.alerts[2].rule == .Requests { what: .PerSecond, limit: .Below(1.0), at_least: 10 } && c.alerts[3].rule == .Errors && c.alerts[3].within_ms == 600_000
+    for (fields, part) in [
+        ("\"requests\":\"p95\",\"above\":1", "p95_ms"), ("\"requests\":\"p95_ms\"", "either"), ("\"requests\":\"p95_ms\",\"above\":1,\"below\":1", "either"), ("\"requests\":\"p95_ms\",\"above\":1,\"severity\":\"error\"", "severity"),
+        ("\"requests\":\"p95_ms\",\"above\":1,\"at_least\":0", "at_least"), ("\"requests\":\"per_second\",\"above\":1,\"at_least\":5", "at_least"), ("\"requests\":\"per_second\",\"below\":1", "service"),
+        ("\"requests\":\"p95_ms\",\"metric\":\"m\",\"above\":1", "only one"), ("\"errors\":\"new\",\"metric\":\"m\",\"above\":1", "only one"), ("\"errors\":\"old\"", "new"), ("\"errors\":\"new\",\"at_least\":1", "errors goes only"),
+    ] {
+        let said = problem(alert(fields))
+        if !said.contains(part) { std.test.fail_msg("$fields: $said") }
+    }
+}

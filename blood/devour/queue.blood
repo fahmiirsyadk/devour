@@ -1,0 +1,137 @@
+/// The queue between the HTTP server and the storage writer. The buffer, its
+/// limits and its policy are `acore.SizedRing`; this adds a lock and lets the
+/// writer wait (SPEC Q1-Q4, E4).
+namespace devour
+
+priv struct QueueState {
+    priv ring: acore.SizedRing,
+    priv closed: bool = false,
+    /// Bytes of bodies that are still arriving, and their limit (H18).
+    priv arriving: u64 = 0,
+    priv most_arriving: u64,
+}
+
+/// Shared by the server (`offer`) and one writer (`wait_fill`).
+pub struct IngestQueue {
+    priv state: std.sync.Mutex<QueueState>,
+    /// One place, filled after every change of `state`. The writer looks at the
+    /// state again after each ring, so no change goes unseen.
+    priv bell: std.sync.Channel<()>,
+    /// Compressors that nobody uses at the moment.
+    priv packers: std.sync.Channel<acore.Packer>,
+}
+
+/// Most compressors that are kept.
+priv const PACKERS: u64 = 4
+
+/// The limits for bytes (C19).
+@derive(Copy)
+pub struct Room { pub queued: u64 = std.u64.MAX, pub arriving: u64 = std.u64.MAX, pub largest: u64 = 0 }
+
+/// Limited only by the number of batches.
+pub fn IngestQueue.new(capacity: u64, policy: acore.OverflowPolicy) -> IngestQueue fails { acore.CapacityOutOfRange } { IngestQueue.within(capacity, policy, Room {})? }
+
+pub fn IngestQueue.within(capacity: u64, policy: acore.OverflowPolicy, room: Room) -> IngestQueue fails { acore.CapacityOutOfRange } {
+    let ring = acore.SizedRing.new(capacity, policy, room.queued, room.largest)?
+    IngestQueue { state: std.sync.Mutex.new(QueueState { ring, most_arriving: room.arriving }), bell: std.sync.Channel.new<()>(1), packers: std.sync.Channel.new<acore.Packer>(PACKERS) }
+}
+
+/// Room for this many more bytes of a body, or nothing. Never waits (H18).
+pub fn IngestQueue.reserve(q: IngestQueue, bytes: u64) -> bool {
+    q.state.with { mut s =>
+        let fits = bytes <= s.most_arriving - s.arriving
+        if fits { s.arriving += bytes }
+        fits
+    }
+}
+
+/// Gives back what `reserve` gave.
+pub fn IngestQueue.give_back(q: IngestQueue, bytes: u64) { q.state.with { mut s => s.arriving = s.arriving.saturating_sub(bytes) } }
+
+pub fn IngestQueue.arriving(q: IngestQueue) -> u64 { q.state.with { mut s => s.arriving } }
+
+/// Only when no other task uses the queue any more.
+pub fn IngestQueue.release(move q: IngestQueue) {
+    let IngestQueue { state, bell, packers } = move q
+    let _ = std.sync.Mutex.into_inner(move state)
+    std.sync.Channel.release(move bell)
+    std.sync.Channel.release(move packers)
+}
+
+/// Never waits for the writer (SPEC L4).
+pub fn IngestQueue.offer(q: IngestQueue, move batch: acore.Batch) -> acore.Admit {
+    let answer = q.state.with { mut s =>
+        if s.closed {
+            acore.Admit.Closed
+        } else {
+            match s.ring.push(move batch) {
+                .Accepted => acore.Admit.Accepted,
+                .AcceptedDroppedOldest(_) => acore.Admit.AcceptedDroppedOldest,
+                .Rejected(_) => acore.Admit.Backpressure,
+            }
+        }
+    }
+    q.ring_bell()
+    answer
+}
+
+/// Compresses these with a compressor that was used before, if one is free. Never waits.
+pub fn IngestQueue.pack(q: IngestQueue, mut batches: [acore.Batch]) {
+    let packer = q.take_packer()
+    for i in 0..batches.len { packer.pack(mut batches[i]) }
+    q.keep_packer(move packer)
+}
+
+priv fn IngestQueue.take_packer(q: IngestQueue) -> acore.Packer {
+    match move q.packers.try_recv() { .Ok(used) => used, .Err(_) => acore.Packer.new() }
+}
+
+/// With `PACKERS` others there, it is let go.
+priv fn IngestQueue.keep_packer(q: IngestQueue, move p: acore.Packer) { let _ = q.packers.try_send(move p) }
+
+/// With this many batches waiting, the writer is behind and the server threads
+/// compress for it.
+pub const PACK_AT: u64 = 4
+
+/// The same, but if the writer is behind, compresses the body first (S7).
+/// Otherwise the client gets its answer sooner and the writer compresses. A full
+/// queue gets the batch as it is, so that refusing one stays cheap. Other tasks
+/// can change the queue between the look and the offer: that only decides who
+/// compresses.
+pub fn IngestQueue.offer_packed(q: IngestQueue, move batch: acore.Batch) -> acore.Admit {
+    let help = q.state.with { mut s =>
+        !s.closed && s.ring.len() >= PACK_AT && s.ring.has_room()
+    }
+    if help {
+        let packer = q.take_packer()
+        packer.pack(mut batch)
+        q.keep_packer(move packer)
+    }
+    q.offer(move batch)
+}
+
+/// Waits until the writer has something to write, and hands it over in order.
+/// False once the queue is closed and empty. There must be only one writer:
+/// order (S3) and the bell rely on it.
+pub fn IngestQueue.wait_fill(q: IngestQueue, mut w: acore.BatchWriter<acore.Batch>) -> bool {
+    while true {
+        let (filled, closed) = q.state.with { mut s => (s.ring.fill(mut w), s.closed) }
+        if filled { return true }
+        if closed { return false }
+        let _ = try q.bell.recv()
+    }
+    false
+}
+
+/// Refuses new batches from now on. What is queued can still be taken.
+pub fn IngestQueue.close(q: IngestQueue) {
+    q.state.with { mut s => s.closed = true }
+    q.ring_bell()
+}
+
+pub fn IngestQueue.counters(q: IngestQueue) -> acore.Counters {
+    q.state.with { mut s => s.ring.counters() }
+}
+
+/// A full bell is already ringing.
+priv fn IngestQueue.ring_bell(q: IngestQueue) { let _ = q.bell.try_send(()) }

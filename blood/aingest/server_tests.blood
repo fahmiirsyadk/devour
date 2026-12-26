@@ -1,0 +1,169 @@
+/// The parts of the server that `checks/server.blood` cannot reach from
+/// outside.
+namespace aingest
+
+priv fn ask(address: std.sys.SocketAddr) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(address, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "POST /v1/metrics HTTP/1.0\r\ncontent-type: application/x-protobuf\r\ncontent-length: 0\r\n\r\n")?
+    let answer = std.bytes.Bytes.new()
+    while std.sys.Net.recv(fd, mut answer)? > 0 {}
+    answer.to_str()?
+}
+
+priv fn run_with(move server: Server, taken: std.sync.Mutex<Taken>) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals
+} {
+    provide { Fake(taken) } {
+        try { Server.run(move server, 1000)? == Stopped { cut: 0, accept_errors: 0 } } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "E4 another task can stop the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = Server.bind(test_config(1024)?)?
+        let address = server.addresses()[0]
+        assert address.port() != 0
+        let stopper = server.stopper()
+        let taken = std.sync.Mutex.new(Taken {})
+        let answer = ""
+        scope {
+            let asking = fork {
+                let got = try { ask(address)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "failed" }
+                stopper.stop()
+                got
+            }
+            assert run_with(move server, taken)
+            answer = std.tasks.Task.join_ok(move asking)
+        }
+        assert answer.starts_with("HTTP/1.1 200 ")
+        // Stopping what has ended does nothing.
+        stopper.stop()
+        stopper.release()
+        assert std.sync.Mutex.into_inner(move taken).batches.len() == 1
+    }
+}
+
+test "E4 a stop before the start is kept" {
+    provide { std.sys.Host } {
+        let server = Server.bind(test_config(1024)?)?
+        let stopper = server.stopper()
+        stopper.stop()
+        stopper.release()
+        let taken = std.sync.Mutex.new(Taken {})
+        assert run_with(move server, taken)
+        let _ = std.sync.Mutex.into_inner(move taken)
+        Server.close(Server.bind(test_config(1024)?)?)
+    }
+}
+
+priv fn help_with(helpers: Helpers, taken: std.sync.Mutex<Taken>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { Fake(taken) } {
+        try { helpers.run(1000)? == Stopped { cut: 0, accept_errors: 0 } } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "H9 E4 threads share one socket, and one stop ends them all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files = std.sys.Fs.list("/proc/self/fd")?.len()
+        let server = Server.bind(test_config(1024)?.with_threads(3)?)?
+        let address = server.addresses()[0]
+        let stopper = server.stopper()
+        let helpers = server.helpers()
+        let taken = std.sync.Mutex.new(Taken {})
+        scope {
+            let asking = fork {
+                let good: u64 = 0
+                for _ in 0..60 {
+                    let got = try { ask(address)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "failed" }
+                    if got.starts_with("HTTP/1.1 200 ") { good += 1 }
+                }
+                stopper.stop()
+                good
+            }
+            let a = fork { help_with(helpers, taken) }
+            let b = fork { help_with(helpers, taken) }
+            // One more than there is work for.
+            let c = fork { help_with(helpers, taken) }
+            assert run_with(move server, taken)
+            let (a, b, c) = (a.join_ok(), b.join_ok(), c.join_ok())
+            assert a && b && c
+            assert asking.join_ok() == 60
+        }
+        let after = try { ask(address)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "refused" }
+        assert after == "refused" // the socket is closed
+        helpers.release()
+        stopper.release()
+        assert std.sync.Mutex.into_inner(move taken).batches.len() == 60
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == files
+    }
+}
+
+test "H9 threads that were never started leave nothing open" {
+    provide { std.sys.Host } {
+        let files = std.sys.Fs.list("/proc/self/fd")?.len()
+        let config = test_config(1024)?.with_threads(4)?
+        Server.close(Server.bind(config)?)
+        // `run` without helpers serves alone.
+        let server = Server.bind(config)?
+        let stopper = server.stopper()
+        stopper.stop()
+        stopper.release()
+        let taken = std.sync.Mutex.new(Taken {})
+        assert run_with(move server, taken)
+        let _ = std.sync.Mutex.into_inner(move taken)
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == files
+    }
+}
+
+priv layer FailingPoll(): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        fail std.sys.IoError { path: "poll", kind: .Other { code: 5 } }
+    }
+    ..
+}
+
+test "H9: if a single helper thread fails, all threads stop and leave nothing open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files = std.sys.Fs.list("/proc/self/fd")?.len()
+        let server = Server.bind(test_config(1024)?.with_threads(3)?)?
+        let address = server.addresses()[0]
+        let helpers = server.helpers()
+        let taken = std.sync.Mutex.new(Taken {})
+        scope {
+            let failing = fork { provide { FailingPoll() } { help_with(helpers, taken) } }
+            let healthy = fork { help_with(helpers, taken) }
+            assert run_with(move server, taken)
+            assert !failing.join_ok()
+            assert healthy.join_ok()
+        }
+        let after = try { ask(address)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "refused" }
+        assert after == "refused"
+        helpers.release()
+        let _ = std.sync.Mutex.into_inner(move taken)
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == files
+    }
+}
+
+test "H9: if the first server thread fails, all helper threads stop and leave nothing open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files = std.sys.Fs.list("/proc/self/fd")?.len()
+        let server = Server.bind(test_config(1024)?.with_threads(3)?)?
+        let address = server.addresses()[0]
+        let helpers = server.helpers()
+        let taken = std.sync.Mutex.new(Taken {})
+        scope {
+            let a = fork { help_with(helpers, taken) }
+            let b = fork { help_with(helpers, taken) }
+            assert !(provide { FailingPoll() } { run_with(move server, taken) })
+            let (ra, rb) = (a.join_ok(), b.join_ok())
+            assert ra && rb
+        }
+        let after = try { ask(address)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "refused" }
+        assert after == "refused"
+        helpers.release()
+        let _ = std.sync.Mutex.into_inner(move taken)
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == files
+    }
+}

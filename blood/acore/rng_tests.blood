@@ -1,0 +1,25 @@
+namespace acore.tests
+
+/// SplitMix64: small, fast, and the same run for the same seed. Not for
+/// cryptography. Tests only.
+pub struct Rng { state: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: seed } }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// A number in `0..n`; `n` must not be 0.
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+test "SplitMix64 gives the published first values for seed 0" {
+    let r = Rng.new(0)
+    assert r.next() == 0xE220_A839_7B1D_CDAF
+    assert r.next() == 0x6E78_9E6A_A1B9_65F4
+}

@@ -1,0 +1,281 @@
+namespace acore.tests
+
+test "policy words parse, print and default to reject" {
+    assert acore.OverflowPolicy.default() == acore.OverflowPolicy.Reject
+    assert acore.OverflowPolicy.parse("reject")? == acore.OverflowPolicy.Reject
+    assert acore.OverflowPolicy.parse("drop_oldest")? == acore.OverflowPolicy.DropOldest
+    assert acore.OverflowPolicy.Reject.name() == "reject"
+    assert acore.OverflowPolicy.DropOldest.name() == "drop_oldest"
+    for word in ["drop-newest", "", "Reject", "reject "] {
+        assert (try acore.OverflowPolicy.parse(word)) is .Err(_)
+    }
+}
+
+test "C4: capacity limits" {
+    for bad in [0u64, acore.MAX_QUEUE_CAPACITY + 1, std.u64.MAX] {
+        assert (try acore.Ring.new<u8>(bad, .Reject)) is .Err(_)
+    }
+    assert acore.Ring.new<u8>(1, .Reject)?.capacity() == 1
+    assert acore.Ring.new<u8>(acore.MAX_QUEUE_CAPACITY, .Reject)?.capacity() == acore.MAX_QUEUE_CAPACITY
+}
+
+test "Q2: reject hands the item back and keeps the old ones" {
+    let r = acore.Ring.new<u64>(2, .Reject)?
+    assert r.push(1) == .Accepted
+    assert r.push(2) == .Accepted
+    assert r.push(3) == .Rejected(3)
+    assert r.take() == .Some(1)
+    assert r.take() == .Some(2)
+    assert r.take() == .None
+    assert r.counters() == acore.Counters { accepted: 2, rejected: 1, dropped: 0, taken: 2 }
+}
+
+test "Q3: drop_oldest keeps the newest" {
+    let r = acore.Ring.new<u64>(2, .DropOldest)?
+    let _ = r.push(1)
+    let _ = r.push(2)
+    assert r.push(3) == .AcceptedDroppedOldest(1)
+    assert r.take() == .Some(2)
+    assert r.take() == .Some(3)
+    assert r.is_empty()
+    assert r.counters() == acore.Counters { accepted: 3, rejected: 0, dropped: 1, taken: 2 }
+}
+
+priv fn batch(id: u8) -> acore.Batch {
+    let body = Vec.with_capacity<u8>(100)
+    for _ in 0..100 { body.push(id) }
+    acore.Batch { received_at: acore.Millis { ms: id.to_u64() }, signal: .Traces, encoding: .Protobuf, body }
+}
+
+test "batches go through by move, under both policies" {
+    let r = acore.Ring.new<acore.Batch>(1, .Reject)?
+    let _ = r.push(batch(1))
+    let .Rejected(back) = r.push(batch(2)) else { assert false; return }
+    assert back.received_at.ms == 2 && back.body.len() == 100 && back.body[99] == 2
+
+    let d = acore.Ring.new<acore.Batch>(1, .DropOldest)?
+    let _ = d.push(batch(3))
+    let .AcceptedDroppedOldest(old) = d.push(move back) else { assert false; return }
+    assert old.body[0] == 3
+    let .Some(out) = d.take() else { assert false; return }
+    assert out.body[0] == 2
+}
+
+/// Moves one batch in and out of a full ring many times. The budget traps on
+/// any heap allocation, so a hidden clone of the 100-byte body fails too (P2).
+@budget(max_heap_allocs: 0)
+priv fn churn(mut r: acore.Ring<acore.Batch>, move start: acore.Batch) -> acore.Batch {
+    let spare = start
+    for _ in 0..100 {
+        spare = match r.push(move spare) {
+            .AcceptedDroppedOldest(old) => old,
+            .Rejected(same) => same,
+            .Accepted => return acore.Batch { received_at: acore.Millis { ms: 0 }, signal: .Logs, encoding: .Json, body: [] },
+        }
+    }
+    spare
+}
+
+test "Q1, P2: pushing to a full ring allocates nothing" {
+    for policy in [acore.OverflowPolicy.Reject, acore.OverflowPolicy.DropOldest] {
+        let r = acore.Ring.new<acore.Batch>(3, policy)?
+        for id in 0u8..3 { let _ = r.push(batch(id)) }
+        let out = churn(mut r, batch(9))
+        assert out.body.len() == 100 && r.len() == 3
+        assert r.counters().rejected + r.counters().dropped == 100
+    }
+}
+
+/// What the queue checks need. The real ring has it, and so do the broken
+/// queues of the non-vacuity test.
+pub trait QueueUnderTest {
+    fn offer(mut q: Self, item: u64) -> acore.Push<u64>;
+    fn pull(mut q: Self) -> Option<u64>;
+    fn size(q: Self) -> u64;
+    fn totals(q: Self) -> acore.Counters;
+}
+
+impl QueueUnderTest for acore.Ring<u64> {
+    fn offer(mut q: Self, item: u64) -> acore.Push<u64> { q.push(item) }
+    fn pull(mut q: Self) -> Option<u64> { q.take() }
+    fn size(q: Self) -> u64 { q.len() }
+    fn totals(q: Self) -> acore.Counters { q.counters() }
+}
+
+/// Reference model: a plain list, written apart from `Ring`.
+pub struct QueueModel {
+    items: Vec<u64>,
+    cap: u64,
+    policy: acore.OverflowPolicy,
+    count: acore.Counters,
+}
+
+priv fn QueueModel.offer(mut m: QueueModel, item: u64) -> acore.Push<u64> {
+    if m.items.len() == m.cap && m.policy == acore.OverflowPolicy.Reject {
+        m.count.rejected += 1
+        return .Rejected(item)
+    }
+    m.items.push(item)
+    m.count.accepted += 1
+    if m.items.len() <= m.cap { return .Accepted }
+    m.count.dropped += 1
+    .AcceptedDroppedOldest(m.items.remove(0) ?? 0)
+}
+
+priv fn QueueModel.pull(mut m: QueueModel) -> Option<u64> {
+    let out = m.items.try_remove(0)
+    if out.is_some() { m.count.taken += 1 }
+    out
+}
+
+/// A rule was broken. The text names the seed or the order that shows it.
+@derive(std.Show)
+pub struct Broken { pub why: str }
+
+/// One operation on both queues, then Q1-Q4 against the model.
+priv fn queue_step<Q: QueueUnderTest>(mut q: Q, mut m: QueueModel, push: Option<u64>) fails { Broken } {
+    if push is .Some(id) {
+        let got = QueueUnderTest.offer(mut q, id)
+        let want = m.offer(id)
+        if got != want { fail Broken { why: "push ${id} gave ${got}, model ${want}" } }
+        if m.policy == acore.OverflowPolicy.Reject && got is .AcceptedDroppedOldest(_) {
+            fail Broken { why: "Q2: accepted item dropped under reject" }
+        }
+        if m.policy == acore.OverflowPolicy.DropOldest && got is .Rejected(_) {
+            fail Broken { why: "Q3: newest item rejected under drop_oldest" }
+        }
+    } else {
+        let got = QueueUnderTest.pull(mut q)
+        let want = m.pull()
+        if got != want { fail Broken { why: "take gave ${got}, model ${want}" } }
+    }
+    let size = QueueUnderTest.size(q)
+    if size > m.cap { fail Broken { why: "Q1: ${size} items, capacity ${m.cap}" } }
+    if size != m.items.len() { fail Broken { why: "len is ${size}, model ${m.items.len()}" } }
+    let c = QueueUnderTest.totals(q)
+    if c.accepted != c.taken + c.dropped + size { fail Broken { why: "Q4: counters do not add up: ${c}" } }
+    if c != m.count { fail Broken { why: "Q4: counters ${c}, model ${m.count}" } }
+}
+
+priv fn new_model(cap: u64, policy: acore.OverflowPolicy) -> QueueModel {
+    QueueModel { items: [], cap, policy, count: acore.Counters {} }
+}
+
+/// How often one run reached the rare cases.
+@derive(Copy)
+pub struct QueueReport { pub full_hits: u64, pub empty_hits: u64 }
+
+/// Bursty producer and a consumer whose speed drifts, so the queue fills,
+/// overflows and drains many times. Ids are unique and increasing.
+priv fn run_queue<Q: QueueUnderTest>(seed: u64, mut q: Q, cap: u64, policy: acore.OverflowPolicy, steps: u64)
+    -> QueueReport fails { Broken } {
+    let rng = Rng.new(seed)
+    let model = new_model(cap, policy)
+    let report = QueueReport { full_hits: 0, empty_hits: 0 }
+    let next_id = 0u64
+    let p_push = rng.below(100)
+    for step in 0..steps {
+        if rng.below(20) == 0 { p_push = rng.below(100) }
+        let push: Option<u64> = if rng.below(100) < p_push { .Some(next_id) } else { .None }
+        if push.is_some() {
+            if model.items.len() == cap { report.full_hits += 1 }
+            next_id += 1
+        } else if model.items.is_empty() {
+            report.empty_hits += 1
+        }
+        try { queue_step(mut q, mut model, push)? } catch {
+            Broken { why } => fail Broken { why: "seed ${seed} step ${step} (${policy.name()}): ${why}" },
+        }
+    }
+    report
+}
+
+test "Q1-Q4: the ring matches the model over 2000 seeds, both policies" {
+    for policy in [acore.OverflowPolicy.Reject, acore.OverflowPolicy.DropOldest] {
+        let (full, empty) = (0u64, 0u64)
+        for seed in 0u64..2_000 {
+            let cap = capacity_for(seed)
+            let q = acore.Ring.new<u64>(cap, policy)?
+            let r = run_queue(seed, mut q, cap, policy, 500)?
+            full += r.full_hits
+            empty += r.empty_hits
+        }
+        // Coverage: both rare cases really happened.
+        assert full > 0 && empty > 0
+    }
+}
+
+/// Capacity 1 to 16, picked by the seed.
+priv fn capacity_for(seed: u64) -> u64 {
+    let rng = Rng.new(seed ^ 0xA5A5)
+    1 + rng.below(16)
+}
+
+/// Reproduce one seed: `blood test --release -k "one queue seed" --seed N`.
+test "one queue seed" (seed: u64) {
+    for policy in [acore.OverflowPolicy.Reject, acore.OverflowPolicy.DropOldest] {
+        let cap = capacity_for(seed)
+        let q = acore.Ring.new<u64>(cap, policy)?
+        let _ = run_queue(seed, mut q, cap, policy, 500)?
+    }
+}
+
+test "Q1-Q4: every order of 12 operations, capacity 1 to 3, both policies" {
+    // Every short order, with longer runs.
+    for policy in [acore.OverflowPolicy.Reject, acore.OverflowPolicy.DropOldest] {
+        for cap in 1u64..=3 {
+            for order in 0u64..4_096 {
+                let q = acore.Ring.new<u64>(cap, policy)?
+                let model = new_model(cap, policy)
+                for step in 0u64..12 {
+                    let push: Option<u64> = if (order >> step) & 1 == 1 { .Some(step) } else { .None }
+                    queue_step(mut q, mut model, push)?
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum QueueBug { DropsNewest, RejectsWhenDropping, DropsWhenRejecting, TooBig, ForgetsDrop, ReportsWrongLength }
+
+/// A ring with one deliberate bug.
+pub struct BrokenQueue { ring: acore.Ring<u64>, bug: QueueBug }
+
+impl QueueUnderTest for BrokenQueue {
+    fn offer(mut q: Self, item: u64) -> acore.Push<u64> {
+        let full = q.ring.len() == q.ring.capacity()
+        if full && q.bug == QueueBug.DropsNewest { return .AcceptedDroppedOldest(item) }
+        if full && q.bug == QueueBug.RejectsWhenDropping { return .Rejected(item) }
+        q.ring.push(item)
+    }
+    fn pull(mut q: Self) -> Option<u64> { q.ring.take() }
+    fn size(q: Self) -> u64 {
+        if q.bug == QueueBug.ReportsWrongLength && q.ring.len() == 2 { 1 } else { q.ring.len() }
+    }
+    fn totals(q: Self) -> acore.Counters {
+        let c = q.ring.counters()
+        if q.bug == QueueBug.ForgetsDrop { acore.Counters { dropped: 0, ..c } } else { c }
+    }
+}
+
+priv fn queue_bug_caught(bug: QueueBug) -> bool fails { acore.CapacityOutOfRange } {
+    // The checks expect capacity 2; two of the bugs live in the setup.
+    let real_cap: u64 = if bug == QueueBug.TooBig { 3 } else { 2 }
+    let expected: acore.OverflowPolicy = if bug == QueueBug.DropsWhenRejecting { .Reject } else { .DropOldest }
+    for seed in 0u64..50 {
+        let q = BrokenQueue { ring: acore.Ring.new<u64>(real_cap, .DropOldest)?, bug }
+        if (try run_queue(seed, mut q, 2, expected, 200)) is .Err(_) { return true }
+    }
+    false
+}
+
+test "non-vacuity: the queue checks catch every planted bug" {
+    for bug in [
+        QueueBug.DropsNewest, QueueBug.RejectsWhenDropping, QueueBug.DropsWhenRejecting,
+        QueueBug.TooBig, QueueBug.ForgetsDrop, QueueBug.ReportsWrongLength,
+    ] {
+        let caught = queue_bug_caught(bug)?
+        std.test.assert_msg(caught, "missed ${bug}")
+    }
+}

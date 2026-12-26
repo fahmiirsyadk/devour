@@ -1,0 +1,398 @@
+/// `devour metrics`: the newest value of each series, or its points (SPEC D7-D10).
+namespace devour
+
+pub const METRICS_HELP: str = "Show stored metrics: the newest value of every series of the last hour.
+
+USAGE: devour metrics [options]
+
+OPTIONS:
+  --contains <text>      only metrics with this text in the name
+  --name <name>          only the metric with this whole name
+  --points yes           the points one by one instead, the last received ones
+  --service <name>       only this service
+  --env <name>           only this environment; an empty name is data without one
+  --day <YYYY-MM-DD>     only what was received on this day (UTC)
+  --since, --until <..>  only what was received from then on, or before: 15m, 2h or 7d
+                         ago, or a time in UTC such as 2026-12-24T07:00
+  --limit <number>       1 to 10000, default 1000 series or 50 points
+  --data-dir <directory> default devour-data
+  --json                 one JSON document instead of text
+
+A sum that only grows also has how much it grew per second. Percentiles of a histogram
+are upper bounds: the value is at most that much. It can be used while `devour serve`
+runs. The exit code is 1 if some stored data could not be read.
+"
+
+/// A series that sent nothing for this long before the newest batch is not shown (D7).
+priv const HOUR_MS: u64 = 3_600_000
+
+/// What calculating needs of a point.
+@derive(Copy)
+priv struct Sample { priv time_ns: u64, priv start_ns: u64, priv has: bool, priv number: f64, priv count: u64, priv sum: f64 }
+
+/// One service, environment, metric, type and set of attributes.
+pub struct Series {
+    pub newest: aingest.PointEntry,
+    /// Newest first.
+    priv samples: Vec<Sample>,
+}
+
+pub fn Series.new(e: aingest.PointEntry) -> Series { Series { newest: e.clone(), samples: [sample_of(e)] } }
+
+/// Takes a point that was received before the others, but may be newer.
+pub fn Series.add(mut s: Series, e: aingest.PointEntry, most: u64) {
+    if s.samples.len() >= most { return }
+    s.samples.push(sample_of(e))
+    if e.time_ns > s.newest.time_ns { s.newest = e.clone() }
+}
+
+/// Takes the point that was received last, and keeps only what the newest value needs.
+pub fn Series.follow(mut s: Series, e: aingest.PointEntry) {
+    s.samples.retain { x => x.time_ns != e.time_ns }
+    s.samples.push(sample_of(e))
+    s.samples.sort_by { a, b => b.time_ns.cmp(a.time_ns) }
+    while s.samples.len() > 2 { let _ = try s.samples.pop() }
+    if e.time_ns >= s.newest.time_ns { s.newest = e.clone() }
+}
+
+/// The last value that a chart of it shows.
+pub fn Series.now(s: Series) -> Option<f64> { let all = s.plot(); all[all.len() - 1].1 }
+
+priv fn sample_of(e: aingest.PointEntry) -> Sample {
+    Sample { time_ns: e.time_ns, start_ns: e.start_ns, has: e.value.is_some() || e.count > 0, number: e.number, count: e.count, sum: e.sum ?? 0.0 }
+}
+
+/// The same for the same attributes in any order.
+pub fn series_key(e: aingest.PointEntry) -> str {
+    let parts = [std.json.encode<Vec<str>>([a.key.clone(), a.value.text.clone(), if a.value.quoted { "t" } else { "" }]) for a in e.attributes]
+    parts.sort()
+    let out = std.json.encode<Vec<str>>([e.service.clone(), e.environment.clone(), e.name.clone(), e.kind.text(), e.unit.clone()])
+    for p in parts { out.push(p) }
+    out
+}
+
+priv fn seconds(from_ns: u64, to_ns: u64) -> f64 { to_ns.saturating_sub(from_ns).to_f64() / 1_000_000_000.0 }
+
+/// Neither NaN nor endless.
+priv fn is_finite(v: f64) -> bool { v == v && v != std.f64.INFINITY && v != -std.f64.INFINITY }
+
+priv fn finite(v: Option<f64>) -> Option<f64> { if v is .Some(x) && is_finite(x) { .Some(x) } else { .None } }
+
+/// Whether the points of `e` count only since the one before; `None` when the sender did
+/// not say, so that nothing can be calculated. Summaries always count from their start.
+priv fn is_delta(e: aingest.PointEntry) -> Option<bool> {
+    if e.kind is .Summary { return .Some(false) }
+    match e.temporality { .Delta => .Some(true), .Cumulative => .Some(false), .Unset => .None }
+}
+
+/// How much a growing sum grew per second up to `s` (D9).
+priv fn rate(delta: bool, s: Sample, before: Option<Sample>) -> Option<f64> { finite(any_rate(delta, s, before)) }
+
+priv fn any_rate(delta: bool, s: Sample, before: Option<Sample>) -> Option<f64> {
+    if !s.has { return .None }
+    if delta { return if s.start_ns > 0 && s.time_ns > s.start_ns { .Some(s.number / seconds(s.start_ns, s.time_ns)) } else { .None } }
+    let .Some(b) = before else { return .None }
+    if !b.has || b.start_ns != s.start_ns || b.time_ns >= s.time_ns || s.number < b.number { return .None }
+    .Some((s.number - b.number) / seconds(b.time_ns, s.time_ns))
+}
+
+/// The average of what a histogram counted since the point before.
+priv fn average(delta: bool, s: Sample, before: Option<Sample>) -> Option<f64> {
+    if delta { return if s.count > 0 { .Some(s.sum / s.count.to_f64()) } else { .None } }
+    let .Some(b) = before else { return .None }
+    if b.start_ns != s.start_ns || b.time_ns >= s.time_ns || s.count <= b.count { return .None }
+    .Some((s.sum - b.sum) / (s.count - b.count).to_f64())
+}
+
+priv fn grows(e: aingest.PointEntry) -> bool { e.kind is .Sum && e.monotonic }
+
+priv fn counts_values(e: aingest.PointEntry) -> bool { !(e.kind is .Gauge) && !(e.kind is .Sum) }
+
+pub fn Series.per_second(s: Series) -> Option<f64> {
+    if !grows(s.newest) { return .None }
+    let .Some(delta) = is_delta(s.newest) else { return .None }
+    let all = s.in_order()
+    let n = all.len()
+    rate(delta, all[n - 1], if n > 1 { .Some(all[n - 2]) } else { .None })
+}
+
+/// Oldest first, each time once.
+priv fn Series.in_order(s: Series) -> Vec<Sample> {
+    let all = s.samples.clone()
+    all.sort_by { a, b => a.time_ns.cmp(b.time_ns) }
+    let out: Vec<Sample> = []
+    for x in all {
+        if out.len() > 0 && out[out.len() - 1].time_ns == x.time_ns { out[out.len() - 1] = x } else { out.push(x) }
+    }
+    out
+}
+
+/// What a chart of it shows (T11).
+pub fn Series.plotted(s: Series) -> str { if grows(s.newest) { "per second" } else if counts_values(s.newest) { "average" } else { "value" } }
+
+/// When, and how much; `None` where nothing is known.
+pub fn Series.plot(s: Series) -> Vec<(u64, Option<f64>)> {
+    let all = s.in_order()
+    let delta = is_delta(s.newest)
+    let out: Vec<(u64, Option<f64>)> = []
+    for i in 0..all.len() {
+        let before: Option<Sample> = if i > 0 { .Some(all[i - 1]) } else { .None }
+        let v: Option<f64> = if grows(s.newest) { if delta is .Some(d) { rate(d, all[i], before) } else { .None } }
+            else if counts_values(s.newest) { if delta is .Some(d) { average(d, all[i], before) } else { .None } }
+            else if all[i].has { .Some(all[i].number) } else { .None }
+        out.push((all[i].time_ns, finite(v)))
+    }
+    out
+}
+
+// ---- searching --------------------------------------------------------------
+
+/// The series of the last hour, by service and name, with up to `most` points each.
+priv fn find_series(o: ReadOptions, most: u64) -> Found<Series> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let found: Found<Series> = Found {}
+    let places: Map<str, u64> = Map.new<str, u64>()
+    for day in days_of(o)? {
+        let over = match (try add_series(mut found, mut places, o, day, most)) {
+            .Ok(x) => x
+            // Retention may delete a day at any moment (D6).
+            .Err(e) => { if !astore.is_gone(o.data_dir, day) { fail e }; false }
+        }
+        if over { break }
+    }
+    found.entries.sort_by { a, b => series_order(a.newest, b.newest) }
+    found
+}
+
+priv fn series_order(a: aingest.PointEntry, b: aingest.PointEntry) -> std.Ordering {
+    let names = a.name.cmp(b.name)
+    if !(names is .Equal) { return names }
+    let services = a.service.cmp(b.service)
+    if !(services is .Equal) { return services }
+    series_key(a).cmp(series_key(b))
+}
+
+/// Gives whether older days need not be searched.
+priv fn add_series(mut found: Found<Series>, mut places: Map<str, u64>, o: ReadOptions, day: acore.Day, most: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(o.data_dir, day)?
+    defer reader.close()
+    let (before, unpacker) = (begin_day(mut reader, mut found, .Metrics, o)?, acore.Unpacker.new())
+    while reader.previous_with(.Metrics, before, .None, want_of(o.filter))? is .Some(batch) {
+        if is_too_old(batch, o) { return true }
+        if found.newest is .Some(n) && batch.received_at.ms.saturating_add(HOUR_MS) < n.ms { return true }
+        if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; return true }
+        before = batch.id
+        let read = try { aingest.read_points(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { found.damaged += 1; continue } }
+        for i in 0..read.len() {
+            let e = read[read.len() - 1 - i].clone()
+            let key = series_key(e)
+            if places.get_cloned(key) is .Some(at) { found.entries[at].add(e, most); continue }
+            if found.entries.len() >= o.limit { found.more = true; continue }
+            let _ = places.insert(key, found.entries.len())
+            found.entries.push(Series.new(e))
+        }
+    }
+    false
+}
+
+priv fn find_points(o: ReadOptions) -> Found<aingest.PointEntry> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let found: Found<aingest.PointEntry> = Found {}
+    for day in days_of(o)? {
+        match (try add_points(mut found, o, day)) {
+            .Ok(_) => ()
+            .Err(e) => if !astore.is_gone(o.data_dir, day) { fail e }
+        }
+        if found.more { break }
+    }
+    found.entries.sort_by { a, b => a.time_ns.cmp(b.time_ns) }
+    found
+}
+
+priv fn add_points(mut found: Found<aingest.PointEntry>, o: ReadOptions, day: acore.Day) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(o.data_dir, day)?
+    defer reader.close()
+    let (before, unpacker) = (begin_day(mut reader, mut found, .Metrics, o)?, acore.Unpacker.new())
+    while reader.previous_with(.Metrics, before, .None, want_of(o.filter))? is .Some(batch) {
+        if is_too_old(batch, o) { break }
+        if found.entries.len() >= o.limit { found.more = true; break }
+        if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
+        before = batch.id
+        let read = try { aingest.read_points(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { found.damaged += 1; continue } }
+        read.sort_by { a, b => b.time_ns.cmp(a.time_ns) }
+        for e in move read { if found.entries.len() < o.limit { found.entries.push(move e) } else { found.more = true } }
+    }
+}
+
+// ---- showing ----------------------------------------------------------------
+
+priv fn put_number(mut out: std.bytes.Bytes, name: str, v: Option<f64>) {
+    std.json.push_str(mut out, name)
+    out.push_byte(':')
+    if v is .Some(x) { put_attribute_value(mut out, aingest.float_value(x)) } else { out.push_str("null") }
+    out.push_byte(',')
+}
+
+priv fn put_count(mut out: std.bytes.Bytes, n: u64) {
+    // JSON numbers above 2^53 are not exact in many programs (D2).
+    if n <= 9_007_199_254_740_992 { out.push_u64(n) } else { out.push_str("\"$n\"") }
+}
+
+/// `rate`: of the newest point of a series, which has a field for it.
+priv fn put_point(mut out: std.bytes.Bytes, e: aingest.PointEntry, rate: Option<Option<f64>>) {
+    out.push_byte('{')
+    put_field(mut out, "time_ns", "${e.time_ns}")
+    put_field(mut out, "start_ns", "${e.start_ns}")
+    put_field(mut out, "service", e.service)
+    put_field(mut out, "environment", e.environment)
+    put_field(mut out, "version", e.version)
+    put_field(mut out, "name", e.name)
+    put_field(mut out, "unit", e.unit)
+    put_field(mut out, "description", e.description)
+    put_field(mut out, "type", e.kind.text())
+    put_field(mut out, "temporality", e.temporality.text())
+    if e.kind is .Sum { out.push_str("\"monotonic\":${e.monotonic},") }
+    if counts_values(e) {
+        out.push_str("\"count\":")
+        put_count(mut out, e.count)
+        out.push_byte(',')
+        put_number(mut out, "sum", e.sum)
+        put_number(mut out, "min", e.min)
+        put_number(mut out, "max", e.max)
+    } else {
+        out.push_str("\"value\":")
+        if e.value is .Some(v) { put_attribute_value(mut out, v) } else { out.push_str("null") }
+        out.push_byte(',')
+    }
+    if e.kind is .Histogram {
+        out.push_str("\"buckets\":[")
+        for i in 0..e.counts.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str("{\"at_most\":")
+            put_attribute_value(mut out, aingest.float_value(if i < e.bounds.len() { e.bounds[i] } else { std.f64.INFINITY }))
+            out.push_str(",\"count\":")
+            put_count(mut out, e.counts[i])
+            out.push_byte('}')
+        }
+        out.push_str("],")
+        for (name, part) in PARTS { put_number(mut out, "${name}_at_most", e.at_most(part)) }
+    }
+    if e.kind is .Summary {
+        out.push_str("\"quantiles\":[")
+        for i in 0..e.quantiles.len() {
+            if i > 0 { out.push_byte(',') }
+            let (part, value) = e.quantiles[i]
+            out.push_str("{\"quantile\":")
+            put_attribute_value(mut out, aingest.float_value(part))
+            out.push_str(",\"value\":")
+            put_attribute_value(mut out, aingest.float_value(value))
+            out.push_byte('}')
+        }
+        out.push_str("],")
+    }
+    if rate is .Some(r) { put_number(mut out, "per_second", r) }
+    put_attributes(mut out, e.attributes)
+}
+
+priv const PARTS: [(str, f64); 3] = [("p50", 0.5), ("p95", 0.95), ("p99", 0.99)]
+
+/// `By` and `ms` as they are; `{request}` without its braces, and `1` not at all.
+priv fn unit_text(unit: str) -> str {
+    if unit == "" || unit == "1" { return "" }
+    let inner = if unit.len() > 2 && unit.byte(0) == '{' && unit.byte(unit.len() - 1) == '}' { unit[1..unit.len() - 1].clone() } else { unit.clone() }
+    " ${plain(inner)}"
+}
+
+/// At most four digits that count, for people: `0.0312`, `12.5`, `1240`, `3.21M`.
+pub fn short_number(v: f64) -> str {
+    if v != v { return "NaN" }
+    let size = std.f32.abs(v.to_f32()).to_f64()
+    if size == 0.0 { return "0" }
+    if size >= 1.0e15 || size < 0.0001 { return "$v" }
+    for (least, mark) in [(1.0e12f64, "T"), (1.0e9f64, "G"), (1.0e6f64, "M"), (1.0e4f64, "k")] {
+        if size >= least { return "${digits(v / (if mark == "k" { 1.0e3 } else { least }))}$mark" }
+    }
+    digits(v)
+}
+
+priv fn digits(v: f64) -> str {
+    let size = if v < 0.0 { -v } else { v }
+    let places: u32 = if size >= 1000.0 { 0 } else if size >= 100.0 { 1 } else if size >= 10.0 { 2 } else if size >= 1.0 { 3 } else { 4 }
+    let scale: u64 = 1
+    for _ in 0..places { scale *= 10 }
+    let whole = (size * scale.to_f64() + 0.5).to_u64()
+    let out = "${if v < 0.0 { "-" } else { "" }}${whole / scale}"
+    let rest = whole % scale
+    if rest == 0 { return out }
+    let tail = "$rest"
+    let zeros = ""
+    for _ in tail.len()..places.to_u64() { zeros.push("0") }
+    let all = "$zeros$tail"
+    let end = all.len()
+    while end > 0 && all.byte(end - 1) == '0' { end -= 1 }
+    "$out.${all[0..end]}"
+}
+
+/// The value in words: exact for a gauge or a sum.
+priv fn point_value(e: aingest.PointEntry) -> str {
+    let unit = unit_text(e.unit)
+    if !counts_values(e) { return if e.value is .Some(v) { "${v.text}$unit" } else { "no value" } }
+    let out = "count=${e.count}"
+    if e.count > 0 && e.sum is .Some(s) { out.push(" avg=${short_number(s / e.count.to_f64())}$unit") }
+    if e.min is .Some(v) { out.push(" min=${short_number(v)}") }
+    if e.max is .Some(v) { out.push(" max=${short_number(v)}") }
+    if e.kind is .Histogram && e.count > 0 && e.bounds.len() > 0 {
+        for (name, part) in PARTS { out.push(if e.at_most(part) is .Some(b) { " $name<=${short_number(b)}" } else { " $name>${short_number(e.bounds[e.bounds.len() - 1])}" }) }
+    }
+    for (part, value) in e.quantiles { out.push(" p${short_number(part * 100.0)}=${short_number(value)}") }
+    out
+}
+
+priv fn point_line(e: aingest.PointEntry, rate: Option<f64>) -> str {
+    let out = "${time_text(e.time_ns)} ${plain(e.service)} ${plain(e.name)}: ${point_value(e)}"
+    if rate is .Some(r) { out.push(" (${short_number(r)}/s)") }
+    out.push(attributes_text(e.attributes))
+    out
+}
+
+priv fn series_json(entries: Vec<Series>, max_bytes: u64) -> Shown {
+    let parts: Vec<std.bytes.Bytes> = []
+    let (used, left_out) = (0u64, 0u64)
+    for n in 0..entries.len() {
+        let one = std.bytes.Bytes.new()
+        let s = entries[entries.len() - 1 - n].clone()
+        put_point(mut one, s.newest, .Some(s.per_second()))
+        keep_part(mut parts, move one, max_bytes, mut used, mut left_out)
+    }
+    in_order(move parts, left_out)
+}
+
+priv fn points_json(entries: Vec<aingest.PointEntry>, max_bytes: u64) -> Shown {
+    let parts: Vec<std.bytes.Bytes> = []
+    let (used, left_out) = (0u64, 0u64)
+    for n in 0..entries.len() {
+        let one = std.bytes.Bytes.new()
+        put_point(mut one, entries[entries.len() - 1 - n], .None)
+        keep_part(mut parts, move one, max_bytes, mut used, mut left_out)
+    }
+    in_order(move parts, left_out)
+}
+
+priv fn metrics_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    if o.points {
+        let found = find_points(o)?
+        return (document("points", points_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped), found.damaged)
+    }
+    let found = find_series(o, 2)?
+    (document("metrics", series_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped), found.damaged)
+}
+
+priv fn metrics_text(o: ReadOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { astore.StoreError } {
+    let items = std.bytes.Bytes.new()
+    if o.points {
+        let found = find_points(o)?
+        for e in found.entries { items.push_str(point_line(e, .None)); items.push_byte(0x0a) }
+        return show("points", found.entries.len(), found.more, found.newest, found.damaged, items)
+    }
+    let found = find_series(o, 2)?
+    for s in found.entries { items.push_str(point_line(s.newest, s.per_second())); items.push_byte(0x0a) }
+    show("series", found.entries.len(), found.more, found.newest, found.damaged, items)
+}

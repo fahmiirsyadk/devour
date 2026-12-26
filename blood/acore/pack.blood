@@ -1,0 +1,71 @@
+namespace acore
+
+/// Shorter bodies stay as they are: there is little to win.
+pub const PACK_FROM: u64 = 256
+
+/// Level 1 is several times faster than the usual 6, and OTLP repeats itself so
+/// much that it still becomes about five times shorter.
+priv const LEVEL: u8 = 1
+
+/// What a compressor needs to work, about 800 KiB. It is used again, because asking the system for
+/// so much memory for every request costs more than a third of the CPU time with musl.
+pub struct Packer { priv scratch: std.compress.deflate.CompressScratch, priv short: Vec<u8> }
+
+/// More than this is given back after a large body.
+priv const KEEP: u64 = 1_048_576
+
+pub fn Packer.new() -> Packer { Packer { scratch: std.compress.deflate.CompressScratch.new(), short: [] } }
+
+/// Compresses the body, unless that does not make it shorter (S7). Doing it
+/// again changes nothing. What was packed before does not matter.
+pub fn Packer.pack(mut p: Packer, mut b: Batch) {
+    if b.packing is .Deflate || b.body.len() < PACK_FROM { return }
+    p.short.clear()
+    let _ = std.compress.deflate.deflate_level_with_scratch_into(b.body, LEVEL, mut p.scratch, mut p.short)
+    if p.short.len() < b.body.len() {
+        // An exact copy: the spare room of `short` would stay in memory while queued.
+        b.body = std.slice.to_vec(p.short)
+        b.packing = .Deflate
+    }
+    if p.short.cap() > KEEP { p.short = [] }
+}
+
+/// The stored body is damaged, or longer than allowed.
+@derive(Copy, std.Eq, std.Show)
+pub struct Unreadable {}
+
+/// What an uncompressor needs to work, and the buffer it writes into. Kept across batches in a
+/// read, because musl gives large buffers back to the system after every batch.
+pub struct Unpacker { priv scratch: std.compress.deflate.InflateScratch, priv out: Vec<u8> }
+
+pub fn Unpacker.new() -> Unpacker { Unpacker { scratch: std.compress.deflate.InflateScratch.new(), out: [] } }
+
+/// More than this is given back during a read; `Unpacker` is dropped when the read ends.
+priv const UNPACK_KEEP: u64 = 4_194_304
+
+/// The body as it came in, at most `limit` bytes. What was unpacked before does not matter.
+pub fn Unpacker.unpack(mut u: Unpacker, packing: Packing, body: [u8], limit: u64) -> [u8] from { u } fails { Unreadable } {
+    if u.out.cap() > UNPACK_KEEP { u.out = [] }
+    u.out.clear()
+    match packing {
+        .Plain => {
+            if body.len > limit { fail Unreadable {} }
+            u.out.reserve(body.len)
+            for x in body { u.out.push(x) }
+        }
+        .Deflate => {
+            let guess = if body.len == 0 { 0u64 } else if body.len > limit / 4 { limit } else { std.num.min<u64>(body.len * 4 + 4_096, limit) }
+            let options = std.compress.deflate.Options { max_out: limit, max_blocks: std.u64.MAX, size_hint: guess }
+            let _ = try { std.compress.deflate.inflate_with_scratch_into(body, options, mut u.scratch, mut u.out)? } catch { _ => fail Unreadable {} }
+        }
+    }
+    u.out
+}
+
+/// The body as it came in, at most `limit` bytes.
+pub fn unpack(packing: Packing, body: [u8], limit: u64) -> Vec<u8> fails { Unreadable } {
+    match packing {
+        .Plain => if body.len > limit { fail Unreadable {} } else { std.slice.to_vec(body) },
+        .Deflate => try { std.compress.deflate.inflate_raw(body, limit)? } catch { _ => fail Unreadable {} },
+    }
+}

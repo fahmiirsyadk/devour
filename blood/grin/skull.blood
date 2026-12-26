@@ -1,0 +1,238 @@
+/// The skull of the errors: many small ones, all the same, go into the mouth of a big one.
+/// Drawn like the bell, by walking along the ray of each pixel.
+namespace grin
+
+/// Turned to the side, with its jaw open.
+@derive(Copy)
+struct Skull { sy: f32, cy: f32, sp: f32, cp: f32, sj: f32, cj: f32 }
+
+fn Skull.new(yaw: f32, pitch: f32, open: f32) -> Skull {
+    Skull { sy: std.f32.sin(yaw), cy: std.f32.cos(yaw), sp: std.f32.sin(pitch), cp: std.f32.cos(pitch), sj: std.f32.sin(open), cj: std.f32.cos(open) }
+}
+
+/// From the picture into the skull, which looks along +z.
+fn Skull.into(k: Skull, a: V) -> V {
+    let y = a.y * k.cp + a.z * k.sp
+    let z = a.z * k.cp - a.y * k.sp
+    v(a.x * k.cy - z * k.sy, y, a.x * k.sy + z * k.cy)
+}
+
+fn Skull.back(k: Skull, a: V) -> V {
+    let x = a.x * k.cy + a.z * k.sy
+    let z = a.z * k.cy - a.x * k.sy
+    v(x, a.y * k.cp - z * k.sp, a.y * k.sp + z * k.cp)
+}
+
+/// About how far a point is from an egg with these half axes.
+fn egg(x: f32, y: f32, z: f32, rx: f32, ry: f32, rz: f32) -> f32 {
+    let a = x / rx
+    let b = y / ry
+    let c = z / rz
+    let k = std.f32.sqrt(a * a + b * b + c * c)
+    let a2 = a / rx
+    let b2 = b / ry
+    let c2 = c / rz
+    k * (k - 1.0) / std.f32.max(0.0001, std.f32.sqrt(a2 * a2 + b2 * b2 + c2 * c2))
+}
+
+/// Both, grown together, and the first with the second taken out of it.
+fn meld(a: f32, b: f32, k: f32) -> f32 { let h = std.f32.max(0.0, k - std.f32.abs(a - b)) / k; std.f32.min(a, b) - h * h * k * 0.25 }
+fn carve(a: f32, b: f32, k: f32) -> f32 { 0.0 - meld(0.0 - a, b, k) }
+
+fn rod(p: V, a: V, b: V, r: f32) -> f32 {
+    let pa = sub(p, a)
+    let ba = sub(b, a)
+    length(sub(pa, scale(ba, clamp01(dot(pa, ba) / dot(ba, ba))))) - r
+}
+
+/// A row of teeth on an arc. `y` counts from their middle.
+fn teeth_row(x: f32, y: f32, z: f32, tall: f32) -> f32 {
+    let a = std.f32.atan2(x, z - 0.24)
+    let ring = std.f32.sqrt(x * x + (z - 0.24) * (z - 0.24))
+    let k = std.f32.min(4.0, std.f32.floor(a / 0.27))
+    let mid = (k + 0.5) * 0.27
+    egg((a - mid) * ring, y, ring - 0.385, 0.056, tall, 0.065)
+}
+
+/// 1 is bone, 2 is a tooth.
+fn bones(k: Skull, p: V) -> Near {
+    let x = std.f32.abs(p.x)
+    let head = egg(x, p.y - 0.34, p.z + 0.16, 0.74, 0.70, 0.88)
+    // Far from everything the head and the chin say enough.
+    let face = v(x, p.y, p.z)
+    let bone = meld(head, egg(x, p.y + 0.34, p.z - 0.34, 0.37, 0.36, 0.34), 0.22)
+    bone = meld(bone, egg(x - 0.47, p.y + 0.17, p.z - 0.36, 0.21, 0.12, 0.30), 0.16)
+    bone = meld(bone, rod(face, v(0.0, 0.10, 0.66), v(0.42, 0.15, 0.52), 0.10), 0.14)
+    bone = carve(bone, egg(x - 0.28, p.y + 0.06, p.z - 0.70, 0.195, 0.175, 0.34), 0.06)
+    bone = carve(bone, egg(x * (1.0 + 2.2 * clamp01(p.y + 0.42)), p.y + 0.33, p.z - 0.74, 0.105, 0.135, 0.22), 0.04)
+    bone = carve(bone, egg(x - 0.86, p.y - 0.04, p.z - 0.30, 0.17, 0.30, 0.34), 0.14)
+    // The hollow of the mouth.
+    bone = carve(bone, egg(x, p.y + 0.72, p.z - 0.22, 0.27, 0.16, 0.34), 0.05)
+    let best = Near { d: bone, mat: 1.0 }
+    if p.z > -0.2 && p.y < -0.2 {
+        let up = teeth_row(x, p.y + 0.655, p.z, 0.115)
+        if up < best.d { best = Near { d: up, mat: 2.0 } }
+    }
+    // The jaw hangs from two points before the ears.
+    let ry = p.y + 0.30
+    let rz = p.z - 0.02
+    let y = ry * k.cj + rz * k.sj - 0.30
+    let z = rz * k.cj - ry * k.sj + 0.02
+    if y < 0.1 {
+        let q = v(x, y, z)
+        let jaw = meld(rod(q, v(0.50, -0.30, 0.00), v(0.44, -0.80, 0.14), 0.085), rod(q, v(0.44, -0.80, 0.14), v(0.13, -1.00, 0.56), 0.115), 0.10)
+        jaw = meld(jaw, egg(x, y + 1.02, z - 0.56, 0.21, 0.13, 0.13), 0.12)
+        if jaw < best.d { best = Near { d: jaw, mat: 1.0 } }
+        let low = teeth_row(x, y + 0.845, z, 0.105)
+        if low < best.d { best = Near { d: low, mat: 2.0 } }
+    }
+    best
+}
+
+/// How light the skull is here, or below 0 beside it. `far` is set to how far away it is.
+fn skull_tone(k: Skull, px: f32, py: f32, light: V, shine: V, ray: V) -> (f32, f32) {
+    let from = k.into(v(px, py, 1.45))
+    let t = 0.0
+    let mat = 0.0
+    for _ in 0u64..42 {
+        let n = bones(k, v(from.x + ray.x * t, from.y + ray.y * t, from.z + ray.z * t))
+        if n.d < 0.006 { mat = n.mat; break }
+        t += n.d * 0.86
+        if t > 2.9 { break }
+    }
+    if mat == 0.0 { return (-1.0, 99.0) }
+    let p = v(from.x + ray.x * t, from.y + ray.y * t, from.z + ray.z * t)
+    let e = 0.012
+    let c = bones(k, p).d
+    let local = unit(v(bones(k, v(p.x + e, p.y, p.z)).d - c, bones(k, v(p.x, p.y + e, p.z)).d - c, bones(k, v(p.x, p.y, p.z + e)).d - c))
+    let n = k.back(local)
+    // Hollows are dark: a little away from the surface, something else is near.
+    let open = clamp01(bones(k, v(p.x + local.x * 0.20, p.y + local.y * 0.20, p.z + local.z * 0.20)).d / 0.19)
+    let lit = std.f32.max(0.0, dot(n, light))
+    let gloss = std.f32.pow(std.f32.max(0.0, dot(n, shine)), 18.0)
+    let edge = 1.0 - smooth(0.04, 0.42, n.z)
+    if mat == 2.0 { return (clamp01((0.36 + 0.80 * lit + 0.3 * gloss - 0.5 * edge) * (0.35 + 0.65 * open)), t) }
+    let worn = noise(p.x * 7.0 + 3.0, p.y * 7.0 + p.z * 5.0) - 0.5
+    let tone = (0.12 + 0.82 * lit + 0.30 * gloss + 0.22 * worn - 0.30 * edge) * (0.06 + 0.94 * open * open)
+    // Where the plates of the head have grown together, and one old crack.
+    if p.y > 0.22 {
+        let line = std.f32.abs(p.z + 0.02 + 0.10 * noise(p.x * 9.0 + 20.0, 1.0) + 0.05 * noise(p.x * 27.0, 5.0) - 0.05)
+        if line < 0.014 { tone = tone * 0.15 }
+        let way = p.x - 0.20 - 0.22 * (noise(p.y * 6.0, 7.0) - 0.5) - 0.10 * (noise(p.y * 19.0, 2.0) - 0.5)
+        if std.f32.abs(way) < 0.022 * smooth(0.95, 0.30, p.y) && p.z > 0.0 { tone = 0.0 }
+    }
+    (clamp01(tone), t)
+}
+
+const SMALL: u64 = 34
+
+/// Where the big skull is: its middle, and how much of the world one pixel is.
+fn place_of(w: u32, h: u32) -> (f32, f32) { let unitpx = 2.62 / h.to_f32(); (w.to_f32() - 0.98 / unitpx, unitpx) }
+const CROWN: f32 = 1.16
+const NOD: f32 = 0.10
+
+/// The rows `from` to `to` of the big skull with its jaw this far open: two floats for each pixel,
+/// how light and how far. This is slow, so the page keeps a few of them.
+@export("grin_skull_shape")
+pub fn grin_skull_shape(mut shape: [f32], w: u32, h: u32, open: f32, yaw: f32, from: u32, to: u32) { skull_shape(mut shape, w, h, open, yaw, from, to) }
+
+fn skull_shape(mut shape: [f32], w: u32, h: u32, open: f32, yaw: f32, from: u32, to: u32) {
+    let wide = w.to_u64()
+    if shape.len < wide * h.to_u64() * 2 { return }
+    let light = unit(v(-0.50, 0.66, 0.56))
+    let shine = unit(v(-0.27, 0.35, 0.90))
+    let k = Skull.new(yaw, NOD, open)
+    let ray = k.into(v(0.0, 0.0, -1.0))
+    let (mid, unitpx) = place_of(w, h)
+    for y in from.to_u64()..std.num.min(to, h).to_u64() {
+        for x in 0..wide {
+            let i = (y * wide + x) * 2
+            shape[i] = -1.0
+            shape[i + 1] = 99.0
+            let px = (x.to_f32() - mid) * unitpx
+            let py = CROWN - y.to_f32() * unitpx
+            if px * px + (py + 0.10) * (py + 0.10) * 0.62 > 1.15 { continue }
+            let (tone, far) = skull_tone(k, px, py, light, shine, ray)
+            shape[i] = tone
+            shape[i + 1] = far
+        }
+    }
+}
+
+/// The small skull, `SMALL` pixels wide and high, one float for each.
+@export("grin_skull_small")
+pub fn grin_skull_small(mut small: [f32]) { skull_small(mut small) }
+
+fn skull_small(mut small: [f32]) {
+    if small.len < SMALL * SMALL { return }
+    let little = Skull.new(0.62, 0.06, 0.16)
+    let along = little.into(v(0.0, 0.0, -1.0))
+    for y in 0..SMALL {
+        for x in 0..SMALL {
+            let (tone, _) = skull_tone(little, (x.to_f32() - 16.5) * 0.068, 1.06 - y.to_f32() * 0.068, unit(v(-0.50, 0.66, 0.56)), unit(v(-0.27, 0.35, 0.90)), along)
+            small[y * SMALL + x] = tone
+        }
+    }
+}
+
+/// One picture, from what the two above have made.
+@export("grin_skull")
+pub fn grin_skull(mut out: [u8], shape: [f32], small: [f32], w: u32, h: u32, time: f32, yaw: f32) { skulls(mut out, shape, small, w, h, time, yaw) }
+
+/// Shades one dithered silhouette pixel from `buf` (`tone`, `z` pairs) into `out`.
+fn shade_dithered(mut out: [u8], buf: [f32], wide: u64, x: u64, y: u64, step: i32, rim_edge: f32, red_band: bool) {
+    let at = y * wide + x
+    let i = at * 2
+    let tone = buf[i]
+    if tone < 0.0 { out[at * 4 + 3] = 0; return }
+    let rule = grain(x, y, step)
+    let z = buf[i + 1]
+    let rim = (x > 0 && std.f32.abs(z - buf[i - 1]) > rim_edge) || (y > 0 && std.f32.abs(z - buf[i - wide * 2 + 1]) > rim_edge)
+    if !rim && red_band && tone >= 4.0 && tone - 4.0 > rule { put(mut out, at, 227, 33, 63) }
+    else if !rim && (!red_band || tone < 4.0) && tone > rule { let c = if tone > 0.55 + 0.35 * rule { 248u8 } else { 178u8 }; put(mut out, at, c, c - 4, c - 9) }
+    else { put(mut out, at, 7, 6, 6) }
+}
+
+fn skulls(mut out: [u8], buf: [f32], small: [f32], w: u32, h: u32, time: f32, yaw: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 || buf.len < wide * high * 2 || small.len < SMALL * SMALL { return }
+    let k = Skull.new(yaw, NOD, 0.0)
+    let (mid, unitpx) = place_of(w, h)
+    let step = std.f32.floor(time * 7.0).to_i32()
+    for y in 0..high {
+        for x in 0..wide { shade_dithered(mut out, buf, wide, x, y, step, 0.13, false) }
+    }
+    // The same small skull again and again.
+    let mouth = k.back(v(0.0, -0.80, 0.50))
+    let mouth_x = mid + mouth.x / unitpx
+    let mouth_y = (CROWN - mouth.y) / unitpx
+    for n in 0i32..15 {
+        let way = hash(n, 3) + time * 0.085
+        let at = way - std.f32.floor(way)
+        let turn = std.f32.floor(way).to_i32()
+        let pull = at * at
+        let x0 = -24.0 + 30.0 * hash(n, turn + 40)
+        let y0 = high.to_f32() * (0.06 + 0.88 * hash(n * 7 + 1, turn + 9))
+        let cx = mix(x0, mouth_x, 0.45 * at + 0.55 * pull)
+        let cy = mix(y0, mouth_y, pull) + 5.0 * std.f32.sin(time * 1.7 + n.to_f32() * 2.1) * (1.0 - at)
+        let size = SMALL.to_f32() * mix(0.92, 0.42, at)
+        let fade = smooth(1.0, 0.93, at)
+        let left = std.f32.floor(cx - size * 0.5).to_i32()
+        let up = std.f32.floor(cy - size * 0.5).to_i32()
+        let side = std.f32.floor(size).to_i32()
+        for dy in 0..side {
+            for dx in 0..side {
+                let x = left + dx
+                let y = up + dy
+                if x < 0 || y < 0 || x >= w.to_i32() || y >= h.to_i32() { continue }
+                let sx = std.f32.min(33.0, dx.to_f32() / size * 34.0).to_u64()
+                let sy = std.f32.min(33.0, dy.to_f32() / size * 34.0).to_u64()
+                let tone = small[sy * SMALL + sx]
+                if tone < 0.0 { continue }
+                let i = y.to_u64() * wide + x.to_u64()
+                if (0.10 + tone * 1.05) * fade > grain(x.to_u64(), y.to_u64(), 0) { put(mut out, i, 227, 33, 63) } else if fade > 0.6 { put(mut out, i, 7, 6, 6) }
+            }
+        }
+    }
+}

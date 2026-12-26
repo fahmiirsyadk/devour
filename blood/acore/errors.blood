@@ -1,0 +1,163 @@
+/// Which errors are the same one (SPEC K1, K2, K5). Pure.
+namespace acore
+
+/// A failed span, or a log of level error or higher.
+pub struct ErrorSeen {
+    pub service: str,
+    /// Empty when it is not known.
+    pub environment: str = "",
+    /// `span` or `log`.
+    pub source: str,
+    /// Such as `BankTimeout`; of a span at least its name, of a log it can be empty.
+    pub kind: str,
+    pub message: str,
+    pub trace_id: str = "",
+    /// What the application says that it belongs to, or empty.
+    pub given: str = "",
+}
+
+/// Letters of a message that count.
+priv const MESSAGE_MAX: u64 = 300
+
+/// The first line, not longer than what counts.
+pub fn first_line(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.trim().chars() {
+        if c == '\n' || c == '\r' || n == MESSAGE_MAX { break }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out
+}
+
+/// The message without what changes from one time to the next.
+pub fn same_words(message: str) -> str {
+    let line = first_line(message)
+    let s = std.bytes.of_str(line)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        let after_word = i > 0 && part_of_word(s[i - 1])
+        if (c == '"' || c == '`' || c == '\'') && !after_word {
+            let end = std.bytes.find_byte(s, i + 1, s.len(), c)
+            if end < s.len() { out.push_str("\"\""); i = end + 1; continue }
+        }
+        if !part_of_word(c) { out.push_byte(c); i += 1; continue }
+        let from = i
+        while i < s.len() && part_of_word(s[i]) { i += 1 }
+        // A full stop at the end is not part of the word.
+        let end = i
+        while end > from && (s[end - 1] == '.' || s[end - 1] == ':') { end -= 1 }
+        if changes(s[from..end]) { out.push_byte('#') } else { out.push_bytes(s[from..end]) }
+        out.push_bytes(s[end..i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn part_of_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == ':' || b == '/' || b == '@' || b >= 0x80 }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether it looks like an id, a number, an address or a time, and not like a word or a code.
+priv fn changes(word: [u8]) -> bool {
+    let some = false
+    for b in word { if is_digit(b) || b == '@' { some = true } }
+    some && !is_code(word)
+}
+
+/// `E1001`, `ORA-942`
+priv fn is_code(word: [u8]) -> bool {
+    let i: u64 = 0
+    while i < word.len() && word[i] >= 'A' && word[i] <= 'Z' { i += 1 }
+    if i == 0 || i > 5 { return false }
+    if i < word.len() && word[i] == '-' { i += 1 }
+    let from = i
+    while i < word.len() && is_digit(word[i]) { i += 1 }
+    i == word.len() && i > from && i - from <= 6
+}
+
+/// The id of the group: 16 hexadecimal digits.
+pub fn ErrorSeen.group(e: ErrorSeen) -> str {
+    let all = std.bytes.Bytes.new()
+    let words = if e.given != "" { e.given.clone() } else { "${e.kind}\u{0}${same_words(e.message)}" }
+    // Without an environment the id is the one that older versions gave.
+    all.push_str("${e.service}${if e.environment == "" { "" } else { "\u{0}\u{0}${e.environment}" }}\u{0}${if e.given != "" { "given" } else { e.source }}\u{0}$words")
+    let hash = std.crypto.sha256(all)
+    std.enc.hex_str(hash[0..8])
+}
+
+/// A group as it is stored.
+pub struct ErrorGroup {
+    pub id: str,
+    pub service: str,
+    pub environment: str = "",
+    pub source: str,
+    pub kind: str,
+    pub message: str,
+    pub first: Millis,
+    pub last: Millis,
+    /// All that were counted, and those in the time that was asked for.
+    pub total: u64,
+    pub count: u64 = 0,
+    pub trace_id: str = "",
+    pub resolved: Option<Millis> = .None,
+    /// When it came again after it was resolved.
+    pub back: Option<Millis> = .None,
+    pub ignored: bool = false,
+}
+
+/// K5. `since` is the beginning of the time that is shown.
+pub fn ErrorGroup.state(g: ErrorGroup, since: Millis) -> str {
+    if g.ignored { return "ignored" }
+    if g.back.is_some() { return "back" }
+    if g.resolved.is_some() { return "resolved" }
+    if g.first.ms >= since.ms { "new" } else { "open" }
+}
+
+pub fn ErrorGroup.title(g: ErrorGroup) -> str { if g.kind == "" { g.message.clone() } else if g.message == "" || g.message == g.kind { g.kind.clone() } else { "${g.kind}: ${g.message}" } }
+
+/// What one round of reading adds.
+pub struct ErrorDelta { pub id: str, pub seen: ErrorSeen, pub first: Millis, pub last: Millis, pub hours: Vec<(u64, u64)> }
+
+/// Adds up a round, so that each group is written once.
+pub struct ErrorTally { pub all: Vec<ErrorDelta> = [], priv places: Map<str, u64> = Map.new<str, u64>() }
+
+pub fn ErrorTally.new() -> ErrorTally { ErrorTally {} }
+
+/// Which of these came before in the same trace. Sorted and not in a `Set`: senders choose the
+/// ids of traces, and could make a `Set` slow with ones that collide.
+priv fn said_again(ids: Vec<str>, seen: Vec<ErrorSeen>) -> Vec<bool> {
+    let out = Vec.filled<bool>(seen.len(), false)
+    let keys: Vec<(str, u64)> = []
+    for n in 0..seen.len() { if seen[n].trace_id != "" { keys.push(("${ids[n]}${seen[n].trace_id}", n)) } }
+    keys.sort_by { a, b => { let c = a.0.cmp(b.0); if c is .Equal { a.1.cmp(b.1) } else { c } } }
+    for i in 1..keys.len() { if keys[i].0 == keys[i - 1].0 { out[keys[i].1] = true } }
+    out
+}
+
+/// The errors of one batch. The same in one trace counts once (K3).
+pub fn ErrorTally.add(mut t: ErrorTally, seen: Vec<ErrorSeen>, at: Millis) {
+    let ids = [e.group() for e in seen]
+    let again = said_again(ids, seen)
+    for n in 0..seen.len() {
+        if again[n] { continue }
+        let (id, e) = (ids[n].clone(), seen[n].clone())
+        let i = match t.places.get_cloned(id) {
+            .Some(i) => i,
+            .None => {
+                t.places.insert(id.clone(), t.all.len())
+                let kept = ErrorSeen { message: first_line(e.message), kind: first_line(e.kind), ..e.clone() }
+                t.all.push(ErrorDelta { id, seen: kept, first: at, last: at, hours: [] })
+                t.all.len() - 1
+            }
+        }
+        if at.ms < t.all[i].first.ms { t.all[i].first = at }
+        if at.ms >= t.all[i].last.ms { t.all[i].last = at }
+        if e.trace_id != "" { t.all[i].seen.trace_id = e.trace_id.clone() }
+        let hour = at.ms / 3_600_000
+        let n = t.all[i].hours.len()
+        if n > 0 && t.all[i].hours[n - 1].0 == hour { t.all[i].hours[n - 1].1 += 1 } else { t.all[i].hours.push((hour, 1)) }
+    }
+}

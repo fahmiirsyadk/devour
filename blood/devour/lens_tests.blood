@@ -1,0 +1,36 @@
+namespace devour.tests
+
+priv fn tally(service: str, requests: u64, failed: u64, took_ns: u64) -> acore.Tally {
+    let took = Vec.filled<u64>(acore.BUCKETS, 0u64)
+    took[acore.bucket_of(took_ns)] = requests
+    acore.Tally { service: service.clone(), requests, failed, took }
+}
+
+priv fn told(part: [acore.Tally], rest: [acore.Tally]) -> devour.Story {
+    let all = [t.clone() for t in rest]
+    for p in part { for i in 0..all.len() { if all[i].service == p.service { all[i].add(p) } } }
+    devour.story_of([t.clone() for t in part], all)
+}
+
+test "D13: what fails comes before what is slow, and what is slow before nothing" {
+    let usual = [tally("shop", 1000, 1, 10_000_000), tally("pay", 1000, 2, 20_000_000)]
+    let s = told([tally("shop", 100, 0, 90_000_000), tally("pay", 100, 41, 20_000_000)], usual)
+    assert s.bad && s.service == "pay" && s.text.starts_with("pay: 41 of 100 requests failed, 41.00%, usually 0.20%")
+    let slow = told([tally("shop", 100, 0, 90_000_000), tally("pay", 100, 0, 45_000_000)], usual)
+    assert slow.bad && slow.service == "shop" && slow.text.contains("slowed down: p95 90.1 ms against a usual 10.2 ms")
+    let same = told([tally("shop", 100, 0, 10_000_000)], usual)
+    assert !same.bad && same.text.starts_with("Nothing unusual: 100 requests, p95 10.2 ms, usually")
+}
+
+test "D13: chance is not a story, and nothing is said about nothing" {
+    let usual = [tally("shop", 1000, 0, 10_000_000)]
+    assert !told([tally("shop", 9, 2, 900_000_000)], usual).bad
+    // As many failures as always are not news.
+    assert !told([tally("shop", 100, 15, 10_000_000)], [tally("shop", 1000, 100, 10_000_000)]).bad
+    assert told([tally("shop", 100, 15, 10_000_000)], [tally("shop", 1000, 100, 10_000_000)]).text.ends_with("15.00% failed, usually 10.00%")
+    assert told([], usual).text == "No requests here"
+    let alone = tally("shop", 50, 0, 10_000_000)
+    assert devour.story_of([alone.clone()], [alone]).text.contains("too little outside")
+    // A name may hold anything.
+    assert !told([tally("a\u{1b}[2J", 100, 50, 10_000_000)], usual).text.contains("\u{1b}")
+}

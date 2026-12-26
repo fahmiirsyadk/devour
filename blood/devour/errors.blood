@@ -1,0 +1,245 @@
+/// Groups errors while they come in, and `devour errors` (SPEC K1-K6).
+namespace devour
+
+pub const ERRORS_HELP: str = "Show errors in groups: failed spans, and logs of level error or higher, that are the same one.
+
+USAGE: devour errors [<id>] [options]
+
+OPTIONS:
+  --since <..>           seen since then (default 24h): 15m, 2h or 7d ago, or a time in UTC
+  --service <name>       only this service
+  --env <name>           only this environment; an empty name is data without one
+  --all                  also the resolved and the ignored ones
+  --limit <number>       1 to 1000, default 50
+  --resolve <id>         it is repaired; when it comes again, it is shown as back
+  --ignore <id>          never tell about it
+  --reopen <id>          undo that
+  --data-dir <directory> default devour-data
+  --json                 one JSON document instead of text
+
+With an id, or the beginning of one, it shows that group by the hour. Two errors are the
+same when service, environment, kind and message are, without numbers, ids and what is in quotes. An
+application can decide that itself with the attribute devour.fingerprint. `devour serve`
+does the counting; to be told of new ones, see `errors` in `devour uptime --help`.
+"
+
+/// How often to look for errors, and the longest time to read before storing what was found.
+priv const GROUP_EVERY_NS: u64 = 2_000_000_000
+priv const GROUP_READ_NS: u64 = 1_000_000_000
+/// Groups of one round, so that its memory has a limit.
+priv const GROUPS_AT_ONCE: u64 = 2_000
+/// How far back it begins when nothing was counted yet.
+priv const GROUP_FIRST_MS: u64 = 86_400_000
+
+/// Runs until `Watch.stop`. What it did not count then is counted after the next start (K3).
+fn Watch.group_errors(w: Watch, data_dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let trouble = false
+    let more = false
+    loop {
+        if w.quit.wait_timeout(if more { 0 } else { GROUP_EVERY_NS }) { return }
+        let round = try group_round(data_dir)
+        more = round is .Ok((left, _)) && left
+        if round is .Ok((_, damaged)) && damaged > 0 { std.sys.Stdio.eprintln("errors: $damaged damaged batches left out") }
+        if round is .Err(e) && !trouble { std.sys.Stdio.eprintln("errors: ${e.message()}; not grouping without it") }
+        if round.is_ok() && trouble { std.sys.Stdio.eprintln("errors: grouping again") }
+        trouble = round.is_err()
+    }
+}
+
+/// Counts what was stored since the last time. Gives whether there is more, and how many
+/// batches could not be read.
+pub fn group_round(data_dir: str) -> (bool, u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let days = stored_or_none(data_dir)?
+    if days.is_empty() { return (false, 0) }
+    let store = astore.ErrorStore.open(data_dir)?
+    defer store.close()
+    let known = store.counted()?
+    let now = wall_now()
+    let first = acore.Millis { ms: now.ms.saturating_sub(GROUP_FIRST_MS) }
+    // Also the day before: a batch that was received just before midnight, or by a clock that went
+    // back, is stored after the first ones of the new day.
+    let oldest = if known.is_empty() { acore.day_of(first) } else { acore.Day { n: known[known.len() - 1].day.n.saturating_sub(1) } }
+    let tally = acore.ErrorTally.new()
+    let upto: Vec<astore.Counted> = []
+    let (more, damaged) = (false, 0u64)
+    let until = std.sys.Clock.now() + GROUP_READ_NS
+    for n in 0..days.len() {
+        let day = days[days.len() - 1 - n]
+        if day.n < oldest.n || more { continue }
+        let from: Option<i64> = .None
+        for c in known { if c.day == day { from = .Some(c.batch) } }
+        match (try group_day(data_dir, day, from, first, until, mut tally, mut damaged)) {
+            .Ok((batch, left)) => { more = left; if from != .Some(batch) { upto.push(astore.Counted { day, batch }) } }
+            // Retention may delete a day at any moment (D6).
+            .Err(e) => if !astore.is_gone(data_dir, day) { fail e }
+        }
+    }
+    if !upto.is_empty() { store.add(tally.all, upto, now)? }
+    (more, damaged)
+}
+
+/// Gives up to which batch it came, and whether that is not all.
+priv fn group_day(data_dir: str, day: acore.Day, from: Option<i64>, first: acore.Millis, until: u64, mut tally: acore.ErrorTally, mut damaged: u64) -> (i64, bool) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(data_dir, day)?
+    defer reader.close()
+    let at = from ?? reader.before(first)?
+    let unpacker = acore.Unpacker.new()
+    loop {
+        let notes = reader.notes_after(at)?
+        if notes.is_empty() { return (at, false) }
+        for n in notes {
+            if std.sys.Clock.now() >= until || tally.all.len() >= GROUPS_AT_ONCE { return (at, true) }
+            at = n.id
+            let .Some(signal) = n.signal else { continue }
+            if signal is .Metrics || !has_errors(n.tallies) { continue }
+            let .Some(b) = reader.previous(signal, n.id + 1, .None)? else { continue }
+            if b.id != n.id { continue }
+            let seen = errors_in(signal, b, mut unpacker)
+            if seen is .Some(all) { tally.add(all, n.received_at) } else { damaged += 1 }
+        }
+    }
+}
+
+/// `None` when the batch is damaged.
+priv fn errors_in(signal: acore.Signal, b: astore.Stored, mut u: acore.Unpacker) -> Option<Vec<acore.ErrorSeen>> {
+    try { .Some(aingest.read_errors(signal, encoding_of_batch(b)?, body_of(mut u, b)?)?) } catch { _ => .None }
+}
+
+/// Whether the note of a batch speaks of errors, or cannot say.
+priv fn has_errors(tallies: [u8]) -> bool {
+    if !acore.is_whole(tallies) { return true }
+    let .Some(all) = acore.read_tallies(tallies) else { return true }
+    for t in all { if t.failed_spans > 0 || (t.logs.len() > 5 && t.logs[4] + t.logs[5] > 0) { return true } }
+    false
+}
+
+// ---- reading ----------------------------------------------------------------
+
+/// The groups seen since then, with those that are done if `all`.
+pub fn find_errors(data_dir: str, since: acore.Millis, service: Option<str>, environment: Option<str>, all: bool) -> Vec<acore.ErrorGroup> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    if !(std.sys.Fs.exists(data_dir) ?? true) { return [] }
+    let reader = match move astore.ErrorReader.open(data_dir)? { .Some(r) => move r, .None => return [] }
+    defer reader.close()
+    let out: Vec<acore.ErrorGroup> = []
+    for g in reader.groups(since, service, environment)? { let state = g.state(since); if all || !(state == "resolved" || state == "ignored") { out.push(g.clone()) } }
+    out
+}
+
+priv fn put_group(mut out: std.bytes.Bytes, of: acore.ErrorGroup, since: acore.Millis) {
+    let g = of.clone()
+    let state = g.state(since)
+    out.push_byte('{')
+    for (name, value) in [("id", g.id), ("state", state), ("service", g.service), ("environment", g.environment), ("source", g.source), ("kind", g.kind), ("message", g.message), ("last_trace_id", g.trace_id)] { put_field(mut out, name, value) }
+    out.push_str("\"count\":${g.count},\"total\":${g.total},\"first_ms\":${g.first.ms},\"last_ms\":${g.last.ms}}")
+}
+
+fn errors_document(data_dir: str, since: acore.Millis, service: Option<str>, environment: Option<str>, all: bool, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let found = find_errors(data_dir, since, service, environment, all)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"since_ms\":${since.ms},\"groups\":[")
+    for i in 0..std.num.min(limit, found.len()) { if i > 0 { out.push_byte(',') }; put_group(mut out, found[i], since) }
+    out.push_str("],\"more\":${found.len() > limit}}")
+    out
+}
+
+priv struct ErrorOptions { priv data_dir: str = "devour-data", priv since: Option<acore.Millis> = .None, priv service: Option<str> = .None, priv environment: Option<str> = .None, priv all: bool = false, priv limit: u64 = 50, priv id: str = "", priv mark: Option<astore.Mark> = .None }
+
+priv fn parse_errors(args: [str], now: acore.Millis) -> ErrorOptions fails { BadOption } {
+    let o = ErrorOptions {}
+    let i: u64 = 0
+    while i < args.len {
+        let name = args[i].clone()
+        i += 1
+        if name == "--json" { continue }
+        if name == "--all" { o.all = true; continue }
+        if !name.starts_with("-") { if o.id != "" { fail BadOption { message: "only one id is possible" } }; o.id = name; continue }
+        if i == args.len { fail BadOption { message: "$name needs a value, or is not an option" } }
+        let value = args[i].clone()
+        i += 1
+        let mark: Option<astore.Mark> = match name { "--resolve" => .Some(.Resolved), "--ignore" => .Some(.Ignored), "--reopen" => .Some(.Reopened), _ => .None }
+        if mark.is_some() {
+            if o.id != "" { fail BadOption { message: "only one id is possible" } }
+            o.mark = mark
+            o.id = value
+            continue
+        }
+        match name {
+            "--data-dir" => o.data_dir = value,
+            "--service" => o.service = .Some(value),
+            "--env" => o.environment = .Some(value),
+            "--since" => o.since = .Some(moment_of(name, value, now)?)
+            "--limit" => { o.limit = number(name, value)?; if o.limit < 1 || o.limit > 1_000 { fail BadOption { message: "--limit $value is outside 1..=1000" } } }
+            _ => fail BadOption { message: "unknown option $name" },
+        }
+    }
+    if o.id != "" && (o.id.len() > 16 || !is_hex_text(o.id)) { fail BadOption { message: "${o.id}: an id has up to 16 hexadecimal digits" } }
+    o
+}
+
+priv fn errors_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for a in args { if a == "--help" { say(ERRORS_HELP.trim_end()); return 0 } }
+    let now = wall_now()
+    let o = try { parse_errors(args, now)? } catch { e => { std.sys.Stdio.eprintln("devour errors: ${e.message}\nRun `devour errors --help`."); return 2 } }
+    let since = o.since ?? acore.Millis { ms: now.ms.saturating_sub(86_400_000) }
+    try { if o.id == "" { show_errors(o, since, json)? } else { one_error(o, since, now, json)? } } catch { e => { std.sys.Stdio.eprintln("devour errors: ${e.message()}"); 1 } }
+}
+
+priv fn written(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } { if (try std.sys.Stdio.write_out(out)).is_ok() { 0 } else { 1 } }
+
+priv fn show_errors(o: ErrorOptions, since: acore.Millis, json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { astore.StoreError } {
+    if json { let out = errors_document(o.data_dir, since, o.service, o.environment, o.all, o.limit)?; out.push_byte(0x0a); return written(out) }
+    let found = find_errors(o.data_dir, since, o.service, o.environment, o.all)?
+    if found.is_empty() { std.sys.Stdio.eprintln("no errors since ${awatch.time_text(since)}"); return 0 }
+    let widest: u64 = 7
+    for g in found { widest = std.num.max(widest, std.num.min(plain(g.service).str_width(), 30)) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("ID        STATE     COUNT    LAST SEEN             ${padded("SERVICE", widest)}  ERROR\n")
+    for i in 0..std.num.min(o.limit, found.len()) {
+        let g = found[i].clone()
+        out.push_str("${g.id[0..8]}  ${padded(g.state(since), 8)}  ${padded("${g.count}", 7)}  ${awatch.time_text(g.last)}  ${padded(plain(g.service), widest)}  ${plain(g.title())}\n")
+    }
+    if found.len() > o.limit { std.sys.Stdio.eprintln("${found.len() - o.limit} more (--limit)") }
+    written(out)
+}
+
+/// Shows or marks one group.
+priv fn one_error(o: ErrorOptions, since: acore.Millis, now: acore.Millis, json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { astore.StoreError } {
+    let reader = match move astore.ErrorReader.open(o.data_dir)? { .Some(r) => move r, .None => { std.sys.Stdio.eprintln("devour errors: no errors were counted yet"); return 1 } }
+    defer reader.close()
+    let found = reader.named(o.id)?
+    if found.len() != 1 { std.sys.Stdio.eprintln("devour errors: ${if found.is_empty() { "no group" } else { "more than one group" }} begins with ${o.id}"); return 1 }
+    let g = found[0].clone()
+    if o.mark is .Some(mark) {
+        if !astore.mark_error(o.data_dir, g.id, mark, now)? { std.sys.Stdio.eprintln("devour errors: the group is gone"); return 1 }
+        let word = match mark { .Resolved => "resolved", .Ignored => "ignored", .Reopened => "open again" }
+        if json { say("{\"id\":\"${g.id}\",\"marked\":\"$word\"}") } else { say("${g.id[0..8]} is $word: ${plain(g.title())}") }
+        return 0
+    }
+    let hours = reader.hours(g.id, since.ms / 3_600_000)?
+    g.count = 0
+    for (_, n) in hours { g.count += n }
+    let out = std.bytes.Bytes.new()
+    if json {
+        put_group(mut out, g, since)
+        let whole = out.into_str_lossy()
+        say("${whole[0..whole.len() - 1]},\"hours\":[${hours_json(hours)}]}")
+        return 0
+    }
+    out.push_str("${plain(g.title())}\n\n")
+    for (name, value) in [
+        ("id", g.id.clone()), ("state", g.state(since)), ("service", plain(g.service)), ("from", if g.source == "log" { "logs" } else { "spans" }), ("count", "${g.count}, ${g.total} in all"),
+        ("first", awatch.time_text(g.first)), ("last", awatch.time_text(g.last)), ("last trace", g.trace_id.clone()),
+    ] { if value != "" { out.push_str("${padded(name, 11)} $value\n") } }
+    if g.trace_id != "" { out.push_str("\nSee it with: devour spans --trace ${g.trace_id}\n") }
+    let most: u64 = 1
+    for (_, n) in hours { most = std.num.max(most, n) }
+    out.push_str("\n")
+    for (hour, n) in hours { out.push_str("${awatch.time_text(acore.Millis { ms: hour * 3_600_000 })[0..16]}  ${padded("$n", 7)} ${std.text.repeat("#", std.num.max(n * 40 / most, 1))}\n") }
+    written(out)
+}
+
+priv fn hours_json(hours: Vec<(u64, u64)>) -> str {
+    let out = ""
+    for (hour, n) in hours { out.push("${if out == "" { "" } else { "," }}{\"from_ms\":${hour * 3_600_000},\"count\":$n}") }
+    out
+}

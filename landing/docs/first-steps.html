@@ -1,0 +1,47 @@
+<section id="first-steps">
+<h2>First steps</h2>
+<p>In this part you start Devour, send one log to it, and read the log back.</p>
+
+<h3 id="first-steps-serve">1. Start the server</h3>
+<p>Run this in a terminal and leave it open:</p>
+<pre>devour serve</pre>
+<p>Devour listens on <code>127.0.0.1:4318</code> for OTLP over HTTP and on <code>127.0.0.1:4317</code> for OTLP over gRPC. It stores the data in a folder called <code>devour-data</code>, in the folder where you started it. The start looks like this:</p>
+<pre>listening on http://127.0.0.1:4318
+listening on http://127.0.0.1:4317
+storing in /path/to/devour-data, using at most 64 MiB for telemetry in memory
+keeping all data (see --retention-days)</pre>
+<p>Stop the server with Ctrl-C.</p>
+
+<h3 id="first-steps-send">2. Send one log</h3>
+<p>In a second terminal, write a log in OTLP JSON format to a file. The time is the current time:</p>
+<pre>cat &gt; log.json &lt;&lt;EOF
+{
+  "resourceLogs": [{
+    "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "hello-app"}}]},
+    "scopeLogs": [{"logRecords": [{
+      "timeUnixNano": "$(date +%s%N)",
+      "severityNumber": 9,
+      "severityText": "INFO",
+      "body": {"stringValue": "hello from curl"}
+    }]}]
+  }]
+}
+EOF</pre>
+<p>Send it with <code>curl</code>:</p>
+<pre>curl -s -i -X POST http://127.0.0.1:4318/v1/logs \
+  -H "Content-Type: application/json" --data-binary @log.json</pre>
+<p>The server answers <code>200 OK</code> with the body <code>{}</code>. That means the log was received.</p>
+
+<h3 id="first-steps-read">3. Read the log</h3>
+<pre>devour logs</pre>
+<p>You see the log, with its time, level, service and text:</p>
+<pre>2026-12-24T14:00:12.104877781Z INFO hello-app: hello from curl
+1 logs; newest data received 2026-12-24T14:00:12.150Z</pre>
+<p>The last line tells you when the newest data was received. <code>devour logs</code> reads the stored data and can run while the server is running.</p>
+
+<h3 id="first-steps-tui">4. Open the terminal view</h3>
+<pre>devour tui</pre>
+<p>The view shows logs, spans, metrics, uptime and services, and it updates while the server runs. Press <code>q</code> to quit. The keys are in <a href="#terminal">terminal</a>.</p>
+
+<p>Next, send data from your own applications: see <a href="#send">send data</a>.</p>
+</section>

@@ -1,0 +1,198 @@
+/// The bell of the alerts: old bronze with fangs around its mouth, and an eye where the clapper
+/// would be. Unlike the mouth it is not made of triangles: each pixel walks along its ray
+/// until it touches something.
+namespace grin
+
+const LONG: f32 = 1.72
+const FANGS: f32 = 14.0
+const BALL: f32 = 0.50
+
+/// What a ray touched: how near, and which of the things below.
+@derive(Copy)
+struct Near { d: f32, mat: f32 }
+
+const BRONZE: f32 = 1.0
+const FANG: f32 = 2.0
+const CORD: f32 = 3.0
+const SIGHT: f32 = 4.0
+
+/// The bell, turned to the viewer and swinging.
+@derive(Copy)
+struct Bell { ss: f32, cs: f32, sp: f32, cp: f32, eye: V }
+
+/// From the picture into the bell, whose top is the origin and which hangs down along -y.
+fn Bell.into(b: Bell, a: V) -> V {
+    let x = a.x * b.cs + a.y * b.ss
+    let y = a.y * b.cs - a.x * b.ss
+    v(x, y * b.cp - a.z * b.sp, y * b.sp + a.z * b.cp)
+}
+
+fn Bell.back(b: Bell, a: V) -> V {
+    let y = a.y * b.cp + a.z * b.sp
+    let z = a.z * b.cp - a.y * b.sp
+    v(a.x * b.cs - y * b.ss, a.x * b.ss + y * b.cs, z)
+}
+
+/// How wide the bell is, from its top (0) to its mouth (1).
+fn wide_at(s: f32) -> f32 {
+    let s2 = s * s
+    0.10 + 0.45 * std.f32.sqrt(clamp01(s / 0.20)) + 0.10 * s + 0.36 * s2 * s2 * s
+}
+
+fn length(a: V) -> f32 { std.f32.sqrt(dot(a, a)) }
+
+/// Which fang is at this angle, and how far beside its middle, -0.5 to 0.5.
+fn fang_at(p: V) -> (f32, f32) {
+    let a = std.f32.atan2(p.z, p.x) / 6.28318 * FANGS + 40.0
+    let k = std.f32.floor(a)
+    (k, a - k - 0.5)
+}
+
+fn touch(b: Bell, p: V) -> Near {
+    let ring = std.f32.sqrt(p.x * p.x + p.z * p.z)
+    let s = clamp01(-p.y / LONG)
+    let wall = std.f32.max(std.f32.abs(ring - wide_at(s)) - 0.045, std.f32.max(p.y, -LONG - p.y)) * 0.72
+    let lip = std.f32.sqrt((ring - 0.99) * (ring - 0.99) + (p.y + LONG - 0.03) * (p.y + LONG - 0.03)) - 0.085
+    let loop_x = std.f32.sqrt(p.x * p.x + (p.y - 0.15) * (p.y - 0.15)) - 0.15
+    let hook = std.f32.sqrt(loop_x * loop_x + p.z * p.z) - 0.055
+    let best = Near { d: std.f32.min(wall, std.f32.min(lip, hook)), mat: BRONZE }
+    let below = -LONG + 0.02 - p.y
+    // Far from the fangs it is enough to know that they are far.
+    let zone = std.f32.max(std.f32.abs(ring - 0.88) - 0.32, std.f32.max(below - 0.44, -below - 0.12))
+    if zone > 0.12 { if zone < best.d { best = Near { d: zone, mat: FANG } } } else {
+        let (k, side) = fang_at(p)
+        let long = if std.f32.floor(k * 0.5) * 2.0 == k { 0.42 } else { 0.27 }
+        let t = clamp01(below / long)
+        let beside = side * 6.28318 / FANGS * std.f32.max(ring, 0.3)
+        let off = ring - (0.97 - 0.10 * t - 0.12 * t * t)
+        let thick = 0.165 * std.f32.sqrt(1.0 - t) * (1.0 - 0.25 * t)
+        let over = std.f32.max(0.0, std.f32.max(below - long, -below))
+        let d = (std.f32.sqrt(beside * beside + off * off + over * over) - thick) * 0.62
+        if d < best.d { best = Near { d, mat: FANG } }
+    }
+    let along = clamp01(dot(p, b.eye) / dot(b.eye, b.eye))
+    let cord = length(sub(p, scale(b.eye, along))) - 0.05
+    if cord < best.d { best = Near { d: cord, mat: CORD } }
+    let ball = length(sub(p, b.eye)) - BALL
+    if ball < best.d { best = Near { d: ball, mat: SIGHT } }
+    best
+}
+
+fn faces(b: Bell, p: V) -> V {
+    let e = 0.012
+    let c = touch(b, p).d
+    unit(v(touch(b, v(p.x + e, p.y, p.z)).d - c, touch(b, v(p.x, p.y + e, p.z)).d - c, touch(b, v(p.x, p.y, p.z + e)).d - c))
+}
+
+/// One picture. `buf` has two floats for each pixel: how light, plus 4 when it is red, and how
+/// far away. `ringing` goes from nothing (0) to a full swing (1).
+@export("grin_bell")
+pub fn grin_bell(mut out: [u8], mut buf: [f32], w: u32, h: u32, time: f32, ringing: f32, look_x: f32, look_y: f32) { bell(mut out, mut buf, w, h, time, ringing, look_x, look_y) }
+
+fn bell(mut out: [u8], mut buf: [f32], w: u32, h: u32, time: f32, ringing: f32, look_x: f32, look_y: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 || buf.len < wide * high * 2 { return }
+    let swing = 0.50 * ringing * std.f32.sin(time * 6.5) + 0.05 * std.f32.sin(time * 1.4)
+    let late = -0.42 * ringing * std.f32.sin(time * 6.5 - 0.9) + 0.04 * std.f32.sin(time * 1.4 + 2.0)
+    let tip = 0.56
+    let b = Bell {
+        ss: std.f32.sin(swing), cs: std.f32.cos(swing), sp: std.f32.sin(tip), cp: std.f32.cos(tip),
+        eye: v(std.f32.sin(late) * 1.72, -std.f32.cos(late) * 1.72, 0.0),
+    }
+    let unitpx = 2.95 / high.to_f32()
+    let hang = 0.52
+    let ball = b.back(b.eye)
+    let watcher = Eye { look_x, look_y, lid: 3.0, pupil: 0.75 - 0.75 * ringing, sore: 0.2 + 0.8 * ringing, id: 5.0 }
+    let light = unit(v(-0.52, 0.62, 0.62))
+    let shine = unit(v(-0.28, 0.33, 0.90))
+    let ray = b.into(v(0.0, 0.0, -1.0))
+    for y in 0..high {
+        for x in 0..wide {
+            let i = (y * wide + x) * 2
+            buf[i] = -1.0
+            buf[i + 1] = 99.0
+            let px = (x.to_f32() - wide.to_f32() * 0.5) * unitpx
+            let py = hang - y.to_f32() * unitpx
+            // Everything is within this circle around the middle of the bell.
+            let mx = px - std.f32.sin(swing) * 0.95
+            let my = py + 0.82
+            if mx * mx + my * my > 1.75 { continue }
+            let from = b.into(v(px, py, 1.75))
+            let t = 0.0
+            let hit = 0.0
+            for _ in 0u64..44 {
+                let n = touch(b, v(from.x + ray.x * t, from.y + ray.y * t, from.z + ray.z * t))
+                if n.d < 0.007 { hit = n.mat; break }
+                t += n.d
+                if t > 4.2 { break }
+            }
+            if hit == 0.0 { continue }
+            let p = v(from.x + ray.x * t, from.y + ray.y * t, from.z + ray.z * t)
+            buf[i + 1] = t
+            if hit == SIGHT {
+                let seen = eye(watcher, (px - ball.x) / BALL, (ball.y - py) / BALL)
+                buf[i] = if seen.red { 4.0 + clamp01(seen.tone) } else { std.f32.max(0.0, seen.tone * 1.08) }
+                continue
+            }
+            let local = faces(b, p)
+            let n = b.back(local)
+            let lit = std.f32.max(0.0, dot(n, light))
+            let gloss = std.f32.pow(std.f32.max(0.0, dot(n, shine)), 26.0)
+            let edge = 1.0 - smooth(0.05, 0.45, n.z)
+            if hit == CORD { buf[i] = clamp01(0.10 + 0.5 * lit); continue }
+            if hit == FANG {
+                let root = clamp01((-LONG - p.y) / 0.16)
+                buf[i] = clamp01(0.34 + 0.86 * lit - 0.55 * edge - 0.40 * (1.0 - root) + 0.5 * gloss)
+                continue
+            }
+            let s = clamp01(-p.y / LONG)
+            let turn = std.f32.atan2(p.z, p.x)
+            if local.x * p.x + local.z * p.z < 0.0 && p.y < -0.05 {
+                // Inside: nearly nothing, a little light at the lip.
+                buf[i] = 0.30 * smooth(0.80, 1.0, s) * (0.4 + lit)
+                continue
+            }
+            let worn = noise(turn * 5.0 + 9.0, s * 11.0) - 0.5
+            let pits = noise(turn * 21.0, s * 46.0)
+            let tone = 0.05 + 0.70 * lit + 0.75 * gloss + 0.24 * worn - 0.26 * smooth(0.70, 0.95, pits) - 0.16 * edge
+            // Two pairs of rings, cut in long ago.
+            for at in [0.27f32, 0.33, 0.70, 0.76] {
+                let k = (s - at) / 0.011
+                tone += -0.75 * std.f32.exp(-k * k) + 0.22 * std.f32.exp(-(k - 1.9) * (k - 1.9))
+            }
+            // A crack that comes up from the mouth. It glows while the bell rings.
+            let way = 1.18 + 0.10 * std.f32.sin(s * 17.0) + 0.16 * (noise(s * 13.0, 3.0) - 0.5)
+            let gap = 0.075 * smooth(0.42, 1.0, s)
+            if s > 0.42 && std.f32.abs(turn - way) < gap { buf[i] = if ringing > 0.12 { 4.0 + 0.95 * ringing } else { 0.0 }; continue }
+            buf[i] = clamp01(tone)
+        }
+    }
+    let step = std.f32.floor(time * 7.0).to_i32()
+    let mouth = b.back(v(0.0, -LONG, 0.0))
+    for y in 0..high {
+        for x in 0..wide {
+            let at = y * wide + x
+            let i = at * 2
+            let rule = grain(x, y, step)
+            let tone = buf[i]
+            if tone < 0.0 {
+                // The sound, to both sides.
+                out[at * 4 + 3] = 0
+                if ringing < 0.05 { continue }
+                let dx = (x.to_f32() - wide.to_f32() * 0.5) * unitpx - mouth.x * 0.4
+                let dy = hang - y.to_f32() * unitpx - mouth.y * 0.72
+                let far = std.f32.sqrt(dx * dx + dy * dy)
+                let side = 1.0 - smooth(0.55, 0.95, std.f32.abs(dy) / std.f32.max(0.01, std.f32.abs(dx)))
+                let wave = smooth(0.35, 1.0, std.f32.sin(far * 17.0 - time * 13.0))
+                if ringing * side * wave * smooth(1.0, 1.25, far) * (1.0 - smooth(1.45, 2.1, far)) > rule { put(mut out, at, 227, 33, 63) }
+                continue
+            }
+            let z = buf[i + 1]
+            let rim = (x > 0 && std.f32.abs(z - buf[i - 1]) > 0.16) || (y > 0 && std.f32.abs(z - buf[i - wide * 2 + 1]) > 0.16)
+            if rim && buf[i] < 4.0 { put(mut out, at, 7, 6, 6); continue }
+            if tone >= 4.0 { if tone - 4.0 > rule { put(mut out, at, 227, 33, 63) } else { put(mut out, at, 7, 6, 6) }; continue }
+            if tone > rule { let c = if tone > 0.55 + 0.35 * rule { 248u8 } else { 178u8 }; put(mut out, at, c, c - 4, c - 9) } else { put(mut out, at, 7, 6, 6) }
+        }
+    }
+}

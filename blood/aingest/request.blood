@@ -1,0 +1,532 @@
+/// One HTTP connection without its socket (SPEC H1–H8). `server.blood` moves
+/// the bytes and watches the clock; everything a request can lead to is
+/// decided here, and in `grpc.blood` for a connection that speaks HTTP/2.
+///
+/// `http.Conn` parses heads and bodies. Its `Reactor` and `BoundServer` are not
+/// used, because they cannot keep H2, H4 and H6: they write their own text for
+/// 408 and for a chunked body over the limit, and the time for a request on an
+/// open connection starts at the previous answer, not at the request.
+namespace aingest
+
+/// Takes accepted batches, normally into the ingest queue. Called once for
+/// each valid body on the thread of `Server.run`, and must never wait (SPEC L4,
+/// H8).
+pub service Intake {
+    fn offer(move batch: acore.Batch) -> acore.Admit
+    /// A job reports that it ran, or failed (H10).
+    fn beat(_id: str, _failed: bool, _at: acore.Millis) -> Heard { .Unknown }
+    /// Room for so many more bytes of a body that is arriving (H18). Must never wait.
+    fn reserve(_bytes: u64) -> bool { true }
+    fn give_back(_bytes: u64) { () }
+}
+
+/// What a body may have before it needs `Intake.reserve` (H18).
+pub const FREE_ROOM: u64 = 16_384
+
+/// What became of a report.
+@derive(Copy, std.Eq, std.Show)
+pub enum Heard { Taken, Unknown, Full }
+
+/// Head limits: larger than the defaults of `http`, for clients behind proxies
+/// that add headers.
+priv const HEAD_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 100, max_body: 0 }
+
+/// How long a connection that is being closed waits for the client to read the
+/// last answer.
+priv const LINGER_MS: u64 = 1000
+
+/// A request that is not stored.
+priv struct Refused {
+    priv status: u16,
+    priv message: str,
+}
+
+/// What the body of a request is.
+@derive(Copy, std.Eq)
+priv enum Form {
+    Otlp,
+    /// H13
+    RemoteWrite,
+    /// H14; with Snappy it is protobuf, else JSON.
+    Loki,
+    /// Not telemetry but the report of a job, which `Peer.beat` names (H10).
+    Beat,
+}
+
+/// A request whose head was accepted.
+@derive(Copy)
+priv struct Accepted {
+    priv signal: acore.Signal,
+    priv encoding: acore.Encoding,
+    priv gzip: bool,
+    priv keep: bool,
+    priv form: Form = .Otlp,
+    priv snappy: bool = false,
+}
+
+/// What a job said.
+priv struct Report { priv id: str, priv failed: bool }
+
+/// The path before the id of a heartbeat.
+priv const BEAT_PATH: str = "/heartbeat/"
+
+/// One connection.
+priv struct Peer {
+    priv conn: http.Conn,
+    /// Set while the body of a request is arriving.
+    priv request: Option<Accepted> = .None,
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Bytes reserved for `body`, and those that are not needed any more (H18).
+    priv reserved: u64 = 0,
+    priv spare: u64 = 0,
+    /// The id, and whether the job failed, while `request` is a report.
+    priv beat: Report = Report { id: "", failed: false },
+    /// The one HTTP/2 connection in here, once the client has shown that it speaks it (H11).
+    priv grpc: Vec<Grpc> = [],
+}
+
+priv fn conn_config(config: ServerConfig) -> http.Config {
+    let limit = config.client_timeout_ms
+    http.Config {
+        max_body: config.max_body,
+        idle_ms: limit,
+        write_ms: limit,
+        linger_ms: std.num.min<u64>(limit, LINGER_MS),
+    }
+}
+
+/// A connection accepted at `now_ms`.
+priv fn open_peer(config: ServerConfig, now_ms: u64) -> Peer {
+    Peer { conn: http.Conn.open(conn_config(config), now_ms).with_limits(HEAD_LIMITS) }
+}
+
+/// Takes what can be given back; everything when the connection has ended (H18).
+priv fn no_longer_reserved(mut peer: Peer, ended: bool) -> u64 {
+    if ended { peer.spare += peer.reserved; peer.reserved = 0 }
+    let bytes = peer.spare
+    peer.spare = 0
+    for i in 0..peer.grpc.len() {
+        if ended { forget_all(mut peer.grpc[i]) }
+        bytes += peer.grpc[i].spare
+        peer.grpc[i].spare = 0
+    }
+    bytes
+}
+
+/// Nothing of a request has arrived.
+priv fn peer_is_idle(peer: Peer) -> bool {
+    peer.conn.phase() is .Reading { .. } && !peer.conn.owed() && (peer.grpc.len() == 0 || peer.grpc[0].calls.len() == 0)
+}
+
+/// E4: no new request after the one that is being answered.
+priv fn stop_after_this(mut peer: Peer, config: ServerConfig, now_ms: u64) {
+    if peer.grpc.len() > 0 { say_goodbye(mut peer, config, now_ms) } else { peer.conn.close_after_write() }
+}
+
+/// What was in the way of the next bytes has been sent.
+priv fn rest_after_write(mut peer: Peer, config: ServerConfig, now_ms: u64) {
+    if peer.grpc.len() > 0 && peer.conn.phase() is .Reading { .. } { wait_for_more(mut peer, config, now_ms) }
+}
+
+/// Handles what is in `peer.conn.rx`, up to the first answer: the next request
+/// waits until that is sent, so a client that does not read cannot fill the
+/// memory. `stopping`: shutdown has begun (E4).
+priv fn bytes_arrived(mut peer: Peer, config: ServerConfig, stopping: bool, now: http.Now) needs { Intake, std.sys.Clock } {
+    if peer.grpc.len() > 0 { return grpc_arrived(mut peer, config, stopping, now) }
+    if peer.conn.phase() is .Reading { .. } {
+        match speaks_http2(peer.conn.rx.view_range(peer.conn.at, peer.conn.rx.len())) {
+            .Some(true) => {
+                begin_grpc(mut peer, config, now)
+                return grpc_arrived(mut peer, config, stopping, now)
+            }
+            .None => return,
+            .Some(false) => (),
+        }
+    }
+    if peer.conn.phase() is .Reading { .. } { read_head(mut peer, config, stopping, now) }
+    if peer.conn.phase() is .Body { .. } { read_body(mut peer, config, stopping, now) }
+}
+
+priv fn read_head(mut peer: Peer, config: ServerConfig, stopping: bool, now: http.Now) needs { Intake, std.sys.Clock } {
+    if !peer.conn.owed() { return }
+    let scan = peer.conn.scan
+    let step = http.next_head(peer.conn.rx.view_range(peer.conn.at, peer.conn.rx.len()), mut scan, HEAD_LIMITS)
+    peer.conn.scan = scan
+    match step {
+        .More => (),
+        .Refused { status, .. } => {
+            let refused = Refused { status, message: "not a request that this server understands" }
+            answer(mut peer, config, .Json, .Some(refused), false, false, now)
+        }
+        .Whole { head, end } => {
+            let rx = peer.conn.rx.view_range(peer.conn.at, peer.conn.rx.len())
+            let head_only = head.method is .Head
+            // Answers use the encoding of the request (H2).
+            let encoding: acore.Encoding = encoding_of(rx, head) ?? .Json
+            let has_body = head.chunked || head.content_length > 0
+            let keep = head.keep_alive && !stopping
+            let accepted = match (try accept_head(rx, head, config, keep)) {
+                .Ok(a) => a,
+                // H5: answered before the body is read. What is left of the
+                // body would look like the next request, so close.
+                .Err(refused) => {
+                    if !has_body { peer.conn.at += end; peer.conn.scan = 0 }
+                    answer(mut peer, config, encoding, .Some(refused), head_only, keep && !has_body, now)
+                    return
+                }
+            }
+            if accepted.form is .Beat { peer.beat = reported(http.path_bytes(rx, head)) }
+            match peer.conn.begin_body_stream(conn_config(config), head, end, now.ms) {
+                .Streaming { .. } => {
+                    peer.request = .Some(accepted)
+                    if head.expect_continue && !peer.conn.owed() {
+                        peer.conn.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+                    }
+                }
+                .Complete => finish(mut peer, config, accepted, stopping, now),
+                .Refused { status } => answer(mut peer, config, encoding, .Some(body_refused(status, config)), head_only, false, now),
+            }
+        }
+    }
+}
+
+priv fn read_body(mut peer: Peer, config: ServerConfig, stopping: bool, now: http.Now) needs { Intake, std.sys.Clock } {
+    let .Some(request) = peer.request else { return }
+    let more = peer.conn.rx.len() - peer.conn.at
+    let need = room_for(peer.body, more, config.max_body).saturating_sub(FREE_ROOM)
+    if need > peer.reserved {
+        if !Intake.reserve(need - peer.reserved) { return answer(mut peer, config, request.encoding, .Some(too_many_at_once()), false, false, now) }
+        peer.reserved = need
+    }
+    make_room(mut peer.body, more, config.max_body)
+    match peer.conn.take_body_chunk(conn_config(config), mut peer.body, now.ms) {
+        .NeedMore => (),
+        .Data { complete, .. } => if complete { finish(mut peer, config, request, stopping, now) },
+        .Complete => finish(mut peer, config, request, stopping, now),
+        .Refused { status } => {
+            answer(mut peer, config, request.encoding, .Some(body_refused(status, config)), false, false, now)
+        }
+    }
+}
+
+/// H18
+priv fn too_many_at_once() -> Refused { Refused { status: 429, message: "too much is arriving at once" } }
+
+/// The room that `body` has once `more` is in it. It grows with what really arrives, not
+/// with what was announced, and never past the limit (H4).
+priv fn room_for(body: std.bytes.Bytes, more: u64, limit: u64) -> u64 {
+    let need = std.num.min<u64>(body.len() + more, limit)
+    if need <= body.cap() { body.cap() } else { std.num.min<u64>(std.num.max<u64>(body.cap() * 2, need), limit) }
+}
+
+priv fn make_room(mut body: std.bytes.Bytes, more: u64, limit: u64) {
+    let cap = room_for(body, more, limit)
+    if cap <= body.cap() { return }
+    let grown = std.bytes.Bytes.with_capacity(cap)
+    grown.push_bytes(body)
+    body = move grown
+}
+
+priv fn too_large(config: ServerConfig) -> Refused {
+    Refused { status: 413, message: "body is larger than ${config.max_body} bytes" }
+}
+
+priv fn body_refused(status: u16, config: ServerConfig) -> Refused {
+    if status == 413 { too_large(config) } else { Refused { status: 400, message: "invalid chunked body" } }
+}
+
+/// The time for this phase is over (H6).
+priv fn time_is_over(mut peer: Peer, config: ServerConfig, now: http.Now) {
+    if peer.grpc.len() > 0 { return grpc_time_is_over(mut peer, config, now) }
+    let waiting: Option<Accepted> = match peer.conn.phase() {
+        .Body { .. } => peer.request,
+        _ => .None,
+    }
+    match waiting {
+        .Some(request) => {
+            let refused = Refused { status: 408, message: "body took too long" }
+            answer(mut peer, config, request.encoding, .Some(refused), false, false, now)
+        }
+        .None => peer.conn.hung_up(),
+    }
+}
+
+/// Media type or coding without parameters. Empty when the header is missing.
+priv fn header_token(rx: [u8], head: http.RequestHead, name: str) -> [u8] from { rx } {
+    let value = header_value(rx, head, name)
+    let end = std.bytes.find_byte(value, 0, value.len(), ';')
+    while end > 0 && (value[end - 1] == ' ' || value[end - 1] == '\t') { end -= 1 }
+    value[0..end]
+}
+
+priv fn header_value(rx: [u8], head: http.RequestHead, name: str) -> [u8] from { rx } {
+    let span = try { http.header(rx, head, name)? } catch { std.NotFound {} => return rx[0..0] }
+    let from = span.off.to_u64()
+    rx[from..from + span.len.to_u64()]
+}
+
+priv fn encoding_of(rx: [u8], head: http.RequestHead) -> Option<acore.Encoding> {
+    let token = header_token(rx, head, "content-type")
+    if is_word(token, b"application/x-protobuf") { return .Some(.Protobuf) }
+    if is_word(token, b"application/json") { return .Some(.Json) }
+    .None
+}
+
+priv fn authorized(rx: [u8], head: http.RequestHead, key: Option<KeyHash>) -> bool {
+    has_key(header_value(rx, head, "authorization"), key)
+}
+
+/// H5: `Bearer <key>`, or `Basic` with the key as the password (H15).
+priv fn has_key(value: [u8], key: Option<KeyHash>) -> bool {
+    let .Some(expected) = key else { return true }
+    let space = std.bytes.find_byte(value, 0, value.len(), ' ')
+    if space == value.len() { return false }
+    let from = space
+    while from < value.len() && (value[from] == ' ' || value[from] == '\t') { from += 1 }
+    let given = value[from..value.len()]
+    if is_word(value[0..space], b"bearer") { return KeyHash.of(given).same(expected) }
+    if !is_word(value[0..space], b"basic") { return false }
+    let .Some(pair) = bytes_of(given) else { return false }
+    let colon = std.bytes.find_byte(pair, 0, pair.len(), ':')
+    colon < pair.len() && KeyHash.of(pair[colon + 1..pair.len()]).same(expected)
+}
+
+/// Everything that can be refused before the body arrives.
+priv fn accept_head(rx: [u8], head: http.RequestHead, config: ServerConfig, keep: bool) -> Accepted fails { Refused } {
+    // H1
+    let path = http.path_bytes(rx, head)
+    if path.starts_with(std.bytes.of_str(BEAT_PATH)) {
+        if !(head.method is .Post) { fail Refused { status: 405, message: "use POST" } }
+        if !authorized(rx, head, config.key) { fail Refused { status: 401, message: "wrong or missing key" } }
+        if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
+        return Accepted { signal: .Logs, encoding: .Json, gzip: false, keep, form: .Beat }
+    }
+    let form: Form = if path.eq(b"/api/v1/write") { .RemoteWrite } else if path.eq(b"/loki/api/v1/push") { .Loki } else { .Otlp }
+    if form != Form.Otlp { return accept_push(rx, head, config, form, keep)? }
+    let signal: acore.Signal = if path.eq(b"/v1/traces") {
+        .Traces
+    } else if path.eq(b"/v1/logs") {
+        .Logs
+    } else if path.eq(b"/v1/metrics") {
+        .Metrics
+    } else {
+        fail Refused { status: 404, message: "unknown path" }
+    }
+    if !(head.method is .Post) { fail Refused { status: 405, message: "use POST" } }
+    if !authorized(rx, head, config.key) { fail Refused { status: 401, message: "wrong or missing key" } }
+    // H2
+    let .Some(encoding) = encoding_of(rx, head) else {
+        fail Refused { status: 415, message: "use application/x-protobuf or application/json" }
+    }
+    let coding = header_token(rx, head, "content-encoding")
+    let gzip = is_word(coding, b"gzip")
+    if !gzip && coding.len() > 0 && !is_word(coding, b"identity") {
+        fail Refused { status: 415, message: "use gzip or no compression" }
+    }
+    // H4
+    if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
+    Accepted { signal, encoding, gzip, keep }
+}
+
+/// H13, H14: the same, for what Prometheus and the clients of Loki send. Answers are JSON.
+priv fn accept_push(rx: [u8], head: http.RequestHead, config: ServerConfig, form: Form, keep: bool) -> Accepted fails { Refused } {
+    if !(head.method is .Post) { fail Refused { status: 405, message: "use POST" } }
+    if !authorized(rx, head, config.key) { fail Refused { status: 401, message: "wrong or missing key" } }
+    let media = header_value(rx, head, "content-type")
+    let coding = header_token(rx, head, "content-encoding")
+    let snappy = is_word(coding, b"snappy")
+    let gzip = is_word(coding, b"gzip")
+    let plain = coding.len() == 0 || is_word(coding, b"identity")
+    let json = is_word(header_token(rx, head, "content-type"), b"application/json")
+    let proto = is_word(header_token(rx, head, "content-type"), b"application/x-protobuf")
+    let signal: acore.Signal = if form is .RemoteWrite { .Metrics } else { .Logs }
+    if form is .RemoteWrite {
+        if !proto || std.bytes.find(media, 0, media.len(), b"write.v2") < media.len() { fail Refused { status: 415, message: "use Prometheus remote write 1.0, application/x-protobuf" } }
+        if !snappy { fail Refused { status: 415, message: "use snappy compression" } }
+    } else if json {
+        if !plain && !gzip { fail Refused { status: 415, message: "use gzip or no compression for JSON" } }
+    } else {
+        // Clients of Loki always compress protobuf, and some do not say so.
+        if !proto { fail Refused { status: 415, message: "use application/x-protobuf or application/json" } }
+        if !plain && !snappy { fail Refused { status: 415, message: "use snappy compression for protobuf" } }
+        snappy = true
+    }
+    if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
+    Accepted { signal, encoding: .Json, gzip, keep, form, snappy }
+}
+
+/// `/heartbeat/<id>` or `/heartbeat/<id>/fail`.
+priv fn reported(path: [u8]) -> Report {
+    let rest = std.text.from_utf8_lossy(path[BEAT_PATH.len()..])
+    if rest.ends_with("/fail") { Report { id: rest[0..rest.len() - 5].clone(), failed: true } } else { Report { id: rest, failed: false } }
+}
+
+priv fn hear(peer: Peer, stopping: bool) needs { Intake, std.sys.Clock } fails { Refused } {
+    if stopping { fail Refused { status: 503, message: "shutting down" } }
+    match Intake.beat(peer.beat.id, peer.beat.failed, wall_now()) {
+        .Taken => ()
+        .Unknown => fail Refused { status: 404, message: "no check has this heartbeat" }
+        .Full => fail Refused { status: 429, message: "too many reports" }
+    }
+}
+
+priv fn wall_now() -> acore.Millis needs { std.sys.Clock } {
+    let ms = std.sys.Clock.wall().ns / 1_000_000
+    acore.Millis { ms: if ms > 0 { ms.to_u64() } else { 0 } }
+}
+
+/// The body is complete. Nothing between here and `offer` waits, so a request
+/// is stored whole or not at all (H8).
+priv fn finish(mut peer: Peer, config: ServerConfig, request: Accepted, stopping: bool, now: http.Now) needs { Intake, std.sys.Clock } {
+    let body = std.mem.replace<std.bytes.Bytes>(mut peer.body, std.bytes.Bytes.new())
+    let result = if request.form is .Beat { try hear(peer, stopping) } else { try store(request, move body, config, stopping) }
+    let refused: Option<Refused> = match result {
+        .Ok(_) => .None,
+        .Err(r) => .Some(r),
+    }
+    if refused is .None && (request.form is .RemoteWrite | .Loki) { return no_content(mut peer, config, request.keep && !stopping, now) }
+    answer(mut peer, config, request.encoding, move refused, false, request.keep && !stopping, now)
+}
+
+priv fn store(request: Accepted, move body: std.bytes.Bytes, config: ServerConfig, stopping: bool) needs { Intake, std.sys.Clock } fails { Refused } {
+    // E4
+    if stopping { fail Refused { status: 503, message: "shutting down" } }
+    let content = if request.gzip { gunzip(body, config)? } else if request.snappy { unsnap(body, config)? } else { body.into_vec() }
+    let encoding = request.encoding
+    // Of a push that is stored in part.
+    let left_out: Option<str> = .None
+    if request.form != Form.Otlp {
+        let pushed = match (request.form, request.snappy) {
+            (.RemoteWrite, _) => from_remote_write(content, config.max_body)?,
+            (_, true) => from_loki(content, config.max_body)?,
+            (_, false) => from_loki_json(content, config.max_body)?,
+        }
+        let Pushed { body, records, left_out: missing } = move pushed
+        left_out = missing
+        if records == 0 { return left_out_or_ok(left_out)? }
+        content = body.into_vec()
+        encoding = .Protobuf
+    }
+    // H3
+    let spots = Spots.with_names(config.mask, config.secret_names)
+    let traces = try { check_and_note(request.signal, encoding, content, mut spots)? } catch {
+        e => fail Refused { status: 400, message: e.message() }
+    }
+    mask(request.signal, encoding, mut content, mut spots)
+    let note = note_of(request.signal, encoding, content)
+    let batch = acore.Batch {
+        received_at: wall_now(),
+        signal: request.signal,
+        encoding,
+        body: move content,
+        traces,
+        note,
+    }
+    match Intake.offer(move batch) {
+        .Accepted | .AcceptedDroppedOldest => (),
+        .Backpressure => fail Refused { status: 429, message: "queue is full" },
+        .Closed => fail Refused { status: 503, message: "shutting down" },
+    }
+    left_out_or_ok(left_out)?
+}
+
+/// H13: a client learns what was not stored, although the rest was.
+priv fn left_out_or_ok(left_out: Option<str>) fails { Refused } {
+    if left_out is .Some(what) { fail Refused { status: 400, message: what.clone() } }
+}
+
+/// H4, H15
+priv fn unsnap(compressed: [u8], config: ServerConfig) -> Vec<u8> fails { Refused } {
+    try { snappy.decompress(compressed, config.max_body)? } catch {
+        snappy.Error.OutputTooLarge => fail too_large(config),
+        e => fail Refused { status: 400, message: "invalid snappy: ${std.text.show(e)}" },
+    }
+}
+
+/// H4: the limit also holds after decompression.
+priv fn gunzip(compressed: [u8], config: ServerConfig) -> Vec<u8> fails { Refused } {
+    try { std.compress.gzip.decompress(compressed, config.max_body)? } catch {
+        std.compress.gzip.Error.OutputTooLarge => fail too_large(config),
+        e => fail Refused { status: 400, message: "invalid gzip: ${std.text.show(e)}" },
+    }
+}
+
+/// An empty message, or a `google.rpc.Status` with `message` (its field 2).
+priv fn status_body(encoding: acore.Encoding, message: Option<str>) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    match (encoding, message) {
+        (.Protobuf, .None) => (),
+        (.Protobuf, .Some(text)) => {
+            body.push_byte(0x12)
+            let len = text.len()
+            while len >= 0x80 {
+                body.push_byte((len & 0x7f).to_u8() | 0x80)
+                len = len >> 7
+            }
+            body.push_byte(len.to_u8())
+            body.push_str(text)
+        }
+        (.Json, .None) => body.push_str("{}"),
+        (.Json, .Some(text)) => {
+            body.push_str("{\"message\":")
+            std.json.push_str_with(mut body, text, std.json.PutStrOptions {})
+            body.push_str("}")
+        }
+    }
+    body
+}
+
+/// The answer to a push that was stored.
+priv fn no_content(mut peer: Peer, config: ServerConfig, keep: bool, now: http.Now) {
+    let w = http.begin_response(mut peer.conn.tx, 204, now.date)
+    if !keep { let _ = http.push_header(mut peer.conn.tx, w, "connection", "close") }
+    http.finish_headers(mut peer.conn.tx, move w)
+    answered(mut peer, config, keep, now)
+}
+
+/// Writes the answer into the send buffer. `reusable`: more requests may follow.
+priv fn answer(
+    mut peer: Peer, config: ServerConfig, encoding: acore.Encoding, move refused: Option<Refused>,
+    head_only: bool, reusable: bool, now: http.Now,
+) {
+    let (status, message): (u16, Option<str>) = match move refused {
+        .Some(r) => (r.status, .Some(r.message)),
+        .None => (200, .None),
+    }
+    let keep = reusable && status != 413
+    let body = status_body(encoding, message)
+    let w = http.begin_response(mut peer.conn.tx, status, now.date)
+    let media = match encoding {
+        .Protobuf => "application/x-protobuf",
+        .Json => "application/json",
+    }
+    let _ = http.push_header(mut peer.conn.tx, w, "content-type", media)
+    let extra = match status {
+        // H8
+        429 | 503 => ("retry-after", "1"),
+        405 => ("allow", "POST"),
+        401 => ("www-authenticate", "Bearer"),
+        _ => ("", ""),
+    }
+    if extra.0.len() > 0 { let _ = http.push_header(mut peer.conn.tx, w, extra.0, extra.1) }
+    if !keep { let _ = http.push_header(mut peer.conn.tx, w, "connection", "close") }
+    let _ = http.push_header(mut peer.conn.tx, w, "content-length", std.text.show(body.len()))
+    http.finish_headers(mut peer.conn.tx, move w)
+    if !head_only { peer.conn.tx.push_bytes(body) }
+    answered(mut peer, config, keep, now)
+}
+
+/// Ready for the next request, or for the end.
+priv fn answered(mut peer: Peer, config: ServerConfig, keep: bool, now: http.Now) {
+    peer.request = .None
+    peer.body = std.bytes.Bytes.new()
+    peer.spare += peer.reserved
+    peer.reserved = 0
+    if !keep {
+        // Nothing after the last answer is read as a request.
+        peer.conn.rx.clear()
+        peer.conn.at = 0
+        peer.conn.scan = 0
+    }
+    peer.conn.set_phase(.Writing { keep, until_ms: now.ms + config.client_timeout_ms })
+}

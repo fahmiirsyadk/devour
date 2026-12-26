@@ -1,0 +1,16 @@
+<section id="install">
+<h2>Install</h2>
+<p>Download the static Linux binary (x86-64 or arm64) from <a href="https://github.com/fahmiirsyadk/devour/releases">GitHub Releases</a>, or install it with one command:</p>
+<pre>curl -fsSL https://github.com/fahmiirsyadk/devour/releases/latest/download/install.sh | sh</pre>
+<p>Check the installed binary:</p>
+<pre>devour version</pre>
+<p>The output is:</p>
+<pre>devour 0.1.0</pre>
+
+<h3 id="install-build">Build from source</h3>
+<p>You can also build Devour from source with Blood 0.0.23 (<a href="https://blood-lang.org">blood-lang.org</a>). Go to the <code>blood</code> folder of the repository and run:</p>
+<pre>blood pkg fetch
+blood build devour.main --release --opt s --strip-blame -o ~/.local/bin/devour</pre>
+<p>The first command gets the packages that Devour needs, and is needed only once. The flag <code>--strip-blame</code> removes function names from crash messages; leave it out if you want function names in crash traces.</p>
+<p>Next, go to <a href="#first-steps">first steps</a>.</p>
+</section>

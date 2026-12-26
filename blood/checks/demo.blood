@@ -1,0 +1,413 @@
+/// Records what the landing page plays: the real `devour tui`, and real answers of
+/// `devour mcp`.
+///
+/// A made-up shop sends thousands of logs a second to a real `devour serve`, over OTLP, and
+/// keys are pressed in a real terminal, at the pace of a person. What the screen shows is
+/// written down whenever it changes. After that the tools that an agent has are called, with
+/// what each answer gave: the calls and answers are real, but shown shortened, and there is no
+/// agent that thinks.
+namespace checks
+
+priv const CALM: [(str, str); 12] = [("shop", "GET /api/products 200"), ("shop", "cart opened"), ("auth", "session renewed"), ("search", "query: red shoes, 24 hits"), ("shop", "order # paid"), ("mail", "receipt sent"),
+    ("shop", "GET /api/cart 200"), ("auth", "login ok"), ("search", "index refreshed in 31 ms"), ("shop", "stock checked"), ("mail", "newsletter queued"), ("shop", "item added to cart")]
+priv const BATCH: u64 = 50
+priv const RATE: u64 = 5_000
+
+priv struct Orders { pub fail: bool = false, pub over: bool = false }
+
+priv struct Sent { pub logs: u64, pub refused: u64, pub ns: u64 }
+
+/// What a program says beside the message.
+priv fn some_attributes(mut r: std.rand.Rng, service: str, body: str, order: u64) -> str {
+    let user = attribute("user.id", "u_${1_000 + r.below(9_000)}")
+    if body.starts_with("GET ") { return "${attribute("http.request.method", "GET")},${attribute("http.route", body.split(" ")[1])},${attribute("http.response.status_code", "200")},${attribute("duration_ms", "${4 + r.below(90)}")},$user" }
+    if body.contains("order") { return "${attribute("order.id", "$order")},${attribute("total", "${9 + r.below(240)}.90 EUR")},$user" }
+    if service == "search" { return "${attribute("index", "products")},${attribute("duration_ms", "${2 + r.below(30)}")}" }
+    if service == "mail" { return "${attribute("template", "receipt-v3")},${attribute("queue", "outbox")}" }
+    "${attribute("session.id", "s_${10_000 + r.below(90_000)}")},$user"
+}
+
+/// `BATCH` logs of all services, spread over the time since the last batch.
+priv fn some_logs(mut r: std.rand.Rng, mut order: u64, now: u64) -> str {
+    let groups = ""
+    let names: [str; 4] = ["shop", "auth", "search", "mail"]
+    let of: Vec<Vec<str>> = [[], [], [], []]
+    for i in 0..BATCH {
+        let (service, body) = CALM[r.below(12)].clone()
+        if body.contains("#") { order += 1 }
+        for k in 0u64..4 { if names[k] == service { of[k].push("{\"timeUnixNano\":\"${now - (BATCH - i) * 1_000_000_000 / RATE}\",\"severityNumber\":9,\"body\":{\"stringValue\":${quoted(body.replace("#", "$order"))}},\"attributes\":[${some_attributes(mut r, service, body, order)}]}") } }
+    }
+    for k in 0u64..4 {
+        if of[k].is_empty() { continue }
+        if groups != "" { groups.push(",") }
+        let one = logs(names[k], of[k])
+        groups.push(one["{\"resourceLogs\":[".len()..one.len() - 2])
+    }
+    "{\"resourceLogs\":[$groups]}"
+}
+
+priv fn traced(at_ns: u64, ms: u64, name: str, trace: str, own: u64, parent: u64, bad: str, more: Vec<(str, str)>) -> str {
+    let all = ""
+    for (k, v) in more { if all != "" { all.push(",") }; all.push(attribute(k, v)) }
+    let status = if bad == "" { "{\"code\":1}" } else { "{\"code\":2,\"message\":${quoted(bad)}}" }
+    let above = if parent == 0 { "" } else { std.text.repeat("$parent", 16) }
+    "{\"traceId\":\"$trace\",\"spanId\":\"${std.text.repeat("$own", 16)}\",\"parentSpanId\":\"$above\",\"name\":${quoted(name)},\"startTimeUnixNano\":\"$at_ns\",\"endTimeUnixNano\":\"${at_ns + ms * 1_000_000}\",\"status\":$status,\"attributes\":[$all]}"
+}
+
+/// A checkout while the bank is down.
+priv fn checkout(url: str, trace: str, order: u64, now: u64) needs { http.Client } fails { Failed } {
+    let ms: u64 = 1_000_000
+    let begin = now - 660 * ms
+    let _ = post(url, "/v1/traces", spans("shop", [traced(begin, 640, "POST /checkout", trace, 1, 0, "", [("http.response.status_code", "502")]), traced(begin + 6 * ms, 38, "SELECT cart", trace, 2, 1, "", [("db.system", "postgresql")])]))?
+    let _ = post(url, "/v1/traces", spans("pay", [traced(begin + 52 * ms, 512, "charge card", trace, 3, 1, "no answer from the bank", [("order", "$order")]),
+        traced(begin + 61 * ms, 487, "POST bank.example", trace, 4, 3, "connection refused, 3 attempts", [("http.request.header.authorization", "Bearer 9f2c81d7a4"), ("server.address", "bank.example")])]))?
+    let _ = post(url, "/v1/traces", spans("mail", [traced(begin + 580 * ms, 47, "send notice", trace, 5, 1, "", [])]))?
+    let _ = post(url, "/v1/logs", logs("pay", [
+        "{\"timeUnixNano\":\"${now - 110 * ms}\",\"severityNumber\":13,\"body\":{\"stringValue\":\"bank is slow, trying again\"},\"traceId\":\"$trace\"}",
+        "{\"timeUnixNano\":\"${now - 90 * ms}\",\"severityNumber\":17,\"body\":{\"stringValue\":\"payment failed\"},\"traceId\":\"$trace\",\"attributes\":[${attribute("order", "$order")},${attribute("card.token", "tok_4f9a22c1")}]}",
+    ]))?
+}
+
+/// How long a part takes: mostly about the same, sometimes much longer.
+priv fn some_ms(mut r: std.rand.Rng, service: str, broken: bool) -> u64 {
+    // Many near the middle, few far from it, as real lengths are.
+    let spread: f64 = 0.0
+    for _ in 0..6 { spread += r.unit() }
+    let times = std.f64.exp((spread - 3.0) * (if broken { 1.15 } else { 0.85 }))
+    let middle: f64 = if service == "search" { if broken { 42.0 } else { 34.0 } } else if broken { 520.0 } else { 96.0 }
+    std.num.max((middle * times).to_u64(), 2)
+}
+
+/// Some requests to the shop, each with a part in `pay` or `search`.
+priv fn some_requests(mut r: std.rand.Rng, now: u64, broken: bool) -> (str, str) {
+    let (front, behind): (Vec<str>, Vec<str>) = ([], [])
+    let service = if r.below(3) == 0 { "pay" } else { "search" }
+    // More at some times than at others.
+    let wave = std.f64.sin(now.to_f64() / 1_000_000_000.0 / 19.0) + 0.6 * std.f64.sin(now.to_f64() / 1_000_000_000.0 / 7.3)
+    for _ in 0..(3.6 + 1.7 * wave).to_u64() {
+        let (trace, own, ms) = (std.enc.hex_str(std.rand.stream_bytes(r.next(), 16)), std.enc.hex_str(std.rand.stream_bytes(r.next(), 8)), some_ms(mut r, service, broken))
+        let bad = broken && service == "pay" && r.below(3) > 0
+        let at = now - (ms + 20) * 1_000_000
+        let status = if bad { "2,\"message\":\"no answer from the bank\"" } else { "1" }
+        front.push("{\"traceId\":\"$trace\",\"spanId\":\"$own\",\"kind\":2,\"name\":\"${if service == "pay" { "POST /checkout" } else { "GET /search" }}\",\"startTimeUnixNano\":\"$at\",\"endTimeUnixNano\":\"${at + (ms + 12) * 1_000_000}\",\"status\":{\"code\":$status}}")
+        behind.push("{\"traceId\":\"$trace\",\"spanId\":\"${std.enc.hex_str(std.rand.stream_bytes(r.next(), 8))}\",\"parentSpanId\":\"$own\",\"kind\":2,\"name\":\"${if service == "pay" { "charge card" } else { "find" }}\",\"startTimeUnixNano\":\"${at + 4_000_000}\",\"endTimeUnixNano\":\"${at + (ms + 4) * 1_000_000}\",\"status\":{\"code\":$status}}")
+    }
+    (spans("shop", front), spans(service, behind))
+}
+
+/// How the shop did in second `s` since the recording began; before it, `s` is negative.
+/// `failed` is the second the bank went down.
+priv struct Totals { pub requests: u64 = 0, pub failed: u64 = 0 }
+
+priv fn numbers(mut t: Totals, step: u64, broken: bool, at_ns: u64) -> Vec<(str, str, bool, u64, u64)> {
+    let wave = (step % 24).to_i64() - 12
+    let high = (144 - wave * wave).to_u64()
+    t.requests += 300 + high * 2 + step * 37 % 41
+    t.failed += if broken { 19 + step * 7 % 9 } else { 0 }
+    [("checkout.failed", "{order}", true, at_ns, t.failed), ("http.requests", "{request}", true, at_ns, t.requests),
+        ("memory.used", "By", false, at_ns, (180 + step * 13 % 29) * 1_048_576), ("queue.size", "{job}", false, at_ns, 4 + high / 12 + if broken { step * 5 % 60 } else { 0 })]
+}
+
+priv fn send_numbers(url: str, begin_ns: u64, all: Vec<(str, str, bool, u64, u64)>) needs { http.Client } fails { Failed } {
+    let _ = post(url, "/v1/metrics", metrics("shop", [metric(name, unit, if sum { .Some(begin_ns) } else { .None }, [(at, v)]).replace(",\"attributes\":[${attribute("method", "GET")}]", "") for (name, unit, sum, at, v) in all]))?
+}
+
+/// Sends `RATE` logs a second until it is told to stop, and what the bank does to the shop.
+priv fn send_all(url: str, seed: u64, orders: std.sync.Mutex<Orders>) -> Result<Sent, Failed> needs { http.Client, std.sys.Clock } {
+    try {
+        let r = std.rand.seeded(seed)
+        let order: u64 = 1041
+        let out = Sent { logs: 0, refused: 0, ns: 0 }
+        let totals = Totals {}
+        // The minutes before the recording.
+        let start = wall_ns()
+        for i in 0u64..60 { send_numbers(url, start - 61_000_000_000, numbers(mut totals, i, false, start - (60 - i) * 1_000_000_000))? }
+        let begin = std.sys.Clock.now()
+        let turn: u64 = 0
+        let broken = false
+        let well_at: u64 = 0
+        while !(orders.with { mut o => o.over }) {
+            let failing = orders.with { mut o => { let f = o.fail; o.fail = false; f } }
+            if failing {
+                broken = true
+                well_at = std.sys.Clock.now() + 40_000_000_000
+                checkout(url, std.enc.hex_str(std.rand.stream_bytes(seed, 16)), order + 1, wall_ns())?
+            }
+            if broken && std.sys.Clock.now() > well_at { broken = false }
+            let status = post(url, "/v1/logs", some_logs(mut r, mut order, wall_ns()))?
+            if status == 200 { out.logs += BATCH } else { out.refused += BATCH }
+            turn += 1
+            if turn % 10 == 0 {
+                let (front, behind) = some_requests(mut r, wall_ns(), broken)
+                let _ = post(url, "/v1/traces", front)?
+                let _ = post(url, "/v1/traces", behind)?
+            }
+            if turn % (RATE / BATCH) == 0 { send_numbers(url, start - 61_000_000_000, numbers(mut totals, 60 + turn * BATCH / RATE, broken, wall_ns()))? }
+            let due = begin + turn * BATCH * 1_000_000_000 / RATE
+            let now = std.sys.Clock.now()
+            if due > now { std.sys.Clock.sleep(std.time.nanos(due - now)) }
+        }
+        out.ns = std.sys.Clock.now() - begin
+        out
+    }
+}
+
+// ---- what is written down ---------------------------------------------------
+
+/// Text and its style: 1 soft, 2 bold, 3 red, and 4 more when chosen.
+priv struct Tape { pub begin: u64, pub frames: Vec<str> = [], pub keys: Vec<str> = [], pub last: Vec<str>, pub slowest: u64 = 0, pub still: u64 = 0 }
+
+priv fn Tape.now(t: Tape) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - t.begin) / 1_000_000 }
+
+priv fn style_of(s: vt.Style) -> u64 {
+    let ink: u64 = if s.fg() == vt.Color.Indexed(1) { 3 } else if s.has_attr(vt.ATTR_DIM) { 1 } else if s.has_attr(vt.ATTR_BOLD) { 2 } else { 0 }
+    ink + if s.has_attr(vt.ATTR_REVERSE) { 4 } else { 0 }
+}
+
+/// Runs of one style as JSON, without the empty end of the line.
+priv fn runs_json(runs: Vec<(str, u64)>) -> str {
+    let last = runs.len()
+    while last > 0 && runs[last - 1].1 == 0 && runs[last - 1].0.trim() == "" { last -= 1 }
+    let out = ""
+    for i in 0..last {
+        let (text, style) = runs[i].clone()
+        if i > 0 { out.push(",") }
+        out.push("[${quoted(if i + 1 == last && style == 0 { text.trim_end() } else { text })},$style]")
+    }
+    "[$out]"
+}
+
+priv fn row_json(s: vt.Terminal, y: u64, cols: u64) -> str {
+    // One character for each cell: nothing wide is ever sent to it.
+    let text = [c for c in s.row_text(y).chars()]
+    let runs: Vec<(str, u64)> = []
+    for x in 0..cols {
+        let c = ""
+        if x < text.len() { std.text.push_char(mut c, text[x]) } else { c = " " }
+        let style = style_of(s.style_at(y, x))
+        if !runs.is_empty() && runs[runs.len() - 1].1 == style { runs[runs.len() - 1].0.push(c) } else { runs.push((c, style)) }
+    }
+    runs_json(runs)
+}
+
+/// Writes down the lines that changed.
+priv fn Tape.show(mut t: Tape, rows: Vec<str>) needs { std.sys.Clock } {
+    let changed = ""
+    for y in 0..rows.len() {
+        if t.last[y] == rows[y] { continue }
+        if changed != "" { changed.push(",") }
+        changed.push("[$y,${rows[y]}]")
+    }
+    if changed == "" { return }
+    t.frames.push("[${t.now()},[$changed]]")
+    t.last = rows.clone()
+}
+
+priv fn Tape.watch(mut t: Tape, mut term: Term, ms: u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while true {
+        let _ = term.pump(15)
+        if term.screen.has_dirty() { t.show([row_json(term.screen, y, term.cols) for y in 0..term.rows]); term.screen.clear_dirty() }
+        if std.sys.Clock.now() >= end { return }
+    }
+}
+
+priv fn Tape.press(mut t: Tape, mut term: Term, key: str, name: str, after: u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    t.keys.push("[${t.now()},${quoted(name)}]")
+    term.keys(key)
+    t.watch(mut term, after)
+}
+
+/// Presses a key and notes how long the screen took to answer it.
+priv fn Tape.answered(mut t: Tape, mut term: Term, key: str, name: str, want: str, after: u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Failed } {
+    must(!any_has(term.lines(), want), "$want is there before $name")?
+    t.keys.push("[${t.now()},${quoted(name)}]")
+    term.keys(key)
+    t.slowest = std.num.max(t.slowest, term.sees(want)?)
+    t.watch(mut term, after)
+}
+
+priv fn person(mut t: Tape, mut term: Term, orders: std.sync.Mutex<Orders>, move bank: Server) needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Process } fails { Failed } {
+    { errdefer bank.kill(); t.watch(mut term, 2_000) }
+    bank.kill()
+    orders.with { mut o => o.fail = true }
+    t.watch(mut term, 1_300)
+    // The error is long gone from the screen. One key brings it back.
+    t.answered(mut term, "e", "e", "payment failed", 1_300)?
+    t.answered(mut term, "\r", "Enter", "message", 1_700)?
+    t.answered(mut term, "\r", "Enter", "SELECT cart", 1_300)?
+    for _ in 0..3 { t.press(mut term, "j", "j", 280) }
+    t.still = t.now()
+    t.watch(mut term, 900)
+    t.answered(mut term, "\r", "Enter", "connection refused", 2_000)?
+    for wait in [350u64, 350, 350] { t.press(mut term, "\u{1b}", "Esc", wait) }
+    t.answered(mut term, "3", "3", "http.requests", 1_900)?
+    t.answered(mut term, "\r", "Enter", "points", 2_400)?
+    t.press(mut term, "\u{1b}", "Esc", 400)
+    t.answered(mut term, "4", "4", "LAST OUTAGES", 2_600)?
+    t.keys.push("[${t.now()},\"q\"]")
+    term.keys("q")
+    must(term.wait()? == 0, "it ended badly")?
+}
+
+// ---- the tools of an agent --------------------------------------------------
+
+priv struct Pages { pub cols: u64, pub lines: Vec<Vec<(str, u64)>> = [] }
+
+priv fn Pages.add(mut p: Pages, mut t: Tape, text: str, style: u64) {
+    let all = [c for c in text.chars()]
+    let cut = ""
+    for i in 0..std.num.min(all.len(), p.cols) { std.text.push_char(mut cut, all[i]) }
+    p.lines.push([(cut, style)])
+}
+
+priv fn Pages.shown(p: Pages, rows: u64) -> Vec<str> { [if y < p.lines.len() { runs_json(p.lines[y]) } else { "[]" } for y in 0..rows] }
+
+/// Calls a tool, writes the call and then `lines` of its answer.
+priv fn Agent.used(mut a: Agent, mut t: Tape, mut p: Pages, rows: u64, tool: str, arguments: str, told: str, lines: |std.json.Value| -> Vec<(str, u64)>) -> std.json.Value needs { std.sys.Clock } fails { Failed } {
+    p.add(mut t, "> $tool $told", 2)
+    t.show(p.shown(rows))
+    let start = std.sys.Clock.now()
+    let answer = parsed(a.good(tool, arguments)?)?
+    let took = (std.sys.Clock.now() - start) / 1_000_000
+    pause(450)
+    let all = lines(answer)
+    must(!all.is_empty(), "$tool found nothing: ${cut(std.text.show(answer))}")?
+    for (text, style) in all { p.add(mut t, text, style) }
+    p.add(mut t, "  $took ms", 1)
+    t.show(p.shown(rows))
+    pause(1_500)
+    answer
+}
+
+priv fn padded(text: str, wide: u64) -> str { "$text${std.text.repeat(" ", wide.saturating_sub(text.len()))}" }
+
+priv fn found_spans(v: std.json.Value) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for s in items_at(v, "spans.spans") {
+        let ms = ((number(text_at(s, "end_ns")) ?? 0) - (number(text_at(s, "start_ns")) ?? 0)) / 1_000_000
+        out.push(("  ${padded(text_at(s, "service"), 5)} ${padded(text_at(s, "name"), 18)} $ms ms", if text_at(s, "status") == "2" { 3 } else { 0 }))
+    }
+    out
+}
+
+priv fn agent(program: str, folder: str, mut t: Tape, cols: u64, rows: u64) needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    let p = Pages { cols }
+    t.show(p.shown(rows))
+    pause(300)
+    p.add(mut t, "devour mcp: the tools an agent can use", 1)
+    let a = Agent.start(program, folder, false)?
+    {
+        errdefer a.kill()
+        let errors = a.used(mut t, mut p, rows, "list_errors", "{}", "") { v => [("  ${padded(text_at(l, "service"), 5)} ${text_at(l, "body")}", 3) for l in items_at(v, "logs.logs")] }?
+        let id = text_at(errors, "logs.logs.0.trace_id")
+        let _ = a.used(mut t, mut p, rows, "get_trace", "{\"trace_id\":${quoted(id)}}", "${id[0..8]}...") { v => found_spans(v) }?
+        let _ = a.used(mut t, mut p, rows, "list_incidents", "{}", "") { v => [("  ${padded(text_at(x, "check"), 5)} down: ${text_at(x, "reason")}", 3) for x in items_at(v, "incidents")] }?
+        pause(900)
+    }
+    a.end()?
+}
+
+// ---- both together ----------------------------------------------------------
+
+priv fn target(name: str, url: str) -> str { "{\"name\":\"$name\",\"url\":\"$url/\",\"every_seconds\":1,\"timeout_ms\":500,\"fail_after\":1,\"expect_status\":404}" }
+
+/// A recording as JSON.
+priv fn take(program: str, root: str, cols: u64, rows: u64) -> str needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    let folder = "$root/demo$cols"
+    let other = Server.start(program, "$folder-other")?
+    let out = ""
+    {
+        errdefer other.kill()
+        let bank = Server.start(program, "$folder-bank")?
+        let s = {
+            errdefer bank.kill()
+            let settings = "$root/uptime$cols.json"
+            std.sys.Fs.write(settings, std.bytes.of_str("{\"checks\":[${target("shop", other.url)},${target("search", other.url)},${target("bank", bank.url)}],\"allow_private_addresses\":true}")) ?? ()
+            Server.start_with(program, folder, ["--uptime", settings])?
+        }
+        out = { errdefer s.kill(); record(program, folder, s.url.clone(), move bank, cols, rows)? }
+        s.end()?
+    }
+    other.end()?
+    out
+}
+
+priv fn record(program: str, folder: str, url: str, move bank: Server, cols: u64, rows: u64) -> str needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    let orders = std.sync.Mutex.new(Orders {})
+    let tape = Tape { begin: 0, last: ["" for _ in 0..rows] }
+    let (played, sent) = scope {
+        let sending = fork { send_all(url, 5, orders) }
+        let played = try play(program, folder, mut tape, orders, move bank, cols, rows)
+        orders.with { mut o => o.over = true }
+        (played, sending.join())
+    }
+    let _ = std.sync.Mutex.into_inner(move orders)
+    played?
+    let sent = match sent { .Ok(r) => r?, .Err(_) => fail Failed { message: "the sender broke down" } }
+    must(sent.refused == 0, "${sent.refused} logs were refused")?
+    let rate = sent.logs * 1_000_000_000 / sent.ns
+    std.sys.Stdio.eprintln("$cols x $rows: ${tape.now()} ms, ${tape.frames.len()} changes, $rate logs a second, keys answered within ${tape.slowest} ms")
+    let frames = ""
+    for f in tape.frames { if frames != "" { frames.push(",") }; frames.push(f) }
+    let keys = ""
+    for k in tape.keys { if keys != "" { keys.push(",") }; keys.push(k) }
+    "{\"rate\":$rate,\"slowest\":${tape.slowest},\"cols\":$cols,\"rows\":$rows,\"frames\":[$frames],\"keys\":[$keys],\"still\":${tape.still},\"end\":${tape.now()}}"
+}
+
+priv fn play(program: str, folder: str, mut tape: Tape, orders: std.sync.Mutex<Orders>, move bank: Server, cols: u64, rows: u64) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let term = {
+        errdefer bank.kill()
+        pause(1_500)
+        Term.start(program, ["tui", "--data-dir", folder.clone()], cols, rows, [])?
+    }
+    {
+        errdefer term.kill()
+        // The mouth is drawn on the page itself, by the same code; the recording begins after it.
+        let begun = try term.until("the head") { l => l[0].contains("DEVOUR") }
+        if begun is .Err(e) { bank.kill(); fail e }
+        tape.begin = std.sys.Clock.now()
+        person(mut tape, mut term, orders, move bank)?
+    }
+    term.kill()
+    agent(program, folder, mut tape, cols, rows)?
+}
+
+pub fn record_demo(program: str, root: str, file: str) -> bool needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let made = try {
+        let wide = take(program, root, 84, 20)?
+        let narrow = take(program, root, 40, 18)?
+        "[$wide,$narrow]"
+    } catch { e => { std.sys.Stdio.eprintln("FAIL demo: ${e.message}"); return false } }
+    let packed = std.enc.base64_str(std.compress.deflate.deflate_level(std.bytes.of_str(made), 9), .Standard)
+    if (try std.sys.Fs.write(file, std.bytes.of_str(packed))).is_err() { std.sys.Stdio.eprintln("cannot write $file"); return false }
+    std.sys.Stdio.eprintln("${packed.len()} bytes")
+    true
+}
+
+/// Lets the made-up shop run for `seconds` in `folder`, to look at it by hand.
+pub fn run_shop(program: str, root: str, folder: str, seconds: u64) -> bool needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    told("the shop", try shop_open(program, root, folder, seconds))
+}
+
+priv fn shop_open(program: str, root: str, folder: str, seconds: u64) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let other = Server.start(program, "$root/other")?
+    let settings = "$root/shop.json"
+    let alert = "{\"name\":\"payments fail\",\"metric\":\"checkout.failed\",\"above\":5,\"every_seconds\":1}"
+    std.sys.Fs.write(settings, std.bytes.of_str("{\"checks\":[${target("shop", other.url)},${target("bank", "http://127.0.0.1:1")}],\"alerts\":[$alert,{\"name\":\"errors\",\"severity\":\"error\",\"at_least\":100}],\"allow_private_addresses\":true}")) ?? ()
+    let s = match move (try Server.start_with(program, folder, ["--uptime", settings])) { .Ok(s) => move s, .Err(e) => { other.kill(); fail e } }
+    let orders = std.sync.Mutex.new(Orders {})
+    let url = s.url.clone()
+    let sent = scope {
+        let sending = fork { send_all(url, 5, orders) }
+        pause(4_000)
+        // The bank goes away for a while, again and again.
+        for _ in 0..seconds / 90 + 1 { pause(50_000); orders.with { mut o => o.fail = true }; pause(40_000) }
+        orders.with { mut o => o.over = true }
+        sending.join()
+    }
+    let _ = std.sync.Mutex.into_inner(move orders)
+    s.kill()
+    other.kill()
+    if sent is .Ok(r) { let _ = r? }
+}

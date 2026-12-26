@@ -1,0 +1,1060 @@
+/// A grin in 3D, in black and white grain: bare bone, black gaps, dotted gums.
+///
+/// Each frame builds the mouth from a few curves, puts it in a buffer of
+/// positions and normals, and then decides for every pixel: white or black. The
+/// decision is a dither, and forms crumble into grains where they end.
+namespace grin
+
+@derive(Copy)
+struct V { x: f32, y: f32, z: f32 }
+
+fn v(x: f32, y: f32, z: f32) -> V { V { x, y, z } }
+fn sub(a: V, b: V) -> V { v(a.x - b.x, a.y - b.y, a.z - b.z) }
+fn cross(a: V, b: V) -> V { v(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+fn dot(a: V, b: V) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn unit(a: V) -> V {
+    let n = std.f32.sqrt(dot(a, a))
+    if n < 0.000001 { v(0.0, 0.0, 1.0) } else { v(a.x / n, a.y / n, a.z / n) }
+}
+fn mix(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+fn clamp01(x: f32) -> f32 { std.f32.min(1.0, std.f32.max(0.0, x)) }
+fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let k = clamp01((x - a) / (b - a))
+    k * k * (3.0 - 2.0 * k)
+}
+
+// ---- noise -----------------------------------------------------------------
+
+/// The same 32 bits as an unsigned number.
+@overflow(wrap)
+fn bits(x: i32) -> u32 { if x < 0 { 0 - (0 - x).to_u32() } else { x.to_u32() } }
+
+@overflow(wrap)
+fn hash(x: i32, y: i32) -> f32 {
+    let n = bits(x) * 374761393 + bits(y) * 668265263
+    n = (n ^ (n >> 13)) * 1274126177
+    ((n ^ (n >> 16)) & 0xffff).to_f32() / 65535.0
+}
+
+fn noise(x: f32, y: f32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let u = smooth(0.0, 1.0, x - fx)
+    let w = smooth(0.0, 1.0, y - fy)
+    mix(mix(hash(ix, iy), hash(ix + 1, iy), u), mix(hash(ix, iy + 1), hash(ix + 1, iy + 1), u), w)
+}
+
+// ---- the shape -------------------------------------------------------------
+
+/// How the mouth stands in this frame.
+@derive(Copy)
+struct Pose { open: f32, sy: f32, cy: f32, sp: f32, cp: f32, sr: f32, cr: f32, dx: f32, dy: f32, grow: f32 }
+
+/// Along the mouth `t` goes from -1 to 1. The middle is nearly flat; from there
+/// both lines climb to one sharp point at each corner, like a boat.
+fn rise(a: f32, from: f32, bend: f32) -> f32 {
+    if a <= from { 0.0 } else { std.f32.pow((a - from) / (1.0 - from), bend) }
+}
+fn top_y(t: f32) -> f32 { let a = std.f32.abs(t); 0.46 + 0.05 * a + 1.02 * rise(a, 0.24, 1.75) }
+fn low_y(t: f32) -> f32 { let a = std.f32.abs(t); -0.70 + 0.05 * a + 2.18 * rise(a, 0.36, 1.18) }
+fn bite_y(t: f32) -> f32 { mix(low_y(t), top_y(t), 0.40) }
+
+/// How far the jaws are apart at `t`.
+fn apart(p: Pose, t: f32) -> f32 { p.open * std.f32.max(0.0, 1.0 - t * t) }
+
+/// A point of the mouth: around the arc, at height `y`, `out` in front of it.
+fn place(t: f32, y: f32, out: f32) -> V {
+    // A deep horseshoe, as a real jaw is: from the side it has a front and a back.
+    let a = t * 1.24
+    v(std.f32.sin(a) * (2.60 + out), y, std.f32.cos(a) * (2.25 + out) - 1.35)
+}
+
+// ---- drawing into the buffer -------------------------------------------------
+
+/// Floats for each pixel: depth, normal, two pen coordinates, material.
+const CELL: u64 = 7
+const BONE: f32 = 1.0
+const GUM: f32 = 2.0
+const DARK: f32 = 3.0
+const BAR: f32 = 4.0
+const CHIP: f32 = 5.0
+const DAY: f32 = 6.0
+
+@derive(Copy)
+struct Dot { at: V, n: V, u: f32, w: f32 }
+
+struct Paper { w: u64, h: u64, zoom: f32, pose: Pose }
+
+fn turn(p: Pose, a: V) -> V {
+    let g = v(a.x * p.grow, a.y * p.grow, a.z * p.grow)
+    let r = v(g.x * p.cr - g.y * p.sr, g.x * p.sr + g.y * p.cr, g.z)
+    let q = v(r.x * p.cy + r.z * p.sy, r.y, r.z * p.cy - r.x * p.sy)
+    v(q.x, q.y * p.cp - q.z * p.sp, q.y * p.sp + q.z * p.cp)
+}
+
+const EYE: f32 = 6.4
+/// Teeth of the upper jaw. The lower one has one more, in the gaps.
+const TEETH: f32 = 14.0
+
+/// Where a turned point lands, and one over its distance.
+fn shot(s: Paper, a: V) -> V {
+    let k = 1.0 / (EYE - a.z)
+    v(s.w.to_f32() * 0.5 + (a.x + s.pose.dx) * k * s.zoom, s.h.to_f32() * 0.5 - (a.y + s.pose.dy) * k * s.zoom, k)
+}
+
+fn tri(s: Paper, mut buf: [f32], a: Dot, b: Dot, c: Dot, mat: f32) {
+    let pa = shot(s, a.at)
+    let pb = shot(s, b.at)
+    let pc = shot(s, c.at)
+    let area = (pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x)
+    if std.f32.abs(area) < 0.0001 { return }
+    let x0 = std.f32.max(0.0, std.f32.floor(std.f32.min(pa.x, std.f32.min(pb.x, pc.x))))
+    let y0 = std.f32.max(0.0, std.f32.floor(std.f32.min(pa.y, std.f32.min(pb.y, pc.y))))
+    let x1 = std.f32.min(s.w.to_f32() - 1.0, std.f32.max(pa.x, std.f32.max(pb.x, pc.x)))
+    let y1 = std.f32.min(s.h.to_f32() - 1.0, std.f32.max(pa.y, std.f32.max(pb.y, pc.y)))
+    if x1 < x0 || y1 < y0 { return }
+    let inv = 1.0 / area
+    let sb = (pc.y - pa.y) * inv
+    let sc = -(pb.y - pa.y) * inv
+    let from = x0.to_u64()
+    let to = x1.to_u64()
+    for yi in y0.to_u64()..=y1.to_u64() {
+        let x = x0 + 0.5 - pa.x
+        let y = yi.to_f32() + 0.5 - pa.y
+        let kb = x * sb - y * (pc.x - pa.x) * inv
+        let kc = x * sc + y * (pb.x - pa.x) * inv
+        let i = (yi * s.w + from) * CELL
+        for _ in from..=to {
+            let ka = 1.0 - kb - kc
+            if ka >= -0.001 && kb >= -0.001 && kc >= -0.001 {
+                let z = ka * pa.z + kb * pb.z + kc * pc.z
+                if z > buf[i] {
+                    buf[i] = z
+                    buf[i + 1] = ka * a.n.x + kb * b.n.x + kc * c.n.x
+                    buf[i + 2] = ka * a.n.y + kb * b.n.y + kc * c.n.y
+                    buf[i + 3] = ka * a.n.z + kb * b.n.z + kc * c.n.z
+                    buf[i + 4] = ka * a.u + kb * b.u + kc * c.u
+                    buf[i + 5] = ka * a.w + kb * b.w + kc * c.w
+                    buf[i + 6] = mat
+                }
+            }
+            kb += sb
+            kc += sc
+            i += CELL
+        }
+    }
+}
+
+const ROWS: u64 = 9
+const COLS: u64 = 15
+struct Sheet { dots: [Dot; 135] }
+
+fn empty_sheet() -> Sheet {
+    let d = Dot { at: v(0.0, 0.0, 0.0), n: v(0.0, 0.0, 1.0), u: 0.0, w: 0.0 }
+    Sheet { dots: [d; 135] }
+}
+
+/// Turns the sheet to the viewer, finds its normals from its own neighbours,
+/// and draws it.
+fn draw(s: Paper, mut buf: [f32], mut sheet: Sheet, mat: f32, down_first: bool) {
+    for i in 0..ROWS * COLS { sheet.dots[i].at = turn(s.pose, sheet.dots[i].at) }
+    for r in 0..ROWS {
+        for c in 0..COLS {
+            let up = sheet.dots[(if r == 0 { 0 } else { r - 1 }) * COLS + c].at
+            let down = sheet.dots[std.num.min(r + 1, ROWS - 1) * COLS + c].at
+            let left = sheet.dots[r * COLS + (if c == 0 { 0 } else { c - 1 })].at
+            let right = sheet.dots[r * COLS + std.num.min(c + 1, COLS - 1)].at
+            // Rows of the lower jaw run upward, so their inside would face out.
+            let rise = if down_first { sub(down, up) } else { sub(up, down) }
+            sheet.dots[r * COLS + c].n = unit(cross(sub(right, left), rise))
+        }
+    }
+    for r in 0..ROWS - 1 {
+        for c in 0..COLS - 1 {
+            let i = r * COLS + c
+            tri(s, mut buf, sheet.dots[i], sheet.dots[i + 1], sheet.dots[i + COLS], mat)
+            tri(s, mut buf, sheet.dots[i + 1], sheet.dots[i + COLS + 1], sheet.dots[i + COLS], mat)
+        }
+    }
+}
+
+/// One tooth between `t0` and `t1`. Every tooth ends in a point, and the points of
+/// one jaw go between those of the other, so the closed bite is a zigzag. The
+/// upper canines are fangs: longer, narrower, and in front.
+fn tooth(s: Paper, mut buf: [f32], t0: f32, t1: f32, upper: bool, id: i32) {
+    let sheet = empty_sheet()
+    let mid = (t0 + t1) * 0.5
+    let half = (t1 - t0) * 0.5
+    let odd = hash(id, 7) - 0.5
+    let lean = (hash(id, 8) - 0.5) * 0.34
+    let gap = apart(s.pose, mid)
+    let side = std.f32.abs(mid)
+    let full = top_y(mid) - low_y(mid)
+    let fang = if upper { smooth(0.29, 0.32, side) * (1.0 - smooth(0.41, 0.44, side)) } else { 0.0 }
+    let root = if upper { top_y(mid) + gap * 0.42 - 0.03 } else { low_y(mid) - gap * 0.58 + 0.03 }
+    let point = full * (0.105 + 0.03 * odd + 0.20 * fang)
+    let line = bite_y(mid) + (if upper { gap * 0.42 + 0.010 } else { -gap * 0.58 - 0.010 })
+    let slope = (bite_y(mid + 0.02) - bite_y(mid - 0.02)) / 0.04
+    for r in 0..ROWS {
+        let k = r.to_f32() / 8.0 // 0 at the root, 1 at the edge
+        let wide = (if upper { mix(0.80, 1.0, smooth(0.0, 0.55, k)) } else { mix(0.92, 1.0, smooth(0.0, 0.5, k)) }) * (1.0 + fang * 0.30 * (1.0 - k) - fang * 0.40 * smooth(0.62, 1.0, k))
+        for c in 0..COLS {
+            let q = c.to_f32() / 14.0 * 2.0 - 1.0
+            let t = mid + half * (q * wide + lean * 0.3 * k * (1.0 - std.f32.abs(q))) * 0.975
+            // The edge: lowest at the point, which is a little off the middle.
+            let off = clamp01(std.f32.abs(q - lean) / (1.0 + std.f32.abs(lean)))
+            let zig = point * (2.0 * std.f32.pow(off, 1.25 - fang * 0.25) - 1.0)
+            let edge = line + (if upper { zig - fang * full * 0.11 } else { -zig })
+            let y = mix(root, edge + slope * (t - mid), k)
+            let corner = std.f32.abs(q)
+            let round = std.f32.sqrt(std.f32.max(0.0, 1.0 - corner * corner * corner * 0.985))
+            let belly = 0.17 * round * (0.60 + 0.40 * std.f32.sin(k * 2.6)) * (1.0 - 0.42 * k) + fang * 0.09
+            sheet.dots[r * COLS + c] = Dot { at: place(t, y, belly - 0.05), n: v(0.0, 0.0, 1.0), u: id.to_f32() * 10.0 + t, w: k }
+        }
+    }
+    draw(s, mut buf, mut sheet, BONE, !upper)
+}
+
+/// Where tooth `i` of `n` begins. Those in front are wider.
+fn seam(i: f32, n: f32) -> f32 {
+    let q = i / n * 2.0 - 1.0
+    0.86 * q * (1.20 - 0.20 * q * q)
+}
+
+/// The gum over the roots. Its rim hangs between the teeth.
+fn gums(s: Paper, mut buf: [f32], upper: bool, teeth: f32) {
+    let shift: f32 = if upper { 0.0 } else { 0.5 }
+    let parts: u64 = 14
+    for part in 0..parts {
+        let sheet = empty_sheet()
+        for c in 0..COLS {
+            let t = mix(-1.0, 1.0, (part.to_f32() + c.to_f32() / 14.0) / parts.to_f32())
+            let gap = apart(s.pose, t)
+            // 0 in the middle of a tooth, 1 between two.
+            let near = 1.0
+            let i: f32 = 0.0
+            while i <= teeth + 1.0 {
+                near = std.f32.min(near, std.f32.abs(t - seam(i - shift, teeth)) * teeth * 0.95)
+                i += 1.0
+            }
+            let hang = 1.0 - clamp01(near)
+            let full = top_y(t) - low_y(t)
+            let outer = if upper { top_y(t) + gap * 0.42 } else { low_y(t) - gap * 0.58 }
+            let deep = full * (if std.f32.abs(t) > 0.84 { mix(0.32, 0.52, smooth(0.84, 0.90, std.f32.abs(t))) } else if upper { 0.15 + 0.20 * hang * hang } else { 0.14 + 0.20 * hang * hang })
+            let rough = (noise(t * 31.0, if upper { 2.0 } else { 5.0 }) - 0.5) * 0.05 * (1.0 - t * t)
+            for r in 0..ROWS {
+                // Three rows run from the back over the ridge, the others down the front
+                // to the rim, so the gum is a thick bar and not a skin.
+                let k = r.to_f32() / 8.0
+                let front = clamp01((k - 0.30) / 0.70)
+                let over = clamp01(k / 0.30)
+                let sign: f32 = if upper { 1.0 } else { -1.0 }
+                let thin = std.f32.min(1.0, full * 1.5)
+                let y = outer + sign * (rough * (1.0 - front) + 0.07 * std.f32.sin(over * 2.4) * thin - deep * front - 0.16 * (1.0 - over) * thin)
+                let bulge = if k < 0.30 { mix(-0.46, 0.04, smooth(0.0, 1.0, over)) * thin } else { 0.04 + 0.15 * std.f32.sin(front * 2.6) * thin }
+                sheet.dots[r * COLS + c] = Dot { at: place(t, y, bulge), n: v(0.0, 0.0, 1.0), u: 900.0 + t * 40.0, w: if k < 0.30 { 0.16 + 0.1 * over } else { front } }
+            }
+        }
+        draw(s, mut buf, mut sheet, GUM, !upper)
+    }
+}
+
+/// The back of the mouth. It is deep inside, so a turned head shows the inner side
+/// of the far teeth.
+fn throat(s: Paper, mut buf: [f32]) {
+    let sheet = empty_sheet()
+    for r in 0..ROWS {
+        for c in 0..COLS {
+            let t = c.to_f32() / 7.0 - 1.0
+            let k = r.to_f32() / 8.0
+            let gap = apart(s.pose, t)
+            let y = mix(top_y(t) + gap * 0.42, low_y(t) - gap * 0.58, k)
+            let deep = 1.5 * (1.0 - t * t) * std.f32.sin(k * 3.1416)
+            sheet.dots[r * COLS + c] = Dot { at: place(t * 0.99, y, -0.42 - deep), n: v(0.0, 0.0, 1.0), u: 0.0, w: k }
+        }
+    }
+    draw(s, mut buf, mut sheet, DARK, false)
+}
+
+fn quad(s: Paper, mut buf: [f32], a: V, b: V, c: V, d: V, mat: f32, long: f32) {
+    let n = unit(cross(sub(b, a), sub(a, d)))
+    let da = Dot { at: a, n, u: 0.0, w: 0.0 }
+    let db = Dot { at: b, n, u: long, w: 0.0 }
+    let dc = Dot { at: c, n, u: long, w: 1.0 }
+    let dd = Dot { at: d, n, u: 0.0, w: 1.0 }
+    tri(s, mut buf, da, db, dc, mat)
+    tri(s, mut buf, da, dc, dd, mat)
+}
+
+/// The corners of a box.
+@derive(Copy)
+struct Frame { at: V, ax: V, ay: V, az: V }
+
+fn scale(a: V, k: f32) -> V { v(a.x * k, a.y * k, a.z * k) }
+
+fn Frame.at(f: Frame, i: f32, j: f32, k: f32) -> V {
+    v(
+        f.at.x + f.ax.x * i + f.ay.x * j + f.az.x * k,
+        f.at.y + f.ax.y * i + f.ay.y * j + f.az.y * k,
+        f.at.z + f.ax.z * i + f.ay.z * j + f.az.z * k,
+    )
+}
+
+/// A box, for the bars of a trace and for what is left of them.
+fn block(s: Paper, mut buf: [f32], at: V, long: f32, thick: f32, spin: f32, yaw: f32, mat: f32) {
+    let ax = unit(v(std.f32.cos(yaw), std.f32.sin(spin) * 0.3, -std.f32.sin(yaw)))
+    let ay = unit(v(-std.f32.sin(spin) * 0.3, std.f32.cos(spin), std.f32.sin(spin)))
+    let az = unit(cross(ax, ay))
+    let ay = cross(az, ax)
+    let f = Frame { at, ax: scale(ax, long), ay: scale(ay, thick), az: scale(az, thick) }
+    let n = long * 13.0
+    quad(s, mut buf, f.at(-1.0, 1.0, 1.0), f.at(1.0, 1.0, 1.0), f.at(1.0, -1.0, 1.0), f.at(-1.0, -1.0, 1.0), mat, n)
+    quad(s, mut buf, f.at(1.0, 1.0, -1.0), f.at(-1.0, 1.0, -1.0), f.at(-1.0, -1.0, -1.0), f.at(1.0, -1.0, -1.0), mat, n)
+    quad(s, mut buf, f.at(-1.0, 1.0, -1.0), f.at(1.0, 1.0, -1.0), f.at(1.0, 1.0, 1.0), f.at(-1.0, 1.0, 1.0), mat, n)
+    quad(s, mut buf, f.at(-1.0, -1.0, 1.0), f.at(1.0, -1.0, 1.0), f.at(1.0, -1.0, -1.0), f.at(-1.0, -1.0, -1.0), mat, n)
+    quad(s, mut buf, f.at(1.0, 1.0, 1.0), f.at(1.0, 1.0, -1.0), f.at(1.0, -1.0, -1.0), f.at(1.0, -1.0, 1.0), mat, 0.4)
+    quad(s, mut buf, f.at(-1.0, 1.0, -1.0), f.at(-1.0, 1.0, 1.0), f.at(-1.0, -1.0, 1.0), f.at(-1.0, -1.0, -1.0), mat, 0.4)
+}
+
+// ---- ink ---------------------------------------------------------------------
+
+/// Ordered dither, 0 to 1, in an 8 by 8 pattern.
+fn bayer(x: u64, y: u64) -> f32 {
+    let q = x ^ y
+    let n = ((q & 1) << 5) | ((y & 1) << 4) | ((q & 2) << 2) | ((y & 2) << 1) | ((q & 4) >> 1) | ((y & 4) >> 2)
+    (n.to_f32() + 0.5) / 64.0
+}
+
+/// Grain: an ordered dither, broken by noise that changes a few times a second.
+fn grain(x: u64, y: u64, step: i32) -> f32 {
+    let fine = bayer(x, y)
+    let loose = hash(x.to_i32() + step * 37, y.to_i32() - step * 13)
+    clamp01(fine * 0.62 + loose * 0.38)
+}
+
+// ---- the eye -------------------------------------------------------------------
+
+/// Where an eye looks (-1 to 1 each way, down is positive), how far its lids are
+/// open, how wide its pupil is, and how sore it is.
+@derive(Copy)
+struct Eye { look_x: f32, look_y: f32, lid: f32, pupil: f32, sore: f32, id: f32 }
+
+/// What to paint: how bright, and whether it is blood. Below zero is nothing.
+@derive(Copy)
+struct Paint { tone: f32, red: bool }
+
+/// One eye at `dx`, `dy` in units of the radius of its ball. It is a real ball:
+/// the iris turns with it and gets narrow at the side, the lid throws a shadow, and
+/// the reflections stay where the lamp is.
+fn eye(e: Eye, dx: f32, dy: f32) -> Paint {
+    let none = Paint { tone: -1.0, red: false }
+    let across = dx / 1.46
+    if across <= -1.0 || across >= 1.0 { return none }
+    let arch = std.f32.pow(1.0 - across * across, 0.80)
+    let tilt = 0.10 * across
+    let upper = mix(0.24, -0.86, e.lid) * arch + tilt
+    let lower = mix(0.24, 0.60, 0.3 + 0.7 * e.lid) * arch + tilt
+    if dy < upper {
+        // The lid above: a dark line of lashes, then skin with one crease.
+        let up = upper - dy
+        if up > 0.52 * arch + 0.05 { return none }
+        let crease = (up - 0.20 * arch - 0.02) / 0.035
+        let lash = 1.0 - smooth(0.03, 0.09, up)
+        return Paint { tone: 0.52 - 0.95 * up - 0.45 * std.f32.exp(-crease * crease) - 0.9 * lash + 0.12 * noise(dx * 9.0 + e.id, dy * 9.0), red: false }
+    }
+    if dy > lower {
+        let low = dy - lower
+        if low > 0.40 * arch + 0.03 { return none }
+        let bag = (low - 0.17 * arch) / 0.04
+        return Paint { tone: 0.44 - 1.15 * low - 0.22 * std.f32.exp(-bag * bag) + 0.10 * noise(dx * 8.0 + e.id, dy * 8.0), red: false }
+    }
+    let d = dx * dx + dy * dy
+    if d >= 1.0 {
+        // The corners, wet and in the shade.
+        return Paint { tone: 0.26 + 0.2 * noise(dx * 11.0, dy * 11.0), red: false }
+    }
+    let nz = std.f32.sqrt(1.0 - d)
+    // Undo the turn of the ball, to see which part of it is here.
+    let yaw = e.look_x * 0.62
+    let pitch = e.look_y * 0.46
+    let x = dx * std.f32.cos(yaw) - nz * std.f32.sin(yaw)
+    let z = dx * std.f32.sin(yaw) + nz * std.f32.cos(yaw)
+    let y = dy * std.f32.cos(pitch) - z * std.f32.sin(pitch)
+    let depth = dy * std.f32.sin(pitch) + z * std.f32.cos(pitch)
+    let far = if depth > 0.0 { std.f32.sqrt(x * x + y * y) } else { 1.0 }
+    let lit = std.f32.max(0.0, -0.38 * dx - 0.55 * dy + 0.74 * nz)
+    let shade = 0.30 + 0.70 * smooth(0.0, 0.34, dy - upper)
+    // The lamp, and its faint second image.
+    let wx = (dx + 0.27) / 0.15
+    let wy = (dy + 0.30) / 0.11
+    if wx * wx * wx * wx + wy * wy * wy * wy < 1.0 && e.lid > 0.45 { return Paint { tone: 1.4, red: false } }
+    let gx = (dx - 0.24) / 0.05
+    let gy = (dy - 0.27) / 0.05
+    if gx * gx + gy * gy < 1.0 { return Paint { tone: 0.92, red: false } }
+    let pupil = 0.13 + 0.17 * e.pupil
+    if far < pupil { return Paint { tone: -0.5, red: false } }
+    let turn = std.f32.atan2(y, x)
+    if far < 0.50 {
+        // Fibres run outward; a bright collar sits around the pupil, a dark ring outside.
+        let k = (far - pupil) / (0.50 - pupil)
+        let fibre = noise(turn * 8.0 + e.id, far * 5.0) * 0.5 + noise(turn * 25.0 + e.id, far * 8.0) * 0.5
+        let collar = (k - 0.24) / 0.13
+        let glow = std.f32.max(0.0, 0.62 * x + 0.80 * y) / 0.5
+        let tone = 0.10 + 0.66 * fibre + 0.20 * std.f32.exp(-collar * collar) + 0.34 * glow - 0.62 * smooth(0.70, 1.0, k) - 0.30 * (1.0 - smooth(0.0, 0.12, k))
+        return Paint { tone: tone * shade, red: false }
+    }
+    let wander = turn * 7.0 + 1.9 * noise(far * 9.0 + e.id, turn * 2.0)
+    // Near the middle of its range the noise is steep, so this gives thin lines.
+    let vein = std.f32.abs(noise(wander + e.id * 3.0, far * 5.0) - 0.5)
+    let thin = 0.012 + 0.026 * e.sore * smooth(0.55, 1.0, far)
+    let white = (0.46 + 0.66 * lit - 0.50 * (1.0 - nz) * (1.0 - nz)) * shade - 0.40 * (1.0 - smooth(0.50, 0.56, far))
+    if vein < thin && far > 0.60 { return Paint { tone: if e.sore > 0.3 { 0.95 * shade } else { white - 0.45 }, red: e.sore > 0.3 } }
+    Paint { tone: white, red: false }
+}
+
+fn put(mut out: [u8], i: u64, r: u8, g: u8, b: u8) {
+    out[i * 4] = r
+    out[i * 4 + 1] = g
+    out[i * 4 + 2] = b
+    out[i * 4 + 3] = 255
+}
+
+fn ink(s: Paper, buf: [f32], mut out: [u8], step: i32, watcher: Eye) {
+    let light = unit(v(-0.42, 0.62, 0.72))
+    // The eye sits deep in the mouth and turns with the head.
+    let socket = shot(s, turn(s.pose, v(0.0, -0.20, 0.05)))
+    let ball = 0.62 * socket.z * s.zoom * s.pose.grow
+    for y in 0..s.h {
+        for x in 0..s.w {
+            let at = y * s.w + x
+            let i = at * CELL
+            let mat = buf[i + 6]
+            // Nothing behind it, so that its shape is clean.
+            if mat == 0.0 { out[at * 4 + 3] = 0; continue }
+            let rule = grain(x, y, step)
+            let n = unit(v(buf[i + 1], buf[i + 2], buf[i + 3]))
+            if mat == DARK {
+                let seen = if watcher.lid > 0.02 { eye(watcher, (x.to_f32() - socket.x) / ball, (y.to_f32() - socket.y) / ball) } else { Paint { tone: -1.0, red: false } }
+                if seen.tone > -0.9 {
+                    // Half in the dark: only what shines comes through.
+                    let dim = seen.tone * (0.30 + 0.50 * watcher.lid) - 0.02
+                    if dim > rule { let c = if seen.tone > 0.9 { 248u8 } else { 168u8 }; put(mut out, at, c, c - 4, c - 8) } else { put(mut out, at, 11, 10, 10) }
+                    continue
+                }
+                // Hardly lit: a few dots tell that there is a hollow.
+                if 0.13 * std.f32.abs(n.y) + 0.05 > rule { put(mut out, at, 58, 54, 52) } else { put(mut out, at, 11, 10, 10) }
+                continue
+            }
+            // The inner side of a tooth or a gum, seen through the open mouth.
+            let inside = n.z < -0.02 && (mat == BONE || mat == GUM)
+            if inside { n = v(-n.x, -n.y, -n.z) }
+            let lit = std.f32.max(0.0, dot(n, light))
+            let u = buf[i + 4]
+            let w = buf[i + 5]
+            let facing = std.f32.max(0.0, n.z)
+            if mat == BAR {
+                let cut = u - w * 0.9
+                let line = cut - std.f32.floor(cut)
+                if line < 0.42 { put(mut out, at, 8, 6, 6) } else { put(mut out, at, 227, 33, 63) }
+                continue
+            }
+            if mat == CHIP {
+                if 0.25 + lit > rule { put(mut out, at, 240, 236, 230) } else { put(mut out, at, 20, 18, 18) }
+                continue
+            }
+            // How bright, 0 to 1. Teeth are bare; they darken only where they turn
+            // away and where they leave the gum. Gums are grey and dissolve outward.
+            let tone = if mat == BONE {
+                0.42 + 0.92 * lit - 0.80 * (1.0 - smooth(0.10, 0.62, facing)) - 0.62 * (1.0 - smooth(0.08, 0.40, w))
+            } else {
+                let speck = noise(u * 0.55, w * 5.0 + 3.0)
+                0.22 + 0.62 * lit + 0.24 * facing + 0.30 * (speck - 0.5) - 0.44 * smooth(0.62, 1.0, w) - 0.52 * (1.0 - smooth(0.0, 0.34, w))
+            }
+            if inside { tone = tone * 0.46 - 0.02 }
+            let white = tone > rule
+            // Black where something much nearer or farther begins.
+            let z = buf[i]
+            let edge = x > 0 && y > 0 && (std.f32.abs(u - buf[i - CELL + 4]) > 1.6 || (buf[i - s.w * CELL + 6] == mat && std.f32.abs(u - buf[i - s.w * CELL + 4]) > 1.6) || std.f32.abs(z - buf[i - CELL]) > 0.0021 || std.f32.abs(z - buf[i - s.w * CELL]) > 0.0021)
+            if edge || !white {
+                put(mut out, at, 7, 6, 6)
+            } else {
+                let c = if tone > 0.55 + 0.35 * rule { 248u8 } else { 188u8 }
+                put(mut out, at, c, c - 4, c - 9)
+            }
+        }
+    }
+}
+
+/// One frame.
+///
+/// `out` is RGBA, `buf` has seven floats for each pixel. `wake` goes from nothing
+/// (0) to the whole grin (1), `hit` from 1 to 0 after a bite. `bars` holds
+/// four floats for each bar: place on its way (0 to 1, less is hidden), lane,
+/// length, spin.
+@export("grin_frame")
+pub fn grin_frame(mut out: [u8], mut buf: [f32], bars: [f32], w: u32, h: u32, time: f32, yaw: f32, pitch: f32, open: f32, wake: f32, hit: f32, look_x: f32, look_y: f32, lid: f32) {
+    frame(mut out, mut buf, bars, w, h, time, yaw, pitch, open, wake, hit, look_x, look_y, lid)
+}
+
+/// The mouth, for Blood code: `grin_frame` does the same for the web page.
+pub fn frame(mut out: [u8], mut buf: [f32], bars: [f32], w: u32, h: u32, time: f32, yaw: f32, pitch: f32, open: f32, wake: f32, hit: f32, look_x: f32, look_y: f32, lid: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 || buf.len < wide * high * CELL || wide < 8 || high < 8 { return }
+    // Depth and material are enough to call a pixel empty.
+    for i in 0..wide * high { buf[i * CELL] = 0.0; buf[i * CELL + 6] = 0.0 }
+    let step = std.f32.floor(time * 9.0).to_i32()
+    let shake = hit * hit * 0.10
+    let roll = -0.07 + (hash(step * 3, 1) - 0.5) * shake
+    let pose = Pose {
+        open, sy: std.f32.sin(yaw), cy: std.f32.cos(yaw), sp: std.f32.sin(pitch), cp: std.f32.cos(pitch),
+        sr: std.f32.sin(roll), cr: std.f32.cos(roll),
+        dx: (hash(step * 5, 2) - 0.5) * shake, dy: -0.12 + (hash(step * 7, 3) - 0.5) * shake, grow: mix(0.3, 1.0, wake),
+    }
+    let zoom = std.f32.min(wide.to_f32() * 1.02, high.to_f32() * 2.05)
+    let s = Paper { w: wide, h: high, zoom, pose }
+    if wake > 0.01 {
+        throat(s, mut buf)
+        let i: f32 = 0.0
+        while i < TEETH {
+            tooth(s, mut buf, seam(i, TEETH), seam(i + 1.0, TEETH), true, i.to_i32())
+            i += 1.0
+        }
+        i = 0.0
+        while i <= TEETH {
+            tooth(s, mut buf, seam(i - 0.5, TEETH), seam(i + 0.5, TEETH), false, 40 + i.to_i32())
+            i += 1.0
+        }
+        gums(s, mut buf, true, TEETH)
+        gums(s, mut buf, false, TEETH)
+    }
+    for b in 0..bars.len / 4 {
+        let k = bars[b * 4]
+        if k < 0.0 || k >= 1.0 { continue }
+        let lane = bars[b * 4 + 1]
+        let long = bars[b * 4 + 2]
+        let spin = bars[b * 4 + 3]
+        let e = k * k * (3.0 - 2.0 * k)
+        let at = v(mix(4.6, 0.0, e), mix(lane * 1.8 + 0.5, -0.12 + lane * 0.3, e), mix(2.4, 0.0, e))
+        let small = 1.0 - 0.72 * smooth(0.7, 1.0, k)
+        block(s, mut buf, at, long * small, 0.075 * small, spin, mix(0.4, 1.2, e), BAR)
+    }
+    if hit > 0.0 && hit < 1.0 {
+        let e = 1.0 - hit
+        for i in 0..34i32 {
+            let a = hash(i, 21) * 6.283
+            let far = (0.8 + hash(i, 22) * 2.4) * e
+            let at = v(std.f32.cos(a) * far * 1.5, std.f32.sin(a) * far + 0.3 * e - 1.8 * e * e, 1.0 + hash(i, 23) * e)
+            let size = (0.03 + 0.07 * hash(i, 24)) * hit
+            block(s, mut buf, at, size * 1.6, size, e * 9.0 + i.to_f32(), i.to_f32(), if i % 3 == 0 { BAR } else { CHIP })
+        }
+    }
+    ink(s, buf, mut out, step, Eye { look_x, look_y, lid, pupil: 0.55 + 0.25 * std.f32.sin(time * 0.7), sore: 0.0, id: 2.0 })
+}
+
+/// A row of single teeth, one for each day. `days` holds two floats for each: how
+/// full it is (0 to 1; less than 0 is a day that has not come), and how far it is
+/// turned.
+@export("grin_days")
+pub fn grin_days(mut out: [u8], mut buf: [f32], days: [f32], w: u32, h: u32, time: f32) {
+    day_row(mut out, mut buf, days, w, h, time)
+}
+
+/// Half the thickness of a tooth with its root, from the end of the root to the tip.
+const PROFILE: [f32; 9] = [0.05, 0.17, 0.235, 0.275, 0.32, 0.375, 0.335, 0.20, 0.012]
+
+fn day_row(mut out: [u8], mut buf: [f32], days: [f32], w: u32, h: u32, time: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    let count = days.len / 2
+    if out.len < wide * high * 4 || buf.len < wide * high * CELL || wide < 8 || high < 8 || count == 0 { return }
+    for i in 0..wide * high { buf[i * CELL] = 0.0; buf[i * CELL + 6] = 0.0 }
+    let pitch: f32 = 0.10
+    let slot = wide.to_f32() / count.to_f32()
+    let zoom = std.f32.min(high.to_f32() * 2.9, slot * 7.2)
+    for i in 0..count {
+        let full = days[i * 2]
+        let yaw = days[i * 2 + 1]
+        // Move the picture and not the tooth, so that every one is seen from its front.
+        let shift = (i.to_f32() + 0.5 - count.to_f32() * 0.5) * slot * EYE / zoom
+        let pose = Pose { open: 0.0, sy: std.f32.sin(yaw), cy: std.f32.cos(yaw), sp: std.f32.sin(pitch), cp: std.f32.cos(pitch), sr: 0.0, cr: 1.0, dx: shift, dy: 0.0, grow: 1.0 }
+        let s = Paper { w: wide, h: high, zoom, pose }
+        let sheet = empty_sheet()
+        for r in 0..ROWS {
+            let k = r.to_f32() / 8.0
+            for c in 0..COLS {
+                let a = c.to_f32() / 14.0 * 6.28319 + 3.14159 // the seam is at the back
+                let ridge = 1.0 + 0.07 * std.f32.cos(a * 3.0) * smooth(0.45, 0.8, k)
+                let bend = 0.13 * k * k - 0.10 * (1.0 - k) * (1.0 - k)
+                sheet.dots[r * COLS + c] = Dot {
+                    at: v(std.f32.sin(a) * PROFILE[r] * ridge + bend, 0.86 - 1.72 * k, std.f32.cos(a) * PROFILE[r] * ridge * 0.86),
+                    n: v(0.0, 0.0, 1.0), u: if full < 0.0 { -1.0 } else { full }, w: 1.0 - k,
+                }
+            }
+        }
+        draw(s, mut buf, mut sheet, DAY, false)
+    }
+    let step = std.f32.floor(time * 7.0).to_i32()
+    let light = unit(v(-0.50, 0.55, 0.72))
+    for y in 0..high {
+        for x in 0..wide {
+            let at = y * wide + x
+            let i = at * CELL
+            if buf[i + 6] == 0.0 { out[at * 4 + 3] = 0; continue }
+            let n = unit(v(buf[i + 1], buf[i + 2], buf[i + 3]))
+            let full = buf[i + 4]
+            let level = buf[i + 5] + 0.02 * std.f32.sin(x.to_f32() * 0.4 + time * 3.0)
+            let lit = std.f32.max(0.0, dot(n, light))
+            let root = smooth(0.40, 0.52, buf[i + 5])
+            let form = 0.24 + 1.0 * lit - 0.62 * (1.0 - smooth(0.05, 0.55, n.z)) - root * (0.20 + 0.25 * noise(x.to_f32() * 0.3, y.to_f32() * 0.12))
+            let tone = if full < 0.0 { 0.05 + 0.22 * (1.0 - smooth(0.0, 0.45, n.z)) } else if level <= full { form } else { 0.10 + 0.16 * lit }
+            if tone > grain(x, y, step) {
+                let c = if full >= 0.0 && level <= full { if tone > 0.62 { 248u8 } else { 188u8 } } else { 104u8 }
+                put(mut out, at, c, c - 4, c - 9)
+            } else {
+                put(mut out, at, 11, 10, 10)
+            }
+        }
+    }
+}
+
+/// Several eyes in one picture. Eight floats for each: middle, radius, where it
+/// looks, lids, pupil, soreness.
+@export("grin_eyes")
+pub fn grin_eyes(mut out: [u8], eyes: [f32], w: u32, h: u32, time: f32) { eye_field(mut out, eyes, w, h, time) }
+
+fn eye_field(mut out: [u8], eyes: [f32], w: u32, h: u32, time: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 { return }
+    for i in 0..wide * high { out[i * 4 + 3] = 0 }
+    let step = std.f32.floor(time * 7.0).to_i32()
+    for n in 0..eyes.len / 8 {
+        let at = n * 8
+        let r = eyes[at + 2]
+        if r < 1.0 { continue }
+        let e = Eye { look_x: eyes[at + 3], look_y: eyes[at + 4], lid: eyes[at + 5], pupil: eyes[at + 6], sore: eyes[at + 7], id: n.to_f32() * 7.3 + 1.0 }
+        let x0 = std.f32.max(0.0, eyes[at] - 1.5 * r).to_u64()
+        let x1 = std.f32.max(0.0, std.f32.min(wide.to_f32() - 1.0, eyes[at] + 1.5 * r)).to_u64()
+        let y0 = std.f32.max(0.0, eyes[at + 1] - 1.45 * r).to_u64()
+        let y1 = std.f32.max(0.0, std.f32.min(high.to_f32() - 1.0, eyes[at + 1] + 1.2 * r)).to_u64()
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let p = eye(e, (x.to_f32() - eyes[at]) / r, (y.to_f32() - eyes[at + 1]) / r)
+                if p.tone <= -0.9 { continue }
+                let i = y * wide + x
+                if p.tone > grain(x, y, step) {
+                    if p.red { put(mut out, i, 227, 33, 63) } else { let c = if p.tone > 0.60 { 248u8 } else { 190u8 }; put(mut out, i, c, c - 4, c - 9) }
+                } else {
+                    put(mut out, i, 11, 10, 10)
+                }
+            }
+        }
+    }
+}
+
+/// A race of light. Four floats for each lane: its middle, how far it has come, how far
+/// it goes, and whether it is the winner. `line` is where the winner stops, or below zero
+/// while it still runs. What goes past the line is red.
+@export("grin_race")
+pub fn grin_race(mut out: [u8], lanes: [f32], w: u32, h: u32, time: f32, line: f32) { race_field(mut out, lanes, w, h, time, line) }
+
+/// How far the light of a lane reaches up and down.
+const GLOW: f32 = 20.0
+
+/// Where each lane begins. There is room for a spark before it. The page uses the same
+/// number.
+const GATE: f32 = 26.0
+
+fn race_field(mut out: [u8], lanes: [f32], w: u32, h: u32, time: f32, line: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 { return }
+    for i in 0..wide * high { out[i * 4 + 3] = 0 }
+    let step = std.f32.floor(time * 9.0).to_i32()
+    if line >= 0.0 && line < wide.to_f32() - 1.0 {
+        let x = line.to_u64()
+        for y in 0..high {
+            if grain(x, y, 0) < 0.42 { put(mut out, y * wide + x, 227, 33, 63) }
+        }
+    }
+    for n in 0..lanes.len / 4 {
+        let at = n * 4
+        let mid = lanes[at]
+        let head = lanes[at + 1]
+        let won = lanes[at + 3] > 0.5
+        let done = head >= lanes[at + 2] - 0.01
+        let y0 = std.f32.max(0.0, mid - GLOW).to_u64()
+        let y1 = std.f32.max(0.0, std.f32.min(high.to_f32() - 1.0, mid + GLOW)).to_u64()
+        let x1 = std.f32.max(0.0, std.f32.min(wide.to_f32() - 1.0, head + 36.0)).to_u64()
+        for y in y0..=y1 {
+            let dy = y.to_f32() - mid
+            for x in 0..=x1 {
+                let px = x.to_f32()
+                let dx = px - head
+                let past = std.f32.max(0.0, dx)
+                // The trail: thin at its start, uneven, and it crumbles past its head.
+                let flow = noise(px * 0.05 - time * 2.2, n.to_f32() * 9.1 + 0.5)
+                let thick = mix(0.8, 2.4, flow) * mix(0.55, 1.0, smooth(0.0, 60.0, px - GATE))
+                let body = if px < GATE { 0.0 } else { smooth(thick + 1.2, thick - 0.4, std.f32.abs(dy)) * mix(0.42, 0.92, flow) }
+                let dust = if past > 0.0 { std.f32.max(0.0, 1.0 - past / 26.0) * 0.55 * smooth(4.0, 0.0, std.f32.abs(dy)) * (if won { 0.0 } else { 1.0 }) } else { 1.0 }
+                let tone = body * dust
+                // The spark: a round glow with four rays.
+                let near = std.f32.sqrt(dx * dx + dy * dy)
+                let size = if won && done { 1.0 + 0.12 * std.f32.sin(time * 5.0) } else if done { 0.0 } else { 0.45 }
+                if size > 0.0 && near < 36.0 {
+                    let round = smooth(10.0 * size, 1.0, near) * 1.25
+                    let flat = std.f32.max(0.0, 1.0 - std.f32.abs(dx) / (32.0 * size)) * 1.1 * smooth(2.6, 0.0, std.f32.abs(dy))
+                    let tall = std.f32.max(0.0, 1.0 - std.f32.abs(dy) / (20.0 * size)) * 1.1 * smooth(2.4, 0.0, std.f32.abs(dx))
+                    tone = std.f32.max(tone, std.f32.max(round, std.f32.max(flat, tall)))
+                }
+                if tone > grain(x, y, step) + 0.02 {
+                    let red = !won && line >= 0.0 && px > line + 1.0
+                    if red { put(mut out, y * wide + x, 227, 33, 63) } else { let c = if won || tone > 0.7 { 248u8 } else { 176u8 }; put(mut out, y * wide + x, c, c - 4, c - 9) }
+                }
+            }
+        }
+    }
+}
+
+/// A terminal screen. `ink` is the text as the page has set it, four bytes for each pixel;
+/// `glow` is how far each pixel has lit up, and belongs to this picture alone. Text comes
+/// falls back into grains when it goes; what is there now the page draws itself, sharp, on top.
+@export("grin_screen")
+pub fn grin_screen(mut out: [u8], ink: [u8], mut glow: [f32], w: u32, h: u32, time: f32, still: f32) { screen_field(mut out, ink, mut glow, w, h, time, still) }
+
+fn screen_field(mut out: [u8], ink: [u8], mut glow: [f32], w: u32, h: u32, time: f32, still: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 || ink.len < wide * high * 4 || glow.len < wide * high { return }
+    let step = std.f32.floor(time * 9.0).to_i32()
+    // A slow band of light, as on an old tube.
+    let band = (time * 0.16 - std.f32.floor(time * 0.16)) * (high.to_f32() + 120.0) - 60.0
+    for y in 0..high {
+        let near = std.f32.max(0.0, 1.0 - std.f32.abs(y.to_f32() - band) / 46.0)
+        let dy = (y.to_f32() / high.to_f32() - 0.5) * 2.0
+        for x in 0..wide {
+            let i = y * wide + x
+            let lit = ink[i * 4 + 3] > 150
+            let g = glow[i]
+            g = if still > 0.5 { if lit { 1.0 } else { 0.0 } } else { g + ((if lit { 1.0 } else { 0.0 }) - g) * 0.62 }
+            glow[i] = g
+            if lit { put(mut out, i, 15, 14, 14); continue }
+            let dx = (x.to_f32() / wide.to_f32() - 0.5) * 2.0
+            let edge = std.f32.max(0.0, 1.0 - (dx * dx * dx * dx + dy * dy * dy * dy))
+            let haze = (0.055 + near * 0.13) * edge
+            if g > 0.10 && !lit && g * 0.8 > grain(x, y, step) {
+                put(mut out, i, 139, 134, 129)
+            } else if haze > grain(x, y, step) {
+                put(mut out, i, 74, 69, 65)
+            } else {
+                put(mut out, i, 15, 14, 14)
+            }
+        }
+    }
+}
+
+/// Measures the surface of the heart once, a few columns at a time, because following
+/// a ray to it is slow. Each point takes eight floats: place, normal, how close a
+/// blood vessel is, and what it is made of. Returns how many points there are now.
+@export("grin_heart_scan")
+pub fn grin_heart_scan(mut cloud: [f32], have: u32, from: u32, to: u32) -> u32 { scan(mut cloud, have, from, to) }
+
+/// How many columns a whole scan has.
+@export("grin_heart_columns")
+pub fn grin_heart_columns() -> u32 { SCAN_W * SCAN_VIEWS }
+
+/// The heart of the program.
+///
+/// `cloud` holds the points that `grin_heart_scan` found. `level` is how full the heart
+/// is (0..1): what is on disk, in white. `queue` is what waits on top of it, in red.
+/// `alive` is 1 while the program runs. After a kill it goes to 0: the beat stops and
+/// the queue is lost, but the level stays.
+@export("grin_heart")
+pub fn grin_heart(mut out: [u8], mut buf: [f32], cloud: [f32], w: u32, h: u32, time: f32, yaw: f32, level: f32, queue: f32, alive: f32) {
+    heart(mut out, mut buf, cloud, w, h, time, yaw, level, queue, alive)
+}
+
+/// Seconds between two beats. The page uses the same number.
+const BEAT: f32 = 1.2
+
+fn since_beat(time: f32) -> f32 { time - std.f32.floor(time / BEAT) * BEAT }
+
+/// Distance to a tube that gets wider or narrower.
+fn tube(x: f32, y: f32, z: f32, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, ra: f32, rb: f32) -> f32 {
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    let k = clamp01(((x - ax) * dx + (y - ay) * dy + (z - az) * dz) / (dx * dx + dy * dy + dz * dz))
+    let ex = x - ax - dx * k
+    let ey = y - ay - dy * k
+    let ez = z - az - dz * k
+    std.f32.sqrt(ex * ex + ey * ey + ez * ez) - mix(ra, rb, k)
+}
+
+/// The smaller of two distances, with a soft joint.
+fn join(a: f32, b: f32, k: f32) -> f32 {
+    let h = std.f32.max(0.0, k - std.f32.abs(a - b)) / k
+    std.f32.min(a, b) - h * h * k * 0.25
+}
+
+/// The great vessels: the aorta with its three branches, the lung artery, the vein.
+fn vessels(x: f32, y: f32, z: f32) -> f32 {
+    let d = tube(x, y, z, 0.00, 0.35, 0.02, -0.06, 0.88, 0.00, 0.20, 0.175)
+    d = std.f32.min(d, tube(x, y, z, -0.06, 0.88, 0.00, 0.20, 1.12, -0.08, 0.175, 0.170))
+    d = std.f32.min(d, tube(x, y, z, 0.20, 1.12, -0.08, 0.50, 0.98, -0.22, 0.170, 0.155))
+    d = std.f32.min(d, tube(x, y, z, 0.50, 0.98, -0.22, 0.60, 0.45, -0.34, 0.155, 0.140))
+    d = join(d, tube(x, y, z, -0.02, 1.00, -0.02, -0.12, 1.60, -0.04, 0.085, 0.080), 0.06)
+    d = join(d, tube(x, y, z, 0.17, 1.12, -0.06, 0.15, 1.60, -0.08, 0.070, 0.065), 0.06)
+    d = join(d, tube(x, y, z, 0.36, 1.06, -0.14, 0.42, 1.60, -0.16, 0.072, 0.068), 0.06)
+    let lung = std.f32.min(tube(x, y, z, 0.12, 0.30, 0.34, 0.24, 0.72, 0.20, 0.200, 0.165), tube(x, y, z, 0.24, 0.72, 0.20, 0.86, 0.86, -0.06, 0.165, 0.115))
+    d = join(d, lung, 0.05)
+    join(d, tube(x, y, z, -0.52, 0.35, -0.02, -0.46, 1.60, -0.04, 0.165, 0.140), 0.05)
+}
+
+/// Distance to the heart.
+fn flesh(x: f32, y: f32, z: f32) -> f32 {
+    let left = tube(x, y, z, 0.20, 0.06, -0.06, 0.42, -0.80, 0.10, 0.56, 0.21)
+    let right = tube(x, y, z, -0.24, 0.02, 0.16, 0.18, -0.62, 0.22, 0.50, 0.22)
+    // The bulge of the two chambers, so that the sides are round.
+    let belly = tube(x, y, z, 0.04, -0.10, 0.04, 0.20, -0.46, 0.10, 0.66, 0.50)
+    let d = join(join(left, right, 0.09), belly, 0.34)
+    d = join(d, tube(x, y, z, -0.60, 0.30, 0.02, -0.40, 0.46, 0.22, 0.28, 0.16), 0.07)
+    d = join(d, tube(x, y, z, 0.62, 0.42, -0.02, 0.46, 0.46, 0.26, 0.20, 0.11), 0.06)
+    join(d, vessels(x, y, z), 0.07)
+}
+
+/// Where the tubes are cut open.
+const CUT: f32 = 1.36
+
+fn body(x: f32, y: f32, z: f32) -> f32 { std.f32.max(flesh(x, y, z), y - CUT) }
+
+/// How close a point is to a line on the front of the heart.
+fn vein(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32, wide: f32) -> f32 {
+    let dx = bx - ax
+    let dy = by - ay
+    let k = clamp01(((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy))
+    let ex = x - ax - dx * k
+    let ey = y - ay - dy * k
+    std.f32.sqrt(ex * ex + ey * ey) / (wide * (1.0 - 0.55 * k))
+}
+
+fn veins(x0: f32, y0: f32) -> f32 {
+    let x = x0 + 0.05 * (noise(y0 * 4.0, 3.0) - 0.5)
+    let y = y0 + 0.05 * (noise(x0 * 4.0, 9.0) - 0.5)
+    // One runs down the groove between the two chambers, with branches to both sides.
+    let d = vein(x, y, 0.24, 0.34, 0.16, -0.18, 0.040)
+    d = std.f32.min(d, vein(x, y, 0.16, -0.18, 0.40, -1.00, 0.036))
+    d = std.f32.min(d, vein(x, y, 0.19, 0.06, 0.52, -0.30, 0.028))
+    d = std.f32.min(d, vein(x, y, 0.52, -0.30, 0.60, -0.62, 0.018))
+    d = std.f32.min(d, vein(x, y, 0.18, -0.26, 0.46, -0.66, 0.024))
+    d = std.f32.min(d, vein(x, y, 0.16, -0.10, -0.14, -0.36, 0.022))
+    d = std.f32.min(d, vein(x, y, 0.22, -0.40, 0.04, -0.62, 0.018))
+    d = std.f32.min(d, vein(x, y, -0.18, 0.36, -0.52, 0.02, 0.034))
+    d = std.f32.min(d, vein(x, y, -0.52, 0.02, -0.40, -0.36, 0.028))
+    std.f32.min(d, vein(x, y, -0.44, 0.10, -0.14, -0.14, 0.020))
+}
+
+fn heart(mut out: [u8], mut buf: [f32], cloud: [f32], w: u32, h: u32, time: f32, yaw: f32, level: f32, queue: f32, alive: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 || buf.len < wide * high * CELL || wide < 8 || high < 8 { return }
+    for i in 0..wide * high { buf[i * CELL + 1] = -9.0 }
+    let fw = wide.to_f32()
+    let fh = high.to_f32()
+    let scale = std.f32.min(fh * 0.375, fw * 0.40)
+    let cx = fw * 0.5
+    let cy = fh * 0.565
+    let step = std.f32.floor(time * 9.0).to_i32()
+    // A beat is two pushes, the second one weaker.
+    let beat = since_beat(time)
+    let k1 = (beat - 0.22) / 0.09
+    let k2 = (beat - 0.52) / 0.10
+    let squeeze = alive * (std.f32.exp(-k1 * k1) + 0.45 * std.f32.exp(-k2 * k2))
+    let sy = std.f32.sin(yaw)
+    let cyaw = std.f32.cos(yaw)
+    let sp = std.f32.sin(0.20)
+    let cp = std.f32.cos(0.20)
+    let light = unit(v(-0.62, 0.50, 0.60))
+    let half_way = unit(v(light.x, light.y, light.z + 1.0))
+    let brim = mix(-1.12, 0.62, clamp01(level))
+    // Turn every point and keep the nearest one for each pixel.
+    let slosh = (0.012 + 0.03 * squeeze) * alive
+    let sheen = 0.35 + 0.65 * alive
+    for n in 0..cloud.len / POINT {
+        let q = n * POINT
+        let y0 = cloud[q + 1]
+        let kind = cloud[q + 7]
+        // The lower chambers shrink on a beat while the upper ones fill.
+        let give = if kind < 1.0 { squeeze * (0.028 - 0.095 * (1.0 - smooth(-0.05, 0.35, y0))) } else { 0.0 }
+        let nx = cloud[q + 3]
+        let ny = cloud[q + 4]
+        let nz = cloud[q + 5]
+        let x1 = cloud[q] + nx * give
+        let y1 = y0 + ny * give
+        let z1 = cloud[q + 2] + nz * give
+        let rx = x1 * cyaw - z1 * sy
+        let rz = x1 * sy + z1 * cyaw
+        let deep = rz * cp + y1 * sp
+        let px = cx + rx * scale
+        let py = cy - (y1 * cp - rz * sp) * scale
+        if px < 1.0 || py < 1.0 || px >= fw - 1.0 || py >= fh - 1.0 { continue }
+        let mx = nx * cyaw - nz * sy
+        let mz = nx * sy + nz * cyaw
+        let facing = mz * cp + ny * sp
+        if facing <= 0.0 { continue }
+        let left = px.to_u64()
+        let top = py.to_u64()
+        let tone: f32 = -1.0
+        for k in 0..4u64 {
+            let i = ((top + k / 2) * wide + left + k % 2) * CELL
+            if buf[i + 1] >= deep { continue }
+            if tone < 0.0 { tone = heart_tone(x1, y1, v(mx, ny * cp - mz * sp, facing), cloud[q + 6], kind, brim, queue, slosh, sheen, time, light, half_way) }
+            buf[i + 1] = deep
+            buf[i + 2] = tone
+        }
+    }
+    for y in 0..high {
+        for x in 0..wide {
+            let at = y * wide + x
+            let i = at * CELL
+            if buf[i + 1] < -8.0 { out[at * 4 + 3] = 0; continue }
+            let tone = buf[i + 2]
+            let red = tone >= 2.0
+            let shade = if red { tone - 2.0 } else { tone }
+            if shade > grain(x, y, step) {
+                if red { put(mut out, at, 227, 33, 63); continue }
+                let c = if shade > 0.58 { 248u8 } else { 182u8 }
+                put(mut out, at, c, c - 4, c - 9)
+            } else {
+                put(mut out, at, 11, 10, 10)
+            }
+        }
+    }
+}
+
+/// Floats for each point of the scan.
+const POINT: u64 = 8
+const SCAN_W: u32 = 290
+const SCAN_H: u32 = 350
+/// It is seen from this many sides, so that turning does not open holes.
+const SCAN_VIEWS: u32 = 2
+
+fn scan(mut cloud: [f32], have: u32, from: u32, to: u32) -> u32 {
+    let count = have
+    let sp = std.f32.sin(0.20)
+    let cp = std.f32.cos(0.20)
+    for column in from..to {
+        if column >= SCAN_W * SCAN_VIEWS { break }
+        let yaw: f32 = if column < SCAN_W { -0.45 } else { 0.45 }
+        let sy = std.f32.sin(yaw)
+        let cy = std.f32.cos(yaw)
+        let hx = (column % SCAN_W).to_f32() / 124.0 - 1.17
+        for row in 0..SCAN_H {
+            let hy = 1.56 - row.to_f32() / 124.0
+            let z0: f32 = 1.4
+            let x: f32 = 0.0
+            let y: f32 = 0.0
+            let z: f32 = 0.0
+            let hit = false
+            for n in 0..40i32 {
+                y = hy * cp + z0 * sp
+                let b = z0 * cp - hy * sp
+                x = hx * cy + b * sy
+                z = b * cy - hx * sy
+                let d = body(x, y, z)
+                if d < 0.004 { hit = true; break }
+                z0 -= d * 0.95
+                if z0 < -1.4 { break }
+            }
+            if !hit { continue }
+            let q = count.to_u64() * POINT
+            if q + POINT > cloud.len { return count }
+            let normal = v(0.0, 1.0, 0.0)
+            let near: f32 = 9.0
+            let kind: f32 = 2.0
+            if y > CUT - 0.012 {
+                // The cut end of a tube: a bright wall around a dark hole.
+                if flesh(x, y, z) < -0.035 { kind = 3.0 }
+            } else {
+                let e = 0.010
+                let base = body(x, y, z)
+                normal = unit(v(body(x + e, y, z) - base, body(x, y + e, z) - base, body(x, y, z + e) - base))
+                if vessels(x, y, z) < 0.03 {
+                    kind = 1.0 + 0.45 + 0.45 * std.f32.sin(y * 62.0 + x * 20.0)
+                } else {
+                    if z > -0.10 { near = veins(x, y) }
+                    // Muscle: soft streaks that run down to the tip.
+                    kind = 0.98 * clamp01(0.6 * noise(x * 15.0 + y * 7.0, y * 3.2 - x * 2.0) + 0.4 * noise(x * 34.0 + y * 18.0, y * 7.0))
+                }
+            }
+            // The other side sees this point better, so it is in that half of the scan.
+            let own = normal.x * sy + normal.z * cy
+            let other = normal.z * cy - normal.x * sy
+            if kind < 2.0 && other > own + 0.22 { continue }
+            cloud[q] = x
+            cloud[q + 1] = y
+            cloud[q + 2] = z
+            cloud[q + 3] = normal.x
+            cloud[q + 4] = normal.y
+            cloud[q + 5] = normal.z
+            cloud[q + 6] = near
+            cloud[q + 7] = kind
+            count += 1
+        }
+    }
+    count
+}
+
+/// How bright a point of the heart is; 2 is added where it is red. `n` points to the
+/// reader along z.
+fn heart_tone(x: f32, y: f32, n: V, near: f32, kind: f32, brim: f32, queue: f32, slosh: f32, sheen: f32, time: f32, light: V, half_way: V) -> f32 {
+    if kind >= 3.0 { return 0.03 }
+    if kind >= 2.0 { return 0.95 }
+    let ring = kind - std.f32.floor(kind)
+    let half = 0.5 + 0.5 * dot(n, light)
+    let lit = half * half
+    let shine = std.f32.pow(std.f32.max(0.0, dot(n, half_way)), 26.0) * sheen
+    let close = std.f32.abs(y - brim) < queue + 0.1
+    let level = if close { brim + slosh * std.f32.sin(x * 7.0 + time * 3.0) + 0.5 * slosh * std.f32.sin(x * 13.0 - time * 4.0) } else { brim }
+    let red = y >= level && y < level + queue
+    let full = y < level || red
+    let tone = if full {
+        0.30 + 0.92 * lit - 0.34 * (1.0 - ring) * (1.0 - 0.7 * lit) - 0.42 * (1.0 - smooth(0.0, 0.50, n.z)) + 0.5 * shine
+    } else {
+        // Not filled yet: dark, with light along the edges and a wet shine.
+        0.01 + 0.42 * lit * sheen * (0.30 + 0.90 * ring) + 0.50 * (1.0 - smooth(0.06, 0.45, n.z)) + 0.75 * shine
+    }
+    if near < 1.0 { return if full { 0.02 } else { 0.35 + 0.55 * sheen } }
+    if near < 1.9 { tone += if full { 0.30 } else { -0.10 } }
+    // A bright line where the level is.
+    if queue < 0.01 && std.f32.abs(y - level) < 0.012 { tone = 0.95 }
+    if red { 2.0 + clamp01(tone * 0.9 + 0.12) } else { clamp01(tone) }
+}
+
+/// Keeps the export alive: a library is what its entry reaches.
+pub fn root() -> u32 {
+    let out: Vec<u8> = Vec.filled<u8>(256, 0u8)
+    let buf: Vec<f32> = Vec.filled<f32>(448, 0.0)
+    frame(mut out, mut buf, [], 8, 8, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    heart(mut out, mut buf, [0.0], 8, 8, 0.0, 0.0, 0.5, 0.1, 1.0)
+    scan(mut buf, 0, 0, 1)
+    eye_field(mut out, [4.0, 4.0, 4.0, 0.0, 0.0, 1.0, 0.5, 0.0], 8, 8, 0.0)
+    day_row(mut out, mut buf, [1.0, 0.0], 8, 8, 0.0)
+    bell(mut out, mut buf, 8, 8, 0.0, 0.5, 0.0, 0.0)
+    let small: Vec<f32> = Vec.filled<f32>(SMALL * SMALL, 0.0)
+    skull_small(mut small)
+    skull_shape(mut buf, 8, 8, 0.3, 0.5, 0, 8)
+    skulls(mut out, buf, small, 8, 8, 0.0, 0.5)
+    sewn(mut out, 8, 8, 0.0, 0.0, 0.0, 0.0)
+    keyhole(mut out, [0.0], [0.0], 8, 8, 0.0, 0.0, 0.0, 1.0, 1.0)
+    swallow(mut out, mut buf, [0.0], [0.0], 8, 8, 0.0, 0.0, 1.0)
+    bead(mut out, 8, 8, 0.0, 0.5)
+    let work: Vec<f32> = Vec.filled<f32>(16, 0.0)
+    measure(mut work, mut buf, out, 2, 2)
+    old_monitor(mut out, mut buf, 8, 8, 0.0, 1.0)
+    claws(mut out, [4.0, 6.0, 7.0, 1.0], 8, 8, 0.0, 1.0)
+    1
+}

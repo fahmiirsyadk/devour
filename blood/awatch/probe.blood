@@ -1,0 +1,145 @@
+/// One look at one target (SPEC U1, U3).
+namespace awatch
+
+priv const AGENT: str = "devour"
+
+/// The client that checks and webhooks use. Every request makes a new connection, so
+/// that a check sees what a new visitor would, and never a connection that the
+/// server is just closing.
+pub fn client_config(allow_private: bool) -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(allow_private).with_max_idle_per_host(0)
+}
+
+/// `None` when it is up, otherwise why not. Only the head of the answer is read.
+pub fn Target.look(t: Target) -> Option<str> needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let start = std.sys.Clock.now()
+    let deadline = start + t.timeout_ms * 1_000_000
+    let failure: Option<str> = match t.what {
+        .Url { url, expect } => return get(url, expect, deadline)
+        // The resolver has its own patience, and cannot be stopped.
+        .Dns { host, expect } => look_up(host, expect)
+        .Tcp { host, port } => match move (try dial(host, port, t.allow_private, deadline)) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); .None }
+            .Err(e) => .Some(e.why.clone())
+        }
+        .Certificate { host, port, days_left } => match (try certificate_end(host, port, t.allow_private, deadline)) {
+            .Ok(end) => judge_certificate(end, std.sys.Clock.wall().ns / 1_000_000_000, days_left)
+            .Err(e) => .Some(e.why.clone())
+        }
+        .Heartbeat { .. } => return .None
+    }
+    if failure.is_none() && std.sys.Clock.now() > deadline { .Some("timeout") } else { failure }
+}
+
+priv const MAX_REDIRECTS: u64 = 5
+
+priv fn is_redirect(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// Resolves a `Location` header against `base`. Refuses non-HTTP schemes and control characters (U1, U3).
+priv fn resolve_redirect(base: str, raw_location: str) -> Option<str> {
+    let loc = raw_location.trim()
+    if loc.is_empty() { return .None }
+    for i in 0..loc.len() {
+        let b = loc.byte(i)
+        if b < 0x20 || b == 0x7f { return .None }
+    }
+    let loc = if (try loc.find("#")) is .Ok(h) { loc[0..h].clone() } else { loc.clone() }
+    if loc.is_empty() { return .None }
+    let lower = std.text.ascii_lower_str(loc)
+    if lower.starts_with("http://") || lower.starts_with("https://") { return .Some(loc) }
+    let .Ok(sep) = try base.find("://") else { return .None }
+    let scheme = base[0..sep + 1].clone()
+    if loc.starts_with("//") { return .Some("$scheme$loc") }
+    // Refuse any other scheme (such as file:, javascript:, ftp:) before the first `/` or `?`.
+    for i in 0..loc.len() {
+        let b = loc.byte(i)
+        if b == '/' || b == '?' { break }
+        if b == ':' { return .None }
+    }
+    let auth_start = sep + 3
+    let auth_end = auth_start
+    while auth_end < base.len() && base.byte(auth_end) != '/' && base.byte(auth_end) != '?' { auth_end += 1 }
+    let origin = base[0..auth_end].clone()
+    if loc.starts_with("/") { return .Some("$origin$loc") }
+    let base_no_query = if (try base.find("?")) is .Ok(q) { base[0..q].clone() } else { base.clone() }
+    if loc.starts_with("?") { return .Some("$base_no_query$loc") }
+    let slash = base_no_query.len()
+    while slash > auth_end && base_no_query.byte(slash - 1) != '/' { slash -= 1 }
+    if slash > auth_end { .Some("${base_no_query[0..slash]}$loc") } else { .Some("$origin/$loc") }
+}
+
+priv fn get(start_url: str, expect: Option<u16>, deadline: u64) -> Option<str> needs { http.Client, std.sys.Clock } {
+    let url = start_url.clone()
+    let hops: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Some("timeout") }
+        let rem = std.num.max((deadline - now) / 1_000_000, 1)
+        let request = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: rem, headers_ms: rem, total_ms: rem, idle_ms: rem })
+        let request = request.with_header("user-agent", AGENT) ?? { return .Some("internal: header") }
+        match move (try http.Client.open(request)) {
+            .Ok(answer) => {
+                let status = answer.status
+                let location: Option<str> = if is_redirect(status) { answer.header("location") } else { .None }
+                answer.close_quiet()
+                // If the caller explicitly expects this redirect status, accept it without following.
+                if expect == .Some(status) { return .None }
+                if location is .Some(loc) {
+                    if hops >= MAX_REDIRECTS { return .Some("too many redirects") }
+                    let .Some(next) = resolve_redirect(url, loc) else { return .Some("bad redirect") }
+                    url = next
+                    hops += 1
+                    continue
+                }
+                let good = if expect is .Some(want) { status == want } else { status >= 200 && status < 400 }
+                return if good { .None } else { .Some("status $status") }
+            }
+            .Err(e) => return .Some(why(e))
+        }
+    }
+}
+
+/// The page of a target of `scrape`, or why it did not come (SPEC H17).
+pub fn Source.fetch(s: Source, limit: u64) -> Vec<u8> needs { http.Client } fails { Unfetched } {
+    let ms = s.timeout_ms
+    let request = http.ClientRequest.get(s.url).with_timeout(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }).with_max_response_bytes(limit)
+    let headers: Vec<(str, str)> = [("user-agent", AGENT), ("accept", "text/plain;version=0.0.4;q=1,*/*;q=0.1")]
+    if s.bearer is .Some(key) { headers.push(("authorization", "Bearer $key")) }
+    for (name, value) in headers { request = request.with_header(name, value) ?? { fail Unfetched { why: "internal: header" } } }
+    let answer = try { http.Client.execute(request)? } catch { e => fail Unfetched { why: why(e) } }
+    if answer.status != 200 { fail Unfetched { why: "status ${answer.status}" } }
+    answer.bytes().to_vec()
+}
+
+pub struct Unfetched { pub why: str }
+
+/// In a few words, without the URL (U6). What a server or a resolver said stays
+/// out: it is text from outside, and could be long.
+pub fn why(e: http.ClientError) -> str {
+    match e {
+        // Without a status, not even the first line made sense.
+        .Response { status, .. } => if status == 0 { "damaged answer" } else { "status $status, damaged answer" },
+        .Request { kind, .. } => match kind {
+            .Timeout { phase } => match phase { .Connect => "timeout while connecting", _ => "timeout" },
+            .Dns { .. } => "name not found",
+            // Only the beginning is looked at, and it is from the client itself.
+            .Connect { detail } => if detail.starts_with("private address") { "private address, not allowed in the settings" }
+                else if detail.starts_with("address family") { "has only an IPv6 address, which is not supported" }
+                else { "no connection" },
+            .Tls { kind: tls, .. } => match tls {
+                .Expired => "certificate expired",
+                .HostnameMismatch => "certificate is for another name",
+                .UnknownCa | .BadCert => "certificate not trusted",
+                .Closed => "connection broke off",
+                // Also what a healthy server gives that has no TLS 1.3 (U1).
+                _ => "TLS failed (only TLS 1.3 is supported)",
+            },
+            .Transport { .. } | .BodyRead { .. } => "connection broke off",
+            .Cancelled => "cancelled",
+            .Insecure | .Downgrade { .. } => "http is not allowed",
+            _ => "bad answer or address",
+        },
+    }
+}

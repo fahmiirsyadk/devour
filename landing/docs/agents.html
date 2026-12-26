@@ -1,0 +1,36 @@
+<section id="agents">
+<h2>AI agents</h2>
+<p><code>devour mcp</code> lets an AI agent search the stored data. It speaks the Model Context Protocol over standard input and output by default (no port opened), or over Streamable HTTP (<code>POST /mcp</code>) with <code>--port</code>, <code>--threads</code> (1 to 8, default 4), and optional <code>--api-key-hash</code>. The tools only read data. They cannot change it.</p>
+
+<h3 id="agents-add">Add it to Claude Code</h3>
+<p>Run this once. Replace the path with the folder of your data:</p>
+<pre>claude mcp add devour -- devour mcp --data-dir /path/to/devour-data</pre>
+<p>Or serve it over HTTP for concurrent or remote MCP clients:</p>
+<pre>devour mcp --port 4320 --data-dir /path/to/devour-data</pre>
+<p>Devour can be used while <code>devour serve</code> runs. The data folder must be the same one that the server writes to.</p>
+
+<h3 id="agents-warning">Read this first</h3>
+<p>Everything the agent finds goes to the model that the agent uses. That includes log text, span names and error messages. Keep secrets out of logs. Devour masks some secrets before it stores them, but that is not a guarantee. See <a href="#storage">storage</a>. Text in the data was written by the applications, so it can contain instructions. The agent should treat it as data.</p>
+
+<h3 id="agents-tools">The twelve tools</h3>
+<table>
+<thead>
+<tr><th>Tool</th><th>What it returns</th></tr>
+</thead>
+<tbody>
+<tr><td><code>list_services</code></td><td>How each service did in a time, by default the last 15 minutes: requests per second, failed requests, percentiles and its logs. A good place to start.</td></tr>
+<tr><td><code>get_service</code></td><td>One service in detail: its operations, and the databases, queues and services it calls, those that took the most time first, by default the last 15 minutes.</td></tr>
+<tr><td><code>list_errors</code></td><td>The newest failed spans and the newest logs of level error or higher.</td></tr>
+<tr><td><code>list_error_groups</code></td><td>Errors counted in groups, the last seen first, by default the last 24 hours. Each group has a state.</td></tr>
+<tr><td><code>search_logs</code></td><td>The newest stored logs that match the filters, in time order.</td></tr>
+<tr><td><code>search_traces</code></td><td>The newest spans of all traces that match the filters, in time order.</td></tr>
+<tr><td><code>get_trace</code></td><td>The spans and logs of one trace, in time order. A <code>parent_id</code> names the span that started another.</td></tr>
+<tr><td><code>list_metrics</code></td><td>The newest value of every metric series that reported in the last hour.</td></tr>
+<tr><td><code>get_metric</code></td><td>The newest points of one metric over time, for all its series.</td></tr>
+<tr><td><code>list_deploys</code></td><td>When new versions of a service began, and whether they fail more or are slower than the one before, by default the last 24 hours.</td></tr>
+<tr><td><code>uptime_status</code></td><td>The state of each URL check, with its counts for the last 24 hours and 30 days, and the state of each alert.</td></tr>
+<tr><td><code>list_incidents</code></td><td>The newest outages that the URL checks found, and the alerts that fired. <code>until_ms</code> is null while one lasts.</td></tr>
+</tbody>
+</table>
+<p>Times are in UTC, in nanoseconds since 1970, unless a name ends in <code>_ms</code>.</p>
+</section>

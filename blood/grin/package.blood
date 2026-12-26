@@ -1,0 +1,9 @@
+/// A small 3D renderer in dithered black and white. It draws the pictures of the landing
+/// page, as freestanding WebAssembly without imports, and the mouth in `devour tui`.
+Package {
+    name: "grin"
+    entry: "grin.root"
+    deps: []
+    caps: []
+    ffi: Ffi { symbols: ["grin_*"] }
+}

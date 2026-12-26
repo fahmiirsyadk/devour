@@ -1,0 +1,184 @@
+/// Checks below HTTP and heartbeats of the finished program, against real servers: a port, the
+/// resolver of this computer, and `openssl s_server` (SPEC U8-U13, H10).
+namespace checks
+
+priv fn openssl(args: Vec<str>) needs { std.sys.Process } fails { Failed } {
+    let r = run("openssl", args, .None)?
+    must(r.code == 0, "openssl: ${cut(r.err)}")?
+}
+
+/// An authority, and certificates for `localhost` that it signed.
+priv fn certificates(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    openssl(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=test root", "-days", "30", "-keyout", "$root/ca.key", "-out", "$root/ca.pem"])?
+    std.sys.Fs.write("$root/ca.index", []) ?? ()
+    std.sys.Fs.write("$root/ca.serial", std.bytes.of_str("01\n")) ?? ()
+    std.sys.Fs.write("$root/ca.cnf", std.bytes.of_str("[ca]\ndefault_ca = d\n[d]\ndatabase = $root/ca.index\nserial = $root/ca.serial\nnew_certs_dir = $root\ndefault_md = sha256\npolicy = p\ncopy_extensions = copy\nunique_subject = no\n[p]\ncommonName = supplied\n")) ?? ()
+    openssl(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=localhost", "-keyout", "$root/leaf.key", "-out", "$root/leaf.csr", "-addext", "subjectAltName=DNS:localhost", "-addext", "basicConstraints=critical,CA:FALSE"])?
+    for (name, from, to) in [("good", "20200101000000Z", ""), ("old", "20200101000000Z", "20210101000000Z"), ("early", "20900101000000Z", "20910101000000Z")] {
+        // Not `x509`, whose options for dates are only in newer versions of openssl.
+        let args: Vec<str> = ["ca", "-batch", "-notext", "-config", "$root/ca.cnf", "-cert", "$root/ca.pem", "-keyfile", "$root/ca.key", "-in", "$root/leaf.csr", "-out", "$root/$name.pem"]
+        if to == "" { args.push("-days"); args.push("10") } else { args.push("-startdate"); args.push(from.clone()); args.push("-enddate"); args.push(to.clone()) }
+        openssl(args)?
+    }
+    // Ten days less a second or more, whenever it is looked at.
+    pause(1_100)
+}
+
+/// A port that was free just now.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { Failed } {
+    let fd = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch { _ => fail Failed { message: "no port" } }
+    let port = std.sys.Net.local_port(fd) ?? 0
+    std.sys.Net.close_quiet(move fd)
+    port
+}
+
+/// What one look with this fragment of settings says; trusts the test authority.
+priv fn look(fields: str, private: bool) -> Option<str> needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
+    let c = try { awatch.Config.parse(std.bytes.of_str("{\"checks\":[{\"name\":\"a\",$fields}],\"allow_private_addresses\":$private}"))? } catch { e => fail Failed { message: e.message.clone() } }
+    c.targets[0].look()
+}
+
+priv fn says(fields: str, want: str) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
+    let start = std.sys.Clock.now()
+    let got = look(fields, true)? ?? ""
+    must(got == want, "$fields: `$got` and not `$want`")?
+    must(std.sys.Clock.now() - start < 3_000_000_000, "$fields took too long")?
+}
+
+priv fn with_server(root: str, args: Vec<str>, fields: str, want: str) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.TlsRoots.TestControl, std.sys.Process } fails { Failed } {
+    let port = free_port()?
+    let all: Vec<str> = ["s_server", "-accept", "$port", "-key", "$root/leaf.key", "-quiet"]
+    for a in args { all.push(a.clone()) }
+    let c = Child.start("openssl", all)?
+    {
+        errdefer c.kill()
+        let limit = std.sys.Clock.now() + 5_000_000_000
+        while look("\"tcp\":\"127.0.0.1:$port\",\"timeout_ms\":500", true)?.is_some() { must(std.sys.Clock.now() < limit, "openssl does not listen")?; pause(20) }
+        says(fields.replace("PORT", "$port"), want)?
+    }
+    c.kill()
+}
+
+/// U8, U9, U10: one look each.
+priv fn looks(root: str) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.TlsRoots.TestControl, std.sys.Process } fails { Failed } {
+    let closed = free_port()?
+    says("\"tcp\":\"127.0.0.1:$closed\"", "no connection")?
+    says("\"tcp\":\"nothing.invalid:80\"", "name not found")?
+    says("\"dns\":\"localhost\"", "")?
+    says("\"dns\":\"localhost\",\"expect_address\":\"192.0.2.1\"", "another address than expected")?
+    says("\"dns\":\"nothing.invalid\"", "name not found")?
+    must(look("\"tcp\":\"127.0.0.1:$closed\"", false)? == .Some("private address, not allowed in the settings"), "U3: a private address")?
+    must(look("\"certificate\":\"localhost:$closed\"", false)? == .Some("private address, not allowed in the settings"), "U3: a private address")?
+    // The kernel accepts, but nobody ever says anything.
+    let fd = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 0 })? } catch { _ => fail Failed { message: "no port" } }
+    let port = std.sys.Net.local_port(fd) ?? 0
+    let result = try mute(port)
+    std.sys.Net.close_quiet(move fd)
+    result?
+    let at = "\"certificate\":\"localhost:PORT\",\"timeout_ms\":1000"
+    let good: Vec<str> = ["-cert", "$root/good.pem"]
+    with_server(root, good, "$at,\"days_left\":5", "")?
+    with_server(root, good, at, "certificate ends in 9 days")?
+    with_server(root, good, at.replace("localhost", "127.0.0.1"), "certificate is for another name")?
+    with_server(root, ["-cert", "$root/old.pem"], at, "certificate expired")?
+    with_server(root, ["-cert", "$root/early.pem"], at, "certificate is not valid yet")?
+    with_server(root, ["-cert", "$root/good.pem", "-tls1_2"], at, "TLS failed (only TLS 1.3 is supported)")?
+    // Not the authority that is trusted.
+    std.sys.TlsRoots.Test.set_der([])
+    with_server(root, good, at, "certificate not trusted")?
+}
+
+/// A server that accepts, and then says nothing: the certificate check must give up.
+priv fn mute(port: u16) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
+    says("\"certificate\":\"localhost:$port\",\"timeout_ms\":700", "timeout")?
+}
+
+/// How the check with this name stands in `devour uptime --json`.
+priv fn check_state(program: str, folder: str, name: str) -> str needs { std.sys.Process } fails { Failed } {
+    for c in items_at(parsed(run(program, ["uptime", "--json", "--data-dir", folder.clone()], .None)?.out)?, "checks") { if text_at(c, "check") == name { return "${text_at(c, "state")} ${text_at(c, "reason")}".trim() } }
+    ""
+}
+
+priv fn state_is(program: str, folder: str, name: str, want: str) needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    let limit = std.sys.Clock.now() + 6_000_000_000
+    loop {
+        let got = check_state(program, folder, name)?
+        if got == want { return }
+        must(std.sys.Clock.now() < limit, "$name is `$got` and not `$want`")?
+        pause(50)
+    }
+}
+
+/// The finished program with all kinds of checks.
+priv fn jobs(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let folder = "$root/jobs"
+    let other = Server.start(program, "$root/other")?
+    let place = other.url["http://".len()..other.url.len()].clone()
+    let file = "$root/jobs.json"
+    let quick = "\"every_seconds\":1,\"timeout_ms\":500,\"fail_after\":1"
+    std.sys.Fs.write(file, std.bytes.of_str("{\"checks\":[{\"name\":\"db\",\"tcp\":\"$place\",$quick},{\"name\":\"name\",\"dns\":\"localhost\",$quick},{\"name\":\"tls\",\"certificate\":\"$place\",$quick},{\"name\":\"nightly\",\"heartbeat\":\"backup\",\"every_seconds\":86400}],\"webhook\":{\"url\":\"http://127.0.0.1:$port/\"},\"allow_private_addresses\":true}")) ?? ()
+    let more: Vec<str> = ["--uptime", file.clone()]
+    let s = match move (try Server.start_with(program, folder, more)) { .Ok(s) => move s, .Err(e) => { other.kill(); fail e } }
+    {
+        errdefer s.kill()
+        errdefer other.kill()
+        state_is(program, folder, "db", "up")?
+        state_is(program, folder, "name", "up")?
+        state_is(program, folder, "tls", "down TLS failed (only TLS 1.3 is supported)")?
+        must(check_state(program, folder, "nightly")? == "", "U12: judged before the first report")?
+        must(post(s.url, "/heartbeat/backup", "")? == 200 && post(s.url, "/heartbeat/other", "")? == 404, "U13: the answers")?
+        state_is(program, folder, "nightly", "up")?
+        let before = hook_count(hook)
+        must(post(s.url, "/heartbeat/backup/fail", "")? == 200, "U13: a failure")?
+        let got = hook_has(hook, before + 1, 5_000)?
+        must(got[before].contains("\"check\":\"nightly\"") && got[before].contains("the job reported a failure"), "U11: ${got[before]}")?
+    }
+    other.kill()
+    {
+        errdefer s.kill()
+        state_is(program, folder, "db", "down no connection")?
+        // Accepted just before the end, and still judged.
+        must(post(s.url, "/heartbeat/backup", "")? == 200, "U13: a report")?
+    }
+    s.end()?
+    must(check_state(program, folder, "nightly")? == "up", "U13: a report got lost at the end")?
+    // After `kill -9` it still knows, and says nothing by itself.
+    let again = Server.start_with(program, folder, more)?
+    { errdefer again.kill(); pause(1_500) }
+    again.kill()
+    must(check_state(program, folder, "nightly")? == "up", "U12: judged by a restart")?
+}
+
+/// Stops within its time, although a check still waits for a server that says nothing (E4).
+priv fn stops(program: str, root: str) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let fd = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch { _ => fail Failed { message: "no port" } }
+    defer std.sys.Net.close_quiet(move fd)
+    let port = std.sys.Net.local_port(fd) ?? 0
+    let file = "$root/mute.json"
+    std.sys.Fs.write(file, std.bytes.of_str("{\"checks\":[{\"name\":\"mute\",\"certificate\":\"localhost:$port\",\"timeout_ms\":50000}],\"allow_private_addresses\":true}")) ?? ()
+    let s = Server.start_with(program, "$root/mute", ["--uptime", file])?
+    { errdefer s.kill(); pause(500) }
+    let start = std.sys.Clock.now()
+    s.end()?
+    let ms = (std.sys.Clock.now() - start) / 1_000_000
+    must(ms < 1_500, "E4: it took $ms ms to stop")?
+}
+
+pub fn check_reach(program: str, root: str) -> bool needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let a = told("certificates of openssl", try certificates(root))
+    let pem = std.sys.Fs.read("$root/ca.pem") ?? []
+    let b = provide { std.sys.TlsRoots.Test } { std.sys.TlsRoots.Test.set_pem(pem); told("ports, names and certificates", try looks(root)) }
+    let c = told("stopping while a check waits", try stops(program, root))
+    let hook = std.sync.Mutex.new(Hook {})
+    let port = std.sync.Channel.new<u16>(1)
+    let result = scope {
+        let listening = fork { listen(hook, port) }
+        let result = try jobs(program, root, hook, port.recv() ?? 0)
+        hook.with { mut h => h.over = true }
+        listening.join_ok()
+        result
+    }
+    let _ = std.sync.Mutex.into_inner(move hook)
+    std.sync.Channel.release(move port)
+    told("heartbeats and all kinds of checks", result) && a && b && c
+}

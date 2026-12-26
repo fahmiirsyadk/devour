@@ -1,0 +1,57 @@
+/// Makes the note of a request that was checked (SPEC S11-S13).
+namespace aingest
+
+/// `None` when the body cannot be read, which a checked one always can.
+pub fn note_of(signal: acore.Signal, encoding: acore.Encoding, body: [u8]) -> Option<acore.Note> {
+    match encoding {
+        .Protobuf => noted(signal, body)
+        .Json => { let .Ok(message) = try to_protobuf(signal, body) else { return .None }; noted(signal, message) }
+    }
+}
+
+priv fn noted(signal: acore.Signal, m: [u8]) -> Option<acore.Note> {
+    let maker = acore.NoteMaker.new()
+    if (try note_groups(signal, m, mut maker)).is_err() { return .None }
+    .Some(maker.done())
+}
+
+priv fn note_groups(signal: acore.Signal, m: [u8], mut maker: acore.NoteMaker) fails { Why } {
+    let at: u64 = 0
+    while next_part(m, mut at, m.len)? is .Some(group) {
+        if group.number != 1 || group.wire != LENGTH { continue }
+        let from = group_origin(m, group)?
+        maker.from(from.service, from.environment, from.version)
+        let inner = group.from
+        while next_part(m, mut inner, group.to)? is .Some(scope) {
+            if scope.number != 2 || scope.wire != LENGTH { continue }
+            let record = scope.from
+            while next_part(m, mut record, scope.to)? is .Some(r) {
+                if r.number != 2 || r.wire != LENGTH { continue }
+                match signal { .Logs => note_log(m, r, mut maker)?, .Traces => note_span(m, r, mut maker)?, .Metrics => maker.point() }
+            }
+        }
+    }
+}
+
+priv fn note_log(m: [u8], record: Part, mut maker: acore.NoteMaker) fails { Why } {
+    let severity: u64 = 0
+    let at = record.from
+    while next_part(m, mut at, record.to)? is .Some(p) { if p.number == 2 { severity = p.value } }
+    maker.log(severity)
+}
+
+priv fn note_span(m: [u8], record: Part, mut maker: acore.NoteMaker) fails { Why } {
+    let (start, end, kind, status, child) = (0u64, 0u64, 0u64, 0u64, false)
+    let at = record.from
+    while next_part(m, mut at, record.to)? is .Some(p) {
+        match p.number {
+            4 => child = p.to > p.from,
+            6 => kind = p.value,
+            7 => start = p.value,
+            8 => end = p.value,
+            15 => { let inner = p.from; while next_part(m, mut inner, p.to)? is .Some(s) { if s.number == 3 { status = s.value } } }
+            _ => (),
+        }
+    }
+    maker.span(end.saturating_sub(start), status == 2, kind == 2 || kind == 5 || !child)
+}

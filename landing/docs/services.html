@@ -1,0 +1,55 @@
+<section id="services">
+<h2>Services</h2>
+<p>A service is the name that an application sends as <code>service.name</code>. <code>devour services</code> shows how each service did in a stretch of time: how many requests it had, how many failed, how long they took, and how many logs and errors it sent.</p>
+<pre>devour services</pre>
+<p>By default it looks at the last 15 minutes. The output is:</p>
+<pre>SERVICE    REQUESTS   FAILED     P50        P95        P99        LOGS       ERRORS
+hello-app  -          -          -          -          -          1          0
+pay        0.0011/s   100.00%    40.9 ms    40.9 ms    40.9 ms    2          2
+shop       0.0022/s   0.00%      61.4 ms    106 ms     106 ms     0          0</pre>
+<p>A dash means that the service sent no requests in that time. The service <code>hello-app</code> only sent a log in this example.</p>
+
+<h3 id="services-requests">What counts as a request</h3>
+<p>A request is a span of the kind <code>server</code> or <code>consumer</code>. A span with no parent also counts, for example a job that starts its own trace. Spans of the kind <code>client</code> or <code>internal</code> that have a parent do not count.</p>
+<p>A span counts as failed when its status is error.</p>
+
+<h3 id="services-percentiles">Percentiles are upper bounds</h3>
+<p>The columns P50, P95 and P99 show an upper bound. <code>P95 106 ms</code> means that 95 percent of the requests took at most 106 ms. The real value can be lower.</p>
+
+<h3 id="services-options">Options</h3>
+<table>
+<thead>
+<tr><th>Option</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>--since 2h</code></td><td>Looks at data received in the last 2 hours. The default is 15m.</td></tr>
+<tr><td><code>--until</code></td><td>Looks at data received before this time. It takes the same forms as <code>--since</code>.</td></tr>
+<tr><td><code>--service shop</code></td><td>Shows only this service.</td></tr>
+<tr><td><code>--env production</code></td><td>Shows only this environment. It also works for logs, spans, metrics, errors and deploys.</td></tr>
+<tr><td><code>--json</code></td><td>Prints one JSON document with the same numbers.</td></tr>
+</tbody>
+</table>
+<pre>devour services --since 2h --service shop</pre>
+<p>The command can run while the server runs. For how errors are grouped, see <a href="#errors">errors</a>.</p>
+
+<h3 id="services-detail">One service in detail</h3>
+<p><code>devour service</code> shows what a service does and what it waits for: each kind of request, and each database, queue and service that it calls.</p>
+<pre>devour service shop
+
+OPERATIONS                REQUESTS  FAILED  P50      P95      P99      TIME
+POST /checkout            0.1344/s  5.79%   589 ms   851 ms   851 ms   90%
+GET /api/cart/{id}        0.1767/s  0.00%   32.7 ms  49.1 ms  53.2 ms  7%
+
+CALLS                     NUMBER    FAILED  P50      P95      P99      TIME
+service pay               0.1711/s  10.39%  393 ms   589 ms   655 ms   97%
+database postgresql shop  0.17/s    0.00%   7.6 ms   12.2 ms  12.2 ms  2%</pre>
+<p><code>TIME</code> is the part of the time of the whole list, and the largest comes first, so the first line is the best place to make something faster. It takes the same options as <code>devour services</code>, and <code>--limit</code> for how many lines. In the terminal view, press <code>Enter</code> on a service. The names come from the attributes of OpenTelemetry, such as <code>http.route</code>, <code>db.system.name</code> and <code>peer.service</code>.</p>
+
+<h3 id="services-deploys">Environments and deploys</h3>
+<p>Say where your application runs and which version it is. OpenTelemetry has two attributes for that:</p>
+<pre>export OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=production,service.version=2.4.1"</pre>
+<p>For Loki and Prometheus, a label such as <code>env</code> or <code>environment</code> works too. Then <code>devour deploys</code> shows when each new version began, and how it does against the one before:</p>
+<pre>BEGAN                     SERVICE  ENVIRONMENT  VERSION         RESULT
+2026-12-24T14:02:11.480Z  shop     production   2.4.0 to 2.4.1  fails more: 6.2% of 1204 requests, before 0.4%</pre>
+<p>A version <em>fails more</em> with at least 3 failed requests, 1%, and twice the part of before. It is <em>slower</em> when its P95 is at least 1.5 times that of before. Both versions need 10 requests. In the terminal view, <code>v</code> goes through the environments, and the charts mark each deploy.</p>
+</section>

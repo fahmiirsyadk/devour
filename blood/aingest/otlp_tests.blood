@@ -1,0 +1,211 @@
+/// SPEC H3.
+namespace aingest
+
+priv fn accepts(signal: acore.Signal, encoding: acore.Encoding, body: [u8]) -> bool {
+    try { check(signal, encoding, body)?; true } catch { Invalid { .. } => false }
+}
+
+priv fn accepts_span(span: str) -> bool {
+    let body = "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[$span]}]}]}"
+    accepts(.Traces, .Json, body)
+}
+
+test "schema starts match the table" {
+    let index: u64 = 0
+    for at in 0..FIELDS.len() {
+        while at >= START[index + 1].to_u64() { index += 1 }
+        assert msg_index(FIELDS[at].of) == index
+    }
+    assert START[START.len() - 1].to_u64() == FIELDS.len()
+    // No message is empty and every message is used.
+    for i in 1..START.len() { assert START[i] > START[i - 1] }
+    // `field_by_number` relies on the order of the numbers.
+    for at in 1..FIELDS.len() {
+        assert FIELDS[at].number > 0
+        assert FIELDS[at].of != FIELDS[at - 1].of || FIELDS[at].number > FIELDS[at - 1].number
+    }
+    for at in 0..FIELDS.len() {
+        let .Some(found) = field_by_number(FIELDS[at].of, FIELDS[at].number) else { assert false; return }
+        assert found.kind == FIELDS[at].kind && found.repeated == FIELDS[at].repeated
+    }
+}
+
+test "H3 json shape is checked" {
+    for good in [
+        r#"{}"#,
+        r#"{"traceId":"5B8EFFF798038103D269B633813FC60C","kind":2}"#,
+        r#"{"startTimeUnixNano":"1544712660000000000","endTimeUnixNano":1544712661000000000}"#,
+        r#"{"attributes":[{"key":"k","value":{"doubleValue":"NaN"}}],"status":null}"#,
+        r#"{"attributes":[{"key":"k","value":{"bytesValue":"aGk="}}]}"#,
+        r#"{"futureField":{"a":[1,{}]},"n\u0061me":"escaped"}"#,
+        r#"{"kind":2.0,"traceId":"\u0061b"}"#,
+        r#"null"#,
+    ] {
+        assert accepts_span(good)
+    }
+    for bad in [
+        r#"[]"#,
+        r#""x""#,
+        r#"{"traceId":"xyz"}"#,
+        r#"{"traceId":5}"#,
+        r#"{"name":5}"#,
+        r#"{"n\u0061me":5}"#,
+        r#"{"kind":"SPAN_KIND_SERVER"}"#,
+        r#"{"kind":1.5}"#,
+        r#"{"startTimeUnixNano":"soon"}"#,
+        r#"{"startTimeUnixNano":""}"#,
+        r#"{"attributes":{}}"#,
+        r#"{"attributes":[{"key":"k","value":{"boolValue":"true"}}]}"#,
+        r#"{"attributes":[{"key":"k","value":{"bytesValue":"a"}}]}"#,
+        r#"{"name":"cut"#,
+        r#"{"futureField":[1,]}"#,
+        r#"{"futureField":01}"#,
+        r#"{"name":"x",}"#,
+    ] {
+        assert !accepts_span(bad)
+    }
+    assert accepts(.Traces, .Json, "{}") && accepts(.Traces, .Json, " {} \n")
+    for bad in ["", "[]", "{} x", "null", "{\"resourceSpans\":{}}"] { assert !accepts(.Traces, .Json, bad) }
+    // Not UTF-8, in a known and in an unknown field.
+    assert !accepts(.Traces, .Json, b"{\"x\":\"\xff\"}")
+    assert !accepts(.Traces, .Json, b"{\"resourceSpans\":[{\"schemaUrl\":\"\xff\"}]}")
+}
+
+test "H3 numbers in text" {
+    for good in ["0", "-1", "+5", "170141183460469231731687303715884105727", "-170141183460469231731687303715884105728", "0000000000000000000000000000000000000000000001"] {
+        assert is_integer_text(good)
+    }
+    for bad in ["", "-", "1.0", " 1", "1 ", "0x1", "170141183460469231731687303715884105728", "-170141183460469231731687303715884105729"] {
+        assert !is_integer_text(bad)
+    }
+    for good in ["1", "-1.5e3", ".5", "5.", "nan", "NaN", "-Infinity", "+inf", "1E-9", "1e999"] { assert is_number_text(good) }
+    for bad in ["", ".", "e5", "1e", "1e+", "--1", "infinit", " 1", "1_0"] { assert !is_number_text(bad) }
+}
+
+priv fn wrapped(tag: u8, inner: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [tag]
+    let len = inner.len()
+    while len >= 0x80 {
+        out.push((len & 0x7f).to_u8() | 0x80)
+        len = len >> 7
+    }
+    out.push(len.to_u8())
+    out.append_copy(inner)
+    out
+}
+
+/// A log body with `arrays` arrays inside each other around `value`.
+priv fn nested(arrays: u64, move value: Vec<u8>) -> Vec<u8> {
+    for _ in 0..arrays {
+        // AnyValue { array_value: ArrayValue { values: [..] } }
+        value = wrapped(0x0a, value)
+        value = wrapped(0x2a, value)
+    }
+    for tag in [0x2au8, 0x12, 0x12, 0x0a] { value = wrapped(tag, value) }
+    value
+}
+
+test "H3 deep protobuf is refused" {
+    // Resource logs, scope logs, record and body are 4 levels, each array 2,
+    // and an empty array inside the last value 1.
+    assert accepts(.Logs, .Protobuf, nested(48, []))
+    assert !accepts(.Logs, .Protobuf, nested(48, [0x2a, 0x00]))
+    assert !accepts(.Logs, .Protobuf, nested(5000, []))
+    let groups: Vec<u8> = []
+    for _ in 0..100_000u64 { groups.push(0x1b) }
+    assert !accepts(.Logs, .Protobuf, groups)
+}
+
+test "H3 deep json is refused" {
+    let arrays = "{\"x\":"
+    let close = ""
+    for _ in 0..127u64 { arrays.push("["); close.push("]") }
+    assert accepts(.Logs, .Json, "$arrays$close}")
+    assert !accepts(.Logs, .Json, "$arrays[$close]}")
+    for _ in 0..100_000u64 { arrays.push("[") }
+    assert !accepts(.Logs, .Json, arrays)
+    assert !accepts(.Logs, .Json, arrays[5..arrays.len()])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_without_heap(signal: acore.Signal, encoding: acore.Encoding, body: [u8]) -> bool {
+    accepts(signal, encoding, body)
+}
+
+test "H3 check does not allocate" {
+    let body: Vec<u8> = []
+    for _ in 0..1000u64 { body.push(0x0a); body.push(0x00) }
+    assert check_without_heap(.Traces, .Protobuf, body)
+    let json = "{\"resourceSpans\":[{}"
+    for _ in 0..1000u64 { json.push(",{\"schemaUrl\":\"a\\u0062 long enough to be on the heap\",\"scopeSpans\":[{}]}") }
+    json.push("]}")
+    assert check_without_heap(.Traces, .Json, json)
+}
+
+priv fn json_error(body: str) -> str {
+    try { check(.Traces, .Json, body)?; "" } catch { e => e.message() }
+}
+
+test "H3 messages say what is wrong" {
+    assert json_error("[]") == "invalid JSON: expected an object before byte 0"
+    assert json_error("{") == "invalid JSON: syntax error at byte 1"
+}
+
+priv fn check_and_filter(signal: acore.Signal, encoding: acore.Encoding, body: [u8]) -> Vec<u8> fails { Invalid } {
+    let spots = Spots.new(false)
+    check_and_note(signal, encoding, body, mut spots)?
+}
+
+test "S9: both encodings give the same filter, with the traces of spans and logs and no others" {
+    let own = "0102030405060708090a0b0c0d0e0fF0"
+    let linked = "ffffffffffffffffffffffffffffffff"
+    let id: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0xf0]
+    let hash = acore.trace_hash(id) ?? 0
+    let only = acore.trace_filter([hash])
+    let spans = check_and_filter(.Traces, .Json, std.bytes.of_str("{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"$own\",\"links\":[{\"traceId\":\"$linked\"}]},{\"traceId\":\"$own\"},{\"traceId\":\"abcd\"},{\"traceId\":\"\"},{}]}]}]}"))?
+    assert spans == only
+    let logs = check_and_filter(.Logs, .Json, std.bytes.of_str("{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"traceId\":\"$own\"},{}]}]}]}"))?
+    assert logs == only
+    // The same in protobuf: request 1, scope 2, span 2 (link 13) or log record 2.
+    let span = wrap(2, joined(wrap(1, id), wrap(13, wrap(1, Vec.filled<u8>(16, 0xffu8)))))
+    assert check_and_filter(.Traces, .Protobuf, wrap(1, wrap(2, joined(span, wrap(2, wrap(1, [1, 2]))))))? == only
+    assert check_and_filter(.Logs, .Protobuf, wrap(1, wrap(2, wrap(2, wrap(9, id)))))? == only
+    assert check_and_filter(.Traces, .Protobuf, [])? == acore.trace_filter([])
+}
+
+test "S9 H3: a body with very many traces gets the unknown filter, and one below the limit does not" {
+    let spans = Vec.with_capacity<u8>(20 * 70_000)
+    for n in 0u64..65_537 {
+        spans.push(0x12); spans.push(18); spans.push(0x0a); spans.push(16)
+        for i in 0u64..16 { spans.push(((n >> (i % 3 * 8).to_u32()) & 0xff).to_u8()) }
+    }
+    // The outer two messages, with their lengths as varints.
+    let many = outer(outer(spans))
+    assert check_and_filter(.Traces, .Protobuf, many)? == acore.unknown_filter()
+    let fewer = outer(outer(spans[0..20 * 65_536]))
+    let filter = check_and_filter(.Traces, .Protobuf, fewer)?
+    assert filter.len() == 2 * 65_536
+}
+
+/// Message field 1 or 2 with this content; field 1 of the request holds field 2.
+priv fn outer(content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [if content[0] == 0x12 && content[1] == 18 { 0x12u8 } else { 0x0a }]
+    let n = content.len
+    while n >= 0x80 { out.push((n & 0x7f).to_u8() | 0x80); n = n >> 7 }
+    out.push(n.to_u8())
+    for b in content { out.push(b) }
+    out
+}
+
+/// A field that holds bytes, shorter than 128.
+priv fn wrap(number: u8, content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [number << 3 | 2, content.len.to_u8()]
+    for b in content { out.push(b) }
+    out
+}
+
+priv fn joined(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out = a.clone()
+    for x in b { out.push(x) }
+    out
+}

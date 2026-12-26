@@ -1,0 +1,17 @@
+namespace aingest
+
+test "K1: the kind and the message of an error, from what there is" {
+    let spans = r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"pay"}}]},"scopeSpans":[{"spans":[
+{"name":"ok","status":{}},{"name":"fine","status":{"code":1}},
+{"name":"charge","traceId":"0af7651916cd43dd8448eb211c80319c","status":{"code":2,"message":"status"},"events":[{"name":"note"},{"name":"exception","attributes":[{"key":"exception.type","value":{"stringValue":"BankTimeout"}},{"key":"exception.message","value":{"stringValue":"no answer"}}]},{"name":"exception","attributes":[{"key":"exception.type","value":{"stringValue":"Second"}}]}]},
+{"name":"GET /x","status":{"code":2,"message":"status"},"attributes":[{"key":"error.type","value":{"stringValue":"500"}}]},
+{"name":"plain","status":{"code":2},"attributes":[{"key":"maple.fingerprint","value":{"stringValue":"mine"}}]}]}]}]}"#
+    let got = read_errors(.Traces, .Json, std.bytes.of_str(spans))?
+    assert [ "${e.service}|${e.source}|${e.kind}|${e.message}|${e.given}" for e in got ] == ["pay|span|BankTimeout|no answer|", "pay|span|500|status|", "pay|span|plain||mine"]
+    assert got[0].trace_id == "0af7651916cd43dd8448eb211c80319c"
+    let logs = r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"severityNumber":16,"body":{"stringValue":"warn"}},{"severityNumber":17,"body":{"stringValue":"it broke"}},{"body":{"stringValue":"none"}},
+{"severityNumber":21,"body":{"stringValue":"text"},"attributes":[{"key":"exception.message","value":{"stringValue":"real"}},{"key":"exception.type","value":{"stringValue":"T"}}]}]}]}]}"#
+    let got = read_errors(.Logs, .Json, std.bytes.of_str(logs))?
+    assert [ "${e.source}|${e.kind}|${e.message}" for e in got ] == ["log||it broke", "log|T|real"]
+    assert read_errors(.Metrics, .Json, b"{}")?.is_empty()
+}

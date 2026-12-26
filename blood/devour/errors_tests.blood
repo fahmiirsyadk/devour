@@ -1,0 +1,113 @@
+namespace devour.tests
+
+/// One span of `service` that took `ms` and may have failed with this message.
+priv fn asked(service: str, ms: u64, failed: str, trace: u64) -> str {
+    let status = if failed == "" { "{}" } else { "{\"code\":2,\"message\":\"$failed\"}" }
+    let id = "00000000000000000000000000000000$trace"
+    group(service, "Spans", "spans", "{\"name\":\"GET /\",\"kind\":2,\"traceId\":\"${id[id.len() - 32..id.len()]}\",\"startTimeUnixNano\":\"1000000000\",\"endTimeUnixNano\":\"${1_000_000_000 + ms * 1_000_000}\",\"status\":$status}")
+}
+
+/// Stored with its note, as the server does it.
+priv fn with_note(at_ms: u64, signal: acore.Signal, body: str) -> acore.Batch {
+    let b = stored(at_ms, signal, body)
+    b.note = aingest.note_of(signal, .Json, b.body)
+    b
+}
+
+test "W9 W3: requests over the limit, too few of them, and none at all" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-requests")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let t = 3 * DAY + 1_000_000
+        let slow = devour.Follower.new(alerts("{\"name\":\"a\",\"requests\":\"p95_ms\",\"above\":500,\"at_least\":3,\"within_seconds\":60}")?)
+        let bad = devour.Follower.new(alerts("{\"name\":\"a\",\"requests\":\"failed_percent\",\"above\":40,\"at_least\":3,\"within_seconds\":60,\"service\":\"shop\"}")?)
+        let quiet = devour.Follower.new(alerts("{\"name\":\"a\",\"requests\":\"per_second\",\"below\":0.05,\"within_seconds\":60,\"service\":\"shop\"}")?)
+        assert verdict(mut slow, dir, t, [with_note(t, .Traces, asked("shop", 900, "", 1)), with_note(t, .Traces, asked("shop", 900, "x", 2))])? is .None
+        assert verdict(mut bad, dir, t, [])? is .None && verdict(mut quiet, dir, t, [])? is .None
+        // The third one is enough.
+        assert verdict(mut slow, dir, t + 1_000, [with_note(t + 1_000, .Traces, asked("shop", 900, "x", 3)), with_note(t + 1_000, .Logs, one_log("shop", 17, "x"))])? is .Some(.Some(why)) && why.starts_with("p95 ") && why.ends_with(" ms above 500 ms (shop, last 1m 0s)")
+        assert verdict(mut bad, dir, t + 1_000, [])? == .Some(.Some("66.67% failed above 40% (shop, last 1m 0s)"))
+        // Behind, nothing is known (W5).
+        assert slow.judge(0, acore.Millis { ms: t + 1_000 }, true).0 is .None
+        // Another service is judged for itself, and fast ones are fine.
+        for i in 0u64..3 { assert verdict(mut slow, dir, t + 63_000, [with_note(t + 63_000, .Traces, asked("pay", 5, "", i))])? == (if i < 2 { Option<Option<str>>.None } else { .Some(.None) }) }
+        // After a whole window nobody asked `shop` anything, and that is known.
+        assert verdict(mut quiet, dir, t + 65_000, [])? == .Some(.Some("0 requests a second below 0.05 requests a second (shop, last 1m 0s)"))
+        assert verdict(mut bad, dir, t + 65_000, [])? is .None
+    }
+}
+
+test "K3: every batch is counted once, over midnight, restarts and damage" {
+    provide { std.sys.Host } {
+        for seed in 0u64..6 {
+            let tmp = std.r#test.TempDir.with_prefix("devour-groups")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let r = std.rand.seeded(seed)
+            let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+            let at = now - 20 * 3_600_000
+            let want: Map<str, u64> = Map.new<str, u64>()
+            let damaged: u64 = 0
+            for k in 0u64..30 {
+                at += r.below(3_600_000)
+                if at > now { break }
+                let words = ["bank said no", "not found"][r.below(2)].clone()
+                let service = ["pay", "shop"][r.below(2)].clone()
+                let all: Vec<acore.Batch> = [with_note(at, .Traces, asked(service, 5, "$words after ${r.below(900)} ms", k)), with_note(at, .Traces, asked(service, 5, "", k)), with_note(at, .Logs, one_log(service, 9, "fine")), with_note(at, .Metrics, "{}")]
+                let logged = r.below(2) == 0
+                if logged { all.push(with_note(at, .Logs, one_log(service, 17, "$words $k"))) }
+                if r.below(5) == 0 {
+                    let broken = with_note(at, .Traces, asked(service, 5, "$words 1", 999))
+                    broken.body = std.bytes.of_str("{")
+                    all.push(move broken)
+                    damaged += 1
+                }
+                store_it(tmp.path(), all)?
+                let a = "$service span $words"
+                want.insert(a.clone(), (want.get_cloned(a) ?? 0) + 1)
+                if logged { let b = "$service log $words"; want.insert(b.clone(), (want.get_cloned(b) ?? 0) + 1) }
+                if r.below(3) == 0 { let (more, bad) = devour.group_round(tmp.path())?; assert !more; damaged -= bad }
+            }
+            for _ in 0..2 { let (more, bad) = devour.group_round(tmp.path())?; assert !more; damaged -= bad }
+            assert damaged == 0
+            let found = devour.find_errors(tmp.path(), acore.Millis { ms: 0 }, .None, .None, false)?
+            assert found.len() == want.len()
+            for g in found {
+                let words = if g.message.starts_with("bank") { "bank said no" } else { "not found" }
+                assert want.get_cloned("${g.service} ${g.source} $words") == .Some(g.total) && g.count == g.total
+            }
+        }
+    }
+}
+
+priv fn one_failed(at: u64, trace: u64) -> acore.Batch { with_note(at, .Traces, asked("shop", 5, "bank said no", trace)) }
+
+test "K3: a batch that comes late to the day before is counted too, once" {
+    provide { std.sys.Host } {
+        // The day before may be new then, or counted already.
+        for early in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("devour-late")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+            let midnight = now / DAY * DAY
+            if early { store_it(tmp.path(), [one_failed(midnight - 2_000, 1)])? }
+            store_it(tmp.path(), [one_failed(midnight, 2)])?
+            let _ = devour.group_round(tmp.path())?
+            store_it(tmp.path(), [one_failed(midnight - 1, 3)])?
+            for _ in 0..3 { let _ = devour.group_round(tmp.path())? }
+            let found = devour.find_errors(tmp.path(), acore.Millis { ms: 0 }, .None, .None, false)?
+            assert found.len() == 1
+            std.test.assert_eq("counted", found[0].total, if early { 3u64 } else { 2 })
+        }
+    }
+}
+
+test "K1 K5: the errors in the terminal, at any size" {
+    let t = devour.Tui.new(140, 40)
+    t.services = .Some(some_services())
+    assert t.on_key('6', false) is .Reload && t.view == .Errors
+    t.show_rows(some_rows(3))
+    let s = screen(mut t, 140, 40)
+    assert has(s, "LAST SEEN") && has(s, "COUNT") && has(s, "This error") && has(s, "6 errors")
+    for cols in [40u64, 80, 250] { for rows in [8u64, 24, 60] { for l in screen(mut t, cols, rows) { assert l.str_width() <= cols } } }
+}

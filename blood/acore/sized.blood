@@ -1,0 +1,77 @@
+/// The queue of batches with a limit for their bytes too (SPEC Q5).
+namespace acore
+
+/// About what a batch takes besides its content.
+priv const EACH: u64 = 256
+
+pub fn Batch.size(b: Batch) -> u64 { EACH + b.body.len() + b.traces.len() + (if b.note is .Some(n) { n.tallies.len() } else { 0 }) }
+
+/// `waiting + writing` stays within `most`, but an empty queue takes any batch.
+pub struct SizedRing {
+    priv ring: Ring<Batch>,
+    /// The size of each batch in `ring`, when it came in.
+    priv sizes: Ring<u64>,
+    priv most: u64,
+    /// The largest batch that is expected.
+    priv largest: u64,
+    priv waiting: u64 = 0,
+    /// Taken by the writer, and not durable yet.
+    priv writing: u64 = 0,
+}
+
+pub fn SizedRing.new(capacity: u64, policy: OverflowPolicy, most: u64, largest: u64) -> SizedRing fails { CapacityOutOfRange } {
+    SizedRing { ring: Ring.new<Batch>(capacity, policy)?, sizes: Ring.new<u64>(capacity, policy)?, most, largest }
+}
+
+pub fn SizedRing.len(q: SizedRing) -> u64 { q.ring.len() }
+pub fn SizedRing.counters(q: SizedRing) -> Counters { q.ring.counters() }
+/// Bytes of all that is queued or being written.
+pub fn SizedRing.held(q: SizedRing) -> u64 { q.waiting + q.writing }
+
+/// Whether one more batch may fit, whatever its size.
+pub fn SizedRing.has_room(q: SizedRing) -> bool { q.ring.policy() is .DropOldest || (q.ring.len() < q.ring.capacity() && q.held() < q.most) }
+
+priv fn SizedRing.fits(q: SizedRing, size: u64) -> bool { q.held() == 0 || q.held().saturating_add(size) <= q.most }
+
+/// Q1 to Q3, and Q5.
+pub fn SizedRing.push(mut q: SizedRing, move batch: Batch) -> Push<Batch> {
+    let size = batch.size()
+    let last: Option<Batch> = .None
+    if !q.fits(size) {
+        if q.ring.policy() is .Reject { q.ring.refuse(); return .Rejected(batch) }
+        while !q.fits(size) {
+            let .Some(old) = q.ring.discard() else { break }
+            q.waiting -= q.sizes.discard() ?? 0
+            last = .Some(old)
+        }
+    }
+    match q.ring.push(move batch) {
+        .Rejected(back) => .Rejected(back),
+        .Accepted => {
+            let _ = q.sizes.push(size)
+            q.waiting += size
+            if move last is .Some(old) { .AcceptedDroppedOldest(old) } else { .Accepted }
+        }
+        .AcceptedDroppedOldest(old) => {
+            if q.sizes.push(size) is .AcceptedDroppedOldest(gone) { q.waiting -= gone }
+            q.waiting += size
+            .AcceptedDroppedOldest(old)
+        }
+    }
+}
+
+/// What `BatchWriter.fill` does, but no more than half of the limit at once. Calling it
+/// again means that what was taken before is durable, unless the writer still holds it.
+pub fn SizedRing.fill(mut q: SizedRing, mut w: BatchWriter<Batch>) -> bool {
+    if w.pending.is_empty() {
+        q.writing = 0
+        while w.pending.len() < w.batch_max && (w.pending.is_empty() || q.writing.saturating_add(q.largest) <= q.most / 2) {
+            let .Some(item) = q.ring.take() else { break }
+            let size = q.sizes.take() ?? 0
+            q.waiting -= size
+            q.writing += size
+            w.pending.push(item)
+        }
+    }
+    !w.pending.is_empty()
+}

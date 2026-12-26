@@ -1,0 +1,86 @@
+namespace acore.tests
+
+priv fn days(from: u32, to: u32) -> Vec<acore.Day> {
+    let out: Vec<acore.Day> = []
+    for n in from..to { out.push(acore.Day { n }) }
+    out
+}
+
+test "R1: keeps the window, deletes what is older" {
+    assert acore.partitions_to_delete(days(90, 101), acore.Day { n: 100 }, 7) == days(90, 94)
+}
+
+test "the answer is sorted and has no repeats" {
+    let mixed = [acore.Day { n: 3 }, acore.Day { n: 1 }, acore.Day { n: 3 }, acore.Day { n: 9 }, acore.Day { n: 1 }]
+    assert acore.partitions_to_delete(mixed, acore.Day { n: 9 }, 1) == [acore.Day { n: 1 }, acore.Day { n: 3 }]
+    assert acore.partitions_to_delete(mixed, acore.Day { n: 9 }, 2) == [acore.Day { n: 1 }]
+}
+
+/// Tries every set of the days 0..10 with every `today` in 0..12 and
+/// `retention_days` in 0..6, and returns the first broken rule. The rules are
+/// counted here in another way than in the code: day by day, without sorting.
+priv fn retention_problem(delete: |[acore.Day], acore.Day, u32| -> Vec<acore.Day>) -> Option<str> {
+    for set in 0u32..1_024 {
+        let all = [d for d in days(0, 10) if (set >> d.n) & 1 == 1]
+        for today in 0u32..12 {
+            for retention in 0u32..6 {
+                let gone = delete(all, acore.Day { n: today }, retention)
+                let keep = std.num.max(retention, 1)
+                let at = "days ${set}, today ${today}, retention ${retention}"
+                for d in gone {
+                    if !all.contains(d) { return .Some("R4: day ${d.n} does not exist (${at})") }
+                    if d.n == today { return .Some("R2: today deleted (${at})") }
+                    if d.n > today { return .Some("R3: future day ${d.n} deleted (${at})") }
+                    if today - d.n < keep { return .Some("R1: day ${d.n} is inside the window (${at})") }
+                }
+                for d in all {
+                    if d.n >= today { continue }
+                    let newer: u32 = 0
+                    for other in all { if other.n > d.n && other.n < today { newer += 1 } }
+                    if gone.contains(d) != (newer + 1 >= keep) { return .Some("R5: day ${d.n} with ${newer} newer days (${at})") }
+                }
+            }
+        }
+    }
+    .None
+}
+
+test "R1-R5: exhaustive over all sets of ten days" {
+    let problem = retention_problem() { all, today, n => acore.partitions_to_delete(all, today, n) }
+    assert problem == Option<str>.None
+}
+
+test "non-vacuity: the retention check catches wrong deletions" {
+    let one_too_many = retention_problem() { all, today, n =>
+        acore.partitions_to_delete(all, acore.Day { n: today.n + 1 }, n)
+    }
+    assert one_too_many.unwrap_or("").starts_with("R2")
+    let one_too_few = retention_problem() { all, today, n => acore.partitions_to_delete(all, today, n + 1) }
+    assert one_too_few.unwrap_or("").starts_with("R5")
+    let not_the_window = retention_problem() { all, today, n =>
+        acore.partitions_to_delete(all, today, if n > 1 { n - 1 } else { n })
+    }
+    assert not_the_window.unwrap_or("").contains("inside the window")
+    let yesterday = retention_problem() { all, today, _n => [d for d in all if d.n + 1 == today.n] }
+    assert yesterday.unwrap_or("").contains("inside the window")
+    let made_up = retention_problem() { _all, _today, _n => [acore.Day { n: 0 }] }
+    assert made_up.unwrap_or("").starts_with("R4")
+    let the_future = retention_problem() { all, today, n =>
+        let gone = acore.partitions_to_delete(all, today, n)
+        for d in all { if d.n > today.n { gone.push(d) } }
+        gone
+    }
+    assert the_future.unwrap_or("").starts_with("R3")
+    // The rule of calendar days, which a wrong clock turns against all data.
+    let calendar = retention_problem() { all, today, n => [d for d in all if d.n + std.num.max(n, 1) <= today.n] }
+    assert calendar.unwrap_or("").starts_with("R5")
+}
+
+test "R5 E2: a clock that jumps ten years costs one day, not all" {
+    let week = days(100, 107)
+    assert acore.partitions_to_delete(week, acore.Day { n: 106 }, 7).is_empty()
+    assert acore.partitions_to_delete(week, acore.Day { n: 3_756 }, 7) == [acore.Day { n: 100 }]
+    // Still wrong the next time, and nothing new was stored: nothing more goes.
+    let left = days(101, 107)
+    assert acore.partitions_to_delete(left, acore.Day { n: 9_999 }, 7).is_empty()
+}

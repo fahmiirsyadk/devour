@@ -1,0 +1,451 @@
+namespace astore
+
+/// Version of the partition schema, kept in `PRAGMA user_version` (S6).
+pub const SCHEMA_VERSION: i64 = 6
+
+/// Older versions that are raised to this one when they are written to: without
+/// compressed bodies (S8), without filters (S9), without
+/// rows for metrics among them (S10), without notes (S11), and without environments in them (S13).
+priv const PLAIN_VERSION: i64 = 1
+priv const UNFILTERED_VERSION: i64 = 2
+priv const NO_METRICS_VERSION: i64 = 3
+priv const UNNOTED_VERSION: i64 = 4
+priv const NO_ENVIRONMENT_VERSION: i64 = 5
+
+/// The longest body that can be stored. A longer one could never be written,
+/// and the writer would retry it forever (S4), so the limit on request bodies
+/// (C7) must not be above this. bsqlite refuses rows over 64 MiB in total.
+pub const MAX_BODY: u64 = 67_107_840
+
+/// How long to wait for a lock that another process holds, e.g. a backup (L2).
+priv const BUSY_TIMEOUT_NS: i64 = 1_000_000_000
+
+/// Bytes in a page of a new partition. Bodies are long, so larger pages than
+/// the usual 4096 save system calls and page headers. SQLite reads any size.
+priv const PAGE_SIZE: i64 = 16_384
+
+/// Memory for pages, in KiB. bsqlite takes 16 MiB unless
+/// told otherwise. A larger transaction still works: it spills to the log.
+priv const CACHE_KIB: i64 = 2_000
+
+/// Bytes in the random id of a process run.
+priv const RUN_LEN: u64 = 16
+
+// Changing it needs a new SCHEMA_VERSION (S6).
+priv const SCHEMA: str = "
+CREATE TABLE batch (
+    id INTEGER PRIMARY KEY,
+    run BLOB NOT NULL,
+    seq INTEGER NOT NULL,
+    received_ms INTEGER NOT NULL,
+    signal INTEGER NOT NULL,
+    encoding INTEGER NOT NULL,
+    body BLOB NOT NULL,
+    UNIQUE (run, seq)
+) STRICT;
+"
+
+/// `id` is that of the batch. Batches of a file that was made without this table
+/// have no row; all others do (S9). Those of metrics have an empty filter (S10).
+priv const FILTER_TABLE: str = "
+CREATE TABLE trace_filter (
+    id INTEGER PRIMARY KEY,
+    signal INTEGER NOT NULL,
+    bits BLOB NOT NULL
+) STRICT;
+PRAGMA user_version = 4;
+"
+
+/// Batches from before the first filter are searched without them anyway.
+priv const ADD_METRICS: str = "
+INSERT INTO trace_filter (id, signal, bits) SELECT id, signal, x'' FROM batch
+WHERE signal = 3 AND id >= (SELECT min(id) FROM trace_filter);
+PRAGMA user_version = 4;
+"
+
+/// `id` is that of the batch. Batches of a file that was made without this table have no row;
+/// all others do (S11). Without a note, `level` and `longest_ns` are -1 and `tallies` is empty.
+priv const NOTE_TABLE: str = "
+CREATE TABLE batch_note (
+    id INTEGER PRIMARY KEY,
+    received_ms INTEGER NOT NULL,
+    signal INTEGER NOT NULL,
+    level INTEGER NOT NULL,
+    longest_ns INTEGER NOT NULL,
+    tallies BLOB NOT NULL
+) STRICT;
+PRAGMA user_version = 6;
+"
+
+priv const INSERT_NOTE: str = "INSERT INTO batch_note (id, received_ms, signal, level, longest_ns, tallies) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+
+priv const INSERT_FILTER: str = "INSERT INTO trace_filter (id, signal, bits) VALUES (?1, ?2, ?3)"
+
+priv const INSERT: str = "INSERT INTO batch (run, seq, received_ms, signal, encoding, body)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (run, seq) DO NOTHING"
+
+priv const SAME_BODY: str = "SELECT body = ?3 FROM batch WHERE run = ?1 AND seq = ?2"
+
+/// Values of the column `signal`. Never change these numbers.
+priv fn signal_code(s: acore.Signal) -> i64 {
+    match s { .Traces => 1, .Logs => 2, .Metrics => 3 }
+}
+
+/// Values of the column `encoding`. Never change these numbers.
+priv fn encoding_code(e: acore.Encoding, p: acore.Packing) -> i64 {
+    match (e, p) { (.Protobuf, .Plain) => 1, (.Json, .Plain) => 2, (.Protobuf, .Deflate) => 3, (.Json, .Deflate) => 4 }
+}
+
+pub enum StoreError {
+    /// A file operation outside SQLite failed.
+    Io(std.sys.IoError),
+    Sqlite { path: str, error: bsqlite.Error },
+    /// The operating system gave no random number (E1).
+    Random(std.os.Errno),
+    /// The partition was written by another version (S6).
+    UnknownSchema { path: str, version: i64 },
+    /// A setting did not take effect, so S2 would not hold.
+    NotDurable { path: str, setting: str },
+    /// A body is longer than `MAX_BODY`. No retry can help.
+    TooLarge { seq: i64, len: u64 },
+    /// A retry did not bring the same batch as the failed attempt (S4).
+    RetryMismatch { seq: i64 },
+}
+
+/// One line for logs and for the operator.
+pub fn StoreError.message(e: StoreError) -> str {
+    match e {
+        .Io(io) => "storage: ${io.path}: ${std.sys.IoKind.message(io.kind)}"
+        .Sqlite { path, error } => "sqlite: $path: ${bsqlite.error_text(error)}"
+        .Random(errno) => "no random number from the system: errno ${errno.code}"
+        .UnknownSchema { path, version } =>
+            "$path has schema version $version, this version of Devour writes $SCHEMA_VERSION"
+        .NotDurable { path, setting } => "$path does not accept $setting, which durable commits need"
+        .TooLarge { seq, len } => "batch $seq has $len bytes, at most $MAX_BODY can be stored"
+        .RetryMismatch { seq } => "retry of batch $seq has different contents"
+    }
+}
+
+priv linear struct Partition { day: acore.Day, path: str, db: bsqlite.Database }
+
+/// Writes batches to the partition of their day. Keeps at most one partition
+/// open. Linear: the compiler makes the owner call `close`.
+pub linear struct SqliteStore {
+    priv dir: str,
+    /// Random id of this process run. With `next_seq` it names each batch, so
+    /// a retry after an unclear commit cannot store a batch twice (S4).
+    priv run: Vec<u8>,
+    priv next_seq: i64,
+    priv part: Option<Partition>,
+    /// An earlier attempt failed after it may have written to the log.
+    priv unclear: bool,
+}
+
+/// Creates `dir` if needed. Partitions are opened when first written.
+pub fn SqliteStore.open(dir: str) -> SqliteStore needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
+    try { create_dir_durably(dir)? } catch { e => fail StoreError.Io(e) }
+    let run = try { std.sys.Random.bytes(RUN_LEN)? } catch { e => fail StoreError.Random(e) }
+    SqliteStore { dir: dir.clone(), run, next_seq: 1, part: .None, unclear: false }
+}
+
+/// Everything that `write` reported as stored stays stored (S2).
+pub fn SqliteStore.close(move store: SqliteStore) needs { std.sys.Fs } {
+    let SqliteStore { part, .. } = move store
+    close_partition(move part)
+}
+
+/// Stores all of `batches` in one transaction, or nothing (S1), in the
+/// partition of the first one (S5). Returns only after the commit is on disk
+/// (S2). After an error the next call must bring the same batches (S4);
+/// the core's batch writer ensures that. `batches` is unchanged afterwards; it
+/// is `mut` so that bodies can be lent to SQLite without a copy. bsqlite takes about 1 GB in one
+/// transaction; more fails every time with `ResourceLimit`.
+pub fn SqliteStore.write(mut store: SqliteStore, mut batches: [acore.Batch]) needs { std.sys.Fs } fails { StoreError } {
+    if batches.len == 0 { return }
+    for i in 0..batches.len {
+        let len = batches[i].body.len()
+        if len > MAX_BODY { fail StoreError.TooLarge { seq: store.next_seq + i.to_i64(), len } }
+    }
+    let part = match move (try take_partition(mut store, acore.day_of(batches[0].received_at))) {
+        .Ok(p) => move p
+        .Err(e) => {
+            store.unclear = store.unclear || !is_busy(e)
+            fail e
+        }
+    }
+    match (try write_all(mut part, store.unclear, store.run, store.next_seq, mut batches)) {
+        .Ok(next) => {
+            store.next_seq = next
+            store.unclear = false
+            // `take_partition` left the field empty, so there is nothing to close.
+            close_partition(std.mem.replace(mut store.part, .Some(move part)))
+        }
+        .Err(e) => {
+            store.unclear = store.unclear || !is_busy(e) || part.db.is_in_transaction() || part.db.is_poisoned()
+            // The state of this connection is unclear. Closing rolls back;
+            // the retry reopens and sees what is stored.
+            close_partition(.Some(move part))
+            fail e
+        }
+    }
+}
+
+priv fn is_busy(e: StoreError) -> bool { e is .Sqlite { error: .Busy, .. } }
+
+/// Moves the open partition out if it is the one of `day`; opens it otherwise.
+priv fn take_partition(mut store: SqliteStore, day: acore.Day) -> Partition needs { std.sys.Fs } fails { StoreError } {
+    match std.mem.replace(mut store.part, .None) {
+        .Some(p) => {
+            if p.day == day { return move p }
+            // Close the old partition first, so that at most one is open.
+            close_partition(.Some(move p))
+        }
+        .None => ()
+    }
+    let path = std.path.join(store.dir, partition_file_name(day))
+    let db = open_partition(path)?
+    Partition { day, path, db }
+}
+
+priv fn close_partition(move part: Option<Partition>) needs { std.sys.Fs } {
+    match move part {
+        .Some(p) => {
+            let Partition { db, .. } = move p
+            bsqlite.Database.close(move db)
+        }
+        .None => ()
+    }
+}
+
+/// Returns the next free sequence number.
+priv fn write_all(mut part: Partition, unclear: bool, run: [u8], first_seq: i64, mut batches: [acore.Batch]) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let path = part.path.clone()
+    if unclear { settle(mut part.db, path)? }
+    run_sql(mut part.db, path, "BEGIN IMMEDIATE")?
+    // One statement for all rows: planning it takes longer than a short row.
+    let insert = try { part.db.prepare(INSERT)? } catch { e => fail StoreError.Sqlite { path, error: e } }
+    let written = try insert_all(mut insert, mut part.db, path, run, first_seq, mut batches)
+    let finished = try finish(move insert, mut part.db)
+    let ids = written?
+    if finished is .Err(e) { fail StoreError.Sqlite { path, error: e } }
+    insert_filters(mut part.db, path, ids, batches)?
+    insert_notes(mut part.db, path, ids, batches)?
+    run_sql(mut part.db, path, "COMMIT")?
+    first_seq + batches.len.to_i64()
+}
+
+priv fn insert_all(mut insert: bsqlite.Statement, mut db: bsqlite.Database, path: str, run: [u8], first_seq: i64, mut batches: [acore.Batch]) -> Vec<Option<i64>> needs { std.sys.Fs } fails { StoreError } {
+    let ids: Vec<Option<i64>> = []
+    let run_value: bsqlite.OwnedVal = .Blob(std.slice.to_vec(run))
+    for i in 0..batches.len {
+        let seq = first_seq + i.to_i64()
+        // Lent to the statement and put back, so that the body is not copied here.
+        let body: bsqlite.OwnedVal = .Blob(std.mem.take(mut batches[i].body))
+        let stored = try insert_one(mut insert, mut db, path, run_value, seq, batches[i], body)
+        if move body is .Blob(bytes) { batches[i].body = bytes }
+        ids.push(stored?)
+    }
+    ids
+}
+
+/// The filters of the batches that were inserted, in the same transaction (S9).
+priv fn insert_filters(mut db: bsqlite.Database, path: str, ids: Vec<Option<i64>>, batches: [acore.Batch]) needs { std.sys.Fs } fails { StoreError } {
+    let insert = try { db.prepare(INSERT_FILTER)? } catch { e => fail StoreError.Sqlite { path: path.clone(), error: e } }
+    let written = try {
+        for i in 0..batches.len {
+            let .Some(id) = ids[i] else { continue }
+            insert.bind(1, .Int(id))?
+            insert.bind(2, .Int(signal_code(batches[i].signal)))?
+            insert.bind(3, .Blob(batches[i].traces.clone()))?
+            while insert.step(mut db)? is .Row { () }
+            insert.reset(mut db)?
+        }
+    }
+    let finished = try finish(move insert, mut db)
+    if written is .Err(e) { fail StoreError.Sqlite { path: path.clone(), error: e } }
+    if finished is .Err(e) { fail StoreError.Sqlite { path: path.clone(), error: e } }
+}
+
+/// The notes of the batches that were inserted, in the same transaction (S11).
+priv fn insert_notes(mut db: bsqlite.Database, path: str, ids: Vec<Option<i64>>, batches: [acore.Batch]) needs { std.sys.Fs } fails { StoreError } {
+    let insert = try { db.prepare(INSERT_NOTE)? } catch { e => fail StoreError.Sqlite { path: path.clone(), error: e } }
+    let written = try {
+        for i in 0..batches.len {
+            let .Some(id) = ids[i] else { continue }
+            let (level, longest, tallies): (i64, i64, Vec<u8>) = match batches[i].note { .Some(n) => (clamped(n.level), clamped(n.longest_ns), n.tallies.clone()), .None => (-1i64, -1i64, []) }
+            insert.bind(1, .Int(id))?
+            insert.bind(2, .Int(clamped(batches[i].received_at.ms)))?
+            insert.bind(3, .Int(signal_code(batches[i].signal)))?
+            insert.bind(4, .Int(level))?
+            insert.bind(5, .Int(longest))?
+            insert.bind(6, .Blob(tallies))?
+            while insert.step(mut db)? is .Row { () }
+            insert.reset(mut db)?
+        }
+    }
+    let finished = try finish(move insert, mut db)
+    if written is .Err(e) { fail StoreError.Sqlite { path: path.clone(), error: e } }
+    if finished is .Err(e) { fail StoreError.Sqlite { path: path.clone(), error: e } }
+}
+
+priv fn clamped(n: u64) -> i64 { std.num.min(n, std.i64.MAX.to_u64()).to_i64() }
+
+/// The id of the new row; `None` if the batch was stored before, and its filter with it.
+/// `body` is the body of `b`, which is empty meanwhile.
+priv fn insert_one(mut insert: bsqlite.Statement, mut db: bsqlite.Database, path: str, run: bsqlite.OwnedVal, seq: i64, b: acore.Batch, body: bsqlite.OwnedVal) -> Option<i64> needs { std.sys.Fs } fails { StoreError } {
+    let ms = std.num.min(b.received_at.ms, std.i64.MAX.to_u64()).to_i64()
+    let inserted = try {
+        insert.bind(1, run)?
+        insert.bind(2, .Int(seq))?
+        insert.bind(3, .Int(ms))?
+        insert.bind(4, .Int(signal_code(b.signal)))?
+        insert.bind(5, .Int(encoding_code(b.encoding, b.packing)))?
+        insert.bind(6, body)?
+        while insert.step(mut db)? is .Row { () }
+        let changes = db.changes()
+        insert.reset(mut db)?
+        changes
+    } catch { e => fail StoreError.Sqlite { path: path.clone(), error: e } }
+    if inserted == 0 {
+        // Stored by an earlier attempt that was reported as failed.
+        let key: [bsqlite.OwnedVal; 3] = [run.clone(), .Int(seq), body.clone()]
+        let same = try { db.query_params(SAME_BODY, key)? } catch { e => fail StoreError.Sqlite { path: path.clone(), error: e } }
+        if !is_int(same, 1) { fail StoreError.RetryMismatch { seq } }
+        return .None
+    }
+    .Some(db.last_insert_rowid())
+}
+
+priv fn finish(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match move bsqlite.Statement.finish(move st, mut db) {
+        .Closed => ()
+        .Failed(e) => fail e
+        .WrongOwner(other) => release(move other)
+    }
+}
+
+/// Never needed: the statement is always finished on the database that made
+/// it. The compiler wants every case handled (anomalyco/blood issue 974).
+priv fn release(move st: bsqlite.Statement) {
+    match move bsqlite.Statement.release_closed(move st) {
+        .None => ()
+        .Some(open) => release(move open)
+    }
+}
+
+/// Makes what an earlier attempt left in the log durable (S2). If that attempt
+/// failed in its sync, its commit can be read back but may not be on disk. The
+/// retry then finds every batch stored, has nothing to commit and would report
+/// success without any sync. So copy the log into the main file, sync that,
+/// and start a new log.
+priv fn settle(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { StoreError } {
+    // The first column says whether a reader was in the way.
+    if !(read(mut db, path, "PRAGMA wal_checkpoint(TRUNCATE)")? is .Int(0)) {
+        fail StoreError.Sqlite { path: path.clone(), error: .Busy }
+    }
+}
+
+/// Whether `rows` is one row whose first column is the integer `want`.
+priv fn is_int(rows: bsqlite.RowSet, want: i64) -> bool {
+    if rows.len() != 1 { return false }
+    match rows.cell(0, 0) {
+        .Some(v) => v is .Int(n) && n == want
+        .None => false
+    }
+}
+
+priv fn open_partition(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { StoreError } {
+    // Look before changing anything in the file, on a connection that cannot
+    // write (S6).
+    let there = try { std.sys.Fs.exists(path)? } catch { e => fail StoreError.Io(e) }
+    if there {
+        let peek = try { bsqlite.Database.open(path)? } catch { e => fail StoreError.Sqlite { path: path.clone(), error: e } }
+        defer bsqlite.Database.close(move peek)
+        peek.set_busy_timeout(std.time.Duration { ns: BUSY_TIMEOUT_NS })
+        let _ = is_new(mut peek, path)?
+    }
+    // Empty scratch: spill files go beside the partition. Unlike `open_rw`,
+    // this never creates a directory, which would not be durable.
+    // "Trusted" skips a check of every page, as SQLite itself does. That check
+    // takes over a second per GB, on every retry after an error (L2, L4).
+    let db = try { bsqlite.Database.open_writer_trusted(path, "")? } catch { e => fail StoreError.Sqlite { path: path.clone(), error: e } }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.Duration { ns: BUSY_TIMEOUT_NS })
+    prepare(mut db, path)?
+    db
+}
+
+priv fn prepare(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { StoreError } {
+    // The page size can only be chosen while the file is empty.
+    if is_new(mut db, path)? { run_sql(mut db, path, "PRAGMA page_size = $PAGE_SIZE")? }
+    run_sql(mut db, path, "PRAGMA journal_mode = WAL; PRAGMA cache_size = -$CACHE_KIB")?
+    // Sync the log on every commit (S2). On Linux that is fdatasync, as in
+    // SQLite. A Mac needs `fullfsync` to get past the cache of the disk; on
+    // Linux it would only add a sync of the file times.
+    run_sql(mut db, path, "PRAGMA synchronous = FULL")?
+    if std.os.macos() { run_sql(mut db, path, "PRAGMA fullfsync = ON")? }
+    let mode = read(mut db, path, "PRAGMA journal_mode")?
+    if !(mode is .Text(t) && std.bytes.cmp(t, b"wal") is .Equal) { fail StoreError.NotDurable { path: path.clone(), setting: "journal_mode = WAL" } }
+    if !(read(mut db, path, "PRAGMA synchronous")? is .Int(2)) { fail StoreError.NotDurable { path: path.clone(), setting: "synchronous = FULL" } }
+    if std.os.macos() && !(read(mut db, path, "PRAGMA fullfsync")? is .Int(1)) { fail StoreError.NotDurable { path: path.clone(), setting: "fullfsync = ON" } }
+    run_sql(mut db, path, "BEGIN IMMEDIATE")?
+    // Ask again now that nobody else can write.
+    if is_new(mut db, path)? {
+        run_sql(mut db, path, SCHEMA)?
+        run_sql(mut db, path, FILTER_TABLE)?
+        run_sql(mut db, path, NOTE_TABLE)?
+    } else {
+        // `is_new` let only known versions pass.
+        let version = as_int(read(mut db, path, "PRAGMA user_version")?)
+        if version == NO_METRICS_VERSION { run_sql(mut db, path, ADD_METRICS)? }
+        else if version == PLAIN_VERSION || version == UNFILTERED_VERSION { run_sql(mut db, path, FILTER_TABLE)? }
+        // Only the form of new notes differs.
+        if version == NO_ENVIRONMENT_VERSION { run_sql(mut db, path, "PRAGMA user_version = $SCHEMA_VERSION")? }
+        else if version != SCHEMA_VERSION { run_sql(mut db, path, NOTE_TABLE)? }
+    }
+    run_sql(mut db, path, "COMMIT")?
+}
+
+/// True for an empty database, false for one of ours; anything else is an
+/// error (S6).
+priv fn is_new(mut db: bsqlite.Database, path: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let version = as_int(read(mut db, path, "PRAGMA user_version")?)
+    if version == SCHEMA_VERSION || version == NO_ENVIRONMENT_VERSION || version == UNNOTED_VERSION || version == NO_METRICS_VERSION || version == UNFILTERED_VERSION || version == PLAIN_VERSION { return false }
+    let tables = as_int(read(mut db, path, "SELECT count(*) FROM sqlite_schema")?)
+    if version == 0 && tables == 0 { return true }
+    fail StoreError.UnknownSchema { path: path.clone(), version }
+}
+
+/// -1 stands for "no integer", which is never a known version or a count.
+priv fn as_int(v: bsqlite.OwnedVal) -> i64 {
+    match v { .Int(n) => n, _ => -1 }
+}
+
+priv fn run_sql(mut db: bsqlite.Database, path: str, sql: str) needs { std.sys.Fs } fails { StoreError } {
+    try { let _ = db.exec(sql)? } catch { e => fail StoreError.Sqlite { path: path.clone(), error: e } }
+}
+
+/// First column of the first row. `Database.query` refuses PRAGMA; `returning`
+/// runs any single statement to its end.
+priv fn read(mut db: bsqlite.Database, path: str, sql: str) -> bsqlite.OwnedVal needs { std.sys.Fs } fails { StoreError } {
+    let rows = try { db.returning(sql)? } catch { e => fail StoreError.Sqlite { path: path.clone(), error: e } }
+    match rows.cell(0, 0) {
+        .Some(v) => v.to_owned()
+        .None => .Null
+    }
+}
+
+/// Create `dir` and sync the parent of every directory that was created, so
+/// that the new directories survive a power failure. SQLite itself syncs `dir`
+/// when it creates a partition.
+priv fn create_dir_durably(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))) {
+        .Ok(st) => if st.kind is .Dir { return } else { fail std.sys.io(.NotDir, dir) }
+        .Err(e) => if !(e.kind is .NotFound) { fail e }
+    }
+    let up = std.path.parent(dir) ?? "."
+    let parent = if up.is_empty() { "." } else { up }
+    if parent != dir { create_dir_durably(parent)? }
+    try { std.sys.Fs.create_dir_mode(dir, 0o777)? } catch { e => if !(e.kind is .Exists) { fail e } }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+}
