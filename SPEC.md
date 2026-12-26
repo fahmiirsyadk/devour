@@ -478,6 +478,12 @@ between the queue (Q5) and arriving bodies (H18), at most half of it for the lat
 - **D17** Reading does nothing twice: whoever goes through the batches of a day reads each note (S11) and each filter
   (S9) at most once, however many batches fit.
 
+- **D18** `devour patterns` (also `GET /api/patterns` and MCP `list_log_patterns`) groups similar logs by replacing
+  variable tokens (numbers, durations, hex/UUIDs, IPv4 addresses, quoted strings) with `<*>` on the first line
+  (capped at 200 bytes). Patterns are counted per `(service, pattern)` up to 500 distinct patterns (oldest beyond
+  500 are counted in `other_count`), sorted by count descending, with the newest sample, max severity, and
+  first/last timestamps.
+
 ## 6. What "accurate" means
 
 - Times come from the source, not from when data was received. That is stored separately.

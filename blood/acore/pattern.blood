@@ -1,0 +1,194 @@
+/// Groups similar log messages into normalized patterns (SPEC D18).
+namespace acore
+
+/// Most distinct `(service, pattern)` entries kept apart; the rest is counted in `overflow`.
+pub const MAX_PATTERNS: u64 = 500
+/// Longest normalized pattern or sample kept per entry.
+pub const MAX_PATTERN_BYTES: u64 = 200
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn is_sep(b: u8) -> bool {
+    b <= 0x20 || b == '=' || b == ':' || b == ',' || b == ';' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '?' || b == '&'
+}
+
+/// Whether `tok` looks like a variable token: number, duration, IPv4, UUID, or hex ID.
+priv fn is_variable_token(tok: [u8]) -> bool {
+    if tok.len == 0 { return false }
+    // Starts with digit or signed digit (e.g. 42, -5, 12.3ms, 10.0.0.1, 2026-12-27)
+    let first = tok[0]
+    if is_digit(first) || ((first == '-' || first == '+') && tok.len > 1 && is_digit(tok[1])) {
+        // Pure number, IP, date, duration (digits + dots/dashes/colons + optional short unit suffix like ms/us/ns/s/kb/mb)
+        let alpha_run: u64 = 0
+        let has_digit = false
+        for i in 0..tok.len {
+            let b = tok[i]
+            if is_digit(b) { has_digit = true; alpha_run = 0 }
+            else if is_alpha(b) { alpha_run += 1 }
+            else if b == '.' || b == '-' || b == '+' || b == '_' || b == '%' { alpha_run = 0 }
+            else { return false }
+        }
+        if has_digit && alpha_run <= 3 { return true }
+    }
+    // 0x... hex literal
+    if tok.len >= 3 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X') {
+        let ok = true
+        for i in 2..tok.len { if !is_hex(tok[i]) { ok = false; break } }
+        if ok { return true }
+    }
+    // UUID or long hex ID (>= 8 hex/dash chars with at least one digit)
+    if tok.len >= 8 {
+        let hex_count: u64 = 0
+        let digits: u64 = 0
+        let ok = true
+        for i in 0..tok.len {
+            let b = tok[i]
+            if is_hex(b) { hex_count += 1; if is_digit(b) { digits += 1 } }
+            else if b != '-' { ok = false; break }
+        }
+        if ok && hex_count >= 8 && digits > 0 { return true }
+    }
+    false
+}
+
+/// Normalizes a log message into a stable pattern (SPEC D18).
+/// Pure and idempotent: `log_pattern(log_pattern(s)) == log_pattern(s)`.
+pub fn log_pattern(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    // First line only, bounded.
+    let end: u64 = 0
+    while end < bytes.len() && end < 1_024 && bytes[end] != 0x0a && bytes[end] != 0x0d { end += 1 }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let need_space = false
+    while i < end && out.len() < MAX_PATTERN_BYTES {
+        let b = bytes[i]
+        if b <= 0x20 {
+            if out.len() > 0 { need_space = true }
+            i += 1
+            continue
+        }
+        if need_space {
+            if out.len() + 1 >= MAX_PATTERN_BYTES { break }
+            out.push_byte(' ')
+            need_space = false
+        }
+        // Quoted strings become `"<*>"` or `'<*>'` (unless already `<*>`).
+        if b == '"' || b == '\'' {
+            let quote = b
+            i += 1
+            while i < end {
+                if bytes[i] == '\\' && i + 1 < end { i += 2; continue }
+                if bytes[i] == quote { i += 1; break }
+                i += 1
+            }
+            if out.len() + 5 <= MAX_PATTERN_BYTES {
+                out.push_byte(quote)
+                out.push_str("<*>")
+                out.push_byte(quote)
+            }
+            continue
+        }
+        // Keep existing `<*>` intact for idempotency.
+        if b == '<' && i + 2 < end && bytes[i + 1] == '*' && bytes[i + 2] == '>' {
+            if out.len() + 3 <= MAX_PATTERN_BYTES { out.push_str("<*>") }
+            i += 3
+            continue
+        }
+        if is_sep(b) {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let start = i
+        while i < end && !is_sep(bytes[i]) && bytes[i] != '"' && bytes[i] != '\'' { i += 1 }
+        let tok = bytes[start..i]
+        if is_variable_token(tok) {
+            if out.len() + 3 <= MAX_PATTERN_BYTES { out.push_str("<*>") }
+        } else {
+            let take = std.num.min(tok.len, MAX_PATTERN_BYTES - out.len())
+            for k in 0..take { out.push_byte(tok[k]) }
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn trim_sample(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let end: u64 = 0
+    while end < bytes.len() && end < MAX_PATTERN_BYTES && bytes[end] != 0x0a && bytes[end] != 0x0d { end += 1 }
+    std.text.from_utf8_lossy(bytes[0..end])
+}
+
+/// One clustered log pattern for a service (SPEC D18).
+pub struct LogPattern {
+    pub service: str,
+    pub pattern: str,
+    pub count: u64 = 0,
+    pub severity_max: u64 = 0,
+    pub first_ns: u64 = 0,
+    pub last_ns: u64 = 0,
+    pub sample: str = "",
+}
+
+/// Bounded accumulator of log patterns, kept sorted by `(service, pattern)` without a hash map.
+pub struct PatternBook {
+    priv all: Vec<LogPattern> = [],
+    pub total: u64 = 0,
+    pub overflow: u64 = 0,
+}
+
+pub fn PatternBook.new() -> PatternBook { PatternBook {} }
+
+pub fn PatternBook.add(mut b: PatternBook, service: str, body: str, severity: u64, at_ns: u64) {
+    b.total += 1
+    let pat = log_pattern(body)
+    let (from, to) = (0u64, b.all.len())
+    while from < to {
+        let mid = (from + to) / 2
+        let ord = b.all[mid].service.cmp(service)
+        if ord is .Equal { ord = b.all[mid].pattern.cmp(pat) }
+        match ord {
+            .Equal => {
+                b.all[mid].count += 1
+                if severity > b.all[mid].severity_max { b.all[mid].severity_max = severity }
+                if at_ns < b.all[mid].first_ns { b.all[mid].first_ns = at_ns }
+                if at_ns >= b.all[mid].last_ns {
+                    b.all[mid].last_ns = at_ns
+                    b.all[mid].sample = trim_sample(body)
+                }
+                return
+            }
+            .Less => from = mid + 1,
+            .Greater => to = mid,
+        }
+    }
+    if b.all.len() >= MAX_PATTERNS {
+        b.overflow += 1
+        return
+    }
+    let entry = LogPattern {
+        service: service.clone(),
+        pattern: pat,
+        count: 1,
+        severity_max: severity,
+        first_ns: at_ns,
+        last_ns: at_ns,
+        sample: trim_sample(body),
+    }
+    b.all.insert(from, entry) ?? ()
+}
+
+/// Patterns ordered by count descending, then newest first.
+pub fn PatternBook.patterns(b: PatternBook) -> Vec<LogPattern> {
+    let out = b.all.clone()
+    out.sort_by { x, y =>
+        let c = y.count.cmp(x.count)
+        if c is .Equal { y.last_ns.cmp(x.last_ns) } else { c }
+    }
+    out
+}

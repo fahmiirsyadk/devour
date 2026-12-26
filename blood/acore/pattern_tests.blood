@@ -1,0 +1,54 @@
+/// Tests for log pattern clustering (SPEC D18).
+namespace acore
+
+test "D18: log_pattern normalizes numbers, durations, IPs, UUIDs, hex, and quotes idempotently" {
+    for (given, want) in [
+        ("order 1042 paid in 35ms", "order <*> paid in <*>"),
+        ("order 9999 paid in 120.5ms", "order <*> paid in <*>"),
+        ("connect 10.0.4.22:5432 failed after 3 retries", "connect <*>:<*> failed after <*> retries"),
+        ("request 550e8400-e29b-41d4-a716-446655440000 user=\"alice\" status=500", "request <*> user=\"<*>\" status=<*>"),
+        ("addr 0xdeadbeef offset -128", "addr <*> offset <*>"),
+        ("  multiple   spaces\nsecond line ignored", "multiple spaces"),
+    ] {
+        let p = log_pattern(given)
+        assert p == want
+        // Idempotent
+        assert log_pattern(p) == p
+    }
+    // Very long messages are bounded to MAX_PATTERN_BYTES.
+    let huge = std.text.repeat("alpha ", 100)
+    assert log_pattern(huge).len() <= MAX_PATTERN_BYTES
+}
+
+test "D18: PatternBook counts accurately, orders by count, and bounds distinct patterns" {
+    let book = PatternBook.new()
+    book.add("shop", "order 1001 paid in 12ms", 9, 100)
+    book.add("shop", "order 1002 paid in 45ms", 9, 200)
+    book.add("shop", "order 1003 paid in 9ms", 13, 300)
+    book.add("pay", "card declined for 1234", 17, 250)
+    let list = book.patterns()
+    assert book.total == 4 && book.overflow == 0 && list.len() == 2
+    assert list[0].service == "shop" && list[0].count == 3 && list[0].severity_max == 13 && list[0].first_ns == 100 && list[0].last_ns == 300
+    assert list[0].sample == "order 1003 paid in 9ms"
+    assert list[1].service == "pay" && list[1].count == 1 && list[1].severity_max == 17
+
+    // Bounded to MAX_PATTERNS: extra distinct patterns go into overflow, sum stays exact.
+    let many = PatternBook.new()
+    for i in 0u64..(MAX_PATTERNS + 25) {
+        many.add("svc", "unique_word_${std.text.repeat("a", 1)}_${i}_tag_${i}", 9, i)
+    }
+    // Make genuinely distinct non-numeric tokens:
+    let capped = PatternBook.new()
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    for i in 0u64..(MAX_PATTERNS + 17) {
+        let a = letters[(i / 26) % 26..(i / 26) % 26 + 1].clone()
+        let b = letters[i % 26..i % 26 + 1].clone()
+        let c = letters[(i / 676) % 26..(i / 676) % 26 + 1].clone()
+        capped.add("svc", "msg_$c$a$b", 9, i)
+    }
+    let kept = capped.patterns()
+    assert kept.len() == MAX_PATTERNS && capped.overflow == 17 && capped.total == MAX_PATTERNS + 17
+    let sum: u64 = capped.overflow
+    for p in kept { sum += p.count }
+    assert sum == capped.total
+}

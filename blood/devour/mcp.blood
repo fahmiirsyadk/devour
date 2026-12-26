@@ -92,6 +92,15 @@ priv fn tools() -> Vec<Tool> {
             ], required: "",
         },
         Tool {
+            name: "list_log_patterns", title: "Log patterns",
+            about: "Clusters similar logs into normalized patterns, most frequent first, by default of the last hour.$OUTSIDE",
+            args: [
+                service_arg(), env_arg(),
+                arg("severity", "--severity", "string", "This level or higher: trace, debug, info, warn, error or fatal"),
+                since_arg(), until_arg(), limit_arg(),
+            ], required: "",
+        },
+        Tool {
             name: "search_traces", title: "Search spans",
             about: "Searches the spans of all traces and returns the newest that match, in order of time. Use get_trace for a whole trace.$OUTSIDE",
             args: [
@@ -334,7 +343,7 @@ priv fn in_words(tool: Tool, message: str) -> str {
 
 priv fn call(m: Mcp, tool: Tool, given: std.json.Value) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { BadOption } {
     let options = options_of(tool, given)?
-    let what: What = match tool.name { "search_logs" => .Logs, "list_metrics" | "get_metric" => .Metrics, "list_services" | "get_service" | "list_deploys" => .Services, _ => .Spans }
+    let what: What = match tool.name { "search_logs" | "list_log_patterns" => .Logs, "list_metrics" | "get_metric" => .Metrics, "list_services" | "get_service" | "list_deploys" => .Services, _ => .Spans }
     let o = try { parse_read(options, what, wall_now())? } catch { e => fail BadOption { message: in_words(tool, e.message) } }
     o.data_dir = m.data_dir.clone()
     if !options.contains("--limit") { o.limit = 20 }
@@ -345,6 +354,7 @@ priv fn call(m: Mcp, tool: Tool, given: std.json.Value) -> Vec<u8> needs { std.s
     try {
         match tool.name {
             "search_logs" => out.push_bytes(logs_document(o)?.0),
+            "list_log_patterns" => out.push_bytes(patterns_document(o)?),
             "search_traces" => out.push_bytes(spans_document(o)?.0),
             "list_metrics" => out.push_bytes(metrics_document(o)?.0),
             "get_metric" => {

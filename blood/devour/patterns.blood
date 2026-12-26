@@ -1,0 +1,107 @@
+/// `devour patterns`: clusters similar log messages into normalized patterns (SPEC D18).
+namespace devour
+
+priv const PATTERNS_HELP: str = "Cluster similar log messages into normalized patterns, most frequent first.
+
+USAGE: devour patterns [options]
+
+OPTIONS:
+  --since, --until <..>  what was received from then on (default 1h), or before: 15m, 2h or
+                         7d ago, or a time in UTC such as 2026-12-24T07:00
+  --service <name>       only this service
+  --env <name>           only this environment; an empty name is data without one
+  --severity <level>     this level or higher: trace, debug, info, warn, error or fatal
+  --limit <number>       1 to 500, default 50
+  --data-dir <directory> default devour-data
+  --json                 one JSON document instead of text
+
+It can be used while `devour serve` runs.
+"
+
+priv const PATTERNS_DEFAULT_MS: u64 = 3_600_000
+priv const PATTERNS_DEFAULT_LIMIT: u64 = 50
+
+priv struct PatternsFound {
+    priv all: Vec<acore.LogPattern> = [],
+    priv total: u64 = 0,
+    priv overflow: u64 = 0,
+    priv damaged: u64 = 0,
+    priv stopped: bool = false,
+}
+
+priv fn find_patterns(o: ReadOptions) -> PatternsFound needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let book = acore.PatternBook.new()
+    let (damaged, stopped) = (0u64, false)
+    for day in days_of(o)? {
+        match (try scan_patterns_day(mut book, mut damaged, mut stopped, o, day)) {
+            .Ok(_) => ()
+            .Err(e) => if !disappeared(o.data_dir, day) { fail e }
+        }
+        if stopped { break }
+    }
+    PatternsFound { all: book.patterns(), total: book.total, overflow: book.overflow, damaged, stopped }
+}
+
+priv fn scan_patterns_day(mut book: acore.PatternBook, mut damaged: u64, mut stopped: bool, o: ReadOptions, day: acore.Day) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(o.data_dir, day)?
+    defer reader.close()
+    let (want, unpacker) = (want_of(o.filter), acore.Unpacker.new())
+    let before = start_of(mut reader, o)?
+    while reader.previous_with(.Logs, before, .None, want)? is .Some(batch) {
+        if is_too_old(batch, o) { break }
+        if o.until is .Some(t) && std.sys.Clock.now() >= t { stopped = true; break }
+        before = batch.id
+        let read = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { damaged += 1; continue } }
+        for e in read { book.add(e.service, e.body.text, e.severity, e.at_ns()) }
+    }
+}
+
+priv fn patterns_document(o: ReadOptions) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let opts = o.clone()
+    if opts.since is .None { opts.since = .Some(acore.Millis { ms: wall_now().ms.saturating_sub(PATTERNS_DEFAULT_MS) }) }
+    let found = find_patterns(opts)?
+    let out = std.bytes.Bytes.new()
+    let shown = std.num.min(opts.limit, found.all.len())
+    out.push_str("{\"patterns\":[")
+    for i in 0..shown {
+        let p = found.all[i].clone()
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        put_field(mut out, "service", p.service)
+        put_field(mut out, "pattern", p.pattern)
+        out.push_str("\"count\":${p.count},\"severity_max\":${p.severity_max},\"first_ns\":\"${p.first_ns}\",\"last_ns\":\"${p.last_ns}\",\"sample\":")
+        std.json.push_str(mut out, p.sample)
+        out.push_byte('}')
+    }
+    out.push_str("],\"total_logs\":${found.total},\"other_count\":${found.overflow},\"more\":${found.all.len() > shown},\"unreadable_batches\":${found.damaged}${if found.stopped { ",\"stopped_early\":true" } else { "" }}}")
+    out
+}
+
+priv fn patterns_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    for a in args { if a == "--help" { say(PATTERNS_HELP.trim_end()); return 0 } }
+    let o = try { parse_read(args, .Logs, wall_now())? } catch { e => { std.sys.Stdio.eprintln("devour patterns: ${e.message}\nRun `devour patterns --help`."); return 2 } }
+    let has_limit = false
+    for a in args { if a == "--limit" { has_limit = true } }
+    if !has_limit { o.limit = PATTERNS_DEFAULT_LIMIT }
+    if o.limit > acore.MAX_PATTERNS { std.sys.Stdio.eprintln("devour patterns: --limit ${o.limit} is outside 1..=${acore.MAX_PATTERNS}"); return 2 }
+    if o.since is .None { o.since = .Some(acore.Millis { ms: wall_now().ms.saturating_sub(PATTERNS_DEFAULT_MS) }) }
+    if json {
+        let doc = try { patterns_document(o)? } catch { e => { std.sys.Stdio.eprintln("devour patterns: ${e.message()}"); return 1 } }
+        say(doc.into_str_lossy())
+        return 0
+    }
+    let found = try { find_patterns(o)? } catch { e => { std.sys.Stdio.eprintln("devour patterns: ${e.message()}"); return 1 } }
+    if found.all.is_empty() { say("no logs in this time range"); return 0 }
+    let shown = std.num.min(o.limit, found.all.len())
+    say("COUNT   SERVICE          PATTERN")
+    for i in 0..shown {
+        let p = found.all[i].clone()
+        let c = "${p.count}"
+        let pad_c = if c.len() < 7 { std.text.repeat(" ", 7 - c.len()) } else { "" }
+        let svc = plain(p.service)
+        let pad_s = if svc.len() < 16 { std.text.repeat(" ", 16 - svc.len()) } else { "" }
+        say("$c$pad_c $svc$pad_s ${plain(p.pattern)}")
+    }
+    if found.overflow > 0 { say("(${found.overflow} more logs beyond ${acore.MAX_PATTERNS} distinct patterns)") }
+    0
+}
