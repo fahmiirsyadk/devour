@@ -68,7 +68,7 @@
 </tbody>
 </table>
 <p>A check stops being <code>up</code> after <code>fail_after</code> failures in a row, and is <code>up</code> again after <code>recover_after</code> successes in a row. The state is <code>failing</code> before that, and <code>down</code> after it.</p>
-<p>A <code>url</code> check only supports TLS 1.3 and IPv4. A server that only has TLS 1.2 or only an IPv6 address shows as down, and the reason says so. Redirects are not followed. Addresses on this computer or in a private network need <code>"allow_private_addresses": true</code>.</p>
+<p>A <code>url</code> check follows up to 5 HTTP redirects (with SSRF checks on every hop) and supports TLS 1.3 and IPv4. A server that only has TLS 1.2 or only an IPv6 address shows as down, and the reason says so. Addresses on this computer or in a private network need <code>"allow_private_addresses": true</code>.</p>
 
 <h3 id="uptime-heartbeat">Heartbeat: a job reports in</h3>
 <p>A heartbeat is down when the job does not report in within <code>every_seconds</code> plus <code>grace_seconds</code>. The job reports when it ends, with <code>curl</code>:</p>
@@ -124,10 +124,17 @@ INCIDENTS
 <pre>{"event":"down","id":"db@1798120826379","check":"db","since":"2026-12-24T14:00:26.379Z","reason":"no connection","text":"DOWN: db (no connection) since 2026-12-24T14:00:26.379Z"}</pre>
 <p>If a destination does not accept a notice, Devour tries again, with a longer wait each time, for up to 24 hours. The other destinations do not wait for it.</p>
 
-<h3 id="uptime-pause">Pause notices</h3>
+<h3 id="uptime-pause">Pause notices &amp; quiet hours</h3>
 <p>During a deploy, or while you work on a known problem, hold back the notices about one check or alert, or about everything:</p>
 <pre>devour uptime --pause "shop" --for 2h
 devour uptime --pause-all --for 30m
 devour uptime --resume-all</pre>
 <p>Everything is still checked and shown. What begins and ends during the pause is never told. What is still wrong when it ends is told then.</p>
+<p>For recurring daily quiet hours (in UTC), add <code>quiet_hours</code> to <code>uptime.json</code>. Overnight windows wrap across midnight:</p>
+<pre>{
+  "quiet_hours": [
+    { "from": "22:00", "until": "06:00" }
+  ]
+}</pre>
+<p>For a public status summary without internal URLs or logs, query <code>GET /api/status</code> from <a href="#terminal-web">devour web</a>.</p>
 </section>

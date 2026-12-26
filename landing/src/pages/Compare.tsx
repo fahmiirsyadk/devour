@@ -57,7 +57,7 @@ export function Compare() {
               <ul>
                 <li>your team depends on its dashboards or on PromQL</li>
                 <li>you need logins and roles</li>
-                <li>one server is not enough, or it must be ready for production today</li>
+                <li>one server is not enough, or you need multi-node HA clustering</li>
               </ul>
             </div>
           </div>

@@ -9,10 +9,10 @@
 <li>Senders. Verified end-to-end with OpenTelemetry Collector, Prometheus 3.17 (<code>remote_write</code>), and Grafana Alloy 1.23 (<code>loki.write</code>). Native histograms and Prometheus remote write 2.0 are not accepted.</li>
 <li>Notification destinations. Slack, Discord, Teams, Telegram, PagerDuty and public mail servers are tested only against simulated servers and require TLS 1.3.</li>
 <li>URL checks support only TLS 1.3 (upstream Blood limitation) and IPv4. DNS checks rely on the system resolver timeout, and certificate checks do not check revocation.</li>
-<li>Alerts are limited. Pauses are manual (no quiet hours or per-destination pauses), rules are read once at startup, and alerts cannot compare two metrics or use histogram percentiles.</li>
+<li>Alerts are limited. Recurring UTC quiet hours and manual pauses are supported, but per-destination pauses are not yet supported; rules are read once at startup, and alerts cannot compare two metrics or use histogram percentiles.</li>
 <li>Heartbeats while Devour is down are lost. Use <code>curl --retry 5 --retry-connrefused</code> from cron jobs.</li>
 <li>Metrics. Series are not aggregated across labels, only the last hour is plotted, histogram percentiles are upper bounds, and exemplars are stored but not shown.</li>
 <li>No inverted full-text index. Searching for rare text scans batches in the time range (Protobuf batches without the literal substring or attribute key are skipped before decoding).</li>
-<li>Tested platform. Verified on Linux x86-64 only, with short live soak tests rather than multi-day runs.</li>
+<li>Tested platforms. Release binaries are built for Linux (x86-64, arm64) and macOS (Apple Silicon), with short live soak tests rather than multi-day runs.</li>
 </ul>
 </section>

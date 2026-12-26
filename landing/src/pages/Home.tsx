@@ -16,7 +16,7 @@ const CMDS: [string, string, string][] = [
   [
     'install',
     'curl -fsSL https://github.com/fahmiirsyadk/devour/releases/latest/download/install.sh | sh',
-    'Static Linux binary (x86-64 and arm64), verified with SHA-256. No Docker, no dependencies.',
+    'Single binary for Linux (x86-64, arm64) and macOS (Apple Silicon), verified with SHA-256. No Docker, no dependencies.',
   ],
   ['run', 'devour serve', 'Listens on this computer only, on ports 4317 and 4318.'],
   [
@@ -265,13 +265,16 @@ export function Home() {
         </div>
         <h1>Devour</h1>
         <p>Logs, traces, metrics and uptime in 16 MB of memory.</p>
-        <p className="note">Single binary for Linux x86-64 and arm64. Written in Blood.</p>
+        <p className="note">
+          Single binary for Linux (x86-64, arm64) and macOS (Apple Silicon). Written in Blood.
+        </p>
         <nav aria-label="On this page">
           <a href="#/#cost">numbers</a>
           <a href="#/#features">features</a>
           <a href="#/#compare">comparison</a>
           <a href="#/docs">docs</a>
           <a href="#/#start">install</a>
+          <a href="https://github.com/fahmiirsyadk/devour" target="_blank" rel="noreferrer">GitHub</a>
         </nav>
         <div className="install" id="start">
           <div className="tabs" id="ct">
@@ -508,8 +511,8 @@ export function Home() {
             <article id="agents" className="w7">
               <h3>Let your agent look for itself</h3>
               <p>
-                Claude Code and other MCP clients get twelve tools to search logs, traces, errors
-                and incidents. They can only read.
+                Claude Code and other MCP clients get thirteen read-only tools to search logs,
+                patterns, traces, errors and incidents, over stdio or Streamable HTTP.
               </p>
               <div className="art">
                 {!wasmFailed && <canvas id="keyhole" aria-hidden="true" />}
@@ -542,11 +545,11 @@ export function Home() {
 
             <article id="status-page" className="w12">
               <h3>
-                A status page for your customers <span className="soon">planned</span>
+                A public status API for your customers
               </h3>
               <p>
-                One public page with the checks you choose, their history, and what is going on
-                right now.
+                <code>GET /api/status</code> serves a minimal uptime summary (24h and 30d history,
+                active incidents, no internal URLs or logs) ready for any custom status page.
               </p>
               <div className="art">
                 {!wasmFailed && <canvas id="month" aria-hidden="true" />}

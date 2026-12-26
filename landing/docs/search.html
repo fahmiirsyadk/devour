@@ -38,10 +38,16 @@ devour logs --since 2026-12-24T13:00 --until 2026-12-24T14:00</pre>
 2 logs; newest data received 2026-12-24T13:56:13.001Z</pre>
 <p>Attributes are shown after the message. Values that look like passwords or tokens are shown as <code>*</code>. See <a href="#storage">storage</a>.</p>
 
-<h3 id="search-json">JSON output</h3>
+<h3 id="search-json">JSON output &amp; trace critical path</h3>
 <p>Add <code>--json</code> to get one JSON document instead of text. It is useful in scripts and for the agents in <a href="#agents">agents</a>:</p>
-<pre>devour logs --severity warn --limit 1 --json</pre>
-<p>The result has the list of logs, a field <code>more</code> that is <code>true</code> when there are more matches than the limit, and the time of the newest data received.</p>
+<pre>devour logs --severity warn --limit 1 --json
+devour spans --trace 0af7651916cd43dd8448eb211c80319c --json</pre>
+<p>Single-trace JSON responses automatically include <code>critical_path</code>: the ordered chain of spans that determined the total trace duration, with each span's self duration and percentage of total time.</p>
+
+<h3 id="search-patterns">Log patterns</h3>
+<p><code>devour patterns</code> clusters similar logs by replacing numbers, durations, UUIDs, IPv4 addresses and quoted strings with <code>&lt;*&gt;</code>, sorted by frequency:</p>
+<pre>devour patterns --since 1h
+devour patterns --service pay --json</pre>
 
 <h3 id="search-exit">Exit codes</h3>
 <table>

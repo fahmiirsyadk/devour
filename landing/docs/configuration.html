@@ -12,7 +12,10 @@
 <tr><td><code>--ingest-key-hash</code></td><td>none</td><td>The hash from <code>devour key</code>. Senders then need the key. See <a href="#send">send data</a>.</td></tr>
 <tr><td><code>--data-dir</code></td><td>devour-data</td><td>The folder for the data. See <a href="#storage">storage</a>.</td></tr>
 <tr><td><code>--retention-days</code></td><td>keep all</td><td>Keeps so many days that have data, and deletes older ones.</td></tr>
-<tr><td><code>--uptime</code></td><td>none</td><td>The JSON file with checks, alerts, notices and scrape targets.</td></tr>
+<tr><td><code>--uptime</code></td><td>none</td><td>The JSON file with checks, alerts, quiet hours, notices and scrape targets.</td></tr>
+<tr><td><code>--host-metrics</code></td><td>off</td><td>Sample Linux <code>/proc</code> CPU, memory and load every 5 to 300 seconds.</td></tr>
+<tr><td><code>--drop-logs-below</code></td><td>none</td><td>Drop incoming log batches whose highest severity is below <code>debug</code>, <code>info</code>, <code>warn</code>, <code>error</code> or <code>fatal</code>.</td></tr>
+<tr><td><code>--sample-traces</code></td><td>100</td><td>Sample healthy fast trace batches at 1 to 100%. Batches with errors or spans &gt;= 500 ms are always kept.</td></tr>
 <tr><td><code>--secrets</code></td><td>mask</td><td><code>mask</code> covers passwords and tokens before they are stored. <code>keep</code> stores all as it comes.</td></tr>
 <tr><td><code>--secret-name</code></td><td>none</td><td>Extra attribute or key suffix to mask (repeatable, up to 64 names; refused with <code>--secrets keep</code>).</td></tr>
 <tr><td><code>--memory</code></td><td>64</td><td>The most memory for telemetry that arrives or waits to be stored, in MiB.</td></tr>

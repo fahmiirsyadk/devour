@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Footer } from '../components/Footer';
 import { TopNav } from '../components/TopNav';
+import { highlightCode } from '../lib/highlight';
 
 import installHtml from '../../docs/install.html?raw';
 import firstStepsHtml from '../../docs/first-steps.html?raw';
@@ -46,6 +47,39 @@ export function Docs() {
       d.className = 'scroll';
       t.replaceWith(d);
       d.append(t);
+    }
+
+    // Syntax-highlight every code block and add a copy button.
+    for (const pre of main.querySelectorAll('pre')) {
+      if (pre.parentElement?.classList.contains('code-block')) continue;
+      const raw = pre.textContent ?? '';
+      const { html } = highlightCode(raw, pre.dataset.lang);
+      pre.innerHTML = html;
+
+      const wrap = document.createElement('div');
+      wrap.className = 'code-block';
+      pre.replaceWith(wrap);
+      wrap.append(pre);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'code-copy';
+      btn.textContent = 'copy';
+      btn.setAttribute('aria-label', 'Copy code');
+      btn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(raw);
+          btn.textContent = 'copied';
+          btn.classList.add('done');
+          window.setTimeout(() => {
+            btn.textContent = 'copy';
+            btn.classList.remove('done');
+          }, 1600);
+        } catch {
+          btn.textContent = 'select';
+        }
+      });
+      wrap.append(btn);
     }
 
     const parts = CHAPTERS.map((c) => document.getElementById(c.id));

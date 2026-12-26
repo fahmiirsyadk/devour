@@ -24,6 +24,20 @@
   main section ul,main section ol{padding-left:24px;margin-block:12px}
   main li{padding-block:4px}
   main pre{margin-block:16px;font-size:14px;line-height:1.6;white-space:pre;overflow-x:auto;overflow-wrap:normal;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+  .code-block{position:relative;margin-block:16px}
+  .code-block pre{margin-block:0;padding-right:76px;border:1px solid var(--rule)}
+  .code-copy{position:absolute;top:8px;right:8px;min-height:28px;padding:3px 10px;font-family:"IBM Plex Mono",ui-monospace,monospace;font-size:12px;line-height:1.2;color:var(--soft);background:rgba(11,10,10,.82);border:1px solid var(--rule);border-radius:4px;cursor:pointer;transition:color .15s,border-color .15s}
+  .code-copy:hover{color:var(--bone);border-color:var(--line)}
+  .code-copy.done{color:#86efac;border-color:#2f5a3e}
+  .hl-cmd{color:var(--bone);font-weight:600}
+  .hl-flag{color:#f5b77b}
+  .hl-key{color:#e2c2a2}
+  .hl-str{color:#a8d5ba}
+  .hl-num{color:#c9b6f2}
+  .hl-kw{color:var(--red)}
+  .hl-com{color:var(--dim)}
+  .hl-err{color:var(--red);font-weight:600}
+  .hl-ok{color:#a8d5ba}
   main :not(pre)>code{font-size:.88em;color:var(--ink);background:var(--panel);border-radius:4px;padding:2px 6px;overflow-wrap:anywhere}
   main td code{overflow-wrap:break-word;white-space:nowrap}
   .scroll{overflow-x:auto;margin-block:18px}

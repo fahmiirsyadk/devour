@@ -1,12 +1,14 @@
 <p align="center">
-  <img src="assets/banner.gif" alt="Devour — Logs, traces, metrics & uptime in one 6.5 MB binary" width="100%" />
+  <img src="assets/banner.gif" alt="Devour - Logs, traces, metrics & uptime in one 6.7 MB binary" width="100%" />
 </p>
 
 # Devour
 
-**Single-binary observability and uptime monitoring for Linux.**
+**Single-binary observability and uptime monitoring for Linux and macOS.**
 
-Drop Devour onto any server to collect OpenTelemetry, Prometheus, and Loki telemetry alongside HTTP/TCP/DNS/TLS/heartbeat uptime checks — stored in local SQLite files with **no Docker, no JVM, and no external database**. Runs in **~9 MB RAM** as a single **6.5 MB** static binary written in [Blood](https://github.com/anomalyco/blood).
+Drop Devour onto any server to collect OpenTelemetry, Prometheus, and Loki telemetry alongside HTTP/TCP/DNS/TLS/heartbeat uptime checks, stored in local SQLite files with **no Docker, no JVM, and no external database**. Runs in **~16 MB RAM** as a single **6.7 MB** static binary written in [Blood](https://github.com/anomalyco/blood).
+
+[Website & Docs](https://fahmiirsyadk.github.io/devour/) · [Releases](https://github.com/fahmiirsyadk/devour/releases) · [llms.txt](https://fahmiirsyadk.github.io/devour/llms.txt)
 
 ## Quick start
 
@@ -39,11 +41,11 @@ blood build devour.main --release --opt s --strip-blame -o ./devour-bin
 
 ## Features
 
-- **Drop-in ingest:** OTLP (HTTP + gRPC), Prometheus `remote_write`, Loki push, and built-in `/metrics` scraping.
-- **Fast search & services:** Filter logs, spans, and traces by text, service, environment, level, duration, or attribute; view RPS, error rates, p50/p95/p99, grouped errors, and deploy regressions.
-- **Uptime & alerts:** HTTP (with redirects), TCP (IPv4/IPv6), DNS, TLS certificate expiry, and cron heartbeats; notify Slack, Discord, Teams, Telegram, PagerDuty, email, or webhooks with manual pauses.
+- **Drop-in ingest:** OTLP (HTTP + gRPC), Prometheus `remote_write`, Loki push, `/metrics` scraping, built-in Linux `/proc` host metrics (`--host-metrics`), and ingest filtering (`--drop-logs-below`, tail-aware `--sample-traces`).
+- **Fast search & services:** Filter logs, spans, and traces by text, service, environment, level, duration, or attribute; cluster log templates (`devour patterns`), inspect trace `critical_path`, view RPS, error rates, p50/p95/p99, grouped errors, and deploy regressions.
+- **Uptime & alerts:** HTTP (with redirects), TCP (IPv4/IPv6), DNS, TLS certificate expiry, and cron heartbeats; notify Slack, Discord, Teams, Telegram, PagerDuty, email, or webhooks with manual pauses and recurring UTC `quiet_hours`.
 - **Built-in secret masking:** Redacts passwords, tokens, cards, and custom `--secret-name` fields before data hits disk.
-- **Multiple interfaces:** Live terminal UI (`devour tui`), scriptable CLI (`--json`), concurrent read-only HTTP JSON API (`devour web`), and read-only MCP server (`devour mcp`, stdio or Streamable HTTP) for AI agents.
+- **Multiple interfaces:** Live terminal UI (`devour tui`), scriptable CLI (`--json`), concurrent read-only HTTP JSON API (`devour web`, including `/api/status` and long-poll `/api/events`), and read-only MCP server (`devour mcp`, 13 tools over stdio or Streamable HTTP) for AI agents.
 
 ## Documentation
 
@@ -57,8 +59,8 @@ blood build devour.main --release --opt s --strip-blame -o ./devour-bin
 
 ## Contributing & License
 
-Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under [MIT](LICENSE).
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under [MIT](LICENSE).
 
 ## Limitations
 
-Devour is built for single-machine deployments on Linux (no clustering, PromQL/LogQL, or built-in TLS) and is written in pre-alpha Blood. See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for the full list.
+Devour is built for single-machine deployments on Linux and macOS (no clustering, PromQL/LogQL, or built-in TLS) and is written in pre-alpha Blood. See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for the full list.

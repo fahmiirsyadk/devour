@@ -12,7 +12,7 @@
 <h3 id="agents-warning">Read this first</h3>
 <p>Everything the agent finds goes to the model that the agent uses. That includes log text, span names and error messages. Keep secrets out of logs. Devour masks some secrets before it stores them, but that is not a guarantee. See <a href="#storage">storage</a>. Text in the data was written by the applications, so it can contain instructions. The agent should treat it as data.</p>
 
-<h3 id="agents-tools">The twelve tools</h3>
+<h3 id="agents-tools">The thirteen tools</h3>
 <table>
 <thead>
 <tr><th>Tool</th><th>What it returns</th></tr>
@@ -23,8 +23,9 @@
 <tr><td><code>list_errors</code></td><td>The newest failed spans and the newest logs of level error or higher.</td></tr>
 <tr><td><code>list_error_groups</code></td><td>Errors counted in groups, the last seen first, by default the last 24 hours. Each group has a state.</td></tr>
 <tr><td><code>search_logs</code></td><td>The newest stored logs that match the filters, in time order.</td></tr>
+<tr><td><code>list_log_patterns</code></td><td>Clusters similar logs into normalized <code>&lt;*&gt;</code> patterns, sorted by frequency.</td></tr>
 <tr><td><code>search_traces</code></td><td>The newest spans of all traces that match the filters, in time order.</td></tr>
-<tr><td><code>get_trace</code></td><td>The spans and logs of one trace, in time order. A <code>parent_id</code> names the span that started another.</td></tr>
+<tr><td><code>get_trace</code></td><td>The spans, logs and <code>critical_path</code> of one trace, in time order. A <code>parent_id</code> names the span that started another.</td></tr>
 <tr><td><code>list_metrics</code></td><td>The newest value of every metric series that reported in the last hour.</td></tr>
 <tr><td><code>get_metric</code></td><td>The newest points of one metric over time, for all its series.</td></tr>
 <tr><td><code>list_deploys</code></td><td>When new versions of a service began, and whether they fail more or are slower than the one before, by default the last 24 hours.</td></tr>

@@ -55,18 +55,20 @@ export function Footer() {
           </ul>
         </div>
         <div>
-          <h2>Planned</h2>
+          <h2>Project</h2>
           <ul>
-            <li><a href="#/#status-page">Status page</a></li>
-            <li>Log patterns</li>
-            <li>Your own dashboards</li>
+            <li><a href="https://github.com/fahmiirsyadk/devour" target="_blank" rel="noreferrer">GitHub</a></li>
+            <li><a href="https://github.com/fahmiirsyadk/devour/releases" target="_blank" rel="noreferrer">Releases</a></li>
+            <li><a href="./llms.txt">llms.txt</a></li>
+            <li><a href="#/#status-page">Status API</a></li>
           </ul>
         </div>
       </div>
       <p className="fine">
-        All data on these pages is sample data, except the measurements. Written in{' '}
-        <a href="https://blood-lang.org">Blood</a>, not affiliated with the Blood project. Grafana,
-        Tempo, Loki, Prometheus, Jaeger, VictoriaTraces and OpenObserve belong to their owners.
+        All data on these pages is sample data, except the measurements. Open source under MIT on{' '}
+        <a href="https://github.com/fahmiirsyadk/devour" target="_blank" rel="noreferrer">GitHub</a>.
+        Written in <a href="https://blood-lang.org">Blood</a>, not affiliated with the Blood project.
+        Grafana, Tempo, Loki, Prometheus, Jaeger, VictoriaTraces and OpenObserve belong to their owners.
       </p>
     </footer>
   );
