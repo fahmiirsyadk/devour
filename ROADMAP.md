@@ -3,7 +3,7 @@
 What comes next, in order. Nothing here is a promise. A feature enters [SPEC.md](SPEC.md) before its code is
 written.
 
-## Shipped in `dev` (v0.2.0)
+## Shipped in v0.1.1
 
 - **Log patterns (`D18`):** `devour patterns`, `GET /api/patterns`, and MCP `list_log_patterns`.
 - **Trace critical path (`D19`):** `critical_path` computed automatically on single-trace queries.

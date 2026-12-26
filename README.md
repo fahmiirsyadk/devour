@@ -8,7 +8,7 @@
 
 Drop Devour onto any server to collect OpenTelemetry, Prometheus, and Loki telemetry alongside HTTP/TCP/DNS/TLS/heartbeat uptime checks, stored in local SQLite files with **no Docker, no JVM, and no external database**. Runs in **~16 MB RAM** as a single **6.7 MB** static binary written in [Blood](https://github.com/anomalyco/blood).
 
-[Website & Docs](https://fahmiirsyadk.github.io/devour/) · [Releases](https://github.com/fahmiirsyadk/devour/releases) · [llms.txt](https://fahmiirsyadk.github.io/devour/llms.txt)
+[Website & Docs](https://fahmiirsyadk.github.io/devour/) · [Releases](https://github.com/fahmiirsyadk/devour/releases)
 
 ## Quick start
 
