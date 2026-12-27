@@ -72,9 +72,9 @@ service:
 <p>Devour stores the metrics and one <code>up</code> value for each target: <code>1</code> when the page was read, and <code>0</code> when it was not. Redirects are not followed for scrapes, so use the exact address of the page. Read the values with <code>devour metrics --name up --points yes</code>.</p>
 
 <h3 id="send-host">Built-in Linux host metrics</h3>
-<p>On Linux, Devour can sample CPU, memory, and 1-minute load average directly from <code>/proc</code> without running <code>node_exporter</code>:</p>
+<p>On Linux, Devour can sample CPU, memory, 1-minute load average, disk I/O, and network RX/TX directly from <code>/proc</code> without running <code>node_exporter</code>:</p>
 <pre>devour serve --host-metrics 15</pre>
-<p>The interval can be 5 to 300 seconds. Metrics are stored under service <code>host</code> as <code>host_cpu_utilization_ratio</code>, <code>host_memory_used_bytes</code>, <code>host_memory_total_bytes</code>, and <code>host_load1</code>.</p>
+<p>The interval can be 5 to 300 seconds. Metrics are stored under service <code>host</code> as <code>host_cpu_utilization_ratio</code>, <code>host_memory_used_bytes</code>, <code>host_memory_total_bytes</code>, <code>host_load1</code>, <code>host_disk_read_bytes_total</code>, <code>host_disk_write_bytes_total</code>, <code>host_network_receive_bytes_total</code>, and <code>host_network_transmit_bytes_total</code>.</p>
 
 <h3 id="send-remote">From another computer</h3>
 <p>By default Devour listens only on the same computer. To accept data from another computer, do these steps:</p>

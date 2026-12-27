@@ -31,7 +31,7 @@ Without Prometheus, Devour can read `/metrics` pages itself. Name them in the se
 { "scrape": [{ "name": "node", "url": "http://127.0.0.1:9100/metrics" }], "allow_private_addresses": true }
 ```
 
-On Linux, `--host-metrics <seconds>` (5 to 300) samples `/proc/stat`, `/proc/meminfo`, and `/proc/loadavg` directly without `node_exporter`.
+On Linux, `--host-metrics <seconds>` (5 to 300) samples `/proc/stat`, `/proc/meminfo`, `/proc/loadavg`, `/proc/diskstats`, and `/proc/net/dev` directly without `node_exporter`.
 
 To trim noisy traffic before queuing, pass `--drop-logs-below <debug|info|warn|error|fatal>` and/or `--sample-traces <1..=100>` (tail-aware: error spans and spans >= 500 ms are always kept).
 
@@ -43,11 +43,13 @@ To trim noisy traffic before queuing, pass `--drop-logs-below <debug|info|warn|e
 | `devour services` | requests per second, failures, p50, p95 and p99 of each service |
 | `devour service <name>` | one service in detail: its operations, and the databases, queues and services it calls |
 | `devour deploys` | when new versions began, and whether they fail more or are slower than the one before |
-| `devour logs`, `devour spans` | matching logs or spans. `--trace <id>` shows one trace (including `critical_path` in `--json`) |
+| `devour logs`, `devour spans` | matching logs or spans. `--trace <id>` shows one trace (`critical_path` in `--json`); `--child <text>` and `--child-error yes` search traces by structure |
+| `devour export` | stream one UTC day of logs and/or spans as NDJSON (`--day YYYY-MM-DD`) for DuckDB, Parquet, or S3 |
 | `devour patterns` | similar log lines grouped into `<*>` templates, sorted by count |
 | `devour metrics` | the last value of every metric. `--name <name> --points yes` shows its points |
 | `devour errors` | errors in groups. `--resolve <id>` marks one as fixed, and it shows as `back` if it returns |
 | `devour uptime` | checks, alerts and the last incidents |
+| `devour slo` | evaluate availability and latency SLOs (`"slos"` in `uptime.json`), remaining error budget, and burn rate |
 | `devour web` | read-only HTTP JSON API (`GET /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,uptime,status,state,events}`) on `http://127.0.0.1:4319` |
 
 `--since 2h` and `--until` choose a time in most of them, and `--env production` an environment. All can run while `devour serve` does.

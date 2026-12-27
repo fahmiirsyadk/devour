@@ -3,6 +3,14 @@
 What comes next, in order. Nothing here is a promise. A feature enters [SPEC.md](SPEC.md) before its code is
 written.
 
+## Shipped in v0.1.2
+
+- **Faster trace lookup (`~2.3 ms`):** raw 16-byte `trace_id` pre-filter, blob-free `newest_received_at`, and `ReaderActor` + bounded 16 MiB `TraceCache` in `devour web`.
+- **Streaming NDJSON export (`D20`):** `devour export --day YYYY-MM-DD` for DuckDB, Parquet, or S3 pipelines.
+- **Disk I/O & network host metrics (`H19`):** `/proc/diskstats` and `/proc/net/dev` in `--host-metrics`.
+- **Service Level Objectives & error budgets (`D21`):** `"slos"` in `uptime.json` and `devour slo --uptime <file>`.
+- **Structured trace search (`D22`):** `--child <text>` and `--child-error yes` on `devour spans`.
+
 ## Shipped in v0.1.1
 
 - **Log patterns (`D18`):** `devour patterns`, `GET /api/patterns`, and MCP `list_log_patterns`.
@@ -15,15 +23,13 @@ written.
 
 ## 1. Finding the cause
 
-- **Search traces by structure,** such as a `checkout` span with a failed query below it.
 - **Metrics grouped** by attribute, and exemplars that lead to a trace.
 
 ## 2. A daily overview
 
 - **Dashboards** in the terminal, kept as files.
-- **Service level objectives** with the remaining error budget, and alerts when it burns fast.
 - **Alerts on anomalies,** compared with the same hour and weekday.
-- **Disk and container metrics** alongside built-in CPU, memory, and load.
+- **Container & filesystem metrics** alongside built-in CPU, memory, load, disk I/O, and network.
 
 ## 3. For a team
 

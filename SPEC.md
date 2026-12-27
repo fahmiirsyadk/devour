@@ -8,7 +8,7 @@ Every property has an ID, and a test names the ID that it checks.
 | Prefix | Topic | Prefix | Topic |
 |---|---|---|---|
 | A | assumptions | N | notices |
-| B | browser view | P | performance limits |
+| B | HTTP JSON API | P | performance limits |
 | C | configuration | Q | ingest queue |
 | D | reading data | R | retention |
 | E | events in the environment | S | storage |
@@ -29,7 +29,7 @@ One program for light observability and uptime monitoring, written in Blood (`bl
 - stores them in **SQLite, one file for each UTC day**;
 - checks uptime itself: HTTP, TCP, DNS, certificates, and heartbeats of scheduled jobs;
 - is read from the **terminal** first, from the command line with `--json`, by agents over a
-  read-only MCP server, and in a browser;
+  read-only MCP server, and over a read-only HTTP JSON API;
 - needs no Docker, no external database, and little CPU and memory.
 
 Not goals of version 1: several organizations, SSO, session replay, Kubernetes, and checks from
@@ -230,9 +230,8 @@ hold for alerts too.
 - **I7** 200 is answered only after a batch is in the queue. A batch that was answered with 200 is not
   lost once the writer has synced it (A2). At risk between the two are the queue and one writer batch.
   The writer never waits for a full batch.
-- **I8** Counts of requests, errors and latency are exact and come from all spans, before any sampling.
-  Raw spans are not sampled by default. If tail sampling is on (V2), the number of dropped spans is
-  recorded and shown.
+- **I8** Counts of requests, errors and latency are exact for all stored spans. Raw spans are not sampled by
+  default; when `--sample-traces` (H20) is enabled, error spans and spans >= 500 ms are always kept.
 
 The policy for a full queue (`ingest.overflow`) is `reject`, the default, where a new batch gets 429 and
 the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped and counted.
@@ -601,7 +600,7 @@ UI (`devour tui`), CLI (`--json`), and MCP (`devour mcp`).
 - **B3** Every response carries `Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`,
   and `Cache-Control: no-store`.
-- **B4** The API is `GET /api/{services,service,deploys,errors,lens,story,logs,spans,series,uptime,state}`.
+- **B4** The API is `GET /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,uptime,status,state,events}`.
   `logs`, `spans`, `service`, `deploys`, `errors` and `uptime` equal `--json` (D1 to D6, D14 to D16, K1).
   All telemetry and error endpoints accept `env` (D14); `/api/service` requires `service`; `/api/errors`
   accepts `all=yes|no`. A wrong, unknown or repeated parameter gets 400 with a reason. `limit` is 1 to 1,000
@@ -620,8 +619,9 @@ UI (`devour tui`), CLI (`--json`), and MCP (`devour mcp`).
 
 ### MCP (`devour mcp`)
 
-The tools are `list_errors`, `list_error_groups`, `list_services`, `get_service`, `search_logs`, `search_traces`,
-`get_trace`, `list_metrics`, `get_metric`, `list_deploys`, `uptime_status` and `list_incidents`.
+The tools are `list_errors`, `list_error_groups`, `list_services`, `get_service`, `search_logs`,
+`list_log_patterns`, `search_traces`, `get_trace`, `list_metrics`, `get_metric`, `list_deploys`,
+`uptime_status` and `list_incidents`.
 
 - **M1** A separate program that the client starts, over stdin and stdout by default, or over Streamable
   HTTP (`POST /mcp` on `127.0.0.1`) when `--port <number>` is given (with `--threads 1..=8`, default 4,
@@ -733,7 +733,7 @@ scheduling, page faults and disk I/O can add delays that Devour does not control
 ## 11. Target workload
 
 An ordinary web server, or a gateway for AI models with tool calls and streamed answers: more traffic
-and longer requests. V1 to V3 are not built yet.
+and longer requests. V1 and V3 are not built yet (batch-level tail-aware sampling is built in H20).
 
 - **V1** A streamed request is an ordinary span with attributes: time to the first byte or token, length of
   the stream, bytes and tokens sent, final status. State for each open stream has a fixed size, and the

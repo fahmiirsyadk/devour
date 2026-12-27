@@ -15,6 +15,8 @@
 <tr><td><code>--where &lt;key&gt;=&lt;value&gt;</code></td><td>logs, spans</td><td><code>devour logs --where http.method=GET</code></td></tr>
 <tr><td><code>--errors yes</code></td><td>spans</td><td><code>devour spans --errors yes</code></td></tr>
 <tr><td><code>--slower-than-ms &lt;ms&gt;</code></td><td>spans</td><td><code>devour spans --slower-than-ms 500</code></td></tr>
+<tr><td><code>--child &lt;text&gt;</code></td><td>spans</td><td><code>devour spans --contains checkout --child postgres</code></td></tr>
+<tr><td><code>--child-error yes</code></td><td>spans</td><td><code>devour spans --contains checkout --child-error yes</code></td></tr>
 <tr><td><code>--name &lt;name&gt;</code></td><td>metrics</td><td><code>devour metrics --name queue.size</code></td></tr>
 <tr><td><code>--points yes</code></td><td>metrics</td><td><code>devour metrics --name queue.size --points yes</code></td></tr>
 <tr><td><code>--day &lt;YYYY-MM-DD&gt;</code></td><td>logs, spans, metrics</td><td><code>devour logs --day 2026-12-24</code></td></tr>

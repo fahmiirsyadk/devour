@@ -137,4 +137,14 @@ devour uptime --resume-all</pre>
   ]
 }</pre>
 <p>For a public status summary without internal URLs or logs, query <code>GET /api/status</code> from <a href="#terminal-web">devour web</a>.</p>
+
+<h3 id="uptime-slo">SLOs &amp; error budgets</h3>
+<p>Add a <code>slos</code> list to <code>uptime.json</code> to track availability or latency targets and remaining error budgets:</p>
+<pre>{
+  "slos": [
+    { "name": "shop availability", "service": "shop", "target_percent": 99.9, "window_days": 30 },
+    { "name": "shop latency", "service": "shop", "latency_ms": 500, "target_percent": 99.0, "window_days": 7 }
+  ]
+}</pre>
+<p>Evaluate them anytime with <code>devour slo --uptime uptime.json</code> (add <code>--json</code> for scripts). Exits with code <code>3</code> if any SLO has exhausted its error budget.</p>
 </section>

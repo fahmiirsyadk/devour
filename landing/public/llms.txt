@@ -43,7 +43,7 @@ devour mcp            # Read-only MCP server over stdio (or --port for Streamabl
 - `--data-dir <dir>` (default `devour-data`)
 - `--retention-days <n>` (keep today + `n-1` newest days with data)
 - `--uptime <uptime.json>` (checks, alerts, `scrape`, `notify`, `quiet_hours`)
-- `--host-metrics <5..=300>` (Linux `/proc` CPU, memory, and load metrics without `node_exporter`)
+- `--host-metrics <5..=300>` (Linux `/proc` CPU, memory, load, disk I/O, and network RX/TX without `node_exporter`)
 - `--drop-logs-below <debug|info|warn|error|fatal>` (drop noisy logs before queuing)
 - `--sample-traces <1..=100>` (tail-aware: always keeps error spans and spans >= 500 ms)
 - `--secret-name <word>` (repeatable, up to 64 custom secret key suffixes to mask with `*`)
@@ -54,7 +54,9 @@ devour mcp            # Read-only MCP server over stdio (or --port for Streamabl
 
 - `devour logs [--service S] [--severity L] [--contains T] [--trace ID] [--where K=V]`
 - `devour patterns [--service S] [--since 1h]` (clusters similar logs into `<*>` templates)
-- `devour spans [--service S] [--errors yes] [--slower-than-ms MS] [--trace ID]` (`--trace --json` includes `critical_path`)
+- `devour spans [--service S] [--errors yes] [--slower-than-ms MS] [--trace ID] [--child T] [--child-error yes]` (`--trace --json` includes `critical_path`)
+- `devour export --day YYYY-MM-DD [--signal logs|spans|all] [--service S] [--env E]` (streams NDJSON)
+- `devour slo --uptime <uptime.json> [--json]` (availability & latency SLOs, error budget remaining, burn rate)
 - `devour metrics [--name M] [--points yes]`
 - `devour services [--service S]` (RPS, error %, p50/p95/p99, logs, errors, versions)
 - `devour service <name>` (operations and downstream DB/queue/service calls by time share)
@@ -85,4 +87,5 @@ Read-only Model Context Protocol server over stdio or Streamable HTTP (`--port <
 - `alerts`: logs (`at_least`), metrics (`above`/`below`/`alert_without_data`), requests (`p50_ms`, `p95_ms`, `p99_ms`, `failed_percent`, `per_second`), new errors (`"errors": "new"`)
 - `notify`: `json`, `slack`, `discord`, `teams`, `telegram`, `pagerduty`, `email` (up to 10 destinations)
 - `quiet_hours`: recurring UTC windows `[{"from": "22:00", "until": "06:00"}]` (supports overnight wrap)
+- `slos`: availability and latency SLOs (`service`, `target_percent`, `window_days`, optional `latency_ms`)
 - `scrape`: Prometheus `/metrics` targets
