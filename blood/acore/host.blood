@@ -58,3 +58,53 @@ pub fn parse_proc_loadavg(text: str) -> Option<f64> {
     if first.is_empty() { return .None }
     try std.num.parse_f64(first)
 }
+
+/// Parses `/proc/net/dev` and sums `(rx_bytes, tx_bytes)` across all non-loopback interfaces.
+pub fn parse_proc_net_dev(text: str) -> Option<(u64, u64)> {
+    let (rx, tx, seen): (u64, u64, bool) = (0, 0, false)
+    for line in text.split("\n") {
+        let parts = line.split(":")
+        if parts.len() != 2 { continue }
+        let iface = parts[0].trim()
+        if iface.is_empty() || iface == "lo" { continue }
+        let nums: Vec<u64> = []
+        for tok in parts[1].trim().split(" ") {
+            if tok == "" { continue }
+            let parsed: Option<u64> = try std.num.parse_u64(tok)
+            if parsed is .Some(v) { nums.push(v) }
+        }
+        if nums.len() < 9 { continue }
+        rx = rx.saturating_add(nums[0])
+        tx = tx.saturating_add(nums[8])
+        seen = true
+    }
+    if seen { .Some((rx, tx)) } else { .None }
+}
+
+priv fn is_whole_disk(name: str) -> bool {
+    if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("dm-") || name.starts_with("sr") { return false }
+    if name.starts_with("nvme") { return !name.contains("p") }
+    if name.starts_with("sd") || name.starts_with("vd") || name.starts_with("xvd") {
+        let last = name.byte(name.len() - 1)
+        return last >= 'a' && last <= 'z'
+    }
+    false
+}
+
+/// Parses `/proc/diskstats` and sums `(read_bytes, write_bytes)` across whole physical disks (512 B/sector).
+pub fn parse_proc_diskstats(text: str) -> Option<(u64, u64)> {
+    let (read_b, write_b, seen): (u64, u64, bool) = (0, 0, false)
+    for line in text.split("\n") {
+        let toks: Vec<str> = []
+        for tok in line.trim().split(" ") { if tok != "" { toks.push(tok.clone()) } }
+        if toks.len() < 10 || !is_whole_disk(toks[2]) { continue }
+        let r_sec: Option<u64> = try std.num.parse_u64(toks[5])
+        let w_sec: Option<u64> = try std.num.parse_u64(toks[9])
+        if r_sec is .Some(r) && w_sec is .Some(w) {
+            read_b = read_b.saturating_add(r.saturating_mul(512))
+            write_b = write_b.saturating_add(w.saturating_mul(512))
+            seen = true
+        }
+    }
+    if seen { .Some((read_b, write_b)) } else { .None }
+}

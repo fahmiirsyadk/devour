@@ -379,9 +379,11 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   and recovery are reported once, without the URL (U6). Missed turns are not made up (U2), and one stuck
   target does not hold up the others. If the queue is full, that scrape is lost and reported.
 - **H19** With `--host-metrics <seconds>` (5 to 300, off by default), `devour serve` samples Linux `/proc/stat`,
-  `/proc/meminfo`, and `/proc/loadavg` at that interval and stores `host_cpu_utilization_ratio`,
-  `host_memory_used_bytes`, `host_memory_total_bytes`, and `host_load1` as metrics under service `host`, without
-  needing `node_exporter`. Stops cleanly on shutdown.
+  `/proc/meminfo`, `/proc/loadavg`, `/proc/diskstats`, and `/proc/net/dev` at that interval and stores
+  `host_cpu_utilization_ratio`, `host_memory_used_bytes`, `host_memory_total_bytes`, `host_load1`,
+  `host_disk_read_bytes_total`, `host_disk_write_bytes_total`, `host_network_receive_bytes_total`, and
+  `host_network_transmit_bytes_total` as metrics under service `host`, without needing `node_exporter`.
+  Stops cleanly on shutdown.
 - **H20** Optional ingest filtering before queuing: `--drop-logs-below <severity>` (`debug`, `info`, `warn`,
   `error`, `fatal`) drops log batches whose maximum severity is below the threshold; `--sample-traces <1..=100>`
   (default 100) deterministically samples healthy fast trace batches at that percentage while always keeping

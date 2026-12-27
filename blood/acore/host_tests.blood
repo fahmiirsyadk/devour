@@ -22,4 +22,14 @@ test "H19: parse_proc_stat, host_cpu_ratio, parse_proc_meminfo, and parse_proc_l
     let .Some(load) = parse_proc_loadavg("1.42 0.98 0.75 2/412 12345\n") else { assert false; return }
     assert load > 1.41 && load < 1.43
     assert parse_proc_loadavg("").is_none()
+
+    let net = "Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets\n    lo: 9999 10 0 0 0 0 0 0 9999 10 0 0 0 0 0 0\n  eth0: 1000 5 0 0 0 0 0 0 2500 8 0 0 0 0 0 0\n  eth1:  500 2 0 0 0 0 0 0  500 2 0 0 0 0 0 0\n"
+    let .Some((rx, tx)) = parse_proc_net_dev(net) else { assert false; return }
+    assert rx == 1_500 && tx == 3_000
+    assert parse_proc_net_dev("lo: 1 0 0 0 0 0 0 0 1 0\n").is_none()
+
+    let disk = "   7 0 loop0 0 0 100 0 0 0 200 0 0 0 0\n 259 0 nvme0n1 10 0 1000 5 20 0 2000 9 0 0 0\n 259 1 nvme0n1p1 10 0 999 5 20 0 999 9 0 0 0\n   8 0 sda 1 0 100 1 2 0 200 1 0 0 0\n   8 1 sda1 1 0 50 1 2 0 50 1 0 0 0\n"
+    let .Some((rb, wb)) = parse_proc_diskstats(disk) else { assert false; return }
+    assert rb == 1_100 * 512 && wb == 2_200 * 512
+    assert parse_proc_diskstats("   7 0 loop0 0 0 100 0 0 0 200 0 0 0 0\n").is_none()
 }

@@ -21,6 +21,14 @@ pub fn Watch.collect_host(w: Watch, interval_s: u64, queue: IngestQueue, limit: 
         if read_proc_loadavg() is .Some(load) {
             lines.push("# TYPE host_load1 gauge\nhost_load1 $load\n")
         }
+        if read_proc_diskstats() is .Some((rb, wb)) {
+            lines.push("# TYPE host_disk_read_bytes_total counter\nhost_disk_read_bytes_total $rb\n")
+            lines.push("# TYPE host_disk_write_bytes_total counter\nhost_disk_write_bytes_total $wb\n")
+        }
+        if read_proc_net_dev() is .Some((rx, tx)) {
+            lines.push("# TYPE host_network_receive_bytes_total counter\nhost_network_receive_bytes_total $rx\n")
+            lines.push("# TYPE host_network_transmit_bytes_total counter\nhost_network_transmit_bytes_total $tx\n")
+        }
         if lines.is_empty() { continue }
         let job = aingest.Scrape { job: "host", instance: "localhost", at: wall_now(), took_ms: 0 }
         let (batch, _) = aingest.scraped(job, .Some(std.bytes.of_str(lines)), limit, hide, secret_names)
@@ -43,4 +51,14 @@ priv fn read_proc_meminfo() -> Option<(u64, u64)> needs { std.sys.Fs } {
 priv fn read_proc_loadavg() -> Option<f64> needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read("/proc/loadavg")? } catch { _ => return .None }
     acore.parse_proc_loadavg(std.text.from_utf8_lossy(raw))
+}
+
+priv fn read_proc_diskstats() -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read("/proc/diskstats")? } catch { _ => return .None }
+    acore.parse_proc_diskstats(std.text.from_utf8_lossy(raw))
+}
+
+priv fn read_proc_net_dev() -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read("/proc/net/dev")? } catch { _ => return .None }
+    acore.parse_proc_net_dev(std.text.from_utf8_lossy(raw))
 }
