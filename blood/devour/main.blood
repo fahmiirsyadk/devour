@@ -224,6 +224,7 @@ COMMANDS:
   logs      show stored logs (see `devour logs --help`)
   patterns  cluster similar logs into patterns (see `devour patterns --help`)
   spans     show stored spans (see `devour spans --help`)
+  export    stream one day of logs/spans as NDJSON (see `devour export --help`)
   metrics   show stored metrics (see `devour metrics --help`)
   errors    show errors in groups, and mark them (see `devour errors --help`)
   uptime    show uptime checks and incidents (see `devour uptime --help`)
@@ -248,6 +249,7 @@ pub fn main() -> u8 {
             "logs" => read_command(.Logs, args.view_of()[1..], json),
             "patterns" => patterns_command(args.view_of()[1..], json),
             "spans" => read_command(.Spans, args.view_of()[1..], json),
+            "export" => export_command(args.view_of()[1..]),
             "metrics" => read_command(.Metrics, args.view_of()[1..], json),
             "errors" => errors_command(args.view_of()[1..], json),
             "uptime" => uptime_command(args.view_of()[1..], json),

@@ -1,0 +1,144 @@
+/// `devour export`: streams one UTC day of logs and/or spans as NDJSON (SPEC D20).
+/// Bounded memory (one batch at a time, D5); pipe directly to DuckDB, Parquet, or S3.
+namespace devour
+
+priv const EXPORT_HELP: str = "Stream one UTC day of stored logs and/or spans as NDJSON to stdout.
+
+USAGE: devour export --day <YYYY-MM-DD> [options]
+
+OPTIONS:
+  --day <YYYY-MM-DD>     UTC day to export (required)
+  --signal <kind>        logs, spans, or all (default: all)
+  --service <name>       only this service
+  --env <name>           only this environment
+  --data-dir <directory> default devour-data
+
+Works while `devour serve` runs. Exit code is 1 if any batch was unreadable.
+"
+
+@derive(Copy, std.Eq)
+priv enum ExportSignal { Logs, Spans, All }
+
+priv struct ExportOptions {
+    priv data_dir: str = "devour-data",
+    priv day: acore.Day,
+    priv signal: ExportSignal = .All,
+    priv filter: aingest.Filter = aingest.Filter {},
+}
+
+priv fn parse_export(args: [str]) -> ExportOptions fails { BadOption } {
+    let data_dir = "devour-data"
+    let day: Option<acore.Day> = .None
+    let signal = ExportSignal.All
+    let filter = aingest.Filter {}
+    let i: u64 = 0
+    while i < args.len {
+        let name = args[i].clone()
+        i += 1
+        if i == args.len { fail BadOption { message: "$name needs a value, or is not an option" } }
+        let value = args[i].clone()
+        i += 1
+        match name {
+            "--data-dir" => data_dir = value,
+            "--day" => {
+                let .Some(d) = astore.parse_partition_file_name("telemetry-$value.db") else {
+                    fail BadOption { message: "--day $value: not a date such as 2026-12-26" }
+                }
+                day = .Some(d)
+            }
+            "--signal" => {
+                signal = match value {
+                    "logs" => .Logs, "spans" => .Spans, "all" => .All,
+                    _ => fail BadOption { message: "--signal $value: use logs, spans or all" },
+                }
+            }
+            "--service" => filter.service = .Some(value),
+            "--env" => filter.environment = .Some(value),
+            _ => fail BadOption { message: "unknown option $name" },
+        }
+    }
+    let .Some(day) = day else { fail BadOption { message: "--day <YYYY-MM-DD> is required" } }
+    ExportOptions { data_dir, day, signal, filter }
+}
+
+priv fn export_signal(mut reader: astore.Reader, signal: acore.Signal, filter: aingest.Filter, tag: bool) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio } fails { astore.StoreError } {
+    let unpacker = acore.Unpacker.new()
+    let after: i64 = 0
+    let (exported, damaged) = (0u64, 0u64)
+    let out = std.bytes.Bytes.new()
+    while reader.next(signal, after)? is .Some(batch) {
+        after = batch.id
+        out.clear()
+        match signal {
+            .Logs => {
+                let entries = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, filter)? } catch { _ => { damaged += 1; continue } }
+                for e in entries {
+                    if tag { out.push_str("{\"signal\":\"log\","); put_log_rest(mut out, e) } else { put_log(mut out, e) }
+                    out.push_byte('\n')
+                    exported += 1
+                }
+            }
+            .Traces => {
+                let entries = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, filter)? } catch { _ => { damaged += 1; continue } }
+                for e in entries {
+                    if tag { out.push_str("{\"signal\":\"span\","); put_span_rest(mut out, e) } else { put_span(mut out, e) }
+                    out.push_byte('\n')
+                    exported += 1
+                }
+            }
+            .Metrics => ()
+        }
+        if out.len() > 0 {
+            if (try std.sys.Stdio.write_out(out)).is_err() { return (exported, damaged) }
+        }
+    }
+    (exported, damaged)
+}
+
+priv fn put_log_rest(mut out: std.bytes.Bytes, e: aingest.LogEntry) {
+    let one = std.bytes.Bytes.new()
+    put_log(mut one, e)
+    if one.len() > 1 { out.push_bytes(one.view_range(1, one.len())) }
+}
+
+priv fn put_span_rest(mut out: std.bytes.Bytes, e: aingest.SpanEntry) {
+    let one = std.bytes.Bytes.new()
+    put_span(mut one, e)
+    if one.len() > 1 { out.push_bytes(one.view_range(1, one.len())) }
+}
+
+priv fn export_command(args: [str]) -> u8 needs { std.sys.Host } {
+    for a in args { if a == "--help" { say(EXPORT_HELP.trim_end()); return 0 } }
+    let o = try { parse_export(args)? } catch {
+        e => { std.sys.Stdio.eprintln("devour export: ${e.message}\nRun `devour export --help`."); return 2 }
+    }
+    let days = try { stored_or_none(o.data_dir)? } catch {
+        e => { std.sys.Stdio.eprintln("devour export: ${e.message()}"); return 1 }
+    }
+    let found_day = false
+    for d in days { if d == o.day { found_day = true; break } }
+    if !found_day {
+        std.sys.Stdio.eprintln("devour export: no data for ${o.day.iso()}")
+        return 0
+    }
+    let reader = try { astore.Reader.open(o.data_dir, o.day)? } catch {
+        e => { std.sys.Stdio.eprintln("devour export: ${e.message()}"); return 1 }
+    }
+    defer reader.close()
+    let (exported, damaged) = (0u64, 0u64)
+    let tag = o.signal == .All
+    if o.signal == .Logs || o.signal == .All {
+        let res = try { export_signal(mut reader, .Logs, o.filter, tag)? } catch {
+            e => { std.sys.Stdio.eprintln("devour export: ${e.message()}"); return 1 }
+        }
+        exported += res.0; damaged += res.1
+    }
+    if o.signal == .Spans || o.signal == .All {
+        let res = try { export_signal(mut reader, .Traces, o.filter, tag)? } catch {
+            e => { std.sys.Stdio.eprintln("devour export: ${e.message()}"); return 1 }
+        }
+        exported += res.0; damaged += res.1
+    }
+    std.sys.Stdio.eprintln("exported $exported records from ${o.day.iso()}${if damaged > 0 { " ($damaged unreadable batches)" } else { "" }}")
+    if damaged > 0 { 1 } else { 0 }
+}

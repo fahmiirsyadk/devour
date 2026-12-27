@@ -502,6 +502,12 @@ between the queue (Q5) and arriving bodies (H18), at most half of it for the lat
   each with its blocking `self_ns` and percentage `share`. The sum of `self_ns` across `critical_path` equals
   the root span's duration.
 
+- **D20** `devour export --day <YYYY-MM-DD> [--signal logs|spans|all] [--service <name>] [--env <name>]` streams
+  one UTC day of stored logs and/or spans to stdout as NDJSON (one JSON object per line, oldest batch to newest),
+  reading one batch at a time (D5) while `devour serve` may be writing (D1). When `--signal all`, each line is
+  tagged with `"signal":"log"` or `"signal":"span"`. Unreadable batches are skipped, counted on stderr, and set
+  exit code 1.
+
 ## 6. What "accurate" means
 
 - Times come from the source, not from when data was received. That is stored separately.
