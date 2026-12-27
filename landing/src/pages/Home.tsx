@@ -43,7 +43,7 @@ const UNITS = [' s', ' ms', ' MiB', ' MB'];
 const RACE_WHO = ['Devour', 'VictoriaTraces', 'Grafana Tempo', 'OpenObserve', 'Jaeger'];
 const RACE_DATA = [
   [1.7, 7.4, 6.1, 9.5, 105],
-  [20, 11, 230, 371, 3.2],
+  [2.4, 11, 230, 371, 3.2],
   [10, 534, 1956, 1224, 1323],
   [6.7, 25, 115, 523, 114],
 ];
@@ -588,8 +588,9 @@ export function Home() {
           <p className="say how">
             Intel Core i3-1315U (8 threads), 40 GB of memory, WD SN740 NVMe disk, Ubuntu 26.10.
             Averages of two runs, seven for Devour, with default settings, December 2026. Tempo ran
-            without its ingestion limit, Jaeger with Badger storage. For Devour, finding a trace
-            includes starting the program, about 7 ms. <a href="#/compare">More about each</a>
+            without its ingestion limit, Jaeger with Badger storage. Finding a trace is measured
+            against a running server for all five (<code>devour web</code> for Devour; CLI cold
+            start is ~10.6 ms). <a href="#/compare">More about each</a>
           </p>
         </section>
       </main>

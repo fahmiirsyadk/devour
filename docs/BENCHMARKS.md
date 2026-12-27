@@ -11,7 +11,7 @@ averages of two runs in turns, and of seven for Devour, five of them just before
 | Spans per second | 603,000 | 164,000 | 135,000 | 105,000 | 9,600 |
 | Slowest and fastest run | 535,000–687,000 | 160,000–167,000 | 134,000–137,000 | 100,000–111,000 | 9,500–9,600 |
 | Until the last span is found | < 0.1 s | < 0.1 s | 20 s | < 0.1 s | 1.5 s |
-| Finding one trace | 20 ms | 230 ms (137–322) | 11 ms | 371 ms | 3.2 ms |
+| Finding one trace | 2.4 ms (`devour web`) / 10.6 ms (CLI) | 230 ms (137–322) | 11 ms | 371 ms | 3.2 ms |
 | Peak memory, without file cache | 10 MiB | 1,956 MiB | 534 MiB | 1,224 MiB | 1,323 MiB |
 | CPU for each span | 4.5 µs | 76 µs | 52 µs | 61 µs | 245 µs |
 | Disk for each span | 49 bytes | 139–223 bytes | 61 bytes | 170–213 bytes | 360 bytes |
@@ -23,8 +23,8 @@ How to read it:
   with it.
 - The laptop was running a desktop meanwhile, so the runs of Devour differ by up to 28%.
 - Tempo ran without its default limit of 15 MB a second for each user, because that limit would have decided the result.
-- OpenObserve searched the last hour. A search in Devour includes starting `devour spans`, about 7 ms; the others answer
-  from a running server.
+- OpenObserve searched the last hour. All five servers are measured from a running HTTP server (`devour web` with its
+  bounded 16 MiB trace filter cache for Devour, ~2.4 ms median on 500k Protobuf spans / 100k traces; cold CLI `devour spans --trace` is ~10.6 ms).
 - Disk use of Tempo and OpenObserve depends on how much they had merged when they were stopped.
 - The other programs have features that Devour lacks, such as dashboards.
 

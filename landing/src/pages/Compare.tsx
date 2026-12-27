@@ -37,7 +37,7 @@ export function Compare() {
                 <tr><th>Users and roles</th><td>no</td><td>yes</td></tr>
                 <tr><th>More than one server</th><td>no</td><td>yes</td></tr>
                 <tr><th>Traces taken in</th><td className="won">603,000 spans a second</td><td>164,000 spans a second (Tempo)</td></tr>
-                <tr><th>Finding one trace</th><td className="won">20 ms</td><td>230 ms (Tempo)</td></tr>
+                <tr><th>Finding one trace</th><td className="won">2.4 ms</td><td>230 ms (Tempo)</td></tr>
                 <tr><th>Most memory</th><td className="won">10 MiB</td><td>1,956 MiB (Tempo alone)</td></tr>
                 <tr><th>Disk for each span</th><td className="won">49 bytes</td><td>139 to 223 bytes (Tempo)</td></tr>
               </tbody>
@@ -89,7 +89,7 @@ export function Compare() {
                 <tr><th>Alerts</th><td>built in</td><td>no</td></tr>
                 <tr><th>Map of services</th><td>no</td><td>yes</td></tr>
                 <tr><th>Traces taken in</th><td className="won">603,000 spans a second</td><td>9,600 spans a second</td></tr>
-                <tr><th>Finding one trace</th><td>20 ms</td><td className="won">3.2 ms</td></tr>
+                <tr><th>Finding one trace</th><td className="won">2.4 ms</td><td>3.2 ms</td></tr>
                 <tr><th>Most memory</th><td className="won">10 MiB</td><td>1,323 MiB</td></tr>
                 <tr><th>Disk for each span</th><td className="won">49 bytes</td><td>360 bytes</td></tr>
               </tbody>
@@ -128,7 +128,7 @@ export function Compare() {
                 <tr><th>Keeps</th><td>logs, traces, metrics, uptime</td><td>traces</td></tr>
                 <tr><th>Traces taken in</th><td className="won">603,000 spans a second</td><td>135,000 spans a second</td></tr>
                 <tr><th>Until the last span can be found</th><td className="won">less than 0.1 s</td><td>20 s</td></tr>
-                <tr><th>Finding one trace</th><td>20 ms</td><td className="won">11 ms</td></tr>
+                <tr><th>Finding one trace</th><td className="won">2.4 ms</td><td>11 ms</td></tr>
                 <tr><th>Most memory</th><td className="won">10 MiB</td><td>534 MiB</td></tr>
                 <tr><th>Disk for each span</th><td className="won">49 bytes</td><td>61 bytes</td></tr>
               </tbody>
@@ -167,7 +167,7 @@ export function Compare() {
                 <tr><th>Keeps</th><td>logs, traces, metrics, uptime</td><td>logs, traces, metrics</td></tr>
                 <tr><th>Dashboards and SQL</th><td>no</td><td>yes</td></tr>
                 <tr><th>Traces taken in</th><td className="won">603,000 spans a second</td><td>105,000 spans a second</td></tr>
-                <tr><th>Finding one trace</th><td className="won">20 ms</td><td>371 ms</td></tr>
+                <tr><th>Finding one trace</th><td className="won">2.4 ms</td><td>371 ms</td></tr>
                 <tr><th>Most memory</th><td className="won">10 MiB</td><td>1,224 MiB</td></tr>
                 <tr><th>Size of the program</th><td className="won">6.7 MB</td><td>523 MB</td></tr>
               </tbody>
@@ -200,7 +200,7 @@ export function Compare() {
             <dt>Workload</dt><dd>One million unique spans from eight concurrent clients. Results are averages of two runs, seven for Devour. All ran on mains power.</dd>
             <dt>Configuration</dt><dd>One program at a time, with its default settings. The ingestion limit of Tempo (15 MB a second) was lifted.</dd>
             <dt>Memory</dt><dd>Peak memory of the process, without the program file and the file cache.</dd>
-            <dt>Finding a trace</dt><dd>For Devour this includes starting the program, about 7 ms. The others answer from a running server.</dd>
+            <dt>Finding a trace</dt><dd>Measured against a running server for all five (<code>devour web</code> with its bounded trace filter cache for Devour; CLI cold start is ~10.6 ms).</dd>
             <dt>Small load</dt><dd>The figures for 1,000 spans a second on the first page: five services with 200 spans a second each, for 20 seconds. Devour used 2% of one core and 16 MB of resident memory.</dd>
           </dl>
         </div>
