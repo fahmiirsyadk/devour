@@ -12,7 +12,19 @@ priv struct FileJson {
     priv webhook: Option<WebhookJson> = .None,
     priv notify: Vec<NotifyJson> = [],
     priv quiet_hours: Vec<QuietJson> = [],
+    priv slos: Vec<SloJson> = [],
     priv allow_private_addresses: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SloJson {
+    priv name: str,
+    priv service: str,
+    priv environment: Option<str> = .None,
+    priv target_percent: f64,
+    priv window_days: u64 = 30,
+    priv latency_ms: Option<u64> = .None,
 }
 
 @derive(std.Json)
@@ -174,13 +186,14 @@ pub struct Config {
     pub sources: Vec<Source>,
     pub destinations: Vec<Destination>,
     pub quiet_hours: Vec<acore.QuietWindow> = [],
+    pub slos: Vec<acore.SloSpec> = [],
     pub allow_private: bool,
 }
 
 /// Messages never contain a URL, which can hold a secret (U6).
 pub fn Config.parse(data: [u8]) -> Config fails { BadConfig } {
     let file = try { std.json.decode_bytes<FileJson>(data)? } catch { e => fail BadConfig { message: e.format_in(data) } }
-    if file.checks.is_empty() && file.alerts.is_empty() && file.scrape.is_empty() { fail BadConfig { message: "there is nothing in `checks`, `alerts` or `scrape`" } }
+    if file.checks.is_empty() && file.alerts.is_empty() && file.scrape.is_empty() && file.slos.is_empty() { fail BadConfig { message: "there is nothing in `checks`, `alerts`, `scrape` or `slos`" } }
     if file.checks.len() > acore.MAX_CHECKS { fail BadConfig { message: "${file.checks.len()} checks, at most ${acore.MAX_CHECKS} are possible" } }
     let checks: Vec<acore.CheckConfig> = []
     let targets: Vec<Target> = []
@@ -237,7 +250,18 @@ pub fn Config.parse(data: [u8]) -> Config fails { BadConfig } {
         let .Some(w) = acore.QuietWindow.parse(q.from, q.until) else { fail BadConfig { message: "quiet_hours: from and until must be distinct UTC HH:MM times (00:00 to 23:59)" } }
         quiet_hours.push(w)
     }
-    Config { checks, targets, alerts, sources, destinations, quiet_hours, allow_private: file.allow_private_addresses }
+    if file.slos.len() > acore.MAX_SLOS { fail BadConfig { message: "${file.slos.len()} slos, at most ${acore.MAX_SLOS} are possible" } }
+    let slos: Vec<acore.SloSpec> = []
+    for s in file.slos {
+        if !name_ok(s.name) { fail BadConfig { message: "slo: name must have 1 to 100 characters, without control characters or spaces at its ends" } }
+        for other in slos { if other.name == s.name { fail BadConfig { message: "two slos are called ${s.name}" } } }
+        if s.service == "" { fail BadConfig { message: "slo ${s.name}: service is empty" } }
+        if !(s.target_percent > 0.0 && s.target_percent < 100.0) { fail BadConfig { message: "slo ${s.name}: target_percent must be strictly between 0 and 100" } }
+        if s.window_days < 1 || s.window_days > acore.MAX_SLO_DAYS { fail BadConfig { message: "slo ${s.name}: window_days ${s.window_days} is outside 1..=${acore.MAX_SLO_DAYS}" } }
+        if s.latency_ms is .Some(ms) && ms == 0 { fail BadConfig { message: "slo ${s.name}: latency_ms must be 1 or more" } }
+        slos.push(acore.SloSpec { name: s.name.clone(), service: s.service.clone(), environment: s.environment.clone(), target_percent: s.target_percent, window_days: s.window_days, latency_ms: s.latency_ms })
+    }
+    Config { checks, targets, alerts, sources, destinations, quiet_hours, slos, allow_private: file.allow_private_addresses }
 }
 
 priv fn NotifyJson.title(n: NotifyJson) -> str { n.name.clone() ?? n.r#type.clone() }

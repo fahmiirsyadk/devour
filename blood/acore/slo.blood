@@ -1,0 +1,55 @@
+/// Pure Service Level Objective (SLO) and error budget math (SPEC D21). No I/O in `acore`.
+namespace acore
+
+pub const MAX_SLOS: u64 = 32
+pub const MAX_SLO_DAYS: u64 = 30
+
+/// One validated SLO definition.
+pub struct SloSpec {
+    pub name: str,
+    pub service: str,
+    pub environment: Option<str> = .None,
+    pub target_percent: f64,
+    pub window_days: u64 = 30,
+    /// When `None`, measures availability (non-failed requests). When `Some(ms)`, measures requests <= `ms`.
+    pub latency_ms: Option<u64> = .None,
+}
+
+/// Computed SLI, remaining error budget, and burn rate over a window.
+@derive(Copy, std.Eq, std.Show)
+pub struct SloReport {
+    pub good: u64,
+    pub total: u64,
+    pub sli_percent: f64,
+    pub budget_remaining_percent: f64,
+    pub burn_rate: f64,
+}
+
+/// Counts `(good, total)` requests for one `Tally` under an availability or latency SLO.
+pub fn slo_good_in_tally(t: Tally, latency_ms: Option<u64>) -> (u64, u64) {
+    if t.requests == 0 { return (0, 0) }
+    match latency_ms {
+        .None => (t.requests.saturating_sub(t.failed), t.requests),
+        .Some(ms) => {
+            let max_bucket = bucket_of(ms.saturating_mul(1_000_000))
+            let fast: u64 = 0
+            let limit = std.num.min(max_bucket + 1, t.took.len())
+            for b in 0..limit { fast = fast.saturating_add(t.took[b]) }
+            (std.num.min(fast, t.requests), t.requests)
+        }
+    }
+}
+
+/// Evaluates SLI, remaining error budget (%), and burn rate (`1.0` = burning at exact target rate).
+pub fn evaluate_slo(good: u64, total: u64, target_percent: f64) -> SloReport {
+    if total == 0 {
+        return SloReport { good: 0, total: 0, sli_percent: 100.0, budget_remaining_percent: 100.0, burn_rate: 0.0 }
+    }
+    let bad = total.saturating_sub(good)
+    let sli_percent = (good.to_f64() / total.to_f64()) * 100.0
+    let allowed_bad_ratio = (100.0 - target_percent) / 100.0
+    let actual_bad_ratio = bad.to_f64() / total.to_f64()
+    let burn_rate = if allowed_bad_ratio > 0.0 { actual_bad_ratio / allowed_bad_ratio } else { 0.0 }
+    let budget_remaining_percent = (1.0 - burn_rate) * 100.0
+    SloReport { good, total, sli_percent, budget_remaining_percent, burn_rate }
+}

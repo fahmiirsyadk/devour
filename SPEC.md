@@ -510,6 +510,12 @@ between the queue (Q5) and arriving bodies (H18), at most half of it for the lat
   tagged with `"signal":"log"` or `"signal":"span"`. Unreadable batches are skipped, counted on stderr, and set
   exit code 1.
 
+- **D21** Service Level Objectives (`"slos"` in `uptime.json`, up to 32 rules) define a `service`, optional
+  `environment`, `target_percent` (strictly between 0 and 100), `window_days` (1 to 30, default 30), and optional
+  `latency_ms` (>= 1; availability when omitted). `devour slo --uptime <file> [--json]` evaluates each SLO from
+  stored `batch_note` tallies (S12), reporting `good`, `total`, `sli_percent`, `budget_remaining_percent`, and
+  `burn_rate`. Exits with code 3 when any SLO has exhausted its error budget (`budget_remaining_percent < 0`).
+
 ## 6. What "accurate" means
 
 - Times come from the source, not from when data was received. That is stored separately.

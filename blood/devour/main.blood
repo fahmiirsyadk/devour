@@ -228,6 +228,7 @@ COMMANDS:
   metrics   show stored metrics (see `devour metrics --help`)
   errors    show errors in groups, and mark them (see `devour errors --help`)
   uptime    show uptime checks and incidents (see `devour uptime --help`)
+  slo       evaluate SLOs and error budgets (see `devour slo --help`)
   tui       show it all live in the terminal (see `devour tui --help`)
   web       read-only HTTP JSON API (see `devour web --help`)
   mcp       let AI agents search the data (see `devour mcp --help`)
@@ -253,6 +254,7 @@ pub fn main() -> u8 {
             "metrics" => read_command(.Metrics, args.view_of()[1..], json),
             "errors" => errors_command(args.view_of()[1..], json),
             "uptime" => uptime_command(args.view_of()[1..], json),
+            "slo" => slo_command(args.view_of()[1..], json),
             "tui" => provide { terminal.HostSys, std.os.ExitCleanup } { tui_command(args.view_of()[1..]) }
             "web" => web_command(args.view_of()[1..]),
             "update" => update_command(args.view_of()[1..]),
