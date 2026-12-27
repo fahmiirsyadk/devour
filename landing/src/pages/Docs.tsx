@@ -40,6 +40,14 @@ export function Docs() {
   useEffect(() => {
     const main = mainRef.current;
     if (!main) return;
+    // Rewrite bare #section links inside doc chapters to #/docs#section so hash routing stays on Docs.
+    for (const a of main.querySelectorAll<HTMLAnchorElement>('a[href^="#"]')) {
+      const href = a.getAttribute('href') ?? '';
+      if (href.length > 1 && !href.startsWith('#/')) {
+        a.setAttribute('href', `#/docs${href}`);
+      }
+    }
+
     // Wrap wide tables in a horizontal scroll container.
     for (const t of main.querySelectorAll('table')) {
       if (t.parentElement?.classList.contains('scroll')) continue;

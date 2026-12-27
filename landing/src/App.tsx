@@ -46,14 +46,27 @@ export function App() {
 
   useEffect(() => {
     document.title = TITLES[loc.route];
-    if (loc.anchor) {
-      // Wait a tick for lazy routes to render before scrolling to the anchor.
-      const id = window.setTimeout(() => {
-        document.getElementById(loc.anchor)?.scrollIntoView();
-      }, 30);
-      return () => window.clearTimeout(id);
+    if (!loc.anchor) {
+      window.scrollTo(0, 0);
+      return;
     }
-    window.scrollTo(0, 0);
+    let cancelled = false;
+    let tries = 0;
+    const scrollToAnchor = () => {
+      if (cancelled) return;
+      const el = document.getElementById(loc.anchor);
+      if (el) {
+        el.scrollIntoView();
+        return;
+      }
+      if (tries++ < 80) {
+        window.setTimeout(scrollToAnchor, 25);
+      }
+    };
+    scrollToAnchor();
+    return () => {
+      cancelled = true;
+    };
   }, [loc.route, loc.anchor]);
 
   if (loc.route === 'compare') {
