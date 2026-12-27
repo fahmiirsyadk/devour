@@ -516,6 +516,12 @@ between the queue (Q5) and arriving bodies (H18), at most half of it for the lat
   stored `batch_note` tallies (S12), reporting `good`, `total`, `sli_percent`, `budget_remaining_percent`, and
   `burn_rate`. Exits with code 3 when any SLO has exhausted its error budget (`budget_remaining_percent < 0`).
 
+- **D22** Structured trace search on `devour spans`: `--child <text>` keeps only spans that have at least one
+  descendant span (direct child or deeper, walking `parent_id` up to depth 64) in the same trace whose name or
+  service contains `<text>`; `--child-error yes` keeps only spans that have at least one failed descendant span
+  in the same trace. Both flags can be combined with any other `devour spans` filter (e.g. `--contains checkout
+  --child postgres --child-error yes`).
+
 ## 6. What "accurate" means
 
 - Times come from the source, not from when data was received. That is stored separately.

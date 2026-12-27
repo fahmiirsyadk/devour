@@ -18,6 +18,8 @@ OPTIONS:
   --contains <text>      only spans with this text in the name
   --errors yes           only failed spans
   --slower-than-ms <ms>  only spans that took this long or longer
+  --child <text>         only spans with a descendant whose name or service contains <text>
+  --child-error yes      only spans with a failed descendant in the same trace
 "
 
 priv const COMMON_HELP: str = "  --service <name>       only this service
@@ -52,6 +54,9 @@ priv struct ReadOptions {
     /// When to stop searching, and most bytes to show. Only for agents (M5, M6).
     priv until: Option<u64> = .None,
     priv max_bytes: u64 = std.u64.MAX,
+    /// Structured trace descendant filters (SPEC D22).
+    priv child_contains: Option<str> = .None,
+    priv child_error: bool = false,
 }
 
 
@@ -109,6 +114,11 @@ priv fn parse_read(args: [str], what: What, now: acore.Millis) -> ReadOptions fa
                 let ms = number(name, value)?
                 if ms > 86_400_000 { fail BadOption { message: "--slower-than-ms $value is more than a day" } }
                 o.filter.took_ns = ms * 1_000_000
+            }
+            "--child" if what == .Spans => o.child_contains = .Some(value),
+            "--child-error" if what == .Spans => {
+                if value != "yes" { fail BadOption { message: "--child-error $value: only `yes` is possible" } }
+                o.child_error = true
             }
             _ => fail BadOption { message: "unknown option $name" },
         }
@@ -194,7 +204,47 @@ priv fn find_spans(o: ReadOptions) -> Found<aingest.SpanEntry> needs { std.sys.F
         if found.more { break }
     }
     found.entries.sort_by { a, b => a.start_ns.cmp(b.start_ns) }
+    if o.child_contains.is_some() || o.child_error {
+        filter_by_descendant(mut found, o)?
+    }
     found
+}
+
+/// Filters candidate spans to those with a matching descendant in their trace (SPEC D22).
+priv fn filter_by_descendant(mut found: Found<aingest.SpanEntry>, o: ReadOptions) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let cache: Map<str, Vec<acore.StructSpan>> = Map.new<str, Vec<acore.StructSpan>>()
+    let kept: Vec<aingest.SpanEntry> = []
+    for e in move std.mem.take(mut found.entries) {
+        if e.trace_id.is_empty() || e.span_id.is_empty() { continue }
+        let trace_spans = match cache.get_cloned(e.trace_id) {
+            .Some(s) => s
+            .None => {
+                let q = ReadOptions {
+                    data_dir: o.data_dir.clone(),
+                    day: o.day,
+                    limit: 2_000,
+                    filter: aingest.Filter { trace_id: .Some(e.trace_id.clone()) },
+                    since: o.since,
+                    until_at: o.until_at,
+                    until: o.until,
+                }
+                let got = find_spans(q)?
+                let slim = [acore.StructSpan {
+                    span_id: s.span_id.clone(),
+                    parent_id: s.parent_id.clone(),
+                    name: s.name.clone(),
+                    service: s.service.clone(),
+                    error: s.status == 2,
+                } for s in got.entries]
+                let _ = cache.insert(e.trace_id.clone(), slim.clone())
+                slim
+            }
+        }
+        if acore.has_matching_descendant(trace_spans.view_of(), e.span_id, o.child_contains, o.child_error) {
+            kept.push(move e)
+        }
+    }
+    found.entries = move kept
 }
 
 priv fn decode_span_batch(mut unpacker: acore.Unpacker, batch: astore.Stored, o: ReadOptions, mut found: Found<aingest.SpanEntry>) {

@@ -1,0 +1,37 @@
+/// Pure structural trace predicate: checks whether a span has a matching descendant (SPEC D22).
+namespace acore
+
+priv const MAX_TRACE_DEPTH: u64 = 64
+
+/// Minimal span metadata needed to evaluate parent-descendant relationships within one trace.
+pub struct StructSpan {
+    pub span_id: str,
+    pub parent_id: str,
+    pub name: str,
+    pub service: str,
+    pub error: bool,
+}
+
+/// Returns `true` if `ancestor_id` has at least one descendant in `trace_spans` matching
+/// `child_contains` (substring of descendant's `name` or `service`) and `child_error` (if true).
+pub fn has_matching_descendant(trace_spans: [StructSpan], ancestor_id: str, child_contains: Option<str>, child_error: bool) -> bool {
+    if ancestor_id.is_empty() { return false }
+    let parent_by_id: Map<str, str> = Map.new<str, str>()
+    for s in trace_spans {
+        if !s.span_id.is_empty() { let _ = parent_by_id.insert(s.span_id.clone(), s.parent_id.clone()) }
+    }
+    for s in trace_spans {
+        if s.span_id == ancestor_id { continue }
+        if child_error && !s.error { continue }
+        if child_contains is .Some(part) && !s.name.contains(part) && !s.service.contains(part) { continue }
+        // Walk up `parent_id` links up to MAX_TRACE_DEPTH to see if `ancestor_id` is an ancestor.
+        let cur = s.parent_id.clone()
+        for _ in 0..MAX_TRACE_DEPTH {
+            if cur.is_empty() { break }
+            if cur == ancestor_id { return true }
+            let .Some(next) = parent_by_id.get_cloned(cur) else { break }
+            cur = next
+        }
+    }
+    false
+}

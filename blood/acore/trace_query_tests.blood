@@ -1,0 +1,30 @@
+/// Tests for structured trace descendant search (SPEC D22).
+namespace acore
+
+test "D22: has_matching_descendant matches direct children, grandchildren, and guards cycles" {
+    let trace: Vec<StructSpan> = [
+        StructSpan { span_id: "root", parent_id: "", name: "POST /checkout", service: "shop", error: false },
+        StructSpan { span_id: "pay", parent_id: "root", name: "charge card", service: "pay", error: false },
+        StructSpan { span_id: "db", parent_id: "pay", name: "SELECT orders", service: "postgres", error: true },
+        StructSpan { span_id: "other", parent_id: "root", name: "send email", service: "mail", error: false },
+    ]
+    // Root has failed grandchild in postgres.
+    assert has_matching_descendant(trace.view_of(), "root", .Some("postgres"), true)
+    assert has_matching_descendant(trace.view_of(), "root", .Some("SELECT"), true)
+    assert has_matching_descendant(trace.view_of(), "root", .None, true)
+    // `other` branch has no failed descendant.
+    assert !has_matching_descendant(trace.view_of(), "other", .None, true)
+    // `root` has a mail descendant, but it did not fail.
+    assert has_matching_descendant(trace.view_of(), "root", .Some("mail"), false)
+    assert !has_matching_descendant(trace.view_of(), "root", .Some("mail"), true)
+    // Self does not count as its own descendant.
+    assert !has_matching_descendant(trace.view_of(), "db", .None, true)
+
+    // Cycle safety: must terminate cleanly.
+    let cyclic: Vec<StructSpan> = [
+        StructSpan { span_id: "a", parent_id: "b", name: "loop", service: "s", error: true },
+        StructSpan { span_id: "b", parent_id: "a", name: "loop", service: "s", error: true },
+    ]
+    assert has_matching_descendant(cyclic.view_of(), "a", .None, true)
+    assert !has_matching_descendant(cyclic.view_of(), "missing", .None, true)
+}
