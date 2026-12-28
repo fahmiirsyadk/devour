@@ -149,6 +149,14 @@ priv fn lens_adds_up(program: str, folder: str) needs { http.Client, std.sys.Pro
     s.end()?
 }
 
+priv fn traced(at_ns: u64, ms: u64, name: str, trace: str, own: u64, parent: u64, bad: str, more: Vec<(str, str)>) -> str {
+    let all = ""
+    for (k, v) in more { if all != "" { all.push(",") }; all.push(attribute(k, v)) }
+    let status = if bad == "" { "{\"code\":1}" } else { "{\"code\":2,\"message\":${quoted(bad)}}" }
+    let above = if parent == 0 { "" } else { std.text.repeat("$parent", 16) }
+    "{\"traceId\":\"$trace\",\"spanId\":\"${std.text.repeat("$own", 16)}\",\"parentSpanId\":\"$above\",\"name\":${quoted(name)},\"startTimeUnixNano\":\"$at_ns\",\"endTimeUnixNano\":\"${at_ns + ms * 1_000_000}\",\"status\":$status,\"attributes\":[$all]}"
+}
+
 priv fn many_requests(service: str, count: u64, ms: u64, bad: str) -> str needs { std.sys.Clock } {
     let now = wall_ns()
     spans(service, [traced(now - ms * 1_000_000, ms, "pay", "${std.text.repeat("7", 29)}${100 + i}", 1, 0, bad, []) for i in 0..count])

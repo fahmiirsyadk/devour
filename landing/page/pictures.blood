@@ -1,0 +1,351 @@
+namespace page
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Pic { Jaw, Tube, Eyes, Beats, Heart, Days, Fall, Bell, Skull, Keyhole, Sewn, Month, Race }
+
+pub const PICS: [(Pic, str, f64, f64); 13] = [
+    (Pic.Jaw, "jaw", 62.0, 1.35), (Pic.Tube, "tube", 60.0, 2.0), (Pic.Eyes, "eyes", 78.0, 1.0), (Pic.Beats, "beats", 45.0, 1.1),
+    (Pic.Heart, "heart", 80.0, 1.1), (Pic.Days, "days", 95.0, 1.0), (Pic.Fall, "fall", 45.0, 1.1), (Pic.Bell, "bell", 120.0, 1.4),
+    (Pic.Skull, "skull", 80.0, 1.4), (Pic.Keyhole, "keyhole", 150.0, 1.4), (Pic.Sewn, "sewn", 200.0, 1.4), (Pic.Month, "month", 45.0, 1.1), (Pic.Race, "race", 45.0, 1.1)]
+
+@derive(Copy)
+pub struct Stage {
+    pub w: u64 = 0,
+    pub h: u64 = 0,
+    pub wide: f64 = 0.0,
+    pub high: f64 = 0.0,
+    pub left: f64 = 0.0,
+    pub top: f64 = 0.0,
+    pub seen: bool = false,
+    pub last: f64 = -1000000.0,
+}
+
+priv const MARGIN: f32 = 26.0
+priv const CLOUD: u64 = 110_000 * 8
+priv const JAWS: u64 = 5
+priv const SKULL_YAW: f32 = -0.6
+priv const ROWS_AT_ONCE: u32 = 6
+priv const COLUMNS_AT_ONCE: u32 = 6
+
+@derive(Copy)
+pub struct Jaw { pub from: f64 = 0.0, pub fed: f64 = 0.0, pub bite: Option<f64> = .None, pub rx: f64 = 0.0, pub ry: f64 = 0.0, pub lx: f64 = 0.0, pub ly: f64 = 0.0 }
+
+pub struct Heart {
+    pub cloud: Vec<f32> = [],
+    pub points: u32 = 0,
+    pub column: u32 = 0,
+    pub turn: f64 = 0.0,
+    pub disk: u64 = 31,
+    pub queue: u64 = 0,
+    pub alive: bool = true,
+    pub life: f64 = 1.0,
+    pub now: f64 = 31.0,
+    pub wait: f64 = 0.0,
+    pub beat: i64 = -1,
+    pub last: f64 = 0.0,
+}
+
+pub struct Skull { pub shapes: Vec<Vec<f32>> = [], pub small: Vec<f32> = [], pub w: u64 = 0, pub h: u64 = 0, pub row: u32 = 0, pub whole: u64 = 0 }
+
+pub fn chance(seed: u64, k: u64) -> f64 { (std.rand.splitmix_mix(seed * 1_000 + k + 1) >> 11).to_f64() / 9007199254740992.0 }
+
+fn within(x: f64, low: f64, high: f64) -> f64 { std.f64.max(low, std.f64.min(high, x)) }
+
+fn ease(x: f64) -> f64 { let rest = 1.0 - within(x, 0.0, 1.0); 1.0 - rest * rest * rest }
+
+fn rest_of(x: f64, whole: f64) -> f64 { x - std.f64.floor(x / whole) * whole }
+
+fn blink(ms: f64, i: u64) -> f64 {
+    let p = rest_of(ms / 1000.0 + i.to_f64() * 1.7, 4.1 + i.to_f64() * 0.6)
+    if p < 0.22 { std.f64.abs(p - 0.11) / 0.11 } else { 1.0 }
+}
+
+fn seconds(ms: f64) -> f32 { rest_of(ms / 1000.0, 4096.0).to_f32() }
+
+fn set(mut v: Vec<f32>, at: u64, all: [f64]) { for i in 0..all.len() { v[at + i] = all[i].to_f32() } }
+
+fn redden(mut out: Vec<u8>, i: u64) { if out[i + 3] > 0 { out[i] = 227; out[i + 1] = 33; out[i + 2] = 63 } }
+
+fn Home.clear(mut s: Home, bytes: u64) { for i in 0..bytes { s.out[i] = 0 } }
+
+fn Home.toward(s: Home, i: u64, down: f64, wide: f64, high: f64) -> (f64, f64) {
+    let t = s.stages[i]
+    (within((s.mouse_x - t.left - t.wide / 2.0) / wide, -1.0, 1.0), within((s.mouse_y - t.top - t.high * down) / high, -1.0, 1.0))
+}
+
+fn Home.jaw_pose(mut s: Home) -> (f64, f64, f64) {
+    if s.calm { return (0.85, 1.0, 0.0) }
+    let ms = s.clock
+    if s.jaw.bite is .Some(from) {
+        let b = (ms - from) / 1000.0
+        if b < 0.1 { return (0.85 * (1.0 - b * b * 100.0), 1.0, 0.0) }
+        if b < 1.1 { return (0.0, 1.0, 1.0 - (b - 0.1)) }
+        if b < 1.6 { return (0.85 * ease((b - 1.1) / 0.5), 1.0, 0.0) }
+        s.jaw.bite = .None
+        s.jaw.from = ms - 2700.0
+        s.jaw.fed = ms - 600.0
+    }
+    let t = (ms - s.jaw.from) / 1000.0
+    if t < 0.1 { return (0.0, 0.0, 0.0) }
+    if t < 0.8 { return (0.0, ease((t - 0.1) / 0.7), 0.0) }
+    if t < 2.0 { return (0.0, 1.0, 0.0) }
+    if t < 2.6 { return (0.85 * ease((t - 2.0) / 0.6), 1.0, 0.0) }
+    if t > 10.0 { s.jaw.bite = .Some(ms) }
+    let wave = std.f64.sin((t - 2.6) * 2.0)
+    (0.85 - 0.06 * wave * wave, 1.0, 0.0)
+}
+
+fn Home.paint_jaw(mut s: Home, i: u64) {
+    let (open, wake, hit) = s.jaw_pose()
+    let (tx, ty) = s.toward(i, 0.5, s.view_w * 0.6, s.view_h * 0.7)
+    s.jaw.rx += (tx - s.jaw.rx) * 0.14
+    s.jaw.ry += (ty - s.jaw.ry) * 0.14
+    s.jaw.lx += (tx * 1.25 - s.jaw.lx) * 0.3
+    s.jaw.ly += (ty * 1.2 - s.jaw.ly) * 0.3
+    let ms = s.clock
+    for k in 0..36 { s.values[k] = -1.0 }
+    if !s.calm && open > 0.5 {
+        for k in 0u64..9 {
+            let n = std.f64.floor(ms / 420.0) - k.to_f64()
+            let born = n * 420.0
+            if n < 0.0 || born <= s.jaw.fed || born <= s.jaw.from + 2000.0 { continue }
+            let seed = n.to_u64()
+            set(mut s.values, k * 4, [(ms - born) / 2900.0, chance(seed, 1) - 0.5, 0.2 + chance(seed, 2) * 0.36, (ms - born) / 800.0 + chance(seed, 3) * 6.0])
+        }
+    }
+    let (w, h) = (s.stages[i].w.to_u32(), s.stages[i].h.to_u32())
+    let yaw = s.jaw.rx * 0.52 + if s.calm { 0.25 } else { std.f64.sin(ms / 2600.0) * 0.13 }
+    let lid = ease((open - 0.3) / 0.45) * if s.calm { 1.0 } else { blink(ms, 0) }
+    grin.frame(mut s.out, mut s.buf, s.values[0..36], w, h, seconds(ms), yaw.to_f32(), (s.jaw.ry * 0.26 + 0.05).to_f32(), open.to_f32(), wake.to_f32(), hit.to_f32(), within(s.jaw.lx, -1.0, 1.0).to_f32(), within(s.jaw.ly, -1.0, 1.0).to_f32(), lid.to_f32())
+}
+
+fn nearer(d: f64, a: f64, z: f64, k: f64) -> f64 { a + (z - a) * (1.0 - std.f64.exp(-d * k)) }
+
+fn Home.beat_heart(mut s: Home) -> bool {
+    let ms = s.clock
+    let beat = std.f64.floor((rest_of(ms / 1000.0, 4096.0) - 0.22) / grin.BEAT.to_f64()).to_i64()
+    let changed = false
+    if s.heart.alive && beat != s.heart.beat {
+        if s.heart.beat >= 0 && beat % 2 == 0 { s.heart.disk += s.heart.queue; s.heart.queue = 0 }
+        else { s.heart.queue = 1 + (chance(std.num.max(beat, 0).to_u64(), 7) * 4.0).to_u64() }
+        s.heart.beat = beat
+        if s.heart.disk > FULL { s.heart.disk = 12 }
+        changed = true
+    }
+    let d = within((ms - s.heart.last) / 1000.0, 0.0, 0.1)
+    s.heart.last = ms
+    s.heart.now = nearer(d, s.heart.now, s.heart.disk.to_f64(), 9.0)
+    s.heart.wait = nearer(d, s.heart.wait, s.heart.queue.to_f64(), if s.heart.alive { 7.0 } else { 2.2 })
+    s.heart.life = nearer(d, s.heart.life, if s.heart.alive { 1.0 } else { 0.0 }, if s.heart.alive { 4.0 } else { 6.0 })
+    changed
+}
+
+fn Home.paint_heart(mut s: Home, i: u64) -> bool {
+    let changed = false
+    if s.calm {
+        s.heart.now = s.heart.disk.to_f64()
+        s.heart.wait = s.heart.queue.to_f64()
+        s.heart.life = if s.heart.alive { 1.0 } else { 0.0 }
+    } else { changed = s.beat_heart() }
+    let (tx, _) = s.toward(i, 0.5, s.view_w * 0.6, s.view_h)
+    s.heart.turn += (tx - s.heart.turn) * 0.12
+    let yaw = s.heart.turn * 0.34 + if s.calm || !s.heart.alive { 0.0 } else { std.f64.sin(s.clock / 2300.0) * 0.1 }
+    let (w, h) = (s.stages[i].w.to_u32(), s.stages[i].h.to_u32())
+    let points = s.heart.points.to_u64() * 8
+    grin.heart(mut s.out, mut s.buf, s.heart.cloud[0..points], w, h, seconds(s.clock), yaw.to_f32(), (s.heart.now / FULL.to_f64() * 0.86 + 0.06).to_f32(), (s.heart.wait * 0.042).to_f32(), s.heart.life.to_f32())
+    changed
+}
+
+pub fn Home.scan_heart(mut s: Home) -> bool {
+    let all = grin.SCAN_W * grin.SCAN_VIEWS
+    if s.heart.column >= all { return false }
+    if s.heart.cloud.is_empty() { s.heart.cloud = Vec.filled<f32>(CLOUD, 0.0) }
+    let to = std.num.min(s.heart.column + COLUMNS_AT_ONCE, all)
+    s.heart.points = grin.scan(mut s.heart.cloud, s.heart.points, s.heart.column, to)
+    s.heart.column = to
+    true
+}
+
+fn Home.paint_days(mut s: Home, i: u64) {
+    for k in 0..WEEK.len() {
+        let high = WEEK[k].1 + if k == 6 { 0.015 * std.f64.sin(s.clock / 500.0) } else { 0.0 }
+        set(mut s.values, k * 2, [high, if k == s.day { if s.calm { 0.5 } else { s.clock / 900.0 } } else { 0.35 - 0.1 * k.to_f64() }])
+    }
+    let (w, h) = (s.stages[i].w.to_u32(), s.stages[i].h.to_u32())
+    grin.day_row(mut s.out, mut s.buf, s.values[0..14], w, h, seconds(s.clock))
+}
+
+fn Home.paint_eyes(mut s: Home, i: u64) {
+    let t = s.stages[i]
+    let slot = t.w.to_f64() / 5.0
+    let r = std.f64.min(slot * 0.335, t.h.to_f64() * 0.4)
+    let k = t.wide / t.w.to_f64()
+    let y = t.h.to_f64() * 0.55
+    for n in 0u64..5 {
+        let x = (n.to_f64() + 0.5) * slot
+        let (dx, dy) = ((s.mouse_x - t.left) / k - x, (s.mouse_y - t.top) / k - y)
+        let far = std.f64.sqrt(dx * dx + dy * dy) + 60.0
+        let sore = n > 0 && WHO[n - 1] == "pay"
+        let lid = (if n > 0 && WHO[n - 1] == "mail" { 0.66 } else { 1.0 }) * (if s.service == 0 || s.service == n { 1.0 } else { 0.2 }) * (if s.calm { 1.0 } else { blink(s.clock, n) })
+        set(mut s.values, n * 8, [x, y, r, dx / far, dy / far, lid, if s.service == n { 0.95 } else if sore { 0.12 } else { 0.45 }, if sore { 1.0 } else { 0.0 }])
+    }
+    grin.eye_field(mut s.out, s.values[0..40], t.w.to_u32(), t.h.to_u32(), seconds(s.clock))
+}
+
+fn Home.lane(mut s: Home, w: u64, h: u64, head: f64, to: f64, won: bool, line: f64, t: f64) -> Vec<u8> {
+    let one = Vec.filled<u8>(w * h * 4, 0u8)
+    set(mut s.values, 0, [h.to_f64() / 2.0, head, to, if won { 1.0 } else { 0.0 }])
+    grin.race_field(mut one, s.values[0..4], w.to_u32(), h.to_u32(), rest_of(t, 4096.0).to_f32(), line.to_f32())
+    one
+}
+
+fn Home.paint_beats(mut s: Home, i: u64) {
+    let (w, h) = (s.stages[i].w, s.stages[i].h)
+    s.clear(w * h * 4)
+    let each = h / UPS.len()
+    let end = w.to_f64() - 34.0
+    let gate = MARGIN.to_f64()
+    for r in 0..UPS.len() {
+        let bad = UPS[r].1
+        let line = if bad > 0 { gate + (end - gate) * (1.0 - bad.to_f64() / HALF_HOURS.to_f64()) } else { -1.0 }
+        let one = s.lane(w, each, end, end, bad == 0, line, s.clock / 1000.0 + r.to_f64() * 37.0)
+        for k in 0..one.len() { s.out[r * each * w * 4 + k] = one[k] }
+    }
+}
+
+fn Home.paint_month(mut s: Home, i: u64) {
+    let (w, h) = (s.stages[i].w, s.stages[i].h)
+    let end = w.to_f64() - 34.0
+    let one = s.lane(w, h, end, end, true, -1.0, s.clock / 1000.0)
+    for k in 0..one.len() { s.out[k] = one[k] }
+    for y in 0..h { for x in w * 67 / 100..w * 71 / 100 { redden(mut s.out, (y * w + x) * 4) } }
+}
+
+fn Home.paint_fall(mut s: Home, i: u64) {
+    let (w, h) = (s.stages[i].w, s.stages[i].h)
+    s.clear(w * h * 4)
+    let each = h / STEPS.len()
+    let now = if s.calm { 700.0 } else { std.f64.min(700.0, rest_of(s.clock / 1000.0, 5.0) / 2.6 * 640.0) }
+    let long_ms = (w.to_f64() - 30.0) / 650.0
+    let gate = MARGIN.to_f64()
+    for r in 0..STEPS.len() {
+        let (_, at, long, bad) = STEPS[r]
+        if now < at { continue }
+        let x0 = std.f64.round(at * long_ms)
+        let end = gate + std.f64.max(4.0, std.f64.round((at + long) * long_ms) - x0)
+        let one = s.lane(w, each, std.f64.min(end, gate + std.f64.round(now * long_ms) - x0), end, bad, -1.0, s.clock / 1000.0 + r.to_f64() * 37.0)
+        let shift = x0.to_i64() - MARGIN.to_i64()
+        for y in 0..each {
+            for x in 0..w {
+                let from = (y * w + x) * 4
+                let there = x.to_i64() + shift
+                if one[from + 3] == 0 || there < 0 || there >= w.to_i64() { continue }
+                let k = ((y + r * each) * w + there.to_u64()) * 4
+                for c in 0u64..4 { s.out[k + c] = one[from + c] }
+                if bad { redden(mut s.out, k) }
+            }
+        }
+    }
+}
+
+fn Home.paint_bell(mut s: Home, i: u64) -> bool {
+    let c = rest_of(s.clock / 1000.0, 7.5)
+    let ring = if s.calm || c < 3.0 { 0.0 } else { std.f64.min(1.0, (c - 3.0) * 5.0) * std.f64.exp(-(c - 3.0) * 0.5) * std.f64.min(1.0, (7.5 - c) * 1.5) }
+    let (x, y) = s.toward(i, 0.6, 400.0, 400.0)
+    let (w, h) = (s.stages[i].w.to_u32(), s.stages[i].h.to_u32())
+    grin.bell(mut s.out, mut s.buf, w, h, seconds(s.clock), ring.to_f32(), x.to_f32(), y.to_f32())
+    let was = s.rings
+    s.rings = ring > 0.25
+    was != s.rings
+}
+
+fn Home.paint_skull(mut s: Home, i: u64) {
+    let (w, h) = (s.stages[i].w, s.stages[i].h)
+    if s.skull.w != w || s.skull.h != h { s.skull = Skull { w, h, shapes: [Vec.filled<f32>(w * h * 2, 0.0) for _ in 0..JAWS] } }
+    if s.skull.whole == 0 { s.clear(w * h * 4); return }
+    let t = s.clock / 1000.0
+    let bite: u64 = if s.calm { 2 } else { ((JAWS - 1).to_f64() * std.f64.pow(std.f64.abs(std.f64.sin(t * 2.6)), 0.7) + 0.5).to_u64() }
+    grin.skulls(mut s.out, s.skull.shapes[std.num.min(bite, s.skull.whole - 1)], s.skull.small, w.to_u32(), h.to_u32(), seconds(s.clock), SKULL_YAW)
+}
+
+pub fn Home.shape_skull(mut s: Home) -> bool {
+    if s.skull.shapes.is_empty() || s.skull.whole == JAWS { return false }
+    if s.skull.small.is_empty() {
+        s.skull.small = Vec.filled<f32>(grin.SMALL * grin.SMALL, 0.0)
+        grin.skull_small(mut s.skull.small)
+    }
+    let k = s.skull.whole
+    grin.skull_shape(mut s.skull.shapes[k], s.skull.w.to_u32(), s.skull.h.to_u32(), 0.08 + 0.07 * k.to_f32(), SKULL_YAW, s.skull.row, s.skull.row + ROWS_AT_ONCE)
+    s.skull.row += ROWS_AT_ONCE
+    if s.skull.row.to_u64() >= s.skull.h { s.skull.row = 0; s.skull.whole += 1 }
+    true
+}
+
+fn Home.paint_keyhole(mut s: Home, i: u64) {
+    let (x, y) = s.toward(i, 0.42, 420.0, 420.0)
+    let c = rest_of(s.clock / 1000.0, 19.0)
+    let near = if s.calm || c < 16.0 { 1.0 } else if c < 16.5 { 1.0 - (c - 16.0) * 2.0 } else if c < 18.0 { 0.0 } else { c - 18.0 }
+    let (w, h) = (s.stages[i].w.to_u32(), s.stages[i].h.to_u32())
+    grin.keyhole(mut s.out, [0.0], [0.0], w, h, seconds(s.clock), x.to_f32(), y.to_f32(), (if s.calm { 1.0 } else { blink(s.clock, 2) }).to_f32(), near.to_f32())
+}
+
+fn Home.paint_sewn(mut s: Home, i: u64) {
+    let t = s.clock / 1000.0
+    let (x, y) = s.toward(i, 0.5, 400.0, 400.0)
+    let pull = std.f64.max(0.0, std.f64.sin(t * 0.8))
+    let (w, h) = (s.stages[i].w.to_u32(), s.stages[i].h.to_u32())
+    grin.sewn(mut s.out, w, h, seconds(s.clock), (x * 0.7 + if s.calm { 0.0 } else { 0.3 * std.f64.sin(t * 1.9) }).to_f32(), (0.0 - y).to_f32(), (if s.calm { 0.0 } else { std.f64.pow(pull, 6.0) }).to_f32())
+}
+
+fn Home.paint_race(mut s: Home, i: u64) -> bool {
+    let (w, h) = (s.stages[i].w.to_f64(), s.stages[i].h.to_f64())
+    let gate = MARGIN.to_f64()
+    let long = w - gate - 28.0
+    let n = RACE[s.race]
+    let (big, low) = (most(n), least(n))
+    let ends = [gate + std.f64.max(3.0, x / big * long) for x in n]
+    let first = least(ends)
+    if s.race_from is .None { s.race_from = .Some(s.clock) }
+    let k = if s.calm { 1.0 } else { std.f64.min(1.0, (s.clock - (s.race_from ?? 0.0)) / 2400.0) }
+    let head = gate + k * long
+    for r in 0..n.len() { set(mut s.values, r * 4, [(r.to_f64() + 0.5) * h / n.len().to_f64(), std.f64.min(ends[r], head), ends[r], if n[r] == low { 1.0 } else { 0.0 }]) }
+    grin.race_field(mut s.out, s.values[0..n.len() * 4], w.to_u32(), h.to_u32(), seconds(s.clock), (if head >= first { first } else { -1.0 }).to_f32())
+    let was = s.arrived
+    s.arrived = arrived(n, k)
+    was != s.arrived
+}
+
+pub fn most(all: [f64]) -> f64 { let out = all[0]; for x in all { out = std.f64.max(out, x) }; out }
+pub fn least(all: [f64]) -> f64 { let out = all[0]; for x in all { out = std.f64.min(out, x) }; out }
+
+fn arrived(all: [f64], k: f64) -> u64 { let big = most(all); let n: u64 = 0; for x in all { if x / big <= k { n += 1 } }; n }
+
+pub fn Home.paint(mut s: Home, i: u64, mut cmds: web.Cmds<Msg>) -> bool {
+    let (w, h) = (s.stages[i].w, s.stages[i].h)
+    if w < 8 || h < 8 { return false }
+    s.stages[i].last = s.clock
+    let need = w * h
+    if s.out.len() < need * 4 { s.out = Vec.filled<u8>(need * 4, 0u8); s.buf = Vec.filled<f32>(need * 7, 0.0) }
+    let (pic, id, _, _) = PICS[i]
+    let changed = match pic {
+        .Jaw => { s.paint_jaw(i); false }
+        .Tube => s.paint_tube(i, mut cmds)
+        .Eyes => { s.paint_eyes(i); false }
+        .Beats => { s.paint_beats(i); false }
+        .Heart => s.paint_heart(i)
+        .Days => { s.paint_days(i); false }
+        .Fall => { s.paint_fall(i); false }
+        .Bell => s.paint_bell(i)
+        .Skull => { s.paint_skull(i); false }
+        .Keyhole => { s.paint_keyhole(i); false }
+        .Sewn => { s.paint_sewn(i); false }
+        .Month => { s.paint_month(i); false }
+        .Race => s.paint_race(i)
+    }
+    let c = web.Canvas2d.new()
+    c.size(w.to_f32(), h.to_f32(), 1.0)
+    c.put_rgba(0, 0, w.to_u32(), h.to_u32(), s.out[0..need * 4])
+    cmds.canvas2d_owned<Msg>("#$id", c.to_vec())
+    cmds.measure<Msg>(i.to_u32(), "#$id")
+    changed
+}

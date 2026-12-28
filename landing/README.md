@@ -1,44 +1,48 @@
 # Website
 
-Built with **React 19**, **Tailwind CSS v4**, and **Vite** as a single-page app (`index.html`) with hash routing (`#/`, `#/compare`, `#/docs`) ready for GitHub Pages.
+Written in Blood with [blood-web](https://github.com/anomalyco/blood-web). `build.sh` makes a folder of plain files, `dist/`, that any web server can send.
 
 | Path | Contents |
 |---|---|
-| `index.html`, `src/main.tsx`, `src/App.tsx` | single SPA entrypoint and hash router |
-| `src/pages/` | React 19 pages (`Home.tsx`, `Compare.tsx`, `Docs.tsx`) |
-| `src/components/` | shared `Footer.tsx` and `TopNav.tsx` |
-| `src/lib/grin.ts` | Blood WebAssembly canvas driver (`./grin.wasm`) and TUI demo loader (`./demo.txt`) |
-| `src/styles/` | Tailwind CSS v4 theme + page stylesheets |
-| `docs/` | HTML chapters imported by `Docs.tsx` |
-| `public/` | static assets (`grin.wasm`, `demo.txt`, `logo.svg`, `.nojekyll`) |
-| `../blood/grin/` | the Blood program that builds `public/grin.wasm` |
+| `page/` | the home page: its words, its pictures and the player of the recordings, as WebAssembly and as HTML |
+| `site/` | the program that writes `dist/`; it refuses links that lead nowhere |
+| `styles/` | the styles, joined into one file |
+| `docs/`, `compare.html` | the words of the docs and of the comparison, without JavaScript except for the copy buttons |
+| `public/` | the recordings of the terminal, the logo and `llms.txt` |
+| `../blood/grin/` | the program that draws the pictures, also used by `devour tui` |
 
-## Develop & Build
+## Build
+
+It needs Blood 0.0.25, `git`, `clang`, and `wasm-ld` (from the package `lld`):
 
 ```bash
-cd landing
-npm install
-npm run dev       # local dev server
-npm run build     # static export to landing/dist/
+landing/build.sh
 ```
 
-## Updating WASM art or TUI demo
+To look at it:
 
-After a change to `blood/grin/` (needs Blood 0.0.25 and `wasm-ld`):
+```bash
+python3 -m http.server --directory landing/dist 8000
+```
+
+`dist/` uses relative addresses, so it works in any folder of a server. Upload it as it is.
+
+## Record the terminal again
+
+After a change to `devour tui`, run a made-up shop: 11 minutes that go well, then a bad deploy.
 
 ```bash
 cd blood
-export BLOOD_WASM_LD=/path/to/wasm-ld
-blood build grin.root --target wasm32-unknown-unknown --emit cdylib --release -o ../landing/public/grin.wasm
+blood build checks.main -o checks-bin
+./checks-bin shop devour-bin /tmp/shop 660 900
 ```
 
-After a change to the terminal view:
+Two minutes after the deploy, while the charts still show it, record it from another terminal:
 
 ```bash
-cd blood
-blood build checks.main -o checks-bin && ./checks-bin demo devour-bin ../landing/public/demo.txt
+./checks-bin demo devour-bin /tmp/shop ../landing/public
 ```
 
 ## Deployment
 
-Pushes to `main` (or manual runs of `.github/workflows/pages.yml`) build `landing/dist/` and deploy it to GitHub Pages.
+A push to `main` that changes the website builds it and puts it on GitHub Pages (`.github/workflows/pages.yml`).

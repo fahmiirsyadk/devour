@@ -1,12 +1,12 @@
 # Devour
 
-> Single-binary observability and uptime monitoring for Linux and macOS. Collects OpenTelemetry (OTLP HTTP + gRPC), Prometheus remote write, Loki push, `/metrics` scrapes, Linux `/proc` host metrics, and uptime checks (HTTP, TCP, DNS, TLS certificate, heartbeat) into local daily SQLite files. No Docker, no JVM, no external database. Runs in ~16 MB RAM as a ~6.7 MB binary written in Blood.
+> Single-binary observability and uptime monitoring for Linux and macOS. Collects OpenTelemetry (OTLP HTTP + gRPC), Prometheus remote write, Loki push, `/metrics` scrapes, Linux `/proc` host metrics, and uptime checks (HTTP, TCP, DNS, TLS certificate, heartbeat) into local daily SQLite files. No Docker, no JVM, no external database. Runs in ~16 MB RAM as a ~7.1 MB binary written in Blood.
 
 ## Links
 
 - Website & Docs: https://fahmiirsyadk.github.io/devour/
-- Documentation: https://fahmiirsyadk.github.io/devour/#/docs
-- Benchmarks & Comparison: https://fahmiirsyadk.github.io/devour/#/compare
+- Documentation: https://fahmiirsyadk.github.io/devour/docs/
+- Benchmarks & Comparison: https://fahmiirsyadk.github.io/devour/compare/
 - GitHub Repository: https://github.com/fahmiirsyadk/devour
 - Releases: https://github.com/fahmiirsyadk/devour/releases
 - Specification: https://github.com/fahmiirsyadk/devour/blob/main/SPEC.md

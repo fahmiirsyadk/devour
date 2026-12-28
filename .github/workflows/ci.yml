@@ -15,18 +15,10 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: sh .github/blood.sh "$RUNNER_TEMP/blood" && echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-      - run: sudo apt-get update && sudo apt-get install -y clang strace openssl curl
+      - run: sudo apt-get update && sudo apt-get install -y clang lld strace openssl curl
       # The checks use user namespaces, which Ubuntu 24.04 forbids by default.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cd blood && blood pkg fetch
       - run: blood/scripts/check.sh
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: landing/package-lock.json
-      - name: The website builds cleanly
-        run: |
-          cd landing
-          npm ci
-          npm run build
+      - name: The website builds, and its links lead somewhere
+        run: landing/build.sh

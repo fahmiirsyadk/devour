@@ -1,0 +1,185 @@
+namespace site
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Lang { Json, Yaml, Ini, Shell, Output }
+
+priv const COMMANDS: [str; 17] = ["devour", "curl", "blood", "export", "cat", "sudo", "systemctl", "journalctl", "cp", "ssh", "claude", "sh", "if", "then", "else", "fi", "node"]
+priv const BAD: [str; 6] = ["ERROR", "FATAL", "ALERT", "DOWN", "firing", "down"]
+priv const LATE: [str; 2] = ["WARN", "failing"]
+priv const GOOD: [str; 2] = ["INFO", "up"]
+priv const TRUTHS: [str; 3] = ["true", "false", "null"]
+
+pub fn escaped(text: str) -> str { "${text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")}" }
+
+pub fn unescaped(text: str) -> str { "${text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")}" }
+
+fn mark(class: str, text: str) -> str { "<span class=\"hl-$class\">${escaped(text)}</span>" }
+
+fn is_word(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' }
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn is_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+fn one_of(word: str, all: [str]) -> bool { for a in all { if a == word { return true } }; false }
+
+fn starts_line(text: str, starts: [str]) -> bool {
+    for line in text.split("\n") { for s in starts { if line.starts_with(s) { return true } } }
+    false
+}
+
+pub fn lang_of(raw: str) -> Lang {
+    let text = raw.trim()
+    if text.starts_with("[Unit]") || text.contains("\n[Service]") { return .Ini }
+    if text.starts_with("{") || text.starts_with("[") { return .Json }
+    if starts_line(text, ["receivers:", "remote_write:", "exporters:", "service:"]) { return .Yaml }
+    if starts_line(text, ["devour ", "curl ", "blood ", "export ", "cat ", "sudo ", "journalctl ", "cp ", "ssh ", "claude ", "if ", "http://", "https://"]) { return .Shell }
+    .Output
+}
+
+fn end_of_quote(line: str, from: u64) -> Option<u64> {
+    let quote = line.byte(from)
+    let i = from + 1
+    while i < line.len() {
+        if line.byte(i) == '\\' && quote == '"' { i += 2; continue }
+        if line.byte(i) == quote { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+fn end_of_url(line: str, from: u64) -> u64 {
+    let rest = line[from..line.len()]
+    if !rest.starts_with("http://") && !rest.starts_with("https://") { return from }
+    let i = from
+    while i < line.len() && !is_space(line.byte(i)) && line.byte(i) != '"' && line.byte(i) != '\'' && line.byte(i) != '\\' { i += 1 }
+    i
+}
+
+fn end_of_word(line: str, from: u64) -> u64 { let i = from; while i < line.len() && is_word(line.byte(i)) { i += 1 }; i }
+
+fn end_of_number(line: str, from: u64) -> u64 {
+    let i = from
+    if line.byte(i) == '-' { i += 1 }
+    if i >= line.len() || !is_digit(line.byte(i)) { return from }
+    while i < line.len() && (is_digit(line.byte(i)) || line.byte(i) == '.') { i += 1 }
+    i
+}
+
+fn end_of_time(line: str, from: u64) -> u64 {
+    if line.len() < from + 20 || !is_digit(line.byte(from)) || line.byte(from + 4) != '-' || line.byte(from + 10) != 'T' { return from }
+    let i = from
+    while i < line.len() && line.byte(i) != 'Z' && !is_space(line.byte(i)) { i += 1 }
+    if i < line.len() && line.byte(i) == 'Z' { i + 1 } else { from }
+}
+
+fn alone(line: str, from: u64) -> bool { from == 0 || !is_word(line.byte(from - 1)) }
+
+fn is_loud(word: str) -> bool {
+    if word.len() < 2 || is_digit(word.byte(0)) { return false }
+    for i in 0..word.len() { let b = word.byte(i); if b >= 'a' && b <= 'z' { return false } }
+    true
+}
+
+fn piece(line: str, i: u64, lang: Lang) -> Option<(str, u64)> from {} {
+    let b = line.byte(i)
+    if (lang == .Json || lang == .Shell) && (b == '"' || b == '\'' && lang == .Shell) {
+        let end = end_of_quote(line, i)?
+        return .Some((if lang == .Json && line[end..line.len()].trim_start().starts_with(":") { "key" } else { "str" }, end))
+    }
+    if lang != .Json {
+        let end = end_of_url(line, i)
+        if end > i { return .Some(("str", end)) }
+    }
+    if (lang == .Json || lang == .Yaml) && alone(line, i) {
+        let end = end_of_number(line, i)
+        if end > i && (end == line.len() || !is_word(line.byte(end))) { return .Some(("num", end)) }
+    }
+    if lang == .Shell {
+        if b == '#' && (i == 0 || is_space(line.byte(i - 1))) { return .Some(("com", line.len())) }
+        if b == '-' && (i == 0 || is_space(line.byte(i - 1))) {
+            let end = i
+            while end < line.len() && (is_word(line.byte(end)) || line.byte(end) == '-') { end += 1 }
+            return .Some(("flag", end))
+        }
+    }
+    if lang == .Output {
+        let end = end_of_time(line, i)
+        if end > i { return .Some(("com", end)) }
+    }
+    if !is_word(b) || !alone(line, i) { return .None }
+    let end = end_of_word(line, i)
+    let word = line[i..end]
+    match lang {
+        .Shell => {
+            if one_of(word, COMMANDS) { return .Some(("cmd", end)) }
+            if is_loud(word) && end < line.len() && line.byte(end) == '=' { return .Some(("key", end)) }
+        }
+        .Output => {
+            if one_of(word, BAD) { return .Some(("err", end)) }
+            if one_of(word, LATE) { return .Some(("flag", end)) }
+            if one_of(word, GOOD) { return .Some(("ok", end)) }
+        }
+        _ => if one_of(word, TRUTHS) { return .Some(("kw", end)) }
+    }
+    .None
+}
+
+fn pieces(line: str, lang: Lang) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if piece(line, i, lang) is .Some((class, end)) && end > i {
+            out.push(escaped(line[from..i]))
+            out.push(mark(class, line[i..end]))
+            i = end
+            from = end
+        } else { i += 1 }
+    }
+    out.push(escaped(line[from..line.len()]))
+    out
+}
+
+fn is_heading(line: str) -> bool {
+    let some = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b >= 'A' && b <= 'Z' { some = true } else if !is_space(b) && !is_digit(b) { return false }
+    }
+    some && line.trim().len() > 3
+}
+
+fn coloured_line(line: str, lang: Lang) -> str {
+    let text = line.trim()
+    if text.starts_with("#") && lang != .Json && lang != .Output { return mark("com", line) }
+    match lang {
+        .Shell => if text.starts_with("{") || text.starts_with("}") || text.starts_with("\"") { return pieces(line, .Json) }
+        .Output => if is_heading(line) { return mark("key", line) }
+        .Ini => {
+            if text.starts_with("[") && text.ends_with("]") { return mark("kw", line) }
+            let at = line.find("=") ?? { return escaped(line) }
+            return "${mark("key", line[0..at])}=${mark("str", line[at + 1..line.len()])}"
+        }
+        .Yaml => {
+            let from = line.len() - line.trim_start().len()
+            if line[from..line.len()].starts_with("- ") { from += 2 }
+            let end = from
+            while end < line.len() && (is_word(line.byte(end)) || line.byte(end) == '-' || line.byte(end) == '.') { end += 1 }
+            if end == from || end >= line.len() || line.byte(end) != ':' { return pieces(line, .Yaml) }
+            return "${escaped(line[0..from])}${mark("key", line[from..end])}:${pieces(line[end + 1..line.len()], .Yaml)}"
+        }
+        _ => {}
+    }
+    pieces(line, lang)
+}
+
+pub fn coloured(raw: str) -> str {
+    let lang = lang_of(raw)
+    let out = ""
+    for line in raw.split("\n") {
+        if out != "" { out.push("\n") }
+        out.push(coloured_line(line, lang))
+    }
+    out
+}

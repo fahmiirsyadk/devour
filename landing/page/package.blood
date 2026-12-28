@@ -1,0 +1,11 @@
+Package {
+    name: "page"
+    entry: "page.root"
+    deps: [
+        Dep { name: "web", caps: [] }
+        Dep { name: "grin", caps: [], allow_ffi: true }
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_*"] }
+}

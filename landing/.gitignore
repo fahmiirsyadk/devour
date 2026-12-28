@@ -1,4 +1,6 @@
-node_modules/
+.blood-web/
+.grin/
 dist/
+target/
 video/*.mp4
 video/voice/

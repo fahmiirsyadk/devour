@@ -1,0 +1,43 @@
+namespace site.tests
+
+priv fn made(path: str, html: str) -> site.Made { site.Made { path: path.clone(), html: html.clone() } }
+
+test "a link to nothing is found" {
+    let files: Vec<str> = ["logo.svg"]
+    let good = [made("index.html", "<b id=\"start\"></b><a href=\"./docs/#send\"></a><img src=\"./logo.svg\"><a href=\"#start\"></a>"), made("docs/index.html", "<b id=\"send\"></b><a href=\"../#start\"></a><a href=\"../\"></a><img src=\"../logo.svg\"><a href=\"https://blood-lang.org\"></a>")]
+    assert site.broken(good, files).is_empty()
+    for bad in ["<a href=\"#nowhere\"></a>", "<a href=\"./docs/#start\"></a>", "<a href=\"./doc/\"></a>", "<img src=\"./logo.png\">", "<b id=\"start\"></b>", "<bw-island data-bw-src=\"./page.wasm\"></bw-island>"] {
+        assert site.broken([made("index.html", "${good[0].html}$bad"), good[1].clone()], files).len() == 1
+    }
+}
+
+test "code keeps every character when it is coloured" {
+    for raw in ["devour logs --json # all", "curl -s \"http://a.b/x\" | sh", "{\"a\": [1, true, \"b\"]}", "TIME LEVEL\n2026-12-24T14:00:12.104Z ERROR pay: <down> & up", "[Unit]\nDescription=Devour\n[Service]\nExecStart=devour serve", "receivers:\n  - otlp: 4317\n# more", "an unclosed \"quote", ""] {
+        let text = ""
+        let inside = false
+        for c in site.coloured(raw).chars() {
+            if c == '<' { inside = true }
+            if !inside { std.text.push_char(mut text, c) }
+            if c == '>' { inside = false }
+        }
+        assert site.unescaped(text) == raw
+    }
+}
+
+test "code gets the colours of its kind" {
+    assert site.coloured("devour logs --json") == "<span class=\"hl-cmd\">devour</span> logs <span class=\"hl-flag\">--json</span>"
+    assert site.coloured("{\"a\": 1}") == "{<span class=\"hl-key\">&quot;a&quot;</span>: <span class=\"hl-num\">1</span>}"
+    assert site.coloured("ERROR pay") == "<span class=\"hl-err\">ERROR</span> pay"
+}
+
+test "a chapter gets copy buttons that give the text back, and tables that scroll" {
+    let html = site.chapter("<p>a</p><pre>echo &lt;b&gt; \"c\"</pre><table><tr></tr></table>")
+    assert html.contains("data-bw-copy=\"echo &lt;b&gt; &quot;c&quot;\"") && html.contains("<div class=\"scroll\"><table>") && html.starts_with("<p>a</p><div class=\"code-block\"><pre>")
+}
+
+priv fn film(name: str) -> Option<page.Film> { page.Film.read("take\t40\t10\t1004\t180\t9000\nscene\t0\t9\t$name\tAll.\nat\t0\n0\t0a\n", true) }
+
+test "both recordings must tell the same story" {
+    let (.Some(a), .Some(b)) = (film("Logs"), film("Errors")) else { assert false; return }
+    assert site.state_of(a, a) == .Some("measured\t1,000\t180\nscene\tLogs\tAll.") && site.state_of(a, b) is .None
+}

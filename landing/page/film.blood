@@ -1,0 +1,306 @@
+namespace page
+
+pub struct Scene { pub at: f64, pub still: f64, pub name: str, pub words: str }
+
+priv struct Run { pub style: u8, pub text: str }
+
+priv struct Line { pub y: u64, pub runs: Vec<Run> }
+
+@derive(Copy)
+priv struct Frame { pub at: f64, pub from: u64, pub to: u64 }
+
+pub struct Film {
+    pub wide: bool,
+    pub cols: u64 = 0,
+    pub rows: u64 = 0,
+    pub rate: u64 = 0,
+    pub slowest: u64 = 0,
+    pub end: f64 = 0.0,
+    pub scenes: Vec<Scene> = [],
+    pub keys: Vec<(f64, str)> = [],
+    priv frames: Vec<Frame> = [],
+    priv lines: Vec<Line> = [],
+}
+
+pub struct Player {
+    pub films: Vec<Film> = [],
+    pub asked: [bool; 2] = [false, false],
+    pub from: f64 = 0.0,
+    pub scene: u64 = 0,
+    pub told: str = "",
+    priv next: u64 = 0,
+    priv wide: bool = true,
+    priv now: Vec<Vec<Run>> = [],
+    priv shown: str = "",
+    priv ink: Vec<u8> = [],
+    priv glow: Vec<f32> = [],
+    priv mouth: Vec<u8> = [],
+    priv work: Vec<f32> = [],
+}
+
+pub const FILM_FILES: [str; 2] = ["demo-narrow.txt", "demo-wide.txt"]
+pub const WIDE_FROM: f64 = 700.0
+priv const SHELL: f64 = 1700.0
+priv const MOUTH: f64 = 1900.0
+priv const AFTER: f64 = 1600.0
+priv const TYPED: str = "$ devour tui"
+priv const INKS: [str; 4] = ["#f1ede8", "#8b8681", "#f1ede8", "#ff5d74"]
+priv const PAPER: str = "#0f0e0e"
+priv const FACE: str = "\"IBM Plex Mono\",ui-monospace,Menlo,Consolas,\"DejaVu Sans Mono\",monospace"
+
+fn tenths(x: f64) -> str { let n = (x * 10.0 + 0.5).to_u64(); "${n / 10}.${n % 10}" }
+
+fn whole_number(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }
+
+pub fn Film.read(text: str, wide: bool) -> Option<Film> {
+    let f = Film { wide }
+    for line in text.split("\n") {
+        if line == "" { continue }
+        let parts = line.split("\t")
+        let first = parts[0]
+        if first == "take" && parts.len() == 6 {
+            f.cols = whole_number(parts[1])
+            f.rows = whole_number(parts[2])
+            f.rate = whole_number(parts[3])
+            f.slowest = whole_number(parts[4])
+            f.end = whole_number(parts[5]).to_f64()
+        } else if first == "scene" && parts.len() == 5 { f.scenes.push(Scene { at: whole_number(parts[1]).to_f64(), still: whole_number(parts[2]).to_f64(), name: parts[3].clone(), words: parts[4].clone() }) }
+        else if first == "key" && parts.len() == 3 { f.keys.push((whole_number(parts[1]).to_f64(), parts[2].clone())) }
+        else if first == "at" && parts.len() == 2 { f.frames.push(Frame { at: whole_number(parts[1]).to_f64(), from: f.lines.len(), to: f.lines.len() }) }
+        else {
+            let n = f.frames.len()
+            let y = std.num.parse_u64(first) ?? { return .None }
+            if n == 0 || y >= f.rows { return .None }
+            let runs: Vec<Run> = []
+            for k in 1..parts.len() {
+                let p = parts[k]
+                if p.len() < 2 || p.byte(0) < '0' || p.byte(0) > '7' { return .None }
+                runs.push(Run { style: p.byte(0) - '0', text: p[1..p.len()].clone() })
+            }
+            f.lines.push(Line { y, runs })
+            f.frames[n - 1].to += 1
+        }
+    }
+    if f.cols == 0 || f.rows == 0 || f.frames.is_empty() || f.scenes.is_empty() { return .None }
+    .Some(f)
+}
+
+pub fn Film.scene_at(f: Film, at: f64) -> u64 {
+    let out: u64 = 0
+    for i in 0..f.scenes.len() { if f.scenes[i].at <= at { out = i } }
+    out
+}
+
+fn Player.film(p: Player, wide: bool) -> Option<u64> {
+    for i in 0..p.films.len() { if p.films[i].wide == wide { return .Some(i) } }
+    .None
+}
+
+pub fn Player.go(mut p: Player, scene: u64, clock: f64) {
+    let .Some(k) = p.film(p.wide) else { return }
+    if scene >= p.films[k].scenes.len() { return }
+    p.from = clock - SHELL - MOUTH - p.films[k].scenes[scene].at
+    p.scene = scene
+    p.rewind()
+}
+
+fn Player.rewind(mut p: Player) {
+    p.next = 0
+    p.now = []
+    p.shown = ""
+}
+
+struct Pen { c: web.Canvas2d, cell: f64, line: f64, left: f64, top: f64, w: u64, h: u64, fine: f64 }
+
+fn Player.mark(mut p: Player, g: Pen, x: f64, y: f64, wide: f64, high: f64) {
+    let x0 = std.f64.max(0.0, x / g.fine).to_u64()
+    let y0 = std.f64.max(0.0, y / g.fine).to_u64()
+    let x1 = std.num.min(std.f64.max(0.0, (x + wide) / g.fine).to_u64(), g.w)
+    let y1 = std.num.min(std.f64.max(0.0, (y + high) / g.fine).to_u64(), g.h)
+    for v in y0..y1 { for u in x0..x1 { p.ink[(v * g.w + u) * 4 + 3] = 255 } }
+}
+
+fn arms(n: u32) -> u8 {
+    match n {
+        0x2500 | 0x2501 => 0b0101
+        0x2502 | 0x2503 => 0b1010
+        0x250c | 0x256d => 0b0110
+        0x2510 | 0x256e => 0b0011
+        0x2514 | 0x2570 => 0b1100
+        0x2518 | 0x256f => 0b1001
+        0x251c => 0b1110
+        0x2524 => 0b1011
+        0x252c => 0b0111
+        0x2534 => 0b1101
+        0x253c => 0b1111
+        _ => 0
+    }
+}
+
+fn push_box(mut all: Vec<f32>, x: f64, y: f64, w: f64, h: f64) { for v in [x, y, w, h] { all.push(v.to_f32()) } }
+
+fn push_shape(mut all: Vec<f32>, n: u32, x: f64, y: f64, cell: f64, line: f64) -> bool {
+    if n >= 0x2581 && n <= 0x2588 {
+        let h = (n - 0x2580).to_f64() / 8.0 * line
+        push_box(mut all, x, y + line - h, cell, h)
+        return true
+    }
+    if n >= 0x2589 && n <= 0x258f { push_box(mut all, x, y, cell * (0x2590 - n).to_f64() / 8.0, line); return true }
+    if n > 0x2800 && n < 0x2900 {
+        let dot = std.f64.max(1.0, cell * 0.24)
+        for b in 0u32..8 {
+            if ((n >> b) & 1) == 0 { continue }
+            let (u, v): (u32, u32) = if b < 3 { (0, b) } else if b < 6 { (1, b - 3) } else { (b - 6, 3) }
+            push_box(mut all, x + cell * (0.13 + 0.5 * u.to_f64()), y + line * (0.08 + 0.24 * v.to_f64()), dot, dot)
+        }
+        return true
+    }
+    let a = arms(n)
+    if a == 0 { return false }
+    let (mx, my) = (x + cell / 2.0, y + line / 2.0)
+    let thick = if n == 0x2501 || n == 0x2503 { 2.0 } else { 1.0 }
+    if (a & 0b0001) != 0 { push_box(mut all, x, my, cell / 2.0 + thick, thick) }
+    if (a & 0b0100) != 0 { push_box(mut all, mx, my, cell / 2.0, thick) }
+    if (a & 0b1000) != 0 { push_box(mut all, mx, y, thick, line / 2.0 + thick) }
+    if (a & 0b0010) != 0 { push_box(mut all, mx, my, thick, line / 2.0) }
+    true
+}
+
+fn Player.put(mut p: Player, mut g: Pen, col: u64, row: u64, text: str, style: u8) -> u64 {
+    let ink = style & 3
+    let turned = style >= 4
+    let y = g.top + row.to_f64() * g.line
+    let x0 = g.left + col.to_f64() * g.cell
+    let chars = [c for c in text.chars()]
+    let wide = chars.len().to_f64() * g.cell
+    if turned {
+        g.c.fill_style(INKS[ink.to_u64()])
+        g.c.fill_rect(x0.to_f32(), y.to_f32(), wide.to_f32(), g.line.to_f32())
+        p.mark(g, x0, y, wide, g.line)
+    }
+    g.c.fill_style(if turned { PAPER } else { INKS[ink.to_u64()] })
+    g.c.font("${if ink == 2 { "600 " } else { "" }}${tenths(g.cell / 0.6)}px $FACE")
+    let boxes: Vec<f32> = []
+    let word = ""
+    let from: u64 = 0
+    let base = y + g.line * 0.72
+    for i in 0..chars.len() {
+        let n: u32 = chars[i]
+        let x = x0 + i.to_f64() * g.cell
+        let shape = n > 0x24ff && push_shape(mut boxes, n, x, y, g.cell, g.line)
+        if n == 0x20 || shape {
+            if word != "" { g.c.fill_text(word, (x0 + from.to_f64() * g.cell).to_f32(), base.to_f32()); word = "" }
+            if shape && !turned { p.mark(g, x, y, g.cell, g.line) }
+            continue
+        }
+        if word == "" { from = i }
+        std.text.push_char(mut word, chars[i])
+        if !turned { p.mark(g, x, y + g.line * 0.16, g.cell, g.line * 0.68) }
+    }
+    if word != "" { g.c.fill_text(word, (x0 + from.to_f64() * g.cell).to_f32(), base.to_f32()) }
+    if !boxes.is_empty() { g.c.fill_rects_batch(boxes) }
+    col + chars.len()
+}
+
+fn Player.grins(mut p: Player, mut g: Pen, mut values: Vec<f32>, t: f64, ms: f64, cols: u64, rows: u64) {
+    let high = rows - 2
+    let wide = std.num.min(cols - 2, high * 16 / 5)
+    let (w, h) = (wide * 2, high * 4)
+    if p.mouth.len() != w * h * 4 { p.mouth = Vec.filled<u8>(w * h * 4, 0u8); p.work = Vec.filled<f32>(w * h * 7, 0.0) }
+    let after = t - 1.4
+    let shut = within((t - 1.3) / 0.1, 0.0, 1.0)
+    let open = if after >= 0.0 { 0.85 * ease((after - 0.7) / 0.5) } else { 0.85 * ease((t - 0.35) / 0.4) * (1.0 - shut * shut) }
+    let yaw = 0.42 * std.f64.sin((t - 0.75) * 2.0)
+    for i in 0u64..4 { let k = i.to_f64(); set(mut values, i * 4, [(t - 0.35 * k) / 1.1, 0.3 - 0.2 * k, 0.3 + 0.08 * k, t + k]) }
+    grin.frame(mut p.mouth, mut p.work, values[0..16], w.to_u32(), h.to_u32(), seconds(ms), yaw.to_f32(), 0.05, open.to_f32(), ease(t / 0.45).to_f32(), (if after >= 0.0 { std.f64.max(0.0, 1.0 - after) } else { 0.0 }).to_f32(), yaw.to_f32(), 0.0, ease((open - 0.3) / 0.45).to_f32())
+    let x0 = g.left + (cols - wide).to_f64() / 2.0 * g.cell
+    let y0 = g.top + g.line
+    let (dx, dy) = (g.cell / 2.0, g.line / 4.0)
+    let size = std.f64.max(1.0, dx * 0.72)
+    let inks: [Vec<f32>; 2] = [[], []]
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            if p.mouth[i + 3] == 0 || p.mouth[i] < 110 { continue }
+            let (px, py) = (x0 + x.to_f64() * dx, y0 + y.to_f64() * dy)
+            let k: u64 = if p.mouth[i + 1] < 100 { 1 } else { 0 }
+            push_box(mut inks[k], px, py, size, size)
+            p.mark(g, px, py, size + 1.0, size + 1.0)
+        }
+    }
+    for k in 0u64..2 { g.c.fill_style(INKS[k * 3]); g.c.fill_rects_batch(inks[k]) }
+}
+
+fn Home.paint_tube(mut s: Home, i: u64, mut cmds: web.Cmds<Msg>) -> bool {
+    let stage = s.stages[i]
+    let (w, h, css, css_high) = (stage.w, stage.h, stage.wide, stage.high)
+    let wide = css >= WIDE_FROM
+    let n = w * h
+    let p = std.mem.replace(mut s.player, Player {})
+    let changed = false
+    if p.wide != wide || p.ink.len() != n * 4 {
+        if p.wide != wide { p.from = s.clock }
+        p.wide = wide
+        p.rewind()
+        p.ink = Vec.filled<u8>(n * 4, 0u8)
+        p.glow = Vec.filled<f32>(n, 0.0)
+    }
+    let which: u64 = if wide { 1 } else { 0 }
+    if !p.asked[which] { p.asked[which] = true; cmds.fetch_get<Msg>(FETCH + which.to_u32(), FILM_FILES[which]) }
+    if p.film(wide) is .Some(k) { changed = p.play(k, s, css, css_high, w, h, mut cmds) }
+    grin.screen_field(mut s.out, p.ink, mut p.glow, w.to_u32(), h.to_u32(), seconds(s.clock), if s.calm { 1.0 } else { 0.0 })
+    s.player = move p
+    changed
+}
+
+fn Player.play(mut p: Player, k: u64, s: Home, css: f64, css_high: f64, w: u64, h: u64, mut cmds: web.Cmds<Msg>) -> bool {
+    let (cols, rows, end) = (p.films[k].cols, p.films[k].rows, p.films[k].end)
+    let begin = SHELL + MOUTH
+    let t = s.clock - p.from
+    if s.calm {
+        t = begin + p.films[k].scenes[std.num.min(p.scene, p.films[k].scenes.len() - 1)].still
+    } else if t < 0.0 || t >= begin + end + AFTER { p.from = s.clock; t = 0.0; p.rewind() }
+    let at = t - begin
+    let rewound = p.next > 0 && p.films[k].frames[p.next - 1].at > std.f64.max(at, 0.0)
+    if rewound { p.rewind() }
+    if p.now.len() != rows { p.now = [[] for _ in 0..rows] }
+    while p.next < p.films[k].frames.len() && p.films[k].frames[p.next].at <= at {
+        let f = p.films[k].frames[p.next].clone()
+        for j in f.from..f.to { let y = p.films[k].lines[j].y; p.now[y] = p.films[k].lines[j].runs.clone() }
+        p.next += 1
+    }
+    let shell = t < SHELL || at >= end
+    let mouth = !shell && at < 0.0
+    let typed = ""
+    if shell {
+        let n: u64 = if t < SHELL { std.num.min(2 + (std.f64.max(0.0, t - 450.0) / 85.0).to_u64(), TYPED.len()) } else { 2 }
+        typed = "${TYPED[0..n]}${if rest_of(t, 900.0) < 520.0 { "_" } else { "" }}"
+    }
+    let key = if mouth { "m$t" } else if shell { typed.clone() } else { "r${p.next}" }
+    if key != p.shown {
+        p.shown = key
+        for v in 0..p.ink.len() / 4 { p.ink[v * 4 + 3] = 0 }
+        let cell = std.f64.min(css / (cols + 2).to_f64(), 9.7)
+        let line = std.f64.min(cell * 2.06, css_high / (rows + 1).to_f64())
+        let g = Pen { c: web.Canvas2d.new(), cell, line, left: (css - cols.to_f64() * cell) / 2.0, top: (css_high - rows.to_f64() * line) / 2.0, w, h, fine: css / w.to_f64() }
+        g.c.size(css.to_f32(), css_high.to_f32(), std.f64.min(3.0, s.dpr).to_f32())
+        g.c.clear_rect(0.0, 0.0, css.to_f32(), css_high.to_f32())
+        if shell { let _ = p.put(mut g, 0, 0, typed, 0) }
+        else if mouth { let values = Vec.filled<f32>(16, 0.0); p.grins(mut g, mut values, (t - SHELL) / 1000.0, s.clock, cols, rows) }
+        else {
+            for y in 0..rows {
+                let x: u64 = 0
+                let runs = p.now[y].clone()
+                for r in runs { x = p.put(mut g, x, y, r.text, r.style) }
+            }
+        }
+        cmds.canvas2d_owned<Msg>("#glass", g.c.to_vec())
+    }
+    let told = ""
+    if !s.calm && !shell && !mouth { for (when, name) in p.films[k].keys { if when <= at && at - when < 900.0 { if told != "" { told.push(" ") }; told.push(name) } } }
+    let scene = if s.calm { p.scene } else { p.films[k].scene_at(std.f64.max(at, 0.0)) }
+    let changed = told != p.told || scene != p.scene
+    p.told = told
+    p.scene = scene
+    changed
+}

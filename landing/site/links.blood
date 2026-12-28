@@ -1,0 +1,57 @@
+namespace site
+
+pub struct Made { pub path: str, pub html: str }
+
+fn values(html: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = " $name=\""
+    let rest = html
+    while (try rest.find(start)) is .Ok(at) {
+        rest = rest[at + start.len()..rest.len()]
+        let end = rest.find("\"") ?? { return out }
+        out.push(unescaped(rest[0..end]))
+        rest = rest[end..rest.len()]
+    }
+    out
+}
+
+fn is_outside(to: str) -> bool { to.starts_with("https://") || to.starts_with("http://") }
+
+fn resolved(page: str, to: str) -> str {
+    let folder = [p.clone() for p in page.split("/")]
+    folder.truncate(folder.len().saturating_sub(1))
+    for part in to.split("/") {
+        if part == ".." { folder.truncate(folder.len().saturating_sub(1)) }
+        else if part != "." && part != "" { folder.push(part.clone()) }
+    }
+    let path = ""
+    for p in folder { if path != "" { path.push("/") }; path.push(p) }
+    if to == "" { return page.clone() }
+    if to.ends_with("/") { if path == "" { "index.html" } else { "$path/index.html" } } else { path }
+}
+
+pub fn broken(pages: [Made], files: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let ids: Vec<Vec<str>> = [values(p.html, "id") for p in pages]
+    for i in 0..pages.len {
+        for a in 0..ids[i].len() { for b in 0..a { if ids[i][a] == ids[i][b] { out.push("${pages[i].path}: the id ${ids[i][a]} is there twice") } } }
+        let all = values(pages[i].html, "href")
+        for s in values(pages[i].html, "src") { all.push(s.clone()) }
+        for s in values(pages[i].html, "data-bw-src") { all.push(s.clone()) }
+        for to in all {
+            if is_outside(to) { continue }
+            let at: Option<u64> = if (try to.find("#")) is .Ok(n) { .Some(n) } else { .None }
+            let place = if at is .Some(n) { to[n + 1..to.len()].clone() } else { "" }
+            let file = resolved(pages[i].path, if at is .Some(n) { to[0..n] } else { to })
+            let found = false
+            for f in files { if f == file { found = place == "" } }
+            for k in 0..pages.len {
+                if pages[k].path != file { continue }
+                found = place == ""
+                for id in ids[k] { if id == place { found = true } }
+            }
+            if !found { out.push("${pages[i].path}: nothing is at $to") }
+        }
+    }
+    out
+}

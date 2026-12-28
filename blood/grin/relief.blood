@@ -91,7 +91,7 @@ fn weep(x: f32, y: f32, time: f32) -> f32 {
 @export("grin_sewn")
 pub fn grin_sewn(mut out: [u8], w: u32, h: u32, time: f32, roll_x: f32, roll_y: f32, pull: f32) { sewn(mut out, w, h, time, roll_x, roll_y, pull) }
 
-fn sewn(mut out: [u8], w: u32, h: u32, time: f32, roll_x: f32, roll_y: f32, pull: f32) {
+pub fn sewn(mut out: [u8], w: u32, h: u32, time: f32, roll_x: f32, roll_y: f32, pull: f32) {
     let wide = w.to_u64()
     let high = h.to_u64()
     if out.len < wide * high * 4 { return }
@@ -224,7 +224,7 @@ pub fn grin_keyhole(mut out: [u8], w: u32, h: u32, time: f32, look_x: f32, look_
 @export("grin_door")
 pub fn grin_door(mut out: [u8], field: [f32], cuts: [f32], w: u32, h: u32, time: f32, look_x: f32, look_y: f32, lid: f32, near: f32) { keyhole(mut out, field, cuts, w, h, time, look_x, look_y, lid, near) }
 
-fn keyhole(mut out: [u8], field: [f32], cuts: [f32], w: u32, h: u32, time: f32, look_x: f32, look_y: f32, lid: f32, near: f32) {
+pub fn keyhole(mut out: [u8], field: [f32], cuts: [f32], w: u32, h: u32, time: f32, look_x: f32, look_y: f32, lid: f32, near: f32) {
     let wide = w.to_u64()
     let high = h.to_u64()
     if out.len < wide * high * 4 { return }

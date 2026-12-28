@@ -1,0 +1,168 @@
+namespace site
+
+pub struct Shared { pub css: str, pub runtime: str, pub canvas: str, pub wasm: str, pub icon: str }
+
+pub const HOME: str = "https://fahmiirsyadk.github.io/devour/"
+priv const FONTS: str = "https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:ital,wght@0,400;0,600;1,400&family=IM+Fell+DW+Pica:ital@0;1&display=swap"
+priv const SAID: str = "Devour stores OpenTelemetry, Prometheus and Loki data in SQLite on your own machine, and shows it in the terminal, as JSON over HTTP, and to AI agents over MCP."
+
+pub const CHAPTERS: [(str, str); 13] = [("install", "Install"), ("first-steps", "First steps"), ("send", "Send data"), ("configuration", "Configuration"), ("search", "Search"), ("services", "Services"),
+    ("errors", "Errors"), ("uptime", "Uptime checks"), ("alerts", "Alerts"), ("terminal", "Terminal"), ("agents", "Agents"), ("storage", "Storage"), ("limits", "Limits")]
+
+pub const RIVALS: [(str, str); 4] = [("grafana", "Grafana"), ("jaeger", "Jaeger"), ("victoria", "VictoriaTraces"), ("openobserve", "OpenObserve")]
+
+priv const MENU: [(str, [(str, str); 8]); 5] = [
+    ("Product", [("Terminal", "#live"), ("Services and logs", "#services"), ("Traces", "#traces"), ("Error groups", "#errors"), ("Alerts", "#alerts"), ("Uptime", "#uptime"), ("AI agents", "#agents"), ("", "")]),
+    ("Docs", [("Install", "docs/#install"), ("First steps", "docs/#first-steps"), ("Send data", "docs/#send"), ("Search", "docs/#search"), ("Alerts", "docs/#alerts"), ("Uptime checks", "docs/#uptime"), ("Storage", "docs/#storage"), ("Limits", "docs/#limits")]),
+    ("Compare", [("Devour vs Grafana", "compare/#grafana"), ("Devour vs Jaeger", "compare/#jaeger"), ("Devour vs VictoriaTraces", "compare/#victoria"), ("Devour vs OpenObserve", "compare/#openobserve"), ("All numbers", "#compare"), ("", ""), ("", ""), ("", "")]),
+    ("Works with", [("OpenTelemetry", "docs/#send"), ("Prometheus remote write", "docs/#send-prometheus"), ("Loki push", "docs/#send-loki"), ("/metrics pages", "docs/#send-scrape"), ("Slack and Discord", "docs/#uptime-webhook"), ("Claude Code", "docs/#agents"), ("", ""), ("", "")]),
+    ("Project", [("GitHub", ""), ("Releases", "/releases"), ("llms.txt", "llms.txt"), ("Status API", "#status-page"), ("", ""), ("", ""), ("", ""), ("", "")]),
+]
+
+fn address(root: str, to: str) -> str { if to == "" || to.starts_with("/") { "${page.REPO}$to" } else { "$root$to" } }
+
+fn link(mut v: web.View<web.NoMsg>, to: str, text: str) { v.a(to) { v => v.text(text) } }
+
+fn draw_foot(mut v: web.View<web.NoMsg>, root: str) {
+    v.footer { v =>
+        v.div { v =>
+            v.class("menu")
+            v.div { v =>
+                v.class("who")
+                v.raw_html(web.SafeHtml.raw_trusted("<img id=\"mark\" src=\"${root}logo.svg\" width=\"150\" height=\"86\" alt=\"Devour logo: a grin with fangs\">"))
+                v.p { v => v.text("Logs, traces, metrics and uptime in 16 MB of memory.") }
+            }
+            for (title, all) in MENU {
+                v.div { v =>
+                    v.h2 { v => v.text(title) }
+                    v.ul { v => for (text, to) in all { if text != "" { v.li { v => link(mut v, address(root, to), text) } } } }
+                }
+            }
+        }
+        v.p { v =>
+            v.class("fine")
+            v.text("All data on these pages is sample data, except the measurements. Open source under MIT on ")
+            link(mut v, page.REPO, "GitHub")
+            v.text(". The program and this website are written in ")
+            link(mut v, "https://blood-lang.org", "Blood")
+            v.text(", not affiliated with the Blood project. Grafana, Tempo, Loki, Prometheus, Jaeger, VictoriaTraces and OpenObserve belong to their owners.")
+        }
+    }
+}
+
+fn draw_top(mut v: web.View<web.NoMsg>, root: str) {
+    v.nav { v =>
+        v.class("top")
+        v.aria_label("Website")
+        for (text, to) in [("Devour", ""), ("features", "#features"), ("comparison", "compare/"), ("docs", "docs/"), ("install", "#start")] { link(mut v, "$root$to", text) }
+        link(mut v, page.REPO, "GitHub")
+    }
+}
+
+fn head(s: Shared, title: str, said: str, at: str, root: str) -> web.Head {
+    let h = web.Head.new(title)
+    h.description = said.clone()
+    h.canonical = "$HOME$at"
+    h.theme_color = "#0b0a0a"
+    h.color_scheme = "dark"
+    h.og = web.OgMeta { title: title.clone(), site_name: "Devour" }
+    h.links.push(web.LinkTag { rel: "icon", href: "$root${s.icon}" })
+    h.links.push(web.LinkTag { rel: "alternate", href: "${root}llms.txt", type_attr: "text/plain", title: "llms.txt" })
+    h.links.push(web.LinkTag { rel: "preconnect", href: "https://fonts.googleapis.com" })
+    h.links.push(web.LinkTag { rel: "preconnect", href: "https://fonts.gstatic.com", crossorigin: true })
+    h.stylesheet(FONTS)
+    h.stylesheet("$root${s.css}")
+    h.strict_csp = true
+    h
+}
+
+pub fn home_page(s: Shared, state: str) -> str {
+    let v = web.View.new<web.NoMsg>()
+    v.island_of<web.NoMsg, page.Home, page.Msg>(web.IslandSpec { name: "home", src: "./${s.wasm}", trigger: .Load, state: state.clone(), resume: true }, page.home_new, page.home_draw)
+    draw_foot(mut v, "./")
+    v.nav { v =>
+        v.class("moved")
+        v.aria_label("Moved pages")
+        for (id, title) in CHAPTERS { v.a("./docs/#$id") { v => v.id("/docs#$id"); v.text("Moved: $title in the docs") } }
+        for (id, title) in RIVALS { v.a("./compare/#$id") { v => v.id("/compare#$id"); v.text("Moved: Devour vs $title") } }
+        v.a("./docs/") { v => v.id("/docs"); v.text("Moved: the docs") }
+        v.a("./compare/") { v => v.id("/compare"); v.text("Moved: the comparison") }
+    }
+    let h = head(s, "Devour: logs, traces, metrics and uptime in 16 MB of memory", SAID, "", "./")
+    h.module_script("./${s.canvas}")
+    let d = web.Document.from_view(move h, v)
+    d.runtime_src = "./${s.runtime}"
+    d.render()
+}
+
+pub fn compare_page(s: Shared, html: str) -> str {
+    let v = web.View.new<web.NoMsg>()
+    v.div { v =>
+        v.class("page-compare")
+        draw_top(mut v, "../")
+        v.raw_html(web.SafeHtml.raw_trusted("<main>$html</main>"))
+    }
+    draw_foot(mut v, "../")
+    let d = web.Document.from_view(head(s, "Devour compared with Grafana, Jaeger, VictoriaTraces and OpenObserve", "What each one does well, what we measured, and when the other one is the better choice.", "compare/", "../"), v)
+    d.render()
+}
+
+pub fn chapter(html: str) -> str {
+    let out = ""
+    let rest = html.replace("<table>", "<div class=\"scroll\"><table>").replace("</table>", "</table></div>")
+    while (try rest.find("<pre>")) is .Ok(at) {
+        out.push(rest[0..at])
+        rest = rest[at + 5..rest.len()].clone()
+        let end = rest.find("</pre>") ?? { break }
+        let raw = unescaped(rest[0..end])
+        out.push("<div class=\"code-block\"><pre>${coloured(raw)}</pre><button type=\"button\" class=\"code-copy\" aria-label=\"Copy code\" data-bw-copy=\"${escaped(raw)}\" data-bw-copied=\"copied\">copy</button></div>")
+        rest = rest[end + 6..rest.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+pub fn docs_page(s: Shared, chapters: [str]) -> str {
+    let v = web.View.new<web.NoMsg>()
+    v.div { v =>
+        v.class("page-docs")
+        draw_top(mut v, "../")
+        v.div { v =>
+            v.class("book")
+            v.nav { v =>
+                v.aria_label("Chapters")
+                v.ul { v => for (id, title) in CHAPTERS { v.li { v => link(mut v, "#$id", title) } } }
+            }
+            let all = "<main><h1>Documentation</h1><p>How to run Devour, send data to it, and find what is wrong. For AI agents, see <a href=\"../llms.txt\">llms.txt</a>.</p>"
+            for c in chapters { all.push(chapter(c)) }
+            all.push("</main>")
+            v.raw_html(web.SafeHtml.raw_trusted(all))
+        }
+    }
+    draw_foot(mut v, "../")
+    let d = web.Document.from_view(head(s, "Devour docs", "How to run Devour, send data to it, and find what is wrong.", "docs/", "../"), v)
+    d.tier = .Ops
+    d.runtime_src = "../${s.runtime}"
+    d.render()
+}
+
+pub fn missing_page(s: Shared) -> str {
+    let v = web.View.new<web.NoMsg>()
+    v.main_el { v =>
+        v.class("missing")
+        v.h1 { v => v.text("Nothing here") }
+        v.p { v => v.text("This page does not exist. Go to "); link(mut v, HOME, "the start"); v.text(", or to "); link(mut v, "${HOME}docs/", "the docs"); v.text(".") }
+    }
+    let h = head(s, "Devour: nothing here", "This page does not exist.", "404.html", HOME)
+    h.canonical = ""
+    h.robots = "noindex"
+    let d = web.Document.from_view(move h, v)
+    d.render()
+}
+
+pub fn sitemap() -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    for at in ["", "compare/", "docs/"] { out.push("<url><loc>$HOME$at</loc></url>\n") }
+    out.push("</urlset>\n")
+    out
+}

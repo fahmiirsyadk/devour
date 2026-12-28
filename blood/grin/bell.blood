@@ -89,7 +89,7 @@ fn faces(b: Bell, p: V) -> V {
 @export("grin_bell")
 pub fn grin_bell(mut out: [u8], mut buf: [f32], w: u32, h: u32, time: f32, ringing: f32, look_x: f32, look_y: f32) { bell(mut out, mut buf, w, h, time, ringing, look_x, look_y) }
 
-fn bell(mut out: [u8], mut buf: [f32], w: u32, h: u32, time: f32, ringing: f32, look_x: f32, look_y: f32) {
+pub fn bell(mut out: [u8], mut buf: [f32], w: u32, h: u32, time: f32, ringing: f32, look_x: f32, look_y: f32) {
     let wide = w.to_u64()
     let high = h.to_u64()
     if out.len < wide * high * 4 || buf.len < wide * high * 2 { return }

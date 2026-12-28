@@ -124,7 +124,7 @@ fn skull_tone(k: Skull, px: f32, py: f32, light: V, shine: V, ray: V) -> (f32, f
     (clamp01(tone), t)
 }
 
-const SMALL: u64 = 34
+pub const SMALL: u64 = 34
 
 /// Where the big skull is: its middle, and how much of the world one pixel is.
 fn place_of(w: u32, h: u32) -> (f32, f32) { let unitpx = 2.62 / h.to_f32(); (w.to_f32() - 0.98 / unitpx, unitpx) }
@@ -136,7 +136,7 @@ const NOD: f32 = 0.10
 @export("grin_skull_shape")
 pub fn grin_skull_shape(mut shape: [f32], w: u32, h: u32, open: f32, yaw: f32, from: u32, to: u32) { skull_shape(mut shape, w, h, open, yaw, from, to) }
 
-fn skull_shape(mut shape: [f32], w: u32, h: u32, open: f32, yaw: f32, from: u32, to: u32) {
+pub fn skull_shape(mut shape: [f32], w: u32, h: u32, open: f32, yaw: f32, from: u32, to: u32) {
     let wide = w.to_u64()
     if shape.len < wide * h.to_u64() * 2 { return }
     let light = unit(v(-0.50, 0.66, 0.56))
@@ -163,7 +163,7 @@ fn skull_shape(mut shape: [f32], w: u32, h: u32, open: f32, yaw: f32, from: u32,
 @export("grin_skull_small")
 pub fn grin_skull_small(mut small: [f32]) { skull_small(mut small) }
 
-fn skull_small(mut small: [f32]) {
+pub fn skull_small(mut small: [f32]) {
     if small.len < SMALL * SMALL { return }
     let little = Skull.new(0.62, 0.06, 0.16)
     let along = little.into(v(0.0, 0.0, -1.0))
@@ -193,7 +193,7 @@ fn shade_dithered(mut out: [u8], buf: [f32], wide: u64, x: u64, y: u64, step: i3
     else { put(mut out, at, 7, 6, 6) }
 }
 
-fn skulls(mut out: [u8], buf: [f32], small: [f32], w: u32, h: u32, time: f32, yaw: f32) {
+pub fn skulls(mut out: [u8], buf: [f32], small: [f32], w: u32, h: u32, time: f32, yaw: f32) {
     let wide = w.to_u64()
     let high = h.to_u64()
     if out.len < wide * high * 4 || buf.len < wide * high * 2 || small.len < SMALL * SMALL { return }

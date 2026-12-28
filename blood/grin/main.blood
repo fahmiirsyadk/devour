@@ -565,7 +565,7 @@ pub fn grin_days(mut out: [u8], mut buf: [f32], days: [f32], w: u32, h: u32, tim
 /// Half the thickness of a tooth with its root, from the end of the root to the tip.
 const PROFILE: [f32; 9] = [0.05, 0.17, 0.235, 0.275, 0.32, 0.375, 0.335, 0.20, 0.012]
 
-fn day_row(mut out: [u8], mut buf: [f32], days: [f32], w: u32, h: u32, time: f32) {
+pub fn day_row(mut out: [u8], mut buf: [f32], days: [f32], w: u32, h: u32, time: f32) {
     let wide = w.to_u64()
     let high = h.to_u64()
     let count = days.len / 2
@@ -625,7 +625,7 @@ fn day_row(mut out: [u8], mut buf: [f32], days: [f32], w: u32, h: u32, time: f32
 @export("grin_eyes")
 pub fn grin_eyes(mut out: [u8], eyes: [f32], w: u32, h: u32, time: f32) { eye_field(mut out, eyes, w, h, time) }
 
-fn eye_field(mut out: [u8], eyes: [f32], w: u32, h: u32, time: f32) {
+pub fn eye_field(mut out: [u8], eyes: [f32], w: u32, h: u32, time: f32) {
     let wide = w.to_u64()
     let high = h.to_u64()
     if out.len < wide * high * 4 { return }
@@ -668,7 +668,7 @@ const GLOW: f32 = 20.0
 /// number.
 const GATE: f32 = 26.0
 
-fn race_field(mut out: [u8], lanes: [f32], w: u32, h: u32, time: f32, line: f32) {
+pub fn race_field(mut out: [u8], lanes: [f32], w: u32, h: u32, time: f32, line: f32) {
     let wide = w.to_u64()
     let high = h.to_u64()
     if out.len < wide * high * 4 { return }
@@ -725,7 +725,7 @@ fn race_field(mut out: [u8], lanes: [f32], w: u32, h: u32, time: f32, line: f32)
 @export("grin_screen")
 pub fn grin_screen(mut out: [u8], ink: [u8], mut glow: [f32], w: u32, h: u32, time: f32, still: f32) { screen_field(mut out, ink, mut glow, w, h, time, still) }
 
-fn screen_field(mut out: [u8], ink: [u8], mut glow: [f32], w: u32, h: u32, time: f32, still: f32) {
+pub fn screen_field(mut out: [u8], ink: [u8], mut glow: [f32], w: u32, h: u32, time: f32, still: f32) {
     let wide = w.to_u64()
     let high = h.to_u64()
     if out.len < wide * high * 4 || ink.len < wide * high * 4 || glow.len < wide * high { return }
@@ -778,7 +778,7 @@ pub fn grin_heart(mut out: [u8], mut buf: [f32], cloud: [f32], w: u32, h: u32, t
 }
 
 /// Seconds between two beats. The page uses the same number.
-const BEAT: f32 = 1.2
+pub const BEAT: f32 = 1.2
 
 fn since_beat(time: f32) -> f32 { time - std.f32.floor(time / BEAT) * BEAT }
 
@@ -857,7 +857,7 @@ fn veins(x0: f32, y0: f32) -> f32 {
     std.f32.min(d, vein(x, y, -0.44, 0.10, -0.14, -0.14, 0.020))
 }
 
-fn heart(mut out: [u8], mut buf: [f32], cloud: [f32], w: u32, h: u32, time: f32, yaw: f32, level: f32, queue: f32, alive: f32) {
+pub fn heart(mut out: [u8], mut buf: [f32], cloud: [f32], w: u32, h: u32, time: f32, yaw: f32, level: f32, queue: f32, alive: f32) {
     let wide = w.to_u64()
     let high = h.to_u64()
     if out.len < wide * high * 4 || buf.len < wide * high * CELL || wide < 8 || high < 8 { return }
@@ -937,12 +937,12 @@ fn heart(mut out: [u8], mut buf: [f32], cloud: [f32], w: u32, h: u32, time: f32,
 
 /// Floats for each point of the scan.
 const POINT: u64 = 8
-const SCAN_W: u32 = 290
+pub const SCAN_W: u32 = 290
 const SCAN_H: u32 = 350
 /// It is seen from this many sides, so that turning does not open holes.
-const SCAN_VIEWS: u32 = 2
+pub const SCAN_VIEWS: u32 = 2
 
-fn scan(mut cloud: [f32], have: u32, from: u32, to: u32) -> u32 {
+pub fn scan(mut cloud: [f32], have: u32, from: u32, to: u32) -> u32 {
     let count = have
     let sp = std.f32.sin(0.20)
     let cp = std.f32.cos(0.20)

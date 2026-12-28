@@ -1,0 +1,204 @@
+namespace page
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Msg { Move, Bite, Key, Hold, Command(u64), Copy, Scene(u64), Service(u64), Kind(u64), Kill, Day(u64), Race(u64) }
+
+pub struct Home {
+    pub stages: Vec<Stage>,
+    pub out: Vec<u8> = [],
+    pub buf: Vec<f32> = [],
+    pub values: Vec<f32> = [],
+    pub clock: f64 = 0.0,
+    pub mouse_x: f64 = 0.0,
+    pub mouse_y: f64 = 0.0,
+    pub pointed: bool = false,
+    pub view_w: f64 = 1200.0,
+    pub view_h: f64 = 800.0,
+    pub dpr: f64 = 1.0,
+    pub calm: bool = false,
+    pub held: bool = false,
+    pub running: bool = false,
+    pub jaw: Jaw = Jaw {},
+    pub heart: Heart = Heart {},
+    pub skull: Skull = Skull {},
+    pub player: Player = Player {},
+    pub scenes: Vec<Scene> = [],
+    pub rate: str = "",
+    pub slowest: str = "",
+    pub command: u64 = 0,
+    pub copied: bool = false,
+    pub service: u64 = 0,
+    pub kind: u64 = 0,
+    pub day: u64 = 6,
+    pub race: u64 = 0,
+    pub race_from: Option<f64> = .None,
+    pub arrived: u64 = 5,
+    pub rings: bool = false,
+    pub killed: str = "A simulation. Try it.",
+}
+
+pub const FETCH: u32 = 100
+priv const COPIED: u32 = 200
+priv const CALM: u32 = 300
+priv const FRAME: u32 = 400
+priv const FULL: u64 = 60
+
+pub fn home_new(state: str) -> Home {
+    let s = Home { stages: [Stage {} for _ in 0..PICS.len] }
+    for line in state.split("\n") {
+        let p = line.split("\t")
+        if p.len() == 3 && p[0] == "scene" { s.scenes.push(Scene { at: 0.0, still: 0.0, name: p[1].clone(), words: p[2].clone() }) }
+        if p.len() == 3 && p[0] == "measured" { s.rate = p[1].clone(); s.slowest = p[2].clone() }
+    }
+    s
+}
+
+pub fn home_start(mut s: Home, mut cmds: web.Cmds<Msg>) {
+    s.values = Vec.filled<f32>(80, 0.0)
+    s.arrived = 0
+    cmds.match_media<Msg>(CALM, "(prefers-reduced-motion: reduce)")
+    for i in 0..PICS.len {
+        let id = "#${PICS[i].1}"
+        cmds.observe_resize<Msg>(i.to_u32(), id)
+        cmds.observe_visible<Msg>(i.to_u32(), id)
+        cmds.measure<Msg>(i.to_u32(), id)
+    }
+}
+
+fn Home.run(mut s: Home, mut cmds: web.Cmds<Msg>) {
+    if s.running { return }
+    s.running = true
+    cmds.raf<Msg>(FRAME)
+}
+
+fn Home.anything_to_do(s: Home) -> bool {
+    if s.held { return false }
+    let some = false
+    for t in s.stages { if t.seen { some = true } }
+    some
+}
+
+fn Home.frame(mut s: Home, e: web.FrameEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    s.running = false
+    s.view_w = std.f64.max(e.vw, 1.0)
+    s.view_h = std.f64.max(e.vh, 1.0)
+    s.dpr = std.f64.max(e.dpr, 0.5)
+    if !s.pointed { s.mouse_x = s.view_w * 0.56; s.mouse_y = s.view_h * 0.34 }
+    if s.held { return false }
+    s.clock += std.f64.min(std.f64.max(e.dt_ms, 0.0), 100.0)
+    let more = s.stages[pic_at(.Heart)].seen && s.scan_heart()
+    if s.stages[pic_at(.Skull)].seen && s.shape_skull() { more = true }
+    if s.calm {
+        let changed = false
+        for i in 0..s.stages.len() { if s.stages[i].seen && s.paint(i, mut cmds) { changed = true } }
+        if more { s.run(mut cmds) }
+        return changed
+    }
+    let next: Option<u64> = .None
+    let late: f64 = 0.0
+    for i in 0..s.stages.len() {
+        let over = s.clock - s.stages[i].last - PICS[i].2
+        if s.stages[i].seen && over > late { late = over; next = .Some(i) }
+    }
+    let changed = if next is .Some(i) { s.paint(i, mut cmds) } else { false }
+    if s.anything_to_do() { s.run(mut cmds) }
+    changed
+}
+
+pub fn pic_at(p: Pic) -> u64 {
+    for i in 0..PICS.len { if PICS[i].0 == p { return i } }
+    0
+}
+
+pub fn home_told(mut s: Home, kind: u32, id: u32, payload: str, mut cmds: web.Cmds<Msg>) -> bool {
+    match web.HostEvent.decode(kind, id, payload) {
+        .Frame(_, e) => s.frame(e, mut cmds)
+        .Resize(i, e) => {
+            let k = i.to_u64()
+            if k >= s.stages.len() { return false }
+            let fine = PICS[k].3
+            s.stages[k].wide = e.width
+            s.stages[k].high = e.height
+            s.stages[k].w = (e.width / fine + 0.5).to_u64()
+            s.stages[k].h = (e.height / fine + 0.5).to_u64()
+            s.stages[k].last = -1000000.0
+            s.run(mut cmds)
+            false
+        }
+        .Visible(i, e) => {
+            if i.to_u64() < s.stages.len() { s.stages[i.to_u64()].seen = e.visible }
+            if s.anything_to_do() { s.run(mut cmds) }
+            false
+        }
+        .Measure(i, r) => {
+            if i.to_u64() < s.stages.len() { s.stages[i.to_u64()].left = r.left; s.stages[i.to_u64()].top = r.top }
+            false
+        }
+        .Media(_, calm) => {
+            s.calm = calm
+            if calm { s.arrived = RACE[0].len(); s.heart.queue = 3 }
+            s.run(mut cmds)
+            calm
+        }
+        .Timeout(COPIED) => { s.copied = false; true }
+        .FetchOk(i, reply) => {
+            if i < FETCH || i > FETCH + 1 || reply.status != 200 { return false }
+            let .Some(film) = Film.read(reply.body, i == FETCH + 1) else { return false }
+            s.player.films.push(film)
+            s.player.from = s.clock
+            s.run(mut cmds)
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn home_on(mut s: Home, move m: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
+    match m {
+        .Move => {
+            let e = web.PointerEvent.parse(ev.value)
+            s.pointed = true
+            s.mouse_x = e.client_x
+            s.mouse_y = e.client_y
+            return false
+        }
+        .Bite => return s.bite()
+        .Key => {
+            let k = web.KeyEvent.parse(ev.value)
+            if k.key != "Enter" && k.key != " " { return false }
+            cmds.prevent_default<Msg>()
+            return s.bite()
+        }
+        .Hold => { s.held = !s.held; if !s.held { s.run(mut cmds) } }
+        .Command(i) => { s.command = i; s.copied = false }
+        .Copy => {
+            cmds.clipboard_write<Msg>(COMMANDS[s.command].1)
+            cmds.timeout<Msg>(COPIED, 1600)
+            s.copied = true
+        }
+        .Scene(i) => { s.player.go(i, s.clock); s.held = false; s.run(mut cmds) }
+        .Service(i) => s.service = i
+        .Kind(i) => s.kind = i
+        .Kill => {
+            if s.heart.alive {
+                s.killed = "${s.heart.queue} lost, ${s.heart.disk} safe."
+                s.heart.alive = false
+                s.heart.queue = 0
+            } else {
+                s.killed = "Running again."
+                s.heart.alive = true
+                s.heart.beat = -1
+                if s.calm { s.heart.queue = 3 }
+            }
+        }
+        .Day(i) => s.day = i
+        .Race(i) => { s.race = i; s.race_from = .None; if !s.calm { s.arrived = 0 } }
+    }
+    if s.calm { s.run(mut cmds) }
+    true
+}
+
+fn Home.bite(mut s: Home) -> bool {
+    if s.jaw.bite.is_none() && !s.calm && !s.held && s.clock - s.jaw.from > 2600.0 { s.jaw.bite = .Some(s.clock) }
+    false
+}

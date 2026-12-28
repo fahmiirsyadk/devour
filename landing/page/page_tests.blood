@@ -1,0 +1,58 @@
+namespace page.tests
+
+priv const FILM: str = "take\t40\t10\t1004\t180\t9000\nscene\t0\t3000\tLogs\tAll of them.\nscene\t4000\t8000\tErrors\tOne each.\nkey\t4100\t6\nat\t0\n0\t2DEVOUR\t1 1 logs\n9\t0a\nat\t4200\n0\t3bad\t7 chosen\n"
+
+priv fn film(text: str) -> bool { page.Film.read(text, true) is .Some(_) }
+
+test "a recording is read whole" {
+    let .Some(f) = page.Film.read(FILM, true) else { assert false; return }
+    assert f.cols == 40 && f.rows == 10 && f.rate == 1004 && f.slowest == 180 && f.end == 9000.0
+    assert f.scenes.len() == 2 && f.scenes[1].name == "Errors" && f.scenes[1].still == 8000.0 && f.keys.len() == 1 && f.keys[0].1 == "6"
+    assert f.scene_at(0.0) == 0 && f.scene_at(3999.0) == 0 && f.scene_at(4000.0) == 1 && f.scene_at(99999.0) == 1
+}
+
+test "a damaged recording is refused" {
+    assert film(FILM)
+    for (from, to) in [("take\t40", "take\t0"), ("take", "tape"), ("scene", "scenes"), ("9\t0a", "10\t0a"), ("0\t2DEVOUR", "0\t9DEVOUR"), ("at\t0\n", ""), ("9\t0a", "9\t0"), ("9\t0a", "x\t0a")] { assert !film(FILM.replace(from, to)) }
+    assert !film("") && !film("<!doctype html>\n<title>404</title>")
+}
+
+test "signs that a terminal draws become boxes inside their cell" {
+    for n in [0x2500u32, 0x2502, 0x250c, 0x2518, 0x253c, 0x2581, 0x2588, 0x258f, 0x2801, 0x28ff] {
+        let all: Vec<f32> = []
+        assert page.push_shape(mut all, n, 10.0, 20.0, 8.0, 16.0)
+        assert !all.is_empty() && all.len() % 4 == 0
+        for i in 0..all.len() / 4 {
+            assert all[i * 4] >= 10.0 && all[i * 4] + all[i * 4 + 2] <= 19.0
+            assert all[i * 4 + 1] >= 20.0 && all[i * 4 + 1] + all[i * 4 + 3] <= 37.0
+        }
+    }
+    let none: Vec<f32> = []
+    assert !page.push_shape(mut none, 0x41, 0.0, 0.0, 8.0, 16.0) && !page.push_shape(mut none, 0x2800, 0.0, 0.0, 8.0, 16.0)
+}
+
+test "numbers are written for people" {
+    assert page.shown(1.7) == "1.7" && page.shown(105.0) == "105" && page.shown(1956.0) == "1,956" && page.shown(1003.0) == "1,003"
+}
+
+priv fn html_of(s: page.Home) -> str {
+    let v = web.View.new<page.Msg>()
+    page.home_draw(s, mut v)
+    v.render_html(.Static)
+}
+
+test "the page is whole before any program runs" {
+    let html = html_of(page.home_new("measured\t1,000\t180\nscene\tLogs\tAll of them.\nscene\tErrors\tOne each."))
+    for part in ["sends 1,000 logs a second", ">Logs</button>", ">Errors</button>", "All of them.", "within 180 ms", "603k", "kill -9", "VictoriaTraces"] { assert html.contains(part) }
+    for (_, id, _, _) in page.PICS { assert html.contains("id=\"$id\"") }
+}
+
+test "every button changes what it says it does" {
+    let s = page.home_new("scene\tLogs\tAll of them.\nscene\tErrors\tOne each.")
+    let cmds = web.Cmds.new<page.Msg>()
+    for (m, want) in [(page.Msg.Command(1), "devour serve"), (page.Msg.Service(2), "--service pay"), (page.Msg.Kind(3), "&quot;logs&quot;"), (page.Msg.Day(0), "--day 2026-12-17"), (page.Msg.Race(2), "Memory at its peak"), (page.Msg.Kill, "start again"), (page.Msg.Copy, "copied"), (page.Msg.Hold, ">play<")] {
+        assert !html_of(s).contains(want)
+        assert page.home_on(mut s, m, web.Event { kind: 1, value: "" }, mut cmds)
+        assert html_of(s).contains(want)
+    }
+}

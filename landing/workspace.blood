@@ -1,0 +1,4 @@
+Workspace {
+    members: [".blood-web/pkg/web", ".grin", "page", "site"]
+    default: ["page", "site"]
+}

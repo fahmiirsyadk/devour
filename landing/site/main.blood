@@ -1,0 +1,86 @@
+namespace site
+
+pub struct Stop { pub message: str }
+
+priv const STYLES: [str; 4] = ["base", "home", "compare", "docs"]
+priv const PUBLIC: [str; 2] = ["logo.svg", "llms.txt"]
+
+fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Stop } { try { std.sys.Fs.read(path)? } catch { e => fail Stop { message: "$path: ${std.sys.IoKind.message(e.kind)}" } } }
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let all = read(path)?
+    std.text.from_utf8(all) ?? { fail Stop { message: "$path is not UTF-8" } }
+}
+
+fn write(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Stop } { try { std.sys.Fs.write(path, bytes)? } catch { e => fail Stop { message: "$path: ${std.sys.IoKind.message(e.kind)}" } } }
+
+fn write_text(path: str, text: str) needs { std.sys.Fs } fails { Stop } { write(path, std.bytes.of_str(text))? }
+
+fn make(folder: str) needs { std.sys.Fs } fails { Stop } { try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail Stop { message: "$folder: ${std.sys.IoKind.message(e.kind)}" } } }
+
+fn named(out: str, mut files: Vec<str>, stem: str, end: str, bytes: Vec<u8>) -> str needs { std.sys.Fs } fails { Stop } {
+    let name = "$stem.${web.content_hash(bytes)}.$end"
+    write("$out/$name", bytes)?
+    files.push(name.clone())
+    name
+}
+
+pub fn state_of(narrow: page.Film, wide: page.Film) -> Option<str> {
+    if narrow.scenes.len() != wide.scenes.len() { return .None }
+    let out = "measured\t${page.shown((wide.rate / 100 * 100).to_f64())}\t${std.num.max(narrow.slowest, wide.slowest)}"
+    for i in 0..wide.scenes.len() {
+        if narrow.scenes[i].name != wide.scenes[i].name || narrow.scenes[i].words != wide.scenes[i].words { return .None }
+        out.push("\nscene\t${wide.scenes[i].name}\t${wide.scenes[i].words}")
+    }
+    .Some(out)
+}
+
+fn build(from: str, wasm: str, out: str) -> u64 needs { std.sys.Fs } fails { Stop } {
+    for folder in ["$out/docs", "$out/compare"] { make(folder)? }
+    let files: Vec<str> = []
+    let css = ""
+    for s in STYLES { css.push(read_text("$from/styles/$s.css")?) }
+    let films: Vec<page.Film> = []
+    for i in 0u64..2 {
+        let name = page.FILM_FILES[i]
+        let text = read_text("$from/public/$name")?
+        films.push(page.Film.read(text, i == 1) ?? fail Stop { message: "$name is not a recording" })
+        write_text("$out/$name", text)?
+        files.push(name.clone())
+    }
+    let state = state_of(films[0], films[1]) ?? fail Stop { message: "the two recordings have different scenes" }
+    let shared = Shared {
+        css: named(out, mut files, "style", "css", std.bytes.of_str(css))?,
+        runtime: named(out, mut files, "blood-dom", "js", read("$from/.blood-web/js/blood-dom.min.js")?)?,
+        canvas: named(out, mut files, "blood-canvas2d", "js", read("$from/.blood-web/js/blood-canvas2d.min.js")?)?,
+        wasm: named(out, mut files, "page", "wasm", read(wasm)?)?,
+        icon: "logo.svg",
+    }
+    for name in PUBLIC { write("$out/$name", read("$from/public/$name")?)?; files.push(name.clone()) }
+    write("$out/blood-web-license.txt", read("$from/.blood-web/LICENSE")?)?
+    write_text("$out/.nojekyll", "")?
+    write_text("$out/sitemap.xml", sitemap())?
+    let chapters: Vec<str> = []
+    for (id, _) in CHAPTERS { chapters.push(read_text("$from/docs/$id.html")?) }
+    let pages = [
+        Made { path: "index.html", html: home_page(shared, state) },
+        Made { path: "docs/index.html", html: docs_page(shared, chapters) },
+        Made { path: "compare/index.html", html: compare_page(shared, read_text("$from/compare.html")?) },
+        Made { path: "404.html", html: missing_page(shared) },
+    ]
+    let wrong = broken(pages, files)
+    if !wrong.is_empty() { fail Stop { message: std.text.join(wrong, "\n") } }
+    for p in pages { write_text("$out/${p.path}", p.html)? }
+    pages.len
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3 { std.sys.Stdio.eprintln("USAGE: site <landing folder> <page.wasm> <new folder>"); return 2 }
+        match (try build(args[0], args[1], args[2])) {
+            .Ok(n) => { std.sys.Stdio.eprintln("$n pages in ${args[2]}"); 0 }
+            .Err(e) => { std.sys.Stdio.eprintln("FAIL ${e.message}"); 1 }
+        }
+    }
+}

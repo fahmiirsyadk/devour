@@ -20,8 +20,9 @@ WHAT:
   power  `atools.store_writer`, killed and traced: checks power <writer> (needs strace)
   tui    `devour tui`, in a real terminal
   alert-load   what alerts cost while logs pour in
-  shop   a made-up shop, to look at: checks shop <program> <new folder> <seconds>
-  demo   records `devour tui` for the landing page: checks demo <program> <file>
+  shop   a made-up shop, to look at: checks shop <program> <new folder> <seconds until
+         a bad deploy> <seconds after it>
+  demo   records `devour tui` for the website, while a shop runs: checks demo <program> <folder of the shop> <new folder>
 "
 
 pub fn main() -> u8 {
@@ -40,7 +41,7 @@ pub fn main() -> u8 {
                 "notices" => check_notices(program, root),
                 "search" => check_search(program, root),
                 "web" => check_web(program, root),
-                "shop" => args.len() > 3 && run_shop(program, root, args[2], number(args[3]) ?? 60),
+                "shop" => args.len() > 4 && run_shop(program, root, args[2], number(args[3]) ?? 60, number(args[4]) ?? 60),
                 "reach" => check_reach(program, root),
                 "alert-load" => alert_load(program, root),
                 "server" => check_server(program, root),
@@ -50,7 +51,7 @@ pub fn main() -> u8 {
                 "storage" => check_storage(program, root, std.sys.Fs.resolve("/proc/self/exe") ?? ""),
                 "full-disk" => args.len() > 2 && full_disk(program, args[2]),
                 "tui" => check_tui(program, root),
-                "demo" => args.len() > 2 && record_demo(program, root, args[2]),
+                "demo" => args.len() > 3 && record_demo(program, root, args[2], args[3]),
                 _ => { std.sys.Stdio.eprintln(HELP.trim_end()); false }
             }
             if good { 0 } else { 1 }

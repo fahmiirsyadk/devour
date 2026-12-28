@@ -1,0 +1,239 @@
+.page-docs {
+  text-align: left;
+  font-size: 21px;
+  .book {
+    width: var(--page);
+    margin-inline: auto;
+    display: grid;
+    grid-template-columns: 220px minmax(0, 1fr);
+    gap: 72px;
+    align-items: start;
+  }
+  .book>nav {
+    position: sticky;
+    top: 0;
+    max-height: 100vh;
+    overflow-y: auto;
+    padding-block: 52px;
+    font-family: var(--sans);
+    font-size: 16px;
+    line-height: 1.65;
+  }
+  .book>nav ul {
+    scroll-target-group: auto;
+  }
+  .book>nav a {
+    display: block;
+    text-decoration: none;
+    color: var(--soft);
+    padding-block: 7px;
+  }
+  .book>nav a:hover {
+    color: var(--bone);
+  }
+  .book>nav a:target-current {
+    color: var(--bone);
+    box-shadow: -14px 0 0 -12px var(--bone);
+  }
+  main {
+    max-width: 720px;
+    padding-block: 52px 40px;
+  }
+  h1 {
+    font-size: clamp(46px, 7vw, 66px);
+    line-height: 1.05;
+    color: var(--bone);
+  }
+  main>p {
+    color: var(--soft);
+    margin-top: 14px;
+    font-family: var(--sans);
+    font-size: 17px;
+    line-height: 1.65;
+  }
+  main section {
+    padding-top: 52px;
+    font-family: var(--sans);
+    font-size: 17px;
+    line-height: 1.65;
+  }
+  main section + section {
+    margin-top: 72px;
+    border-top: 1px solid var(--rule);
+    padding-top: 56px;
+  }
+  main h2 {
+    font-family: var(--serif);
+    font-size: 46px;
+    line-height: 1.12;
+    font-style: normal;
+    color: #fff;
+    margin-bottom: 14px;
+  }
+  main h3 {
+    font-family: var(--serif);
+    font-size: 27px;
+    line-height: 1.25;
+    color: var(--red);
+    margin: 44px 0 10px;
+  }
+  main section p, main li, main td {
+    color: #bdb8b1;
+    text-wrap: pretty;
+  }
+  main section b, main section strong {
+    color: var(--bone);
+    font-weight: 600;
+  }
+  main section p+p {
+    margin-top: 14px;
+  }
+  main section ul {
+    list-style: disc;
+  }
+  main section ul, main section ol {
+    padding-left: 24px;
+    margin-block: 12px;
+  }
+  main li {
+    padding-block: 4px;
+  }
+  main pre {
+    margin-block: 16px;
+    font-size: 14px;
+    line-height: 1.6;
+    white-space: pre;
+    overflow-x: auto;
+    overflow-wrap: normal;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line) transparent;
+  }
+  .code-block {
+    position: relative;
+    margin-block: 16px;
+  }
+  .code-block pre {
+    margin-block: 0;
+    padding-right: 76px;
+    border: 1px solid var(--rule);
+  }
+  .code-copy {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    min-height: 28px;
+    padding: 3px 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.2;
+    color: var(--soft);
+    background: var(--bg);
+    border: 1px solid var(--rule);
+    border-radius: 4px;
+    cursor: pointer;
+    transition: color .15s, border-color .15s;
+  }
+  .code-copy:hover {
+    color: var(--bone);
+    border-color: var(--line);
+  }
+  .code-copy[data-copied] {
+    color: #86efac;
+    border-color: #2f5a3e;
+  }
+  .hl-cmd {
+    color: var(--bone);
+    font-weight: 600;
+  }
+  .hl-flag {
+    color: #f5b77b;
+  }
+  .hl-key {
+    color: #e2c2a2;
+  }
+  .hl-str {
+    color: #a8d5ba;
+  }
+  .hl-num {
+    color: #c9b6f2;
+  }
+  .hl-kw {
+    color: var(--red);
+  }
+  .hl-com {
+    color: var(--dim);
+  }
+  .hl-err {
+    color: var(--red);
+    font-weight: 600;
+  }
+  .hl-ok {
+    color: #a8d5ba;
+  }
+  main :not(pre)>code {
+    font-size: .88em;
+    color: var(--ink);
+    background: var(--panel);
+    border-radius: 4px;
+    padding: 2px 6px;
+    overflow-wrap: anywhere;
+  }
+  main td code {
+    overflow-wrap: break-word;
+    white-space: nowrap;
+  }
+  .scroll {
+    overflow-x: auto;
+    margin-block: 18px;
+  }
+  main .scroll table {
+    min-width: min(100%, 520px);
+  }
+  main table {
+    border-collapse: collapse;
+    width: 100%;
+    font-size: 16px;
+    line-height: 1.5;
+  }
+  main th {
+    font-weight: 600;
+    font-style: normal;
+    color: var(--bone);
+    text-align: left;
+  }
+  main th, main td {
+    border-bottom: 1px solid var(--rule);
+    padding: 9px 18px 9px 0;
+    vertical-align: top;
+  }
+}
+@media(max-width:900px) {
+  .page-docs {
+    .book {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0;
+    }
+    .book>nav {
+      position: static;
+      max-height: none;
+      padding-block: 30px 0;
+    }
+    .book>nav ul {
+      columns: 2;
+    }
+    main {
+      padding-top: 30px;
+    }
+  }
+}
+@media(max-width:560px) {
+  .page-docs {
+    font-size: 20px;
+    main table {
+      font-size: 15px;
+    }
+    main pre {
+      font-size: 13px;
+    }
+  }
+}

@@ -1,0 +1,333 @@
+namespace page
+
+fn words(mut v: web.View<Msg>, tag: str, class: str, text: str) {
+    v.el(tag) { v =>
+        if class != "" { v.class(class) }
+        v.text(text)
+    }
+}
+
+fn picture(mut v: web.View<Msg>, id: str) { v.canvas { v => v.id(id); v.aria_hidden() } }
+
+fn press(mut v: web.View<Msg>, text: str, on: bool, move m: Msg) {
+    v.button { v =>
+        v.type_attr("button")
+        v.aria("pressed", if on { "true" } else { "false" })
+        v.on_click(m)
+        v.text(text)
+    }
+}
+
+fn line_of_code(mut v: web.View<Msg>, id: str, text: str) {
+    v.div { v =>
+        v.class("cmd")
+        v.code { v => if id != "" { v.id(id) }; v.text(text) }
+    }
+}
+
+fn card(mut v: web.View<Msg>, id: str, class: str, title: str, text: str, art: (mut web.View<Msg>) -> ()) {
+    v.article { v =>
+        v.id(id)
+        if class != "" { v.class(class) }
+        words(mut v, "h3", "", title)
+        words(mut v, "p", "", text)
+        v.div { v => v.class("art"); art(mut v) }
+    }
+}
+
+fn paint(mut v: web.View<Msg>, class: str, text: str) { words(mut v, "span", class, text) }
+
+pub fn home_draw(s: Home, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("page-home")
+        v.on_pointer_move(.Move)
+        draw_head(s, mut v)
+        v.main_el { v =>
+            v.class("wrap")
+            draw_live(s, mut v)
+            draw_cost(mut v)
+            draw_features(s, mut v)
+            draw_race(s, mut v)
+        }
+    }
+}
+
+fn draw_head(s: Home, mut v: web.View<Msg>) {
+    v.header { v =>
+        v.class("wrap")
+        v.id("top")
+        v.div { v =>
+            v.class("wide")
+            v.canvas { v =>
+                v.id("jaw")
+                v.tabindex("0")
+                v.role("button")
+                v.aria_label("A grin in 3D with an eye inside. It eats trace bars. Press to bite.")
+                v.on_click(.Bite)
+                v.on_keydown(.Key)
+            }
+            v.button { v => v.id("still"); v.type_attr("button"); v.on_click(.Hold); v.text(if s.held { "play" } else { "pause" }) }
+        }
+        words(mut v, "h1", "", "Devour")
+        words(mut v, "p", "", "Logs, traces, metrics and uptime in 16 MB of memory.")
+        words(mut v, "p", "note", "Single binary for Linux (x86-64, arm64) and macOS (Apple Silicon). Written in Blood.")
+        v.nav { v =>
+            v.aria_label("On this page")
+            for (href, text) in [("#live", "watch it"), ("#features", "features"), ("#compare", "numbers"), ("./compare/", "comparison"), ("./docs/", "docs"), (REPO, "GitHub")] { v.a(href) { v => v.text(text) } }
+        }
+        v.div { v =>
+            v.class("install")
+            v.id("start")
+            v.div { v => v.class("tabs"); for i in 0..COMMANDS.len { press(mut v, COMMANDS[i].0, i == s.command, .Command(i)) } }
+            v.div { v =>
+                v.class("cmd")
+                v.code { v => v.text(COMMANDS[s.command].1) }
+                v.button { v => v.type_attr("button"); v.on_click(.Copy); v.text(if s.copied { "copied" } else { "copy" }) }
+            }
+            words(mut v, "p", "say", COMMANDS[s.command].2)
+        }
+    }
+}
+
+fn draw_live(s: Home, mut v: web.View<Msg>) {
+    v.section { v =>
+        v.id("live")
+        words(mut v, "h2", "", "Watch it find the cause")
+        words(mut v, "p", "lead", "A made-up shop sends ${s.rate} logs a second. A new version of its payment service goes out, and checkouts fail.")
+        v.div { v =>
+            v.class("tube")
+            v.canvas { v =>
+                v.id("tube")
+                v.role("img")
+                v.aria_label("A recording of devour tui and devour mcp. Each part is described below it.")
+            }
+            picture(mut v, "glass")
+        }
+        v.div { v => v.class("tabs"); for i in 0..s.scenes.len() { press(mut v, s.scenes[i].name, i == s.player.scene, .Scene(i)) } }
+        v.p { v =>
+            v.id("told")
+            if s.player.scene < s.scenes.len() { v.text(s.scenes[s.player.scene].words) }
+            v.kbd { v => v.aria_hidden(); v.text(s.player.told) }
+        }
+        words(mut v, "p", "say", "The real program, recorded in a real terminal. Every key was answered within ${s.slowest} ms.")
+    }
+}
+
+fn draw_cost(mut v: web.View<Msg>) {
+    v.section { v =>
+        v.id("cost")
+        words(mut v, "h2", "", "What it costs to run")
+        words(mut v, "p", "lead", "Little enough to live beside your application.")
+        v.div { v =>
+            v.class("gains")
+            for (much, what, text) in GAINS {
+                v.div { v =>
+                    words(mut v, "b", "", much)
+                    words(mut v, "h3", "", what)
+                    words(mut v, "p", "", text)
+                }
+            }
+        }
+        v.p { v =>
+            v.class("say")
+            v.text("Your OpenTelemetry, Prometheus and Loki senders stay as they are. ")
+            v.a("./docs/#send") { v => v.text("Give them a new address.") }
+        }
+    }
+}
+
+fn is_mine(who: str, name: str) -> bool { who == "" || name == who }
+
+fn draw_terminal(s: Home, mut v: web.View<Msg>) {
+    let who = if s.service == 0 { "" } else { WHO[s.service - 1] }
+    let arg = if who == "" { "" } else { " --service $who" }
+    v.pre { v =>
+        v.id("term")
+        paint(mut v, "p", "$ ")
+        if s.kind == 2 {
+            v.text("devour spans --slower-than-ms 200$arg\n\n")
+            let n: u64 = 0
+            for (at, bad, ms, whole, service, name) in SPANS {
+                if !is_mine(who, service) || whole < 200 { continue }
+                n += 1
+                paint(mut v, "t", "$DATE${at}Z ")
+                paint(mut v, if bad { "e" } else { "" }, if bad { "ERROR" } else { "-" })
+                v.text(" ${ms}ms $service: $name ")
+                paint(mut v, "t", "trace=…\n")
+            }
+            paint(mut v, "p", "$n spans; newest data received 14:05:12Z")
+            return
+        }
+        v.text("devour logs${if s.kind == 1 { " --severity error" } else { "" }}$arg${if s.kind == 3 { " --json" } else { "" }}\n\n")
+        let all = [l.clone() for l in LOGS if is_mine(who, l.2) && (s.kind != 1 || l.1 > 16)]
+        if s.kind == 3 {
+            let some = ""
+            for (at, level, service, body, _) in all[all.len().saturating_sub(2)..all.len()] {
+                if some != "" { some.push(",\n ") }
+                some.push("{\"time\":\"$DATE${at}Z\",\"severity\":$level,\"service\":\"$service\",\"body\":\"$body\"}")
+            }
+            v.text("{\"logs\":[$some],\n \"more\":${all.len() > 2}}\n")
+            paint(mut v, "p", "shortened")
+            return
+        }
+        for (at, level, service, body, more) in all {
+            paint(mut v, "t", "$DATE${at}Z ")
+            paint(mut v, if level > 16 { "e" } else { "" }, if level > 16 { "ERROR" } else if level > 12 { "WARN" } else { "INFO" })
+            v.text(" $service: $body ")
+            paint(mut v, "t", "$more\n")
+        }
+        paint(mut v, "p", "${all.len()} logs; newest data received 14:05:12Z")
+    }
+}
+
+fn draw_features(s: Home, mut v: web.View<Msg>) {
+    v.section { v =>
+        v.id("features")
+        words(mut v, "h2", "", "What it does for you")
+        words(mut v, "p", "lead", "From the first error to the reason behind it.")
+        v.div { v =>
+            v.class("bento")
+            card(mut v, "services", "w7", "See which service is in trouble", "Requests, failures and response times of every service, in each environment, and since which version it got worse. A bloodshot eye has errors. Pick one.") { v =>
+                picture(mut v, "eyes")
+                v.div { v =>
+                    v.class("pick")
+                    press(mut v, "all", s.service == 0, .Service(0))
+                    for i in 0..WHO.len { press(mut v, WHO[i], s.service == i + 1, .Service(i + 1)) }
+                }
+                v.div { v => v.class("tabs"); for i in 0..KINDS.len { press(mut v, KINDS[i], s.kind == i, .Kind(i)) } }
+                draw_terminal(s, mut v)
+            }
+            card(mut v, "uptime", "w5", "Know when something goes down", "Checks your sites, ports, DNS, certificates and cron jobs. You hear about it once when it breaks, and once when it is back.") { v =>
+                v.div { v =>
+                    v.class("rows")
+                    v.ul { v =>
+                        v.id("ups")
+                        for (name, bad) in UPS {
+                            v.li { v => if bad > 0 { v.class("bad") }; paint(mut v, "", name); paint(mut v, "", if bad > 0 { "83.33%" } else { "100.00%" }) }
+                        }
+                    }
+                    picture(mut v, "beats")
+                }
+                line_of_code(mut v, "", "DOWN: bank (timeout) since 2026-12-23T10:05:12.007Z")
+                words(mut v, "p", "say", "The last 24 hours. Sent to Slack, Discord or any webhook.")
+            }
+            card(mut v, "crash", "w5", "Survives a crash", "White is on disk and stays there. Red is still waiting, and only that can be lost.") { v =>
+                picture(mut v, "heart")
+                v.div { v =>
+                    v.class("pipe")
+                    paint(mut v, "", "in the queue: ${s.heart.queue}")
+                    paint(mut v, "", "on disk: ${s.heart.disk}")
+                }
+                v.div { v =>
+                    v.class("crash")
+                    v.button { v => v.id("kill"); v.type_attr("button"); v.on_click(.Kill); v.text(if s.heart.alive { "kill -9" } else { "start again" }) }
+                    words(mut v, "output", "", s.killed)
+                }
+            }
+            card(mut v, "files", "w7", "Your data in plain files", "One SQLite file for each day, on your own disk. Copy it or back it up. Old days can be deleted for you. Pick a tooth.") { v =>
+                picture(mut v, "days")
+                v.div { v => v.class("pick"); for i in 0..WEEK.len { press(mut v, "Dec ${WEEK[i].0}", s.day == i, .Day(i)) } }
+                line_of_code(mut v, "", "devour logs --day 2026-12-${WEEK[s.day].0}")
+            }
+            card(mut v, "traces", "", "Follow one request", "Every step it took, in every service, the step that failed, and what the whole request waited for.") { v =>
+                v.div { v =>
+                    v.class("rows")
+                    v.ul { v =>
+                        v.id("steps")
+                        for (name, _, ms, bad) in STEPS { v.li { v => if bad { v.class("bad") }; paint(mut v, "", name); paint(mut v, "", "${ms.to_u64()} ms") } }
+                    }
+                    picture(mut v, "fall")
+                }
+            }
+            card(mut v, "alerts", "", "Alerts that make sense", "On slow or failing requests, logs, metrics, or an error nobody has seen before. Sent to Slack, Telegram, email and more, and quiet while you fix it.") { v =>
+                picture(mut v, "bell")
+                v.div { v =>
+                    v.class("cmd")
+                    v.code { v => v.id("rung"); v.class(if s.rings { "on" } else { "off" }); v.text("ALERT: slow shop (p95 655.4 ms above 500 ms (shop, last 5m 0s))") }
+                }
+            }
+            card(mut v, "errors", "", "One error, not a thousand", "The same error becomes one group, even with other numbers in it. Mark it as fixed with one key, and see if it comes back.") { v =>
+                picture(mut v, "skull")
+                line_of_code(mut v, "", "new  217  pay  BankTimeout: no answer after 500 ms")
+            }
+            card(mut v, "agents", "w7", "Let your agent look for itself", "Claude Code and other MCP clients get thirteen read-only tools to search logs, patterns, traces, errors and incidents, over stdio or Streamable HTTP.") { v =>
+                picture(mut v, "keyhole")
+                v.pre { v =>
+                    paint(mut v, "p", "you")
+                    v.text("  Why do payments fail?\n\n")
+                    paint(mut v, "p", "list_error_groups")
+                    v.text("  pay: BankTimeout, 217 times\n")
+                    paint(mut v, "p", "get_trace")
+                    v.text("  pay: ")
+                    paint(mut v, "e", "charge card")
+                    v.text(", error, 551.87 ms\n")
+                    paint(mut v, "p", "uptime_status")
+                    v.text("  bank: ")
+                    paint(mut v, "e", "down")
+                    v.text(", timeout")
+                }
+                words(mut v, "p", "say", "The real tools, with shortened answers.")
+            }
+            card(mut v, "secrets", "w5", "Covers passwords for you", "Passwords, tokens and card numbers that it recognizes are covered before anything is stored.") { v =>
+                picture(mut v, "sewn")
+                v.pre { v =>
+                    paint(mut v, "p", "sent\n")
+                    v.text("login failed password=hunter2\n\n")
+                    paint(mut v, "p", "stored\n")
+                    v.text("login failed password=")
+                    paint(mut v, "e", "*******")
+                }
+            }
+            card(mut v, "status-page", "w12", "A public status API for your customers", "GET /api/status serves a small summary, ready for a status page of your own: 24 hours and 30 days, open incidents, and no internal addresses or logs.") { v => picture(mut v, "month") }
+        }
+        v.ul { v =>
+            v.class("more")
+            for (title, text, to) in MORE {
+                v.li { v =>
+                    v.a("./docs/#$to") { v => v.text(title) }
+                    words(mut v, "p", "", text)
+                }
+            }
+        }
+    }
+}
+
+fn shown(n: f64) -> str {
+    let tenths = (n * 10.0 + 0.5).to_u64()
+    if tenths >= 10_000 { return "${tenths / 10_000},${padded(tenths / 10 % 1_000)}" }
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+fn padded(n: u64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
+
+fn draw_race(s: Home, mut v: web.View<Msg>) {
+    let all = RACE[s.race]
+    let low = least(all)
+    v.section { v =>
+        v.id("compare")
+        words(mut v, "h2", "", "Fast, and small")
+        v.div { v => v.class("tabs"); for i in 0..RACE_VIEWS.len { press(mut v, RACE_VIEWS[i].0, s.race == i, .Race(i)) } }
+        words(mut v, "p", "lead", "${RACE_VIEWS[s.race].1} Shortest wins.")
+        v.div { v =>
+            v.class("wide race")
+            v.ul { v =>
+                for i in 0..RACE_WHO.len {
+                    let place: u64 = 1
+                    for x in all { if x < all[i] { place += 1 } }
+                    let there = place <= s.arrived
+                    v.li { v =>
+                        if there && all[i] == low { v.class("won") }
+                        paint(mut v, "", RACE_WHO[i])
+                        paint(mut v, "", if there { "${shown(all[i])}${RACE_VIEWS[s.race].2}" } else { "" })
+                    }
+                }
+            }
+            picture(mut v, "race")
+        }
+        v.p { v =>
+            v.class("say how")
+            v.text("Intel Core i3-1315U (8 threads), 40 GB of memory, WD SN740 NVMe disk, Ubuntu 26.10. Averages of two runs, seven for Devour, with default settings, December 2026. Tempo ran without its ingestion limit, Jaeger with Badger storage. Finding a trace is measured against a running server for all five. ")
+            v.a("./compare/") { v => v.text("More about each") }
+        }
+    }
+}
