@@ -1,0 +1,125 @@
+namespace devour
+
+priv const EVENT_NS: u64 = 1_000_000_000
+priv const EVENT_NEAR_MS: u64 = 2_000
+
+pub struct LastEvent { pub found: Option<Entry> = .None, pub stopped: bool = false }
+
+pub struct OneError { pub line: acore.ErrorLine, pub hours: Vec<(u64, u64)>, pub event: LastEvent }
+
+pub fn last_event(data_dir: str, id: str, source: str, last: acore.Millis, within_ns: u64) -> LastEvent needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let until = std.sys.Clock.now().saturating_add(within_ns)
+    let day = acore.day_of(last)
+    for d in astore.stored_days(data_dir)? {
+        if d != day { continue }
+        match (try event_of_day(data_dir, day, id, source, last, until)) {
+            .Ok(found) => return with_names(data_dir, move found),
+            .Err(e) => if !disappeared(data_dir, day) { fail e }
+        }
+    }
+    LastEvent {}
+}
+
+priv fn with_names(data_dir: str, move event: LastEvent) -> LastEvent needs { std.sys.Fs } {
+    let folder = std.path.join(data_dir, MAPS_FOLDER)
+    if !(std.sys.Fs.exists(folder) ?? false) { return event }
+    match event.found.clone() {
+        .Some(.Log(e)) => { map_stack(folder, mut e.attributes); event.found = .Some(.Log(e)) }
+        .Some(.Span(e)) => { map_stack(folder, mut e.attributes); event.found = .Some(.Span(e)) }
+        .None => ()
+    }
+    event
+}
+
+priv fn map_stack(folder: str, mut attributes: Vec<aingest.Attribute>) needs { std.sys.Fs } {
+    for i in 0..attributes.len() { if attributes[i].key == "exception.stacktrace" { attributes[i].value.text = with_sources(folder, attributes[i].value.text) } }
+}
+
+priv fn event_of_day(data_dir: str, day: acore.Day, id: str, source: str, last: acore.Millis, until: u64) -> LastEvent needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(data_dir, day)?
+    defer reader.close()
+    let logs = source == "log"
+    let ids: Vec<i64> = []
+    let at = reader.before(acore.Millis { ms: last.ms.saturating_sub(EVENT_NEAR_MS) })?
+    let over = false
+    while !over {
+        let notes = reader.notes_after(at)?
+        if notes.is_empty() { break }
+        for n in notes {
+            at = n.id
+            if n.received_at.ms > last.ms + EVENT_NEAR_MS { over = true; break }
+            let .Some(signal) = n.signal else { continue }
+            if n.received_at == last && (if logs { signal is .Logs } else { signal is .Traces }) { ids.push(n.id) }
+        }
+        if std.sys.Clock.now() >= until { return LastEvent { stopped: true } }
+    }
+    let unpacker = acore.Unpacker.new()
+    for k in 0..ids.len() {
+        if std.sys.Clock.now() >= until { return LastEvent { stopped: true } }
+        let .Some(b) = reader.batch_by_id(ids[ids.len() - 1 - k])? else { continue }
+        let found: Option<aingest.Failure> = try { aingest.last_of_group(if logs { .Logs } else { .Traces }, encoding_of_batch(b)?, body_of(mut unpacker, b)?, id)? } catch { _ => .None }
+        match move found {
+            .Some(f) => return LastEvent { found: .Some(match move f {
+                .Log(e) => { e.stored = .Some((day, b.id)); .Log(move e) }
+                .Span(e) => { e.stored = .Some((day, b.id)); .Span(move e) }
+            }) },
+            .None => (),
+        }
+    }
+    LastEvent {}
+}
+
+pub fn find_one(data_dir: str, id: str, since: acore.Millis, within_ns: u64 = EVENT_NS) -> OneError needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
+    let reader = match move astore.ErrorReader.open(data_dir)? { .Some(r) => move r, .None => fail BadOption { message: "no errors were counted yet" } }
+    defer reader.close()
+    let found = reader.named(id)?
+    if found.len() != 1 { fail BadOption { message: "${if found.is_empty() { "no group" } else { "more than one group" }} begins with $id" } }
+    let line = whole_line(data_dir, found[0])?
+    let hours = reader.hours(found[0].id, since.ms / 3_600_000)?
+    line.group = found[0].clone()
+    line.group.count = 0
+    for (_, n) in hours { line.group.count += n }
+    OneError { event: last_event(data_dir, found[0].id, found[0].source, found[0].last, within_ns)?, line, hours }
+}
+
+fn one_document(one: OneError, since: acore.Millis, max_bytes: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_error_line(mut out, one.line, since)
+    out.push_str(",\"hours\":[${hours_json(one.hours)}],\"last_event\":")
+    let event = std.bytes.Bytes.new()
+    if one.event.found is .Some(e) { match e { .Log(l) => put_log(mut event, l), .Span(s) => put_span(mut event, s) } }
+    let fits = event.len() <= max_bytes
+    if event.len() == 0 || !fits { out.push_str("null") } else { out.push_bytes(event) }
+    if !fits { out.push_str(",\"last_event_too_long\":true") }
+    out.push_str(",\"stopped_early\":${one.event.stopped}}")
+    out
+}
+
+fn Entry.attributes(e: Entry) -> Vec<aingest.Attribute> { match e { .Log(l) => l.attributes.clone(), .Span(s) => s.attributes.clone() } }
+
+priv fn told_already(a: aingest.Attribute, g: acore.ErrorGroup) -> bool { (a.key == "exception.type" && a.value.text == g.kind) || (a.key == "exception.message" && a.value.text == g.message) }
+
+priv fn put_event_text(mut out: std.bytes.Bytes, event: LastEvent, g: acore.ErrorGroup) {
+    let .Some(e) = event.found else {
+        out.push_str(if event.stopped { "\nThere was no time to find its last event.\n" } else { "\nIts last event is not stored any more.\n" })
+        return
+    }
+    out.push_str("\nLAST EVENT  ")
+    match e {
+        .Log(l) => out.push_str("${time_text(l.at_ns())} ${level_text(l.severity)}${if l.version == "" { "" } else { ", version ${plain(l.version)}" }}\n")
+        .Span(s) => out.push_str("${time_text(s.start_ns)} ${plain(s.name)}, ${took_text(s.took_ns())}${if s.version == "" { "" } else { ", version ${plain(s.version)}" }}\n")
+    }
+    let lines: Vec<(str, str)> = []
+    let stack = ""
+    for a in e.attributes() { if a.key == "exception.stacktrace" { stack = a.value.text.clone() } }
+    if e is .Log(l) && l.body.text != g.message && !stack.starts_with(l.body.text) { lines.push(("message", l.body.text.clone())) }
+    for a in e.attributes() { if !told_already(a, g) && !(a.key == "exception.message" && stack.contains(a.value.text)) { lines.push((a.key.clone(), a.value.text.clone())) } }
+    let wide: u64 = 11
+    for (name, value) in lines { if !value.contains("\n") { wide = std.num.max(wide, std.num.min(plain(name).str_width(), 40)) } }
+    for (name, value) in lines { if !value.contains("\n") { out.push_str("${padded(plain(name), wide)} ${plain(value)}\n") } }
+    for (name, value) in lines {
+        if !value.contains("\n") { continue }
+        out.push_str("\n${plain(name)}\n")
+        for line in fold_libraries(value.trim_end().clone(), "--json shows them").split("\n") { out.push_str("  ${plain(line.trim_end().replace("\t", "    "))}\n") }
+    }
+}

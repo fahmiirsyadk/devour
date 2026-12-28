@@ -5,16 +5,35 @@ namespace aingest
 priv const GIVEN: [str; 2] = ["devour.fingerprint", "maple.fingerprint"]
 
 pub fn read_errors(signal: acore.Signal, encoding: acore.Encoding, body: [u8]) -> Vec<acore.ErrorSeen> fails { Invalid } {
-    let out: Vec<acore.ErrorSeen> = []
-    if signal is .Metrics { return out }
+    let out = Failures {}
+    read_failures(signal, encoding, body, mut out)?
+    out.seen
+}
+
+pub enum Failure { Log(LogEntry), Span(SpanEntry) }
+
+pub fn last_of_group(signal: acore.Signal, encoding: acore.Encoding, body: [u8], id: str) -> Option<Failure> fails { Invalid } {
+    let out = Failures { only: .Some(id.clone()) }
+    read_failures(signal, encoding, body, mut out)?
+    let Failures { last, .. } = move out
+    last
+}
+
+priv struct Failures { priv seen: Vec<acore.ErrorSeen> = [], priv only: Option<str> = .None, priv last: Option<Failure> = .None }
+
+priv fn Failures.add(mut f: Failures, move seen: acore.ErrorSeen, move entry: Failure) {
+    if f.only is .Some(id) { if seen.group() == id { f.last = .Some(move entry) } } else { f.seen.push(move seen) }
+}
+
+priv fn read_failures(signal: acore.Signal, encoding: acore.Encoding, body: [u8], mut out: Failures) fails { Invalid } {
+    if signal is .Metrics | .Profiles { return }
     match to_protobuf_if_json(signal, encoding, body)? {
         .Some(m) => try { error_groups(m, signal is .Logs, mut out)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } },
         .None => try { error_groups(body, signal is .Logs, mut out)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } },
     }
-    out
 }
 
-priv fn error_groups(m: [u8], logs: bool, mut out: Vec<acore.ErrorSeen>) fails { Why } {
+priv fn error_groups(m: [u8], logs: bool, mut out: Failures) fails { Why } {
     let at: u64 = 0
     while next_part(m, mut at, m.len)? is .Some(group) {
         if group.number != 1 || group.wire != LENGTH { continue }
@@ -38,7 +57,7 @@ pub struct Followed {
 
 pub fn read_followed(signal: acore.Signal, encoding: acore.Encoding, body: [u8], traces: Vec<str>) -> Followed fails { Invalid } {
     let out = Followed {}
-    if signal is .Metrics { return out }
+    if signal is .Metrics | .Profiles { return out }
     let ids: Vec<(u64, [u8; 16])> = []
     for k in 0..traces.len() {
         let id: [u8; 16] = [0; 16]
@@ -52,6 +71,7 @@ pub fn read_followed(signal: acore.Signal, encoding: acore.Encoding, body: [u8],
 }
 
 priv fn follow_groups(m: [u8], logs: bool, ids: Vec<(u64, [u8; 16])>, mut out: Followed) fails { Why } {
+    let failures = Failures {}
     let at: u64 = 0
     while next_part(m, mut at, m.len)? is .Some(group) {
         if group.number != 1 || group.wire != LENGTH { continue }
@@ -77,10 +97,11 @@ priv fn follow_groups(m: [u8], logs: bool, ids: Vec<(u64, [u8; 16])>, mut out: F
                 }
                 if !found { continue }
                 if from.is_none() { from = .Some(group_origin(m, group)?) }
-                if from is .Some(o) { if logs { log_error(m, r, o, mut out.errors)? } else { span_error(m, r, o, mut out.errors)? } }
+                if from is .Some(o) { if logs { log_error(m, r, o, mut failures)? } else { span_error(m, r, o, mut failures)? } }
             }
         }
     }
+    out.errors = failures.seen
 }
 
 priv fn hex_of(m: [u8], p: Option<Part>) -> str { if p is .Some(x) { std.enc.hex_str(m[x.from..x.to]) } else { "" } }
@@ -98,7 +119,7 @@ priv fn Said.hear(mut s: Said, a: Attribute) {
     }
 }
 
-priv fn log_error(m: [u8], record: Part, from: Origin, mut out: Vec<acore.ErrorSeen>) fails { Why } {
+priv fn log_error(m: [u8], record: Part, from: Origin, mut out: Failures) fails { Why } {
     // Most logs are not errors, and end here.
     let at = record.from
     let severity: u64 = 0
@@ -108,10 +129,10 @@ priv fn log_error(m: [u8], record: Part, from: Origin, mut out: Vec<acore.ErrorS
     let said = Said {}
     for a in e.attributes { said.hear(a) }
     let message = if said.message != "" { said.message.clone() } else if e.body.text != "" { e.body.text.clone() } else { e.event.clone() }
-    out.push(acore.ErrorSeen { service: from.service.clone(), environment: from.environment.clone(), source: "log", kind: said.kind.clone(), message, trace_id: e.trace_id.clone(), span_id: e.span_id.clone(), given: said.given.clone() })
+    out.add(acore.ErrorSeen { service: from.service.clone(), environment: from.environment.clone(), source: "log", kind: said.kind.clone(), message, trace_id: e.trace_id.clone(), span_id: e.span_id.clone(), given: said.given.clone() }, .Log(move e))
 }
 
-priv fn span_error(m: [u8], record: Part, from: Origin, mut out: Vec<acore.ErrorSeen>) fails { Why } {
+priv fn span_error(m: [u8], record: Part, from: Origin, mut out: Failures) fails { Why } {
     let at = record.from
     let failed = false
     while next_part(m, mut at, record.to)? is .Some(p) {
@@ -122,8 +143,8 @@ priv fn span_error(m: [u8], record: Part, from: Origin, mut out: Vec<acore.Error
     if !failed { return }
     let e = span_entry(m, record, from, [])?
     let own = Said {}
-    for a in e.attributes { own.hear(a) }
+    for a in e.attributes { if a.key == SENTRY_STATUS { return }; own.hear(a) }
     let kind = if own.kind != "" { own.kind.clone() } else { e.name.clone() }
     let message = if own.message != "" { own.message.clone() } else { e.status_message.clone() }
-    out.push(acore.ErrorSeen { service: from.service.clone(), environment: from.environment.clone(), source: "span", kind, message, trace_id: e.trace_id.clone(), span_id: e.span_id.clone(), given: own.given.clone() })
+    out.add(acore.ErrorSeen { service: from.service.clone(), environment: from.environment.clone(), source: "span", kind, message, trace_id: e.trace_id.clone(), span_id: e.span_id.clone(), given: own.given.clone() }, .Span(move e))
 }

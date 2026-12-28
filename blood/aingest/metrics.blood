@@ -14,6 +14,8 @@ pub enum Temporality { Unset, Delta, Cumulative }
 
 pub fn Temporality.text(t: Temporality) -> str { match t { .Unset => "", .Delta => "delta", .Cumulative => "cumulative" } }
 
+pub struct Exemplar { pub time_ns: u64 = 0, pub value: f64 = 0.0, pub trace_id: str = "", pub span_id: str = "" }
+
 /// One point of one series.
 pub struct PointEntry {
     pub time_ns: u64 = 0,
@@ -42,6 +44,7 @@ pub struct PointEntry {
     pub counts: Vec<u64> = [],
     /// Of a summary: which part of all values is at most how much.
     pub quantiles: Vec<(f64, f64)> = [],
+    pub exemplar: Option<Exemplar> = .None,
     pub attributes: Vec<Attribute> = [],
 }
 
@@ -118,6 +121,23 @@ priv fn metric_points(m: [u8], metric: Part, from: Origin, filter: Filter, mut o
 /// The sender had nothing to report at this time (bit 0 of the flags).
 priv const NO_VALUE: u64 = 1
 
+priv fn take_exemplar(m: [u8], p: Part, mut e: PointEntry) fails { Why } {
+    if p.wire != LENGTH { return }
+    let out = Exemplar {}
+    let at = p.from
+    while next_part(m, mut at, p.to)? is .Some(f) {
+        match f.number {
+            2 => out.time_ns = f.value,
+            3 => out.value = std.f64.from_bits(f.value),
+            4 => out.span_id = std.enc.hex_str(m[f.from..f.to]),
+            5 => out.trace_id = std.enc.hex_str(m[f.from..f.to]),
+            6 => out.value = signed(f.value),
+            _ => (),
+        }
+    }
+    if out.trace_id != "" { e.exemplar = .Some(out) }
+}
+
 priv fn number_point(m: [u8], point: Part, mut e: PointEntry) fails { Why } {
     let flags: u64 = 0
     let at = point.from
@@ -133,6 +153,7 @@ priv fn number_point(m: [u8], point: Part, mut e: PointEntry) fails { Why } {
                 e.number = signed(p.value)
                 e.value = .Some(integer_value(p.value))
             }
+            5 => take_exemplar(m, p, mut e)?,
             7 => e.attributes.push(attribute(m, p)?),
             8 => flags = p.value,
             _ => (),
@@ -155,6 +176,7 @@ priv fn histogram_point(m: [u8], point: Part, mut e: PointEntry) fails { Why } {
                 eights(m, p, mut bits)
                 for b in bits { e.bounds.push(std.f64.from_bits(b)) }
             }
+            8 => take_exemplar(m, p, mut e)?,
             9 => e.attributes.push(attribute(m, p)?),
             11 => e.min = .Some(std.f64.from_bits(p.value)),
             12 => e.max = .Some(std.f64.from_bits(p.value)),
@@ -163,7 +185,42 @@ priv fn histogram_point(m: [u8], point: Part, mut e: PointEntry) fails { Why } {
     }
 }
 
+priv const MOST_BUCKETS: u64 = 2_000
+
+priv fn unzigzag(n: u64) -> i64 { if n % 2 == 1 { -(n / 2).to_i64() - 1 } else { (n / 2).to_i64() } }
+
+priv fn spread(m: [u8], buckets: Part) -> (i64, Vec<u64>) fails { Why } {
+    let (first, counts): (i64, Vec<u64>) = (0, [])
+    let at = buckets.from
+    while next_part(m, mut at, buckets.to)? is .Some(p) {
+        if p.number == 1 { first = unzigzag(p.value) }
+        if p.number != 2 { continue }
+        if p.wire != LENGTH { counts.push(p.value); continue }
+        let inner = p.from
+        while inner < p.to && counts.len() <= MOST_BUCKETS { counts.push(varint(m, mut inner, p.to)?) }
+    }
+    (first, counts)
+}
+
+priv fn PointEntry.spread_out(mut e: PointEntry, scale: i64, zeros: u64, below: (i64, Vec<u64>), above: (i64, Vec<u64>)) {
+    if below.1.len() + above.1.len() > MOST_BUCKETS || below.1.len() + above.1.len() + zeros == 0 || scale > 20 || scale < -10 { return }
+    let one = std.f64.exp2(-scale.to_f64())
+    for k in 0..below.1.len() {
+        let i = below.1.len() - 1 - k
+        e.bounds.push(-std.f64.exp2((below.0 + i.to_i64()).to_f64() * one))
+        e.counts.push(below.1[i])
+    }
+    e.bounds.push(0.0)
+    e.counts.push(zeros)
+    for i in 0..above.1.len() {
+        e.bounds.push(std.f64.exp2((above.0 + i.to_i64() + 1).to_f64() * one))
+        e.counts.push(above.1[i])
+    }
+    e.counts.push(0)
+}
+
 priv fn exponential_point(m: [u8], point: Part, mut e: PointEntry) fails { Why } {
+    let (scale, zeros, below, above): (i64, u64, (i64, Vec<u64>), (i64, Vec<u64>)) = (0, 0, (0, []), (0, []))
     let at = point.from
     while next_part(m, mut at, point.to)? is .Some(p) {
         match p.number {
@@ -172,11 +229,17 @@ priv fn exponential_point(m: [u8], point: Part, mut e: PointEntry) fails { Why }
             3 => e.time_ns = p.value,
             4 => e.count = p.value,
             5 => e.sum = .Some(std.f64.from_bits(p.value)),
+            6 => scale = unzigzag(p.value),
+            7 => zeros = p.value,
+            8 => above = spread(m, p)?,
+            9 => below = spread(m, p)?,
+            11 => take_exemplar(m, p, mut e)?,
             12 => e.min = .Some(std.f64.from_bits(p.value)),
             13 => e.max = .Some(std.f64.from_bits(p.value)),
             _ => (),
         }
     }
+    e.spread_out(scale, zeros, below, above)
 }
 
 priv fn summary_point(m: [u8], point: Part, mut e: PointEntry) fails { Why } {

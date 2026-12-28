@@ -65,11 +65,15 @@ priv const ARGS: [(str, str, str, str); 15] = [
 ]
 
 priv const NAME_ARG: (str, str, str, str) = ("name", "--name", "string", "The whole name of the metric")
+priv const SUM_ARG: (str, str, str, str) = ("sum_by", "--sum-by", "string", "Add up the series that have the same values of these attributes, such as route,method; an empty text adds up all of a metric")
+priv const GROUP_ARG: (str, str, str, str) = ("id", "--id", "string", "The id of the group, or how it begins")
+priv const TYPE_ARG: (str, str, str, str) = ("type", "--type", "string", "Only this profile sample type, such as cpu")
+priv const SORT_ARG: (str, str, str, str) = ("sort", "--sort", "string", "Order by self (flat, default) or total (cumulative)")
 
 priv fn make_arg(spec: (str, str, str, str)) -> Arg { Arg { name: spec.0.clone(), option: spec.1.clone(), kind: spec.2.clone(), about: spec.3.clone() } }
 
 priv fn make_args(ids: [u8]) -> Vec<Arg> {
-    [if id == 15 { make_arg(NAME_ARG) } else { make_arg(ARGS[id.to_u64()]) } for id in ids]
+    [if id == 15 { make_arg(NAME_ARG) } else if id == 16 { make_arg(GROUP_ARG) } else if id == 17 { make_arg(SUM_ARG) } else if id == 18 { make_arg(TYPE_ARG) } else if id == 19 { make_arg(SORT_ARG) } else { make_arg(ARGS[id.to_u64()]) } for id in ids]
 }
 
 priv fn make_tool(name: str, title: str, about: str, ids: [u8], required: str = "") -> Tool {
@@ -80,15 +84,17 @@ priv fn make_tool(name: str, title: str, about: str, ids: [u8], required: str = 
 priv fn tools() -> Vec<Tool> {
     [
         make_tool("list_errors", "Recent errors", "The newest failed spans and the newest logs of level error or higher.", [0, 1, 2, 4, 5, 6]),
-        make_tool("list_error_groups", "Errors in groups", "Errors that are the same one, counted together: failed spans and logs of level error or higher, the last seen first, by default of the last 24 hours. state is new, open, or back after somebody had marked it as resolved. passed_on is where it went on to. Look at last_trace_id with get_trace.", [0, 1, 4, 6]),
+        make_tool("list_error_groups", "Errors in groups", "Errors that are the same one, counted together: failed spans and logs of level error or higher, the last seen first, by default of the last 24 hours. state is new, open, or back after somebody had marked it as resolved. passed_on is where it went on to. Then use get_error_group for the stack trace.", [0, 1, 4, 6]),
+        make_tool("get_error_group", "One error in detail", "One group of errors: how often it came by the hour, and last_event, the span or log of the last time, with exception.stacktrace and the other attributes. Find id with list_error_groups, and look at last_trace_id with get_trace.", [16, 4], "id"),
         make_tool("list_services", "Services", "How each service did in a stretch of time, by default the last 15 minutes: requests per second, how many failed, how long the fastest 50, 95 and 99 percent took at most, and its logs. A good place to begin.", [0, 1, 4, 5]),
         make_tool("get_service", "One service in detail", "The operations of one service, and the databases, queues and services that it calls, by default in the last 15 minutes: requests, failures, how long the fastest 50, 95 and 99 percent took at most, and the part of the time. Those that took the most time in all come first. With stopped_early it counts from since_ms on. Find names with list_services.", [0, 1, 4, 5, 6], "service"),
         make_tool("search_logs", "Search logs", "Searches stored logs and returns the newest that match, in order of time.", [0, 1, 8, 9, 7, 3, 2, 4, 5, 6]),
         make_tool("list_log_patterns", "Log patterns", "Clusters similar logs into normalized patterns, most frequent first, by default of the last hour.", [0, 1, 9, 4, 5, 6]),
         make_tool("search_traces", "Search spans", "Searches the spans of all traces and returns the newest that match, in order of time. Use get_trace for a whole trace.", [0, 1, 10, 11, 12, 2, 4, 5, 6]),
         make_tool("get_trace", "One trace", "The spans and the logs of one trace, in order of time. A parent_id names the span that started another.", [7, 2, 4, 5, 6], "trace_id"),
-        make_tool("list_metrics", "Metrics now", "The newest value of every metric series that reported in the last hour, by name. per_second is how fast a growing sum grows; p95_at_most and the like are upper bounds from a histogram.", [0, 1, 13, 2, 4, 5, 14]),
+        make_tool("list_metrics", "Metrics now", "The newest value of every metric series that reported in the last hour, by name. per_second is how fast a growing sum grows; p95_at_most and the like are upper bounds from a histogram, and exemplar names a trace.", [0, 1, 13, 17, 2, 4, 5, 14]),
         make_tool("get_metric", "One metric over time", "The newest points of one metric, in order of time, for all its series. Find its name with list_metrics.", [15, 0, 1, 2, 4, 5, 6], "name"),
+        make_tool("get_profiles", "CPU profiles", "Functions consuming the most CPU (or another sample type) in stored OTLP profiles, by default in the last hour. Returns self (flat) and total (cumulative) cost per function.", [0, 1, 7, 18, 10, 19, 2, 4, 5, 6]),
         make_tool("list_deploys", "New versions", "When a new version of a service began to send in an environment, newest first, by default in the last 24 hours, and whether it fails more or is slower than the one before. Useful when something broke and nobody knows why.", [0, 1, 4, 5, 6]),
         make_tool("uptime_status", "Uptime checks and alerts", "How each URL check stands now, with its counts of the last 24 hours and 30 days, and each alert on logs and metrics: firing, ok, pending, or unknown without data.", []),
         make_tool("list_incidents", "Outages and alerts", "The newest outages that the URL checks found, and the alerts that fired; until_ms is null while one lasts.", [6]),
@@ -293,8 +299,35 @@ priv fn in_words(tool: Tool, message: str) -> str {
     out
 }
 
+priv fn no_data(path: str) -> str { "cannot read the stored data: there is no data folder $path. The --data-dir of `devour mcp` must be that of `devour serve`" }
+
+priv fn error_group(m: Mcp, options: Vec<str>) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { BadOption } {
+    let id = ""
+    let since = acore.Millis { ms: wall_now().ms.saturating_sub(86_400_000) }
+    for i in 0..options.len() / 2 {
+        let value = options[i * 2 + 1].clone()
+        if options[i * 2] == "--id" { id = value } else { since = try { moment_of("since", value, wall_now())? } catch { e => fail BadOption { message: e.message } } }
+    }
+    if id == "" || id.len() > 16 || !is_hex_text(id) { fail BadOption { message: "id has 1 to 16 hexadecimal digits" } }
+    if missing(m.data_dir) is .Some(path) { fail BadOption { message: no_data(path) } }
+    try { one_document(find_one(m.data_dir, id, since)?, since, MAX_LIST).into_vec() } catch {
+        BadOption { message } => fail BadOption { message },
+        e => fail BadOption { message: "cannot read the stored data: ${e.message()}" },
+    }
+}
+
 priv fn call(m: Mcp, tool: Tool, given: std.json.Value) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { BadOption } {
     let options = options_of(tool, given)?
+    if tool.name == "get_error_group" { return error_group(m, options)? }
+    if tool.name == "get_profiles" {
+        let o = try { parse_profiles(options, wall_now())? } catch { e => fail BadOption { message: in_words(tool, e.message) } }
+        o.data_dir = m.data_dir.clone()
+        if !options.contains("--limit") { o.limit = 20 }
+        if o.limit > MAX_LIMIT { fail BadOption { message: "limit ${o.limit} is outside 1..=$MAX_LIMIT" } }
+        o.until = .Some(std.sys.Clock.now() + m.search_ms * 1_000_000)
+        if missing(m.data_dir) is .Some(path) { fail BadOption { message: no_data(path) } }
+        return try { profiles_document(o)?.0.into_vec() } catch { e => fail BadOption { message: "cannot read the stored data: ${e.message()}" } }
+    }
     let what: What = match tool.name { "search_logs" | "list_log_patterns" => .Logs, "list_metrics" | "get_metric" => .Metrics, "list_services" | "get_service" | "list_deploys" => .Services, _ => .Spans }
     let o = try { parse_read(options, what, wall_now())? } catch { e => fail BadOption { message: in_words(tool, e.message) } }
     o.data_dir = m.data_dir.clone()
@@ -302,6 +335,7 @@ priv fn call(m: Mcp, tool: Tool, given: std.json.Value) -> Vec<u8> needs { std.s
     if o.limit > MAX_LIMIT { fail BadOption { message: "limit ${o.limit} is outside 1..=$MAX_LIMIT" } }
     o.until = .Some(std.sys.Clock.now() + m.search_ms * 1_000_000)
     o.max_bytes = MAX_LIST
+    if missing(m.data_dir) is .Some(path) { fail BadOption { message: no_data(path) } }
     let out = std.bytes.Bytes.new()
     try {
         match tool.name {

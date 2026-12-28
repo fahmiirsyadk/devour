@@ -1,0 +1,171 @@
+/// Deterministic simulation + independent checker + planted bug test for
+/// CPU profile aggregation (SPEC D24, R5, R6, R7).
+namespace acore.tests
+
+priv struct RefRow {
+    priv name: str,
+    priv file: str,
+    priv line: u64,
+    priv self_value: u64,
+    priv total_value: u64,
+    priv samples: u64,
+}
+
+/// Independent reference model: shares no code with `ProfileAggregator`.
+/// Uses linear scan over plain vectors.
+priv fn reference_aggregate(samples: Vec<(u64, Vec<acore.ProfileFrame>)>, allow_double_count_bug: bool) -> (u64, Vec<RefRow>) {
+    let total: u64 = 0
+    let rows: Vec<RefRow> = []
+    for (w, stack) in samples {
+        if w == 0 { continue }
+        total += w
+        let seen: Vec<u64> = []
+        for pos in 0..stack.len() {
+            let f = stack[pos]
+            let found: Option<u64> = .None
+            for i in 0..rows.len() {
+                if rows[i].name == f.name && rows[i].file == f.file && rows[i].line == f.line {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let idx = match found {
+                .Some(i) => i,
+                .None => {
+                    let i = rows.len()
+                    rows.push(RefRow { name: f.name.clone(), file: f.file.clone(), line: f.line, self_value: 0, total_value: 0, samples: 0 })
+                    i
+                }
+            }
+            if pos == 0 { rows[idx].self_value += w }
+            let dup = false
+            if !allow_double_count_bug {
+                for s in seen { if s == idx { dup = true; break } }
+            }
+            if !dup {
+                seen.push(idx)
+                rows[idx].total_value += w
+                rows[idx].samples += 1
+            }
+        }
+    }
+    (total, rows)
+}
+
+priv fn check_against_ref(summary: acore.ProfileSummary, expected_total: u64, ref_rows: Vec<RefRow>) -> bool {
+    if summary.total_value != expected_total { return false }
+    if summary.functions.len() != ref_rows.len() { return false }
+    // Invariant: sum of self_value across all functions + other_self == total_value
+    // (when all samples have non-empty stacks).
+    let self_sum = summary.other_self
+    for f in summary.functions {
+        self_sum += f.self_value
+        if f.total_value < f.self_value { return false }
+        if f.total_value > summary.total_value { return false }
+        let matched = false
+        for r in ref_rows {
+            if r.name == f.name && r.file == f.file && r.line == f.line {
+                if r.self_value != f.self_value || r.total_value != f.total_value || r.samples != f.samples { return false }
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+    }
+    if self_sum != summary.total_value { return false }
+    // Sorted order invariant (SelfFirst).
+    for i in 1..summary.functions.len() {
+        let prev = summary.functions[i - 1]
+        let cur = summary.functions[i]
+        if prev.self_value < cur.self_value { return false }
+        if prev.self_value == cur.self_value && prev.total_value < cur.total_value { return false }
+    }
+    true
+}
+
+test "D24: deterministic simulation with recursion matches independent checker" {
+    let names = ["main", "handle_req", "parse_json", "hash_key", "recurse_a", "recurse_b", "alloc", "write_buf"]
+    let files = ["app.go", "http.go", "json.go", "crypto.go"]
+    let saw_recursion = false
+    for seed in 1u64..101 {
+        let rng = Rng.new(seed)
+        let agg = acore.ProfileAggregator.new()
+        assert agg.begin_profile("cpu", "nanoseconds") == .Some(1)
+        let all: Vec<(u64, Vec<acore.ProfileFrame>)> = []
+        let n = 1 + rng.below(40)
+        for _ in 0..n {
+            let weight = 1 + rng.below(10_000)
+            let depth = 1 + rng.below(10)
+            let stack: Vec<acore.ProfileFrame> = []
+            for _ in 0..depth {
+                let fn_i = rng.below(names.len())
+                stack.push(acore.ProfileFrame {
+                    name: names[fn_i].clone(),
+                    file: files[fn_i % files.len()].clone(),
+                    line: (fn_i + 1) * 10,
+                })
+            }
+            for i in 0..stack.len() {
+                for j in (i + 1)..stack.len() {
+                    if stack[i].name == stack[j].name { saw_recursion = true }
+                }
+            }
+            agg.add_sample(weight, stack)
+            all.push((weight, stack))
+        }
+        let summary = agg.finish(.SelfFirst, 100)
+        let (exp_total, ref_rows) = reference_aggregate(all, false)
+        assert check_against_ref(summary, exp_total, ref_rows)
+    }
+    assert saw_recursion
+}
+
+test "D24 R7: independent checker catches planted recursion double-counting bug" {
+    let stack: Vec<acore.ProfileFrame> = [
+        acore.ProfileFrame { name: "leaf", file: "a.c", line: 10 },
+        acore.ProfileFrame { name: "rec", file: "a.c", line: 20 },
+        acore.ProfileFrame { name: "rec", file: "a.c", line: 20 },
+    ]
+    let agg = acore.ProfileAggregator.new()
+    assert agg.begin_profile("cpu", "nanoseconds") == .Some(1)
+    agg.add_sample(100, stack)
+    let summary = agg.finish(.SelfFirst, 10)
+    // Good reference passes.
+    let (exp_total, good_ref) = reference_aggregate([(100, stack.clone())], false)
+    assert check_against_ref(summary, exp_total, good_ref)
+    // Planted bug (double-counting recursive frames) is caught!
+    let (bug_total, bad_ref) = reference_aggregate([(100, stack)], true)
+    assert !check_against_ref(summary, bug_total, bad_ref)
+}
+
+test "D24: time unit normalization and incompatible unit skipping" {
+    let agg = acore.ProfileAggregator.new()
+    let f = [acore.ProfileFrame { name: "work", file: "w.rs", line: 5 }]
+    let s1 = agg.begin_profile("cpu", "milliseconds") ?? 0
+    assert s1 == 1
+    agg.add_sample(5 * s1, f)
+    // Mixing microseconds normalizes everything to nanoseconds.
+    let s2 = agg.begin_profile("cpu", "microseconds") ?? 0
+    assert s2 == 1_000
+    agg.add_sample(200 * s2, f)
+    // Non-time unit is refused.
+    assert agg.begin_profile("alloc", "bytes").is_none()
+    let summary = agg.finish(.SelfFirst, 10)
+    assert summary.unit == "nanoseconds"
+    assert summary.profiles == 2
+    assert summary.total_value == 5_200_000
+    assert summary.functions[0].self_value == 5_200_000
+}
+
+test "D24 P2: bounded function table folds overflow into other_self" {
+    let agg = acore.ProfileAggregator.with_cap(3)
+    assert agg.begin_profile("cpu", "nanoseconds") == .Some(1)
+    for i in 0u64..10 {
+        agg.add_sample(10, [acore.ProfileFrame { name: "fn_$i" }])
+    }
+    let summary = agg.finish(.TotalFirst, 10)
+    assert summary.functions.len() == 3
+    assert summary.total_value == 100
+    assert summary.other_self == 70
+    assert summary.other_count == 7
+}

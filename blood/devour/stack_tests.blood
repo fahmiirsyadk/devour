@@ -1,0 +1,53 @@
+namespace devour.tests
+
+test "T2: the time of an entry is equally wide, whatever its last digits are" {
+    for (ns, want) in [(1_798_456_699_270_000_000u64, "11:18:19.270"), (1_798_456_699_000_000_000, "11:18:19.000"), (1_798_456_699_123_456_789, "11:18:19.123"), (1_798_456_699_000_001_000, "11:18:19.000"), (1_798_456_699_900_000_000, "11:18:19.900")] {
+        std.test.assert_eq("log", devour.log_row(aingest.LogEntry { time_ns: ns }).time, want)
+        std.test.assert_eq("span", devour.span_row(aingest.SpanEntry { start_ns: ns }).time, want)
+    }
+}
+
+test "T21: frames of libraries in a row are one line, and everything else stays" {
+    let node = "Error: x\n    at pay (/srv/shop/pay.js:4:2)\n    at a (/srv/shop/node_modules/k/i.js:1:1)\n    at b (node:internal/m:9)\n    at c (/srv/shop/node_modules/k/i.js:2:1)\n    at main (/srv/shop/main.js:1:1)\n    at d (node:internal/m:9)\nCaused by: y"
+    std.test.assert_eq("node", devour.fold_libraries(node, "l: show"), "Error: x\n    at pay (/srv/shop/pay.js:4:2)\n    … 3 frames in libraries (l: show)\n    at main (/srv/shop/main.js:1:1)\n    at d (node:internal/m:9)\nCaused by: y")
+    let python = "Traceback (most recent call last):\n  File \"/srv/pay.py\", line 4, in pay\n    ask()\n  File \"/usr/lib/python3/site-packages/r/api.py\", line 9, in get\n    return go(\n           ^^^\n  File \"/usr/lib/python3/site-packages/r/s.py\", line 7, in go\n    raise E\nE: no answer\n  and more"
+    std.test.assert_eq("python", devour.fold_libraries(python, "h"), "Traceback (most recent call last):\n  File \"/srv/pay.py\", line 4, in pay\n    ask()\n  … 2 frames in libraries (h)\nE: no answer\n  and more")
+    let sentry = "E: x\n    at f (a.java:3)\n        go();\n    at g (b.java:1) [library]\n    at h (b.java:2) [library]"
+    std.test.assert_eq("sentry", devour.fold_libraries(sentry, "h"), "E: x\n    at f (a.java:3)\n        go();\n    … 2 frames in libraries (h)")
+    for same in ["", "\n", "one line", "    at a (/node_modules/x.js)", "look at /node_modules/a\nand /node_modules/b", "\tat a (x.go:1)\n\tat b (y.go:2)\n"] { std.test.assert_eq("same", devour.fold_libraries(same, "h"), same) }
+}
+
+test "T21: whatever a stack trace has, no line of the application is folded away" {
+    let folded: u64 = 0
+    for seed in 0u64..500 {
+        let r = std.rand.seeded(seed)
+        let (lines, own): (Vec<str>, Vec<str>) = ([], [])
+        let frames: u64 = 0
+        let under_library = false
+        for k in 0..r.below(30) {
+            let line = match r.below(6) {
+                0 => "    at own$k (/srv/app$k.js:1)"
+                1 => "    at lib$k (/srv/node_modules/l$k.js:1)"
+                2 => "    at lib$k (m$k) [library]"
+                3 => "        code of $k"
+                4 => "Caused by: E$k"
+                _ => ""
+            }
+            let library = line.contains("lib$k ")
+            if library { frames += 1; under_library = true } else if line.starts_with("    at") || !line.starts_with("        ") { under_library = false }
+            if !library && !(line.starts_with("        ") && under_library) { own.push(line.clone()) }
+            lines.push(line)
+        }
+        let text = devour.fold_libraries(std.text.join(lines, "\n"), "h")
+        let shown = [l.clone() for l in text.split("\n")]
+        let counted: u64 = 0
+        let at: u64 = 0
+        for l in shown {
+            if at < own.len() && l == own[at] { at += 1; continue }
+            if l.contains("frames in libraries") { counted += std.num.parse_u64(l.split(" ").filter({ w => w != "" })[1]) ?? 0; folded += 1; continue }
+            if l.contains("lib") { counted += 1 }
+        }
+        if at != own.len() || counted != frames { std.test.fail_msg("seed $seed: $at of ${own.len()} lines, $counted of $frames frames\n$text"); return }
+    }
+    assert folded > 200
+}

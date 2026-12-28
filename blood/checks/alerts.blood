@@ -75,6 +75,14 @@ priv fn settings(port: u16, format: str) -> str {
     "{\"alerts\":[{\"name\":\"payment errors\",\"service\":\"pay\",\"severity\":\"error\",\"at_least\":3,\"within_seconds\":10,\"every_seconds\":1},{\"name\":\"long queue\",\"metric\":\"queue.size\",\"above\":100,\"within_seconds\":20,\"every_seconds\":1}],\"webhook\":{\"url\":\"http://127.0.0.1:$port/s3cret\",\"format\":\"$format\"},\"allow_private_addresses\":true}"
 }
 
+priv fn clock_of(minute: u64) -> str { let m = minute % 1_440; "${if m / 60 < 10 { "0" } else { "" }}${m / 60}:${if m % 60 < 10 { "0" } else { "" }}${m % 60}" }
+
+priv fn new_settings(port: u16) -> str needs { std.sys.Clock } {
+    let minute = wall_ns() / 60_000_000_000 % 1_440
+    let every = "\"within_seconds\":20,\"every_seconds\":1"
+    "{\"alerts\":[{\"name\":\"slow\",\"metric\":\"took\",\"percentile\":95,\"above\":100,$every},{\"name\":\"share\",\"metric\":\"failed\",\"divided_by\":\"asked\",\"above\":0.1,$every}],\"webhook\":{\"url\":\"http://127.0.0.1:$port/s3cret\"},\"notify\":[{\"type\":\"json\",\"name\":\"night\",\"url\":\"http://127.0.0.1:$port/s3cret\",\"quiet_hours\":[{\"from\":\"${clock_of(minute + 1_380)}\",\"until\":\"${clock_of(minute + 60)}\"}]}],\"allow_private_addresses\":true}"
+}
+
 /// The alert with this name in `devour uptime --json`.
 priv fn standing_of(program: str, folder: str, name: str) -> std.json.Value needs { std.sys.Process } fails { Failed } {
     let r = run(program, ["uptime", "--json", "--data-dir", folder.clone()], .None)?
@@ -143,6 +151,18 @@ priv fn story(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) ne
             must(all_at(incidents, "incidents", "alert") == ["long queue", "payment errors"], "W8: ${cut(std.text.show(incidents))}")?
         }
         mcp.end()?
+        std.sys.Fs.write(file, b"{\"alerts\":[{\"name\":\"cut") ?? ()
+        pause(2_500)
+        must(text_at(standing_of(program, folder, "long queue")?, "state") == "ok", "U14: a wrong file ended the alerts")?
+        std.sys.Fs.write(file, std.bytes.of_str(new_settings(port))) ?? ()
+        let now = wall_ns()
+        let took = "{\"name\":\"took\",\"unit\":\"ms\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[{\"startTimeUnixNano\":\"${now - 5_000_000_000}\",\"timeUnixNano\":\"$now\",\"count\":\"20\",\"sum\":4000,\"explicitBounds\":[100,500],\"bucketCounts\":[\"2\",\"18\",\"0\"]}]}}"
+        s.send("/v1/metrics", metrics("shop", [took, metric("failed", "", .Some(1), [(now - 10_000_000_000, 0), (now, 5)]), metric("asked", "", .Some(1), [(now - 10_000_000_000, 0), (now, 10)])]))?
+        let reasons = [text_at(parsed(body)?, "reason") for body in hook_has(hook, 7, 8_000)?[5..7]]
+        reasons.sort()
+        must(reasons == ["0.5 above 0.1 (shop, failed / asked)", "p95 500 ms above 100 (shop)"], "W12 W13: ${std.text.show(reasons)}")?
+        pause(1_500)
+        must(hook_count(hook) == 7, "N10: a destination was told in its quiet hours")?
     }
     s.end()?
     for e in std.sys.Fs.list(folder) ?? [] {

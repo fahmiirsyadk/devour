@@ -80,6 +80,7 @@ priv fn patterns_document(o: ReadOptions) -> std.bytes.Bytes needs { std.sys.Fs,
 priv fn patterns_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     for a in args { if a == "--help" { say(PATTERNS_HELP.trim_end()); return 0 } }
     let o = try { parse_read(args, .Logs, wall_now())? } catch { e => { std.sys.Stdio.eprintln("devour patterns: ${e.message}\nRun `devour patterns --help`."); return 2 } }
+    if no_folder("patterns", o.data_dir) { return 1 }
     let has_limit = false
     for a in args { if a == "--limit" { has_limit = true } }
     if !has_limit { o.limit = PATTERNS_DEFAULT_LIMIT }

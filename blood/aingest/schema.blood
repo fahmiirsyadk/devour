@@ -9,6 +9,7 @@ namespace aingest
 priv enum Kind {
     /// Integer or enum, stored as a varint.
     Int,
+    Signed,
     Bool,
     /// Integer in 8 or 4 bytes.
     Fixed64,
@@ -59,6 +60,20 @@ priv enum Msg {
     SummaryPoint,
     Quantile,
     Exemplar,
+    Profiles,
+    ProfilesDictionary,
+    ResourceProfiles,
+    ScopeProfiles,
+    Profile,
+    ValueType,
+    Sample,
+    Mapping,
+    Stack,
+    Location,
+    Line,
+    Function,
+    ProfileLink,
+    KeyValueAndUnit,
 }
 
 /// One field of message `of`.
@@ -79,7 +94,7 @@ priv struct Shape {
 }
 
 /// All fields, grouped by message.
-priv const FIELDS: [Field; 151] = [
+priv const FIELDS: [Field; 206] = [
     Field { of: .Traces, number: 1, json: "resourceSpans", kind: .Message { of: .ResourceSpans }, repeated: true },
     Field { of: .Logs, number: 1, json: "resourceLogs", kind: .Message { of: .ResourceLogs }, repeated: true },
     Field { of: .Metrics, number: 1, json: "resourceMetrics", kind: .Message { of: .ResourceMetrics }, repeated: true },
@@ -205,7 +220,7 @@ priv const FIELDS: [Field; 151] = [
     Field { of: .ExponentialPoint, number: 3, json: "timeUnixNano", kind: .Fixed64 },
     Field { of: .ExponentialPoint, number: 4, json: "count", kind: .Fixed64 },
     Field { of: .ExponentialPoint, number: 5, json: "sum", kind: .Double },
-    Field { of: .ExponentialPoint, number: 6, json: "scale", kind: .Int },
+    Field { of: .ExponentialPoint, number: 6, json: "scale", kind: .Signed },
     Field { of: .ExponentialPoint, number: 7, json: "zeroCount", kind: .Fixed64 },
     Field { of: .ExponentialPoint, number: 8, json: "positive", kind: .Message { of: .Buckets } },
     Field { of: .ExponentialPoint, number: 9, json: "negative", kind: .Message { of: .Buckets } },
@@ -214,7 +229,7 @@ priv const FIELDS: [Field; 151] = [
     Field { of: .ExponentialPoint, number: 12, json: "min", kind: .Double },
     Field { of: .ExponentialPoint, number: 13, json: "max", kind: .Double },
     Field { of: .ExponentialPoint, number: 14, json: "zeroThreshold", kind: .Double },
-    Field { of: .Buckets, number: 1, json: "offset", kind: .Int },
+    Field { of: .Buckets, number: 1, json: "offset", kind: .Signed },
     Field { of: .Buckets, number: 2, json: "bucketCounts", kind: .Int, repeated: true },
     Field { of: .SummaryPoint, number: 2, json: "startTimeUnixNano", kind: .Fixed64 },
     Field { of: .SummaryPoint, number: 3, json: "timeUnixNano", kind: .Fixed64 },
@@ -231,11 +246,66 @@ priv const FIELDS: [Field; 151] = [
     Field { of: .Exemplar, number: 5, json: "traceId", kind: .Id },
     Field { of: .Exemplar, number: 6, json: "asInt", kind: .Fixed64 },
     Field { of: .Exemplar, number: 7, json: "filteredAttributes", kind: .Message { of: .KeyValue }, repeated: true },
+    Field { of: .Profiles, number: 1, json: "resourceProfiles", kind: .Message { of: .ResourceProfiles }, repeated: true },
+    Field { of: .Profiles, number: 2, json: "dictionary", kind: .Message { of: .ProfilesDictionary } },
+    Field { of: .ProfilesDictionary, number: 1, json: "mappingTable", kind: .Message { of: .Mapping }, repeated: true },
+    Field { of: .ProfilesDictionary, number: 2, json: "locationTable", kind: .Message { of: .Location }, repeated: true },
+    Field { of: .ProfilesDictionary, number: 3, json: "functionTable", kind: .Message { of: .Function }, repeated: true },
+    Field { of: .ProfilesDictionary, number: 4, json: "linkTable", kind: .Message { of: .ProfileLink }, repeated: true },
+    Field { of: .ProfilesDictionary, number: 5, json: "stringTable", kind: .Text, repeated: true },
+    Field { of: .ProfilesDictionary, number: 6, json: "attributeTable", kind: .Message { of: .KeyValueAndUnit }, repeated: true },
+    Field { of: .ProfilesDictionary, number: 7, json: "stackTable", kind: .Message { of: .Stack }, repeated: true },
+    Field { of: .ResourceProfiles, number: 1, json: "resource", kind: .Message { of: .Resource } },
+    Field { of: .ResourceProfiles, number: 2, json: "scopeProfiles", kind: .Message { of: .ScopeProfiles }, repeated: true },
+    Field { of: .ResourceProfiles, number: 3, json: "schemaUrl", kind: .Text },
+    Field { of: .ScopeProfiles, number: 1, json: "scope", kind: .Message { of: .Scope } },
+    Field { of: .ScopeProfiles, number: 2, json: "profiles", kind: .Message { of: .Profile }, repeated: true },
+    Field { of: .ScopeProfiles, number: 3, json: "schemaUrl", kind: .Text },
+    Field { of: .Profile, number: 1, json: "sampleType", kind: .Message { of: .ValueType } },
+    Field { of: .Profile, number: 2, json: "samples", kind: .Message { of: .Sample }, repeated: true },
+    Field { of: .Profile, number: 3, json: "timeUnixNano", kind: .Fixed64 },
+    Field { of: .Profile, number: 4, json: "durationNano", kind: .Int },
+    Field { of: .Profile, number: 5, json: "periodType", kind: .Message { of: .ValueType } },
+    Field { of: .Profile, number: 6, json: "period", kind: .Int },
+    Field { of: .Profile, number: 7, json: "profileId", kind: .Id },
+    Field { of: .Profile, number: 8, json: "droppedAttributesCount", kind: .Int },
+    Field { of: .Profile, number: 9, json: "originalPayloadFormat", kind: .Text },
+    Field { of: .Profile, number: 10, json: "originalPayload", kind: .Bytes },
+    Field { of: .Profile, number: 11, json: "attributeIndices", kind: .Int, repeated: true },
+    Field { of: .ValueType, number: 1, json: "typeStrindex", kind: .Int },
+    Field { of: .ValueType, number: 2, json: "unitStrindex", kind: .Int },
+    Field { of: .Sample, number: 1, json: "stackIndex", kind: .Int },
+    Field { of: .Sample, number: 2, json: "attributeIndices", kind: .Int, repeated: true },
+    Field { of: .Sample, number: 3, json: "linkIndex", kind: .Int },
+    Field { of: .Sample, number: 4, json: "values", kind: .Int, repeated: true },
+    Field { of: .Sample, number: 5, json: "timestampsUnixNano", kind: .Fixed64, repeated: true },
+    Field { of: .Mapping, number: 1, json: "memoryStart", kind: .Int },
+    Field { of: .Mapping, number: 2, json: "memoryLimit", kind: .Int },
+    Field { of: .Mapping, number: 3, json: "fileOffset", kind: .Int },
+    Field { of: .Mapping, number: 4, json: "filenameStrindex", kind: .Int },
+    Field { of: .Mapping, number: 5, json: "attributeIndices", kind: .Int, repeated: true },
+    Field { of: .Stack, number: 1, json: "locationIndices", kind: .Int, repeated: true },
+    Field { of: .Location, number: 1, json: "mappingIndex", kind: .Int },
+    Field { of: .Location, number: 2, json: "address", kind: .Int },
+    Field { of: .Location, number: 3, json: "lines", kind: .Message { of: .Line }, repeated: true },
+    Field { of: .Location, number: 4, json: "attributeIndices", kind: .Int, repeated: true },
+    Field { of: .Line, number: 1, json: "functionIndex", kind: .Int },
+    Field { of: .Line, number: 2, json: "line", kind: .Int },
+    Field { of: .Line, number: 3, json: "column", kind: .Int },
+    Field { of: .Function, number: 1, json: "nameStrindex", kind: .Int },
+    Field { of: .Function, number: 2, json: "systemNameStrindex", kind: .Int },
+    Field { of: .Function, number: 3, json: "filenameStrindex", kind: .Int },
+    Field { of: .Function, number: 4, json: "startLine", kind: .Int },
+    Field { of: .ProfileLink, number: 1, json: "traceId", kind: .Id },
+    Field { of: .ProfileLink, number: 2, json: "spanId", kind: .Id },
+    Field { of: .KeyValueAndUnit, number: 1, json: "keyStrindex", kind: .Int },
+    Field { of: .KeyValueAndUnit, number: 2, json: "value", kind: .Message { of: .AnyValue } },
+    Field { of: .KeyValueAndUnit, number: 3, json: "unitStrindex", kind: .Int },
 ]
 
 /// Where the fields of each message start in `FIELDS`. A test compares this
 /// with the table.
-priv const START: [u8; 35] = [0, 1, 2, 3, 11, 12, 13, 16, 20, 24, 27, 30, 33, 49, 53, 59, 61, 64, 67, 78, 81, 84, 93, 94, 97, 99, 101, 102, 109, 120, 134, 136, 143, 145, 151]
+priv const START: [u16; 49] = [0, 1, 2, 3, 11, 12, 13, 16, 20, 24, 27, 30, 33, 49, 53, 59, 61, 64, 67, 78, 81, 84, 93, 94, 97, 99, 101, 102, 109, 120, 134, 136, 143, 145, 151, 153, 160, 163, 166, 177, 179, 184, 189, 190, 194, 197, 201, 203, 206]
 
 /// The position of `m` in `START`.
 priv fn msg_index(m: Msg) -> u64 {
@@ -274,6 +344,20 @@ priv fn msg_index(m: Msg) -> u64 {
         .SummaryPoint => 31,
         .Quantile => 32,
         .Exemplar => 33,
+        .Profiles => 34,
+        .ProfilesDictionary => 35,
+        .ResourceProfiles => 36,
+        .ScopeProfiles => 37,
+        .Profile => 38,
+        .ValueType => 39,
+        .Sample => 40,
+        .Mapping => 41,
+        .Stack => 42,
+        .Location => 43,
+        .Line => 44,
+        .Function => 45,
+        .ProfileLink => 46,
+        .KeyValueAndUnit => 47,
     }
 }
 

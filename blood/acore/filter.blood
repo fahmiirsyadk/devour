@@ -32,6 +32,6 @@ pub fn IngestFilter.keep(f: IngestFilter, signal: Signal, note: Note, key: u64) 
             let bucket = (z ^ (z >> 31)) % 100
             bucket < f.trace_sample_pct
         }
-        .Metrics => true,
+        .Metrics | .Profiles => true,
     }
 }

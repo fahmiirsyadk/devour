@@ -83,6 +83,7 @@ priv fn deploys_document(o: ReadOptions) -> std.bytes.Bytes needs { std.sys.Fs, 
 priv fn deploys_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     for a in args { if a == "--help" { say(DEPLOYS_HELP.trim_end()); return 0 } }
     let o = try { parse_read(args, .Services, wall_now())? } catch { e => { std.sys.Stdio.eprintln("devour deploys: ${e.message}\nRun `devour deploys --help`."); return 2 } }
+    if no_folder("deploys", o.data_dir) { return 1 }
     try { show_deploys(o, json)? } catch { e => { std.sys.Stdio.eprintln("devour deploys: ${e.message()}"); 1 } }
 }
 

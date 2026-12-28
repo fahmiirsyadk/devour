@@ -1,0 +1,57 @@
+namespace devour.tests
+
+priv fn as_asked(words: str) -> str { std.text.join(devour.asked([w.clone() for w in words.split(" ") if w != ""]), " ") }
+
+test "J1: every way to ask for help is one of two" {
+    for (given, want) in [("", "help"), ("--help", "help"), ("-h", "help"), ("-h errors", "help"), ("help", "help"), ("help errors", "errors --help"), ("help errors --json", "errors --help"), ("errors -h", "errors --help"), ("errors --help", "errors --help"),
+        ("help --json", "help --json"), ("--version", "version"), ("--version --json", "version --json"), ("logs --contains -h", "logs --contains -h"), ("logs --limit 3", "logs --limit 3"), ("nonsense", "nonsense")] {
+        assert as_asked(given) == want
+    }
+}
+
+test "J3: the guide is short, and its settings are good" {
+    assert devour.GUIDE.len() <= 6_144
+    let from = devour.GUIDE.find("    {\n") ?? { assert false; return }
+    let to = devour.GUIDE.find("    }\n\n") ?? { assert false; return }
+    let config = try { awatch.Config.parse(std.bytes.of_str(devour.GUIDE[from..to + 5]))? } catch { _ => { assert false; return } }
+    assert config.targets.len() == 1 && config.alerts.len() == 2 && config.destinations.len() == 1
+}
+
+test "J5: the key of the usual variable, as SDKs read it" {
+    for (given, want) in [("authorization=Bearer%20abc", "Bearer abc"), ("Authorization=Bearer abc", "Bearer abc"), (" x=1 , AUTHORIZATION = Basic%20YTpi ,y=2", "Basic YTpi"), ("authorization=a=b%3D", "a=b="), ("authorization=100%", "100%"), ("authorization=%2", "%2"), ("authorization=%zz%41", "%zzA")] {
+        assert devour.key_in(given) == .Some(want.clone())
+    }
+    for none in ["", "authorization", "authorization=", "authorization=%20", "x-authorization=a", "bearer=a", ",,="] { assert devour.key_in(none) is .None }
+}
+
+test "J5: a name and password in the address are not shown" {
+    for (given, want) in [("http://127.0.0.1:4318", "http://127.0.0.1:4318"), ("http://me:s3cret@host:1/x@y", "http://host:1/x@y"), ("https://s3@cret@host", "https://host"), ("http://", "http://"), ("host:1", "host:1"), ("http://a\u{1b}[2J", "http://a\\u001b[2J")] {
+        assert devour.shown_url(given) == want
+    }
+}
+
+test "J4: what each answer means, and what to run next" {
+    let media = "{\"message\":\"${aingest.WRONG_MEDIA}\"}"
+    let wrong = "{\"message\":\"${aingest.WRONG_KEY}\"}"
+    let cases: Vec<(bool, u16, str, str)> = [(false, 415, media.clone(), "server+ key+"), (true, 415, media.clone(), "server+ key+"), (false, 401, wrong.clone(), "server+ key-"), (true, 401, wrong, "server+ key-"),
+        (true, 415, "no", "server-"), (true, 401, "no", "server-"), (false, 200, media, "server-"), (false, 404, "", "server-"), (false, 200, "", "server-")]
+    for (has_key, status, body, want) in cases {
+        let all = devour.judge("http://me:s3cret@h:1", has_key, .Came { status, body: body.clone() })
+        assert std.text.join(["${f.name}${if f.good() { "+" } else { "-" }}" for f in all], " ") == want
+        assert !devour.findings_text(all).contains("s3cret")
+    }
+    let none = devour.judge("http://h:1", false, .Nothing { why: "no connection" })
+    assert none.len() == 1 && !none[0].good() && none[0].found == "http://h:1: no connection" && none[0].next.contains("devour serve")
+}
+
+test "J4: the text and the JSON say the same" {
+    let all: Vec<devour.Finding> = [devour.Finding { name: "server", found: "a \"b\"" }, devour.Finding { name: "key", found: "c", next: "d" }]
+    assert devour.findings_text(all) == "ok       server  a \"b\"\nPROBLEM  key     c\n                 next: d\n"
+    assert devour.findings_json(all) == "{\"ok\":false,\"checks\":[{\"name\":\"server\",\"ok\":true,\"found\":\"a \\\"b\\\"\",\"next\":\"\"},{\"name\":\"key\",\"ok\":false,\"found\":\"c\",\"next\":\"d\"}]}\n"
+    assert devour.findings_json([all[0].clone()]).starts_with("{\"ok\":true,")
+}
+
+test "J4: many services are not all listed" {
+    assert devour.names_of(["a", "b"]) == "a, b"
+    assert devour.names_of(["a", "b", "c", "d", "e", "f", "g"]) == "a, b, c, d, e and 2 more"
+}

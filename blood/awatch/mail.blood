@@ -23,7 +23,7 @@ pub struct Mail {
 }
 
 @derive(Copy, std.Eq, std.Show)
-priv enum Stage { Greeting, Hello, StartTls, Login, From, To { n: u64 }, Data, Text }
+priv enum Stage { Greeting, Hello, StartTls, Login, LoginName, LoginWord, From, To { n: u64 }, Data, Text }
 
 /// What to do next.
 @derive(std.Eq, std.Show)
@@ -64,11 +64,22 @@ pub fn Letter.answer(mut l: Letter, code: u32, lines: Vec<str>) -> Turn {
             let .Some((user, password)) = l.mail.login.clone() else { return l.begin() }
             // Settings with a password and without TLS are refused before (C18).
             if !l.secure { return .Failed("internal: no TLS for the password") }
-            if !offers(lines, "AUTH", "PLAIN") { return .Failed("the mail server does not offer AUTH PLAIN") }
+            if !offers(lines, "AUTH", "PLAIN") {
+                if !offers(lines, "AUTH", "LOGIN") { return .Failed("the mail server offers neither AUTH PLAIN nor AUTH LOGIN") }
+                l.stage = .LoginName
+                return .Say("AUTH LOGIN\r\n")
+            }
             l.stage = .Login
             .Say("AUTH PLAIN ${std.enc.base64_str(std.bytes.of_str("\u{0}$user\u{0}$password"), .Standard)}\r\n")
         }
         .StartTls => if code == 220 { .StartTls } else { .Failed("the mail server refused STARTTLS with $code") }
+        .LoginName | .LoginWord => {
+            let .Some((user, password)) = l.mail.login.clone() else { return .Failed("internal: no login") }
+            if code != 334 { return .Failed("the mail server refused the login with $code") }
+            let first = l.stage is .LoginName
+            l.stage = if first { .LoginWord } else { .Login }
+            .Say("${std.enc.base64_str(std.bytes.of_str(if first { user } else { password }), .Standard)}\r\n")
+        }
         .Login => if code == 235 { l.begin() } else { .Failed("the mail server refused the login with $code") }
         .From => if code == 250 { l.recipient(0) } else { .Failed("the mail server refused the sender with $code") }
         .To { n } => {

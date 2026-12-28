@@ -1,0 +1,102 @@
+namespace devour.tests
+
+priv fn sent_point(name: str, host: str, route: str, kind: aingest.MetricType, at: u64, start: u64, v: f64, delta: bool) -> aingest.PointEntry {
+    aingest.PointEntry { name: name.clone(), service: "shop", kind, monotonic: kind is .Sum, temporality: if kind is .Gauge { .Unset } else if delta { .Delta } else { .Cumulative }, time_ns: at * S, start_ns: start * S, value: .Some(aingest.float_value(v)), number: v,
+        attributes: [aingest.Attribute { key: "host", value: aingest.AttributeValue { text: host.clone(), quoted: true } }, aingest.Attribute { key: "route", value: aingest.AttributeValue { text: route.clone(), quoted: true } }] }
+}
+
+priv fn series_from(points: Vec<aingest.PointEntry>) -> devour.Series {
+    let n = points.len()
+    let s = devour.Series.new(points[n - 1])
+    for i in 1..n { s.add(points[n - 1 - i], 240) }
+    s
+}
+
+test "D23: gauges, rates, deltas and histograms are added up by an attribute" {
+    let gauges = [series_from([sent_point("mem", h, r, .Gauge, 10, 0, 1.0, false), sent_point("mem", h, r, .Gauge, 20, 0, v, false)]) for (h, r, v) in [("a", "/x", 3.0f64), ("b", "/x", 4.0f64), ("c", "/y", 10.0f64)]]
+    let all = devour.sum_series(gauges, [])
+    assert all.len() == 1 && all[0].added == 3 && all[0].now() == .Some(17.0) && all[0].plotted() == "value" && all[0].newest.attributes.is_empty()
+    let by = devour.sum_series(gauges, ["route"])
+    assert by.len() == 2 && by[0].now() == .Some(7.0) && by[1].now() == .Some(10.0) && by[0].newest.attributes[0].value.text == "/x"
+    assert devour.sum_series(gauges, ["host", "route"]).len() == 3 && devour.sum_series(gauges, ["nothing"]).len() == 1
+    let rates = [series_from([sent_point("n", "h$i", "/", .Sum, 10, 5, 100.0, false), sent_point("n", "h$i", "/", .Sum, 20, 5, 100.0 + (i + 1).to_f64() * 10.0, false)]) for i in 0u64..3]
+    let sum = devour.sum_series(rates, [])[0].clone()
+    assert sum.now() == .Some(6.0) && sum.plotted() == "per second" && sum.per_second() is .None
+    let deltas = [series_from([sent_point("d", "h$i", "/", .Sum, 10 * (k + 1), 10 * k, 20.0, true) for k in 0u64..4]) for i in 0u64..2]
+    let drawn = devour.sum_series(deltas, [])[0].plot()
+    assert drawn.len() == 4
+    for (_, v) in drawn { assert v == .Some(4.0) }
+    let alone = devour.sum_series([series_from([sent_point("d", h, "/", .Sum, at, at - long, 10.0, true)]) for (h, at, long) in [("a", 100u64, 5u64), ("b", 100, 5), ("c", 100, 10)]], [])
+    assert alone[0].now() == .Some(5.0)
+    let far = devour.sum_series([series_from([sent_point("mem", "a", "/", .Gauge, 1_000, 0, 1.0, false)]), series_from([sent_point("mem", "b", "/", .Gauge, 600, 0, 5.0, false)])], [])
+    assert far[0].now() == .Some(1.0)
+}
+
+test "D23 D10: percentiles of added up histograms are the bounds of all values" {
+    for seed in 0u64..200 {
+        let r = std.rand.seeded(seed)
+        let values: Vec<f64> = []
+        let many: Vec<devour.Series> = []
+        for i in 0..1 + r.below(5) {
+            let bounds: Vec<f64> = if r.below(2) == 0 { [1.0, 10.0, 100.0] } else { [5.0, 10.0, 50.0] }
+            let e = sent_point("took", "h$i", "/", .Histogram, 10, 0, 0.0, true)
+            e.bounds = bounds.clone()
+            e.counts = [0, 0, 0, 0]
+            for _ in 0..r.below(30) {
+                let v = r.below(200).to_f64()
+                values.push(v)
+                let at: u64 = 3
+                for k in 0u64..3 { if v <= bounds[2 - k] { at = 2 - k } }
+                e.counts[at] += 1
+                e.count += 1
+                e.sum = .Some((e.sum ?? 0.0) + v)
+            }
+            many.push(series_from([e]))
+        }
+        let got = devour.sum_series(many, [])[0].newest.clone()
+        let sum: f64 = 0.0
+        for v in values { sum += v }
+        assert got.count == values.len() && got.sum == .Some(sum)
+        values.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        for part in [0.5f64, 0.95] {
+            if values.is_empty() { continue }
+            let right = values[std.num.max(std.f64.ceil(part * values.len().to_f64()).to_u64(), 1) - 1]
+            if got.at_most(part) is .Some(b) && b < right { std.test.fail_msg("seed $seed: p$part is $right, and not at most $b"); return }
+        }
+    }
+}
+
+test "T11: more points than fit are thinned out, and the whole time stays" {
+    let s = devour.Series.new(sent_point("mem", "a", "/", .Gauge, 10_000, 0, 1.0, false))
+    for i in 1u64..5_000 { s.add(sent_point("mem", "a", "/", .Gauge, 10_000 - i, 0, i.to_f64(), false), 240) }
+    let plot = s.plot()
+    assert plot.len() >= 120 && plot.len() <= 240 && plot[plot.len() - 1].0 == 10_000 * S && plot[0].0 < 5_100 * S
+    let gaps: Vec<u64> = [plot[i].0 - plot[i - 1].0 for i in 2..plot.len() - 1]
+    for g in gaps { assert g == gaps[0] }
+}
+
+test "T11 D23: adding up and the trace of a metric in the terminal" {
+    let t = devour.Tui.new(140, 40)
+    let _ = t.on_key('3', false)
+    let e = sent_point("took", "a", "/", .Gauge, 20, 0, 3.0, false)
+    e.exemplar = .Some(aingest.Exemplar { time_ns: 5, value: 1.0, trace_id: "0af7651916cd43dd8448eb211c80319c", span_id: "b7ad6b7169203331" })
+    t.show_metrics([devour.Series.new(e)])
+    assert t.on_key(terminal.KEY_ENTER, false) is .Nothing
+    assert t.on_key(terminal.KEY_ENTER, false) is .OpenTrace { id } && id == "0af7651916cd43dd8448eb211c80319c"
+    let _ = t.on_key(terminal.KEY_ESCAPE, false)
+    assert !t.added_up && t.on_key('a', false) is .Reload && t.added_up
+    t.show_metrics(devour.sum_series([devour.Series.new(e), devour.Series.new(sent_point("took", "b", "/", .Gauge, 20, 0, 4.0, false))], []))
+    assert has(screen(mut t, 140, 40), "every series") && has(screen(mut t, 140, 40), "2 series added up")
+    for cols in [40u64, 90, 200] { for rows in [8u64, 24, 60] { for l in screen(mut t, cols, rows) { assert l.str_width() <= cols } } }
+}
+
+test "D2: every event and link of a span, and the first exception as attributes" {
+    let text = "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"name\":\"s\",\"startTimeUnixNano\":\"1000\",\"endTimeUnixNano\":\"9000\",\"events\":[{\"name\":\"cache.miss\",\"timeUnixNano\":\"3000\",\"attributes\":[{\"key\":\"key\",\"value\":{\"intValue\":\"7\"}}]},{\"name\":\"exception\",\"timeUnixNano\":\"4000\",\"attributes\":[{\"key\":\"exception.type\",\"value\":{\"stringValue\":\"A\"}}]},{\"name\":\"exception\",\"timeUnixNano\":\"5000\",\"attributes\":[{\"key\":\"exception.type\",\"value\":{\"stringValue\":\"B\"}}]}],\"links\":[{\"traceId\":\"0af7651916cd43dd8448eb211c80319c\",\"spanId\":\"b7ad6b7169203331\",\"attributes\":[{\"key\":\"why\",\"value\":{\"stringValue\":\"batch\"}}]}]}]}]}]}"
+    let e = aingest.read_spans(.Json, std.bytes.of_str(text), aingest.Filter {})?[0].clone()
+    assert e.attributes.len() == 1 && e.attributes[0].value.text == "A"
+    assert [v.name.clone() for v in e.events] == ["cache.miss", "exception"] && e.events[0].time_ns == 3_000 && e.events[1].attributes[0].value.text == "B"
+    assert e.links.len() == 1 && e.links[0].trace_id == "0af7651916cd43dd8448eb211c80319c" && e.links[0].attributes[0].value.text == "batch"
+    let row = devour.span_row(e)
+    let said = ["$name=$value" for (name, value) in row.fields if name == "event" || name == "link"]
+    assert said == ["event=+2 us cache.miss key=7", "event=+4 us exception exception.type=B", "link=trace 0af7651916cd43dd8448eb211c80319c span b7ad6b7169203331 why=batch"]
+}

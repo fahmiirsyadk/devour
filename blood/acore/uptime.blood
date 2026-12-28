@@ -42,6 +42,7 @@ pub struct Pause {
     pub check: Option<str>,
     pub from: Millis,
     pub until: Millis,
+    pub to: Option<str> = .None,
 }
 
 /// A clock from before its beginning is wrong, and then it does not hold (N9).
@@ -199,12 +200,12 @@ pub fn UptimeBook.pause(mut b: UptimeBook, move pauses: Vec<Pause>, now: Millis)
 /// be stored before it is, or a restart would take it for something that nobody heard of.
 pub fn UptimeBook.release(mut b: UptimeBook, now: Millis) {
     for i in 0..b.notices.len() {
-        if b.notices[i].held && !b.is_held(b.notices[i].check, now) { b.notices[i].held = false; b.notices_changed = true }
+        if b.notices[i].held && !b.is_held(b.notices[i].check, b.notices[i].to, now) { b.notices[i].held = false; b.notices_changed = true }
     }
 }
 
-priv fn UptimeBook.is_held(b: UptimeBook, check: str, now: Millis) -> bool {
-    for p in b.pauses { if p.holds(check, now) { return true } }
+priv fn UptimeBook.is_held(b: UptimeBook, check: str, to: str, now: Millis) -> bool {
+    for p in b.pauses { if p.holds(check, now) && !(p.to is .Some(only) && only != to) { return true } }
     false
 }
 
@@ -266,8 +267,8 @@ priv fn UptimeBook.remember(mut b: UptimeBook, move i: Incident) {
 
 /// An incident that was held back from its beginning to its end is not told (N8).
 priv fn UptimeBook.tell_all(mut b: UptimeBook, n: Notice) {
-    let held = b.is_held(n.check, n.at())
     for to in b.destinations.clone() {
+        let held = b.is_held(n.check, to, n.at())
         if held && n.until.is_some() && b.forget(n, to) { continue }
         b.tell(Notice { to: to.clone(), held, ..n.clone() })
     }
@@ -301,7 +302,7 @@ priv fn UptimeBook.tell(mut b: UptimeBook, move n: Notice) {
 pub fn UptimeBook.next_for(b: UptimeBook, to: str, now: Millis) -> Option<Notice> {
     for i in 0..b.notices.len() {
         let n = b.notices[i].clone()
-        if n.to != to || n.held || b.is_held(n.check, now) { continue }
+        if n.to != to || n.held || b.is_held(n.check, to, now) { continue }
         return .Some(n)
     }
     .None

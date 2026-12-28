@@ -1,0 +1,110 @@
+namespace devour
+
+priv const STALE_NS: u64 = 300_000_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+
+priv fn value_of_key(e: aingest.PointEntry, key: str) -> str { for a in e.attributes { if a.key == key { return a.value.text.clone() } }; "" }
+
+pub fn sum_series(all: Vec<Series>, by: Vec<str>) -> Vec<Series> {
+    let keys: Vec<(str, u64)> = []
+    for i in 0..all.len() {
+        let e = all[i].newest.clone()
+        let words: Vec<str> = [e.name.clone(), e.service.clone(), e.environment.clone(), e.kind.text(), e.unit.clone(), "${e.monotonic}", e.temporality.text()]
+        for key in by { words.push(value_of_key(e, key)) }
+        keys.push((str_list_json(words), i))
+    }
+    keys.sort()
+    let out: Vec<Series> = []
+    let from: u64 = 0
+    while from < keys.len() {
+        let to = from
+        while to < keys.len() && keys[to].0 == keys[from].0 { to += 1 }
+        out.push(total([all[keys[k].1].clone() for k in from..to], by))
+        from = to
+    }
+    out
+}
+
+priv fn total(members: Vec<Series>, by: Vec<str>) -> Series {
+    let first = members[0].newest.clone()
+    let counted = counts_values(first)
+    let pieces = counted || (grows(first) && is_delta(first) == .Some(true))
+    let plots = [if pieces { [] } else { s.plot() } for s in members]
+    let parts = [if pieces { s.pieces() } else { [] } for s in members]
+    let (begin, end, step) = (std.u64.MAX, 0u64, SECOND_NS)
+    for s in members {
+        let times = [x.time_ns for x in s.in_order()]
+        let (a, b) = (times[0], times[times.len() - 1])
+        begin = std.num.min(begin, a)
+        end = std.num.max(end, b)
+        if times.len() > 1 { step = std.num.max(step, (b - a) / (times.len() - 1)) }
+    }
+    let ticks = std.num.min(HISTORY, (end - begin) / step + 1)
+    let e = aingest.PointEntry { time_ns: end, start_ns: end.saturating_sub(step), service: first.service.clone(), environment: first.environment.clone(), name: first.name.clone(), unit: first.unit.clone(), description: first.description.clone() }
+    for key in by { let value = value_of_key(first, key); if value != "" { e.attributes.push(aingest.Attribute { key: key.clone(), value: aingest.AttributeValue { text: value, quoted: true } }) } }
+    let samples: Vec<Sample> = []
+    for k in 0..ticks {
+        let at = end - k * step
+        let after = at.saturating_sub(step)
+        let (sum, count, known) = (0.0f64, 0u64, false)
+        for all in parts {
+            for p in all {
+                let whole = p.to > after && p.to <= at
+                if counted || p.from == 0 || p.from >= p.to { if whole { sum += p.amount; count += p.count; known = true }; continue }
+                let (a, b) = (std.num.max(p.from, after), std.num.min(p.to, at))
+                if b > a { sum += p.amount * ((b - a).to_f64() / (p.to - p.from).to_f64()); known = true }
+            }
+        }
+        for all in plots {
+            let last: Option<f64> = .None
+            for (t, v) in all { if t <= at && t + std.num.max(STALE_NS, 2 * step) > at { last = v } }
+            if last is .Some(v) { sum += v; known = true }
+        }
+        if pieces && !counted { sum = sum / (step.to_f64() / 1_000_000_000.0) }
+        samples.push(Sample { time_ns: at, start_ns: after, has: known, number: sum, count, sum })
+    }
+    if counted { merge_counts(members, end, step, mut e) } else if samples[0].has { e.number = samples[0].number; e.value = .Some(aingest.float_value(e.number)) }
+    Series { newest: e, samples, label: if counted { "average" } else if grows(first) { "per second" } else { "value" }, added: members.len(), rates: grows(first) }
+}
+
+priv struct Slice { priv from: u64, priv to: u64, priv amount: f64, priv count: u64 }
+
+priv fn Series.pieces(s: Series) -> Vec<Slice> {
+    let all = s.in_order()
+    let delta = is_delta(s.newest) ?? { return [] }
+    let counted = counts_values(s.newest)
+    let out: Vec<Slice> = []
+    for i in 0..all.len() {
+        let x = all[i]
+        if !x.has { continue }
+        if delta { out.push(Slice { from: x.start_ns, to: x.time_ns, amount: if counted { x.sum } else { x.number }, count: if counted { x.count } else { 1 } }); continue }
+        if i == 0 || all[i - 1].start_ns != x.start_ns || x.count < all[i - 1].count { continue }
+        out.push(Slice { from: all[i - 1].time_ns, to: x.time_ns, amount: x.sum - all[i - 1].sum, count: x.count - all[i - 1].count })
+    }
+    out
+}
+
+priv fn merge_counts(members: Vec<Series>, end: u64, step: u64, mut e: aingest.PointEntry) {
+    e.kind = .Histogram
+    e.temporality = .Delta
+    let (sum, above) = (0.0f64, 0u64)
+    let pairs: Vec<(f64, u64)> = []
+    for s in members {
+        let x = s.newest.clone()
+        if x.time_ns + std.num.max(STALE_NS, 2 * step) <= end { continue }
+        e.count += x.count
+        sum += x.sum ?? 0.0
+        if x.min is .Some(v) && (e.min is .None || v < (e.min ?? v)) { e.min = .Some(v) }
+        if x.max is .Some(v) && (e.max is .None || v > (e.max ?? v)) { e.max = .Some(v) }
+        if x.counts.len() != x.bounds.len() + 1 { continue }
+        for i in 0..x.bounds.len() { if x.counts[i] > 0 { pairs.push((x.bounds[i], x.counts[i])) } }
+        above += x.counts[x.bounds.len()]
+    }
+    e.sum = .Some(sum)
+    pairs.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    for (bound, n) in pairs {
+        let last = e.bounds.len()
+        if last > 0 && e.bounds[last - 1] == bound { e.counts[last - 1] += n } else { e.bounds.push(bound); e.counts.push(n) }
+    }
+    if !e.bounds.is_empty() || above > 0 { e.counts.push(above) }
+}

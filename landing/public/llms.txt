@@ -19,6 +19,15 @@ curl -fsSL https://github.com/fahmiirsyadk/devour/releases/latest/download/insta
 
 Supported prebuilt binaries: Linux `x86_64` (static musl, no AVX2 required), Linux `arm64` (static musl), and macOS `arm64` (Apple Silicon).
 
+## Set it up without this page
+
+The program has its own guide, which always fits its version: how to run it as a service, send data, check that it arrives, and find errors.
+
+```bash
+devour guide          # Everything an agent needs, in one text
+devour doctor --send  # Is the server up, does the key fit, does data arrive? Says what to run next
+```
+
 ## Quick Start
 
 ```bash
@@ -30,10 +39,12 @@ devour mcp            # Read-only MCP server over stdio (or --port for Streamabl
 
 ## Ingest Endpoints (`devour serve`)
 
-- OTLP HTTP: `POST /v1/logs`, `POST /v1/traces`, `POST /v1/metrics` (Protobuf or JSON, gzip/deflate)
+- OTLP HTTP: `POST /v1/logs`, `POST /v1/traces`, `POST /v1/metrics` (Protobuf or JSON, gzip)
 - OTLP gRPC: `127.0.0.1:4317`
 - Prometheus remote write 1.0: `POST /api/v1/write` (Protobuf + Snappy)
 - Loki push: `POST /loki/api/v1/push` (JSON or Protobuf + Snappy)
+- Sentry SDKs: DSN `http://<key>@<host>:4318/<any number>` (errors, logs, traces, metrics, sessions, feedback, and check-ins as heartbeats; gzip or Brotli)
+- Web pages: allow their site with `--browser-origin https://shop.example`; source maps go into `<data-dir>/source-maps`
 - Cron heartbeat: `POST /heartbeat/<id>` and `POST /heartbeat/<id>/fail`
 
 ### Key `devour serve` Options
@@ -55,14 +66,15 @@ devour mcp            # Read-only MCP server over stdio (or --port for Streamabl
 - `devour logs [--service S] [--severity L] [--contains T] [--trace ID] [--where K=V]`
 - `devour patterns [--service S] [--since 1h]` (clusters similar logs into `<*>` templates)
 - `devour spans [--service S] [--errors yes] [--slower-than-ms MS] [--trace ID] [--child T] [--child-error yes]` (`--trace --json` includes `critical_path`)
-- `devour export --day YYYY-MM-DD [--signal logs|spans|all] [--service S] [--env E]` (streams NDJSON)
+- `devour export --day YYYY-MM-DD [--signal logs|spans|metrics|all] [--service S] [--env E]` (streams NDJSON)
 - `devour slo --uptime <uptime.json> [--json]` (availability & latency SLOs, error budget remaining, burn rate)
-- `devour metrics [--name M] [--points yes]`
+- `devour metrics [--name M] [--points yes] [--sum-by route,method] [--since 6h]`
 - `devour services [--service S]` (RPS, error %, p50/p95/p99, logs, errors, versions)
 - `devour service <name>` (operations and downstream DB/queue/service calls by time share)
 - `devour deploys [--since 24h]` (version transitions and regression detection)
 - `devour errors [id] [--resolve ID] [--ignore ID] [--reopen ID] [--all]`
 - `devour uptime [--incidents N] [--pause NAME --for DUR] [--pause-all --for DUR] [--resume-all]`
+- `devour guide`, `devour doctor [--send]` (set up, and see what is wrong)
 - `devour key` (generate ingest/API bearer key and SHA-256 hash)
 - `devour update [--check yes]` (self-update verified with SHA-256)
 
@@ -71,7 +83,7 @@ devour mcp            # Read-only MCP server over stdio (or --port for Streamabl
 Listens on `127.0.0.1:4319` (`--threads 1..=8`, default 4; optional `--api-key-hash` and `--cors-origin`):
 
 - `GET /api/services`, `GET /api/service?service=<name>`, `GET /api/deploys`
-- `GET /api/logs`, `GET /api/patterns`, `GET /api/spans`, `GET /api/series`, `GET /api/errors`
+- `GET /api/logs`, `GET /api/patterns`, `GET /api/spans`, `GET /api/series`, `GET /api/errors`, `GET /api/errors?id=<id>` (one group with its stack trace)
 - `GET /api/lens`, `GET /api/story?from=<ms>&to=<ms>`
 - `GET /api/uptime`, `GET /api/status` (minimal public status summary, no internal URLs or logs)
 - `GET /api/state`, `GET /api/events?after=<day>/<id>&wait_ms=<0..=15000>` (long-poll live updates)
@@ -79,13 +91,14 @@ Listens on `127.0.0.1:4319` (`--threads 1..=8`, default 4; optional `--api-key-h
 ## MCP Server (`devour mcp`)
 
 Read-only Model Context Protocol server over stdio or Streamable HTTP (`--port <p>` -> `POST /mcp`).
-13 tools: `list_services`, `get_service`, `list_errors`, `list_error_groups`, `search_logs`, `list_log_patterns`, `search_traces`, `get_trace` (with `critical_path`), `list_metrics`, `get_metric`, `list_deploys`, `uptime_status`, `list_incidents`.
+14 tools: `list_services`, `get_service`, `list_errors`, `list_error_groups`, `get_error_group` (with the stack trace), `search_logs`, `list_log_patterns`, `search_traces`, `get_trace` (with `critical_path`), `list_metrics`, `get_metric`, `list_deploys`, `uptime_status`, `list_incidents`.
 
 ## Uptime, Alerts & Quiet Hours (`uptime.json`)
 
 - `checks`: `url` (follows up to 5 redirects, SSRF-safe), `tcp`, `dns`, `certificate`, `heartbeat`
-- `alerts`: logs (`at_least`), metrics (`above`/`below`/`alert_without_data`), requests (`p50_ms`, `p95_ms`, `p99_ms`, `failed_percent`, `per_second`), new errors (`"errors": "new"`)
+- `alerts`: logs (`at_least`), metrics (`above`/`below`, `percentile` of a histogram, `divided_by` another metric, `alert_without_data`), requests (`p50_ms`, `p95_ms`, `p99_ms`, `failed_percent`, `per_second`), new errors (`"errors": "new"`)
 - `notify`: `json`, `slack`, `discord`, `teams`, `telegram`, `pagerduty`, `email` (up to 10 destinations)
-- `quiet_hours`: recurring UTC windows `[{"from": "22:00", "until": "06:00"}]` (supports overnight wrap)
+- `quiet_hours`: recurring UTC windows `[{"from": "22:00", "until": "06:00"}]` (supports overnight wrap; inside one `notify` entry only for it)
+- A changed file holds within 5 seconds, without a restart; one with a mistake changes nothing
 - `slos`: availability and latency SLOs (`service`, `target_percent`, `window_days`, optional `latency_ms`)
 - `scrape`: Prometheus `/metrics` targets

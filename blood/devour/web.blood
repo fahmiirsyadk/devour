@@ -12,7 +12,7 @@ OPTIONS:
   --api-key-hash <hex>   require Authorization: Bearer <key> (SHA-256 hex from `devour key`)
   --cors-origin <origin> allow one exact http(s):// origin for custom frontends (requires --api-key-hash)
 
-Endpoints: GET /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,uptime,status,state,events}
+Endpoints: GET /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,profiles,uptime,status,state,events}
 
 It can be used while `devour serve` runs. It listens on 127.0.0.1 only and has no login:
 whoever can use this computer can read everything. From another computer, use SSH or a
@@ -170,6 +170,7 @@ priv fn web_document(what: str, query: str, data_dir: str, trace_cache: TraceCac
             let o = web_options(query, .Metrics, data_dir, true)?
             .Some(if without_data(data_dir)? { nothing("series") } else { series_document(o, if o.filter.name.is_some() { HISTORY } else { FEW_POINTS })? })
         }
+        "profiles" => .Some(web_profiles(query, data_dir)?)
         "services" => .Some(services_document(web_options(query, .Services, data_dir, false)?, true)?)
         "service" => {
             let o = web_options(query, .Services, data_dir, true)?
@@ -219,7 +220,7 @@ priv fn web_options(query: str, what: What, data_dir: str, allow_limit: bool) ->
     let options: Vec<str> = []
     let limited = false
     for (key, value) in pairs {
-        let fits = match key { "service" | "env" | "since" | "until" => true, "limit" => allow_limit, "contains" | "day" => what != .Services, "trace" | "where" => what == .Logs || what == .Spans, "severity" => what == .Logs, "errors" | "slower_than_ms" => what == .Spans, "name" => what == .Metrics, _ => false }
+        let fits = match key { "service" | "env" | "since" | "until" => true, "limit" => allow_limit, "contains" | "day" => what != .Services, "trace" | "where" => what == .Logs || what == .Spans, "severity" => what == .Logs, "errors" | "slower_than_ms" => what == .Spans, "name" | "sum_by" => what == .Metrics, _ => false }
         if !fits { fail BadOption { message: "unknown parameter $key" } }
         let option = "--${key.replace("_", "-")}"
         for n in 0..options.len() { if n % 2 == 0 && options[n] == option { fail BadOption { message: "$key is given twice" } } }
@@ -236,9 +237,42 @@ priv fn web_options(query: str, what: What, data_dir: str, allow_limit: bool) ->
     o
 }
 
+/// JSON for `/api/profiles`, with the same rules as `devour profiles --json` (B4, D24).
+priv fn web_profiles(query: str, data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
+    let pairs = try { http.parse_query_pairs(query)? } catch { _ => fail BadOption { message: "damaged parameters" } }
+    let options: Vec<str> = []
+    for (key, value) in pairs {
+        let fits = match key { "service" | "env" | "trace" | "type" | "contains" | "sort" | "day" | "since" | "until" | "limit" => true, _ => false }
+        if !fits { fail BadOption { message: "unknown parameter $key" } }
+        let option = "--${key.replace("_", "-")}"
+        for n in 0..options.len() { if n % 2 == 0 && options[n] == option { fail BadOption { message: "$key is given twice" } } }
+        options.push(option)
+        options.push(value.clone())
+    }
+    let o = try { parse_profiles(options, wall_now())? } catch { e => fail BadOption { message: e.message.replace("--", "") } }
+    o.data_dir = data_dir.clone()
+    o.until = .Some(std.sys.Clock.now() + WEB_SEARCH_NS)
+    if without_data(data_dir)? {
+        return std.bytes.Bytes.from_vec(std.bytes.of_str("{\"sample_type\":\"\",\"unit\":\"\",\"profiles\":0,\"samples\":0,\"total\":0,\"functions\":[],\"other_self\":0,\"other_count\":0,\"stopped_early\":false}"))
+    }
+    profiles_document(o)?.0
+}
+
 /// JSON for `/api/errors`, with the same rules as `devour errors --json`.
 priv fn web_errors(query: str, data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
     let pairs = try { http.parse_query_pairs(query)? } catch { _ => fail BadOption { message: "damaged parameters" } }
+    for (key, value) in pairs {
+        if key != "id" { continue }
+        if value == "" || value.len() > 16 || !is_hex_text(value) { fail BadOption { message: "id has 1 to 16 hexadecimal digits" } }
+        let since = wall_now()
+        since.ms = since.ms.saturating_sub(86_400_000)
+        for (other, at) in pairs {
+            if other == "since" { since = try { moment_of("since", at, wall_now())? } catch { e => fail BadOption { message: e.message } } }
+            else if other != "id" { fail BadOption { message: "$other does not go with id" } }
+        }
+        if pairs.len() > 2 || (pairs.len() == 2 && pairs[0].0 == pairs[1].0) { fail BadOption { message: "a parameter is given twice" } }
+        return one_document(find_one(data_dir, value, since)?, since, WEB_MAX_BYTES)
+    }
     let options: Vec<str> = []
     let seen: Vec<str> = []
     let limited = false
@@ -320,7 +354,8 @@ priv fn events_document(query: str, data_dir: str, cache: TraceCache) -> std.byt
 
 /// Each series with what a chart of it shows (T11).
 priv fn series_document(o: ReadOptions, points: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
-    let found = find_series(o, points)?
+    let found = find_series(o, if o.sum_by.is_some() { HISTORY } else { points })?
+    if o.sum_by is .Some(by) { found.entries = sum_series(found.entries, by) }
     let out = std.bytes.Bytes.new()
     let (used, left_out) = (0u64, 0u64)
     out.push_str("{\"series\":[")
@@ -347,6 +382,8 @@ priv fn put_series(mut out: std.bytes.Bytes, s: Series) {
     put_field(mut out, "description", e.description)
     put_field(mut out, "type", e.kind.text())
     put_field(mut out, "shows", s.plotted())
+    if s.added > 0 { out.push_str("\"series_added_up\":${s.added},") }
+    if e.exemplar is .Some(x) { put_field(mut out, "exemplar_trace_id", x.trace_id) }
     // In milliseconds: that is exact in JavaScript, and enough for a chart.
     out.push_str("\"points\":[")
     let plot = s.plot()

@@ -100,5 +100,5 @@ test "T11: the list, the chosen one, and its chart, at any size" {
     }
     // Gone meanwhile.
     t.show_metrics([])
-    assert has(screen(mut t, 100, 24), "nothing in the last hour")
+    assert has(screen(mut t, 100, 24), "nothing in this time")
 }

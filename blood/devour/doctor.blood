@@ -1,0 +1,206 @@
+namespace devour
+
+priv const DOCTOR_HELP: str = "Look whether the server answers, the key fits, and data arrives. For what is not good it says
+what to run next.
+
+USAGE: devour doctor [options]
+
+OPTIONS:
+  --send                 also send one log and look for it in the data folder
+  --data-dir <directory> default devour-data
+  --json                 one JSON document instead of text
+
+It finds the server like an OpenTelemetry SDK: in OTEL_EXPORTER_OTLP_ENDPOINT and
+OTEL_EXPORTER_OTLP_HEADERS, or else at http://127.0.0.1:4318. The exit code is 0 only if all
+is good. Without --send it changes nothing.
+"
+
+priv const USUAL_SERVER: str = "http://127.0.0.1:4318"
+priv const ANSWER_MS: u64 = 5_000
+priv const FIND_LOG_NS: u64 = 10_000_000_000
+pub const OWN_SERVICE: str = "devour-doctor"
+
+pub struct Finding { pub name: str, pub found: str, pub next: str = "" }
+
+pub fn Finding.good(f: Finding) -> bool { f.next == "" }
+
+pub enum Reply { Came { status: u16, body: str }, Nothing { why: str } }
+
+pub fn key_in(headers: str) -> Option<str> {
+    for pair in headers.split(",") {
+        let at = pair.find("=") ?? { continue }
+        if std.text.ascii_lower_str(pair[0..at].trim()) != "authorization" { continue }
+        let value = without_percents(pair[at + 1..pair.len()].trim()).trim().clone()
+        return if value == "" { .None } else { .Some(value) }
+    }
+    .None
+}
+
+priv fn without_percents(text: str) -> str {
+    let s = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let one: [u8; 1] = [0]
+        if s[i] == '%' && i + 2 < s.len() && is_hex_text(text[i + 1..i + 3]) && (std.enc.hex_decode(text[i + 1..i + 3], mut one) ?? 0) == 1 { out.push_byte(one[0]); i += 3 } else { out.push_byte(s[i]); i += 1 }
+    }
+    out.into_str_lossy()
+}
+
+pub fn shown_url(url: str) -> str {
+    let begin = (url.find("://") ?? { return plain(url) }) + 3
+    let end = begin + (url[begin..url.len()].find("/") ?? url.len() - begin)
+    let from = begin
+    for i in begin..end { if url.byte(i) == '@' { from = i + 1 } }
+    plain("${url[0..begin]}${url[from..url.len()]}")
+}
+
+pub fn judge(url: str, has_key: bool, reply: Reply) -> Vec<Finding> {
+    let at = shown_url(url)
+    let give = "export OTEL_EXPORTER_OTLP_HEADERS=\"authorization=Bearer%20<key>\"; if the key is lost, make another with `devour key` and give its hash to `devour serve --ingest-key-hash`"
+    match reply {
+        .Nothing { why } => [Finding { name: "server", found: "$at: $why", next: "run `devour serve`, or set OTEL_EXPORTER_OTLP_ENDPOINT to the address that it says at its start" }],
+        .Came { status, body } => {
+            let up = Finding { name: "server", found: "$at answers" }
+            if status == 415 && body.contains(aingest.WRONG_MEDIA) { return [up, Finding { name: "key", found: if has_key { "it fits, or none is needed" } else { "none is needed" } }] }
+            if status == 401 && body.contains(aingest.WRONG_KEY) { return [up, Finding { name: "key", found: if has_key { "the server refuses the one in OTEL_EXPORTER_OTLP_HEADERS" } else { "the server needs one, and OTEL_EXPORTER_OTLP_HEADERS has none" }, next: give }] }
+            [Finding { name: "server", found: "$at answers with status $status, but not like Devour", next: "another program listens there: start `devour serve --listen` with another port, and set OTEL_EXPORTER_OTLP_ENDPOINT to it" }]
+        }
+    }
+}
+
+priv fn ask_server(url: str, key: Option<str>, media: str, body: str) -> Reply needs { http.Client } {
+    if !url.starts_with("http://") && !url.starts_with("https://") { return .Nothing { why: "not an address that begins with http:// or https://" } }
+    let r = http.ClientRequest.post("$url/v1/logs")
+        .with_timeout(http.ClientTimeout { connect_ms: ANSWER_MS, headers_ms: ANSWER_MS, total_ms: ANSWER_MS, idle_ms: ANSWER_MS })
+        .with_max_response_bytes(65_536)
+        .with_text_body(body)
+    r = r.with_header("content-type", media) ?? { return .Nothing { why: "internal: header" } }
+    if key is .Some(k) { r = r.with_header("authorization", k) ?? { return .Nothing { why: "OTEL_EXPORTER_OTLP_HEADERS has a key that cannot be sent" } } }
+    match (try http.Client.execute(r)) {
+        .Ok(a) => .Came { status: a.status, body: a.text() ?? "" },
+        .Err(e) => .Nothing { why: awatch.why(e) },
+    }
+}
+
+priv fn full_path(name: str) -> str needs { std.sys.Fs } {
+    if name.starts_with("/") { return plain(name) }
+    let here = std.sys.Fs.resolve(".") ?? { return plain(name) }
+    plain(std.path.join(here, name))
+}
+
+priv fn missing(data_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if std.sys.Fs.exists(data_dir) ?? true { .None } else { .Some(full_path(data_dir)) }
+}
+
+priv fn no_folder(command: str, data_dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(path) = missing(data_dir) else { return false }
+    std.sys.Stdio.eprintln("devour $command: there is no data folder $path\nGive the folder of `devour serve` with --data-dir, or run `devour doctor`.")
+    true
+}
+
+priv fn look_at_folder(data_dir: str) -> Finding needs { std.sys.Fs } {
+    if missing(data_dir) is .Some(path) { return Finding { name: "folder", found: "there is no data folder $path", next: "give the folder that `devour serve` says at its start with --data-dir; if the server is on another machine, run this there" } }
+    match (try astore.stored_days(data_dir)) {
+        .Ok(days) => Finding { name: "folder", found: "${full_path(data_dir)} has ${match days.len() { 0 => "no data yet", 1 => "data of 1 day", n => "data of $n days" }}" },
+        .Err(e) => Finding { name: "folder", found: plain(e.message()), next: "run this as the user of `devour serve`, for example with sudo" },
+    }
+}
+
+pub fn names_of(all: Vec<str>) -> str {
+    let shown = [plain(all[i]) for i in 0..std.num.min(all.len(), 5)]
+    let rest = all.len() - shown.len()
+    if rest > 0 { "${std.text.join(shown, ", ")} and $rest more" } else { std.text.join(shown, ", ") }
+}
+
+priv fn look_at_data(data_dir: str) -> Finding needs { std.sys.Fs, std.sys.Clock } {
+    let o = ReadOptions { data_dir: data_dir.clone() }
+    let services = match (try find_services(o)) { .Ok(s) => [r.total.service.clone() for r in s.rows if r.total.service != OWN_SERVICE], .Err(e) => return Finding { name: "data", found: plain(e.message()), next: "run `devour doctor` again; if it stays, look at what `devour serve` says" } }
+    if !services.is_empty() { return Finding { name: "data", found: "in the last 15 minutes from ${names_of(services)}" } }
+    Finding { name: "data", found: "no application sent anything in the last 15 minutes", next: "set the OTEL_ variables of step 2 in `devour guide` where the application starts, restart it and use it once" }
+}
+
+priv fn try_a_log(url: str, key: Option<str>, data_dir: str) -> Finding needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let start = std.sys.Clock.now()
+    let text = "devour doctor looks for ${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}"
+    let sent = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"$OWN_SERVICE\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"${std.sys.Clock.wall().ns}\",\"severityNumber\":9,\"severityText\":\"INFO\",\"body\":{\"stringValue\":\"$text\"}}]}]}]}"
+    match ask_server(url, key, "application/json", sent) {
+        .Came { status: 200, .. } => ()
+        .Came { status, .. } => return Finding { name: "test", found: "the server refused a log with status $status", next: "look at what `devour serve` says about its storage" }
+        .Nothing { why } => return Finding { name: "test", found: "sending a log: $why", next: "run `devour doctor --send` again" }
+    }
+    let o = ReadOptions { data_dir: data_dir.clone(), limit: 1, since: .Some(acore.Millis { ms: wall_now().ms.saturating_sub(60_000) }) }
+    o.filter.service = .Some(OWN_SERVICE.clone())
+    o.filter.contains = .Some(text)
+    while std.sys.Clock.now() - start < FIND_LOG_NS {
+        if (try find_logs(o)) is .Ok(found) && !found.entries.is_empty() { return Finding { name: "test", found: "a log was sent, stored and found again in ${(std.sys.Clock.now() - start) / 1_000_000} ms" } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    Finding { name: "test", found: "the server took a log, but it is not in ${full_path(data_dir)}", next: "give the folder that `devour serve` says at its start with --data-dir; a server with --drop-logs-below does not store this log" }
+}
+
+pub fn findings_text(all: Vec<Finding>) -> str {
+    let out = ""
+    for f in all {
+        out.push("${if f.good() { "ok     " } else { "PROBLEM" }}  ${padded(f.name, 6)}  ${f.found}\n")
+        if !f.good() { out.push("                 next: ${f.next}\n") }
+    }
+    out
+}
+
+pub fn findings_json(all: Vec<Finding>) -> str {
+    let out = std.bytes.Bytes.new()
+    let good = true
+    for f in all { if !f.good() { good = false } }
+    out.push_str("{\"ok\":$good,\"checks\":[")
+    for i in 0..all.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        put_field(mut out, "name", all[i].name)
+        out.push_str("\"ok\":${all[i].good()},")
+        put_field(mut out, "found", all[i].found)
+        out.push_str("\"next\":")
+        std.json.push_str(mut out, all[i].next)
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+    out.into_str_lossy()
+}
+
+priv fn examine(data_dir: str, send: bool) -> Vec<Finding> needs { http.Client, std.sys.Host } {
+    let url = (std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") ?? "").trim().clone()
+    if url == "" { url = USUAL_SERVER.clone() }
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    let key = key_in(std.sys.Env.var("OTEL_EXPORTER_OTLP_HEADERS") ?? "")
+    let out = judge(url, key.is_some(), ask_server(url, key, "text/plain", ""))
+    let folder = look_at_folder(data_dir)
+    let there = folder.good()
+    out.push(folder)
+    if send {
+        let ready = true
+        for f in out { if !f.good() { ready = false } }
+        out.push(if ready { try_a_log(url, key, data_dir) } else { Finding { name: "test", found: "not sent", next: "solve what is above first" } })
+    }
+    if there { out.push(look_at_data(data_dir)) }
+    out
+}
+
+priv fn doctor_command(args: [str], json: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
+    let (data_dir, send) = ("devour-data", false)
+    let i: u64 = 0
+    while i < args.len {
+        let name = args[i].clone()
+        i += 1
+        match name {
+            "--help" => { say(DOCTOR_HELP.trim_end()); return 0 }
+            "--json" => ()
+            "--send" => send = true
+            "--data-dir" if i < args.len => { data_dir = args[i].clone(); i += 1 }
+            _ => { std.sys.Stdio.eprintln("devour doctor: ${if name == "--data-dir" { "$name needs a value" } else { "unknown option $name" }}\nRun `devour doctor --help`."); return 2 }
+        }
+    }
+    let all = provide { http.DnsLookup } { provide { http.Client.Reactor(awatch.client_config(true)) } { examine(data_dir, send) } }
+    let printed = (try std.sys.Stdio.write_out(std.bytes.of_str(if json { findings_json(all) } else { findings_text(all) }))).is_ok()
+    for f in all { if !f.good() { return 1 } }
+    if printed { 0 } else { 1 }
+}

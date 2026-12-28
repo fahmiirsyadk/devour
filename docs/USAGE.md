@@ -1,6 +1,6 @@
 # Using Devour
 
-Every command has `--help`, and every command that prints data has `--json`. Data lives in `devour-data/` in
+`devour guide` shows the whole way from the first start to the first error. Every command has `--help`, and every command that prints data has `--json`. Data lives in `devour-data/` in
 the current folder; `--data-dir` chooses another.
 
 ## Send data
@@ -9,9 +9,10 @@ the current folder; `--data-dir` chooses another.
 
 | Sender | Setting |
 |---|---|
-| OpenTelemetry SDKs and Collector | the defaults work on the same machine. The Collector over gRPC needs `tls: { insecure: true }` |
+| OpenTelemetry SDKs and Collector | the defaults work on the same machine (`/v1/traces`, `/v1/logs`, `/v1/metrics`, `/v1development/profiles`). The Collector over gRPC needs `tls: { insecure: true }` |
 | Prometheus | `remote_write: [{ url: http://127.0.0.1:4318/api/v1/write }]` |
 | Alloy, Promtail, Fluent Bit (Loki output) | `url: http://127.0.0.1:4318/loki/api/v1/push` |
+| Sentry SDKs | the DSN `http://devour@127.0.0.1:4318/1`: errors, logs, traces, metrics, sessions, feedback, and check-ins as heartbeats. Any number is a project |
 
 To take data from other machines, make a key and listen on another address:
 
@@ -20,7 +21,15 @@ devour key          # prints a key, and its hash
 devour serve --listen 0.0.0.0:4318 --ingest-key-hash <hash>
 ```
 
-Senders give the key as `Bearer`, or as the password of `Basic`. There is no TLS, so put a proxy in front.
+Senders give the key as `Bearer`, as the password of `Basic`, or in the DSN: `http://<key>@<host>:4318/1`. There is no TLS, so put a proxy in front.
+
+Web pages may send only from the sites that you name. Give them a key of their own, because everybody can read it:
+
+```bash
+devour serve --listen 0.0.0.0:4318 --ingest-key-hash <hash> --browser-origin https://shop.example --browser-key-hash <other hash>
+```
+
+With the source maps of a page in `devour-data/source-maps/`, its errors show the code of the source.
 
 Devour usually needs about 16 MB of memory. When more arrives than the disk can take, `--memory` limits what waits, by
 default to 64 MiB, and senders are asked to try again. `devour serve --help` lists all options.
@@ -33,6 +42,18 @@ Without Prometheus, Devour can read `/metrics` pages itself. Name them in the se
 
 On Linux, `--host-metrics <seconds>` (5 to 300) samples `/proc/stat`, `/proc/meminfo`, `/proc/loadavg`, `/proc/diskstats`, and `/proc/net/dev` directly without `node_exporter`.
 
+### Check that it arrives
+
+```bash
+devour doctor --send
+```
+
+It looks at the server, the key, the data folder and the last 15 minutes, and says what to run next if one is not good.
+`--send` also sends one log and looks for it. Like your application, it reads `OTEL_EXPORTER_OTLP_ENDPOINT` and
+`OTEL_EXPORTER_OTLP_HEADERS`.
+
+### Send less
+
 To trim noisy traffic before queuing, pass `--drop-logs-below <debug|info|warn|error|fatal>` and/or `--sample-traces <1..=100>` (tail-aware: error spans and spans >= 500 ms are always kept).
 
 ## Look at it
@@ -44,13 +65,14 @@ To trim noisy traffic before queuing, pass `--drop-logs-below <debug|info|warn|e
 | `devour service <name>` | one service in detail: its operations, and the databases, queues and services it calls |
 | `devour deploys` | when new versions began, and whether they fail more or are slower than the one before |
 | `devour logs`, `devour spans` | matching logs or spans. `--trace <id>` shows one trace (`critical_path` in `--json`); `--child <text>` and `--child-error yes` search traces by structure |
-| `devour export` | stream one UTC day of logs and/or spans as NDJSON (`--day YYYY-MM-DD`) for DuckDB, Parquet, or S3 |
+| `devour export` | stream one UTC day of logs, spans and metrics as NDJSON (`--day YYYY-MM-DD`) for DuckDB, Parquet, or S3 |
 | `devour patterns` | similar log lines grouped into `<*>` templates, sorted by count |
-| `devour metrics` | the last value of every metric. `--name <name> --points yes` shows its points |
-| `devour errors` | errors in groups. `--resolve <id>` marks one as fixed, and it shows as `back` if it returns |
+| `devour metrics` | the last value of every metric. `--name <name> --points yes` shows its points, and `--sum-by route` adds up its series |
+| `devour profiles` | functions consuming the most CPU (or another `--type`) from OTLP v1.12 profiles, sorted by `self` or `--sort total`, filterable by `--service`, `--env`, `--trace`, and `--contains` |
+| `devour errors` | errors in groups. `<id>` shows one with its stack trace, and `--resolve <id>` marks it as fixed until it is `back` |
 | `devour uptime` | checks, alerts and the last incidents |
 | `devour slo` | evaluate availability and latency SLOs (`"slos"` in `uptime.json`), remaining error budget, and burn rate |
-| `devour web` | read-only HTTP JSON API (`GET /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,uptime,status,state,events}`) on `http://127.0.0.1:4319` |
+| `devour web` | read-only HTTP JSON API (`GET /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,profiles,uptime,status,state,events}`) on `http://127.0.0.1:4319` |
 
 `--since 2h` and `--until` choose a time in most of them, and `--env production` an environment. All can run while `devour serve` does.
 
@@ -106,7 +128,7 @@ devour serve --uptime uptime.json
 }
 ```
 
-`devour uptime --help` describes every field. Keep the file private, because it holds secrets.
+Save the file, and it holds within 5 seconds, without a restart. `devour uptime --help` describes every field. Keep the file private, because it holds secrets.
 
 ### Who is told
 
@@ -141,6 +163,8 @@ For recurring daily quiet hours (UTC), add `"quiet_hours"` to `uptime.json` (ove
 { "quiet_hours": [{ "from": "22:00", "until": "06:00" }] }
 ```
 
+Inside one entry of `notify` they hold only for it.
+
 A heartbeat expects a report whenever a job finishes, for example from cron:
 
 ```bash
@@ -169,6 +193,8 @@ Use repeatable `--secret-name <word>` (up to 64 custom names) to mask additional
 `--secrets keep` turns secret masking off.
 
 ## AI agents
+
+An agent that can run commands needs no setup: `devour guide` tells it everything, and `--json` gives it data.
 
 `devour mcp` lets an agent search errors, logs, traces, metrics and incidents. It only reads, and speaks MCP over
 stdio by default or Streamable HTTP (`POST /mcp`) when given `--port`. With Claude Code:

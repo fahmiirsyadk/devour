@@ -129,7 +129,8 @@ priv fn jobs(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) nee
         must(post(s.url, "/heartbeat/backup", "")? == 200 && post(s.url, "/heartbeat/other", "")? == 404, "U13: the answers")?
         state_is(program, folder, "nightly", "up")?
         let before = hook_count(hook)
-        must(post(s.url, "/heartbeat/backup/fail", "")? == 200, "U13: a failure")?
+        must(fetch("POST", "${s.url}/heartbeat/backup/fail", [("origin", "https://other.example")])?.status == 403, "H24: a web page reports for a job")?
+        must(post(s.url, "/api/1/envelope/", "{}\n{\"type\":\"check_in\"}\n{\"monitor_slug\":\"backup\",\"status\":\"error\"}")? == 200, "H23: a failed check-in")?
         let got = hook_has(hook, before + 1, 5_000)?
         must(got[before].contains("\"check\":\"nightly\"") && got[before].contains("the job reported a failure"), "U11: ${got[before]}")?
     }

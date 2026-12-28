@@ -1,0 +1,188 @@
+namespace devour
+
+pub const MAPS_FOLDER: str = "source-maps"
+priv const MAX_MAP: u64 = 67_108_864
+priv const MAX_FILES: u64 = 20_000
+priv const MAX_DEEP: u64 = 8
+
+pub struct Spot { pub line: u64, pub column: u64, priv source: Option<u64> = .None, priv at: u64 = 0, priv name: Option<u64> = .None }
+
+pub struct SourcePlace { pub file: str = "", pub line: u64 = 0, pub name: str = "", pub code: str = "" }
+
+priv fn digit_of(b: u8) -> Option<u64> {
+    if b >= 'A' && b <= 'Z' { return .Some((b - 'A').to_u64()) }
+    if b >= 'a' && b <= 'z' { return .Some((b - 'a').to_u64() + 26) }
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64() + 52) }
+    if b == '+' { return .Some(62) }
+    if b == '/' { .Some(63) } else { .None }
+}
+
+priv fn number_of(text: [u8], mut at: u64) -> Option<i64> {
+    let (value, shift) = (0u64, 0u32)
+    while at < text.len() && shift < 60 {
+        let .Some(d) = digit_of(text[at]) else { return .None }
+        at += 1
+        value |= (d & 31) << shift
+        if d & 32 == 0 { let n = (value >> 1).to_i64(); return .Some(if value & 1 == 1 { -n } else { n }) }
+        shift += 5
+    }
+    .None
+}
+
+priv fn walk_mappings(text: [u8], mut spots: Vec<Spot>) -> bool {
+    let (line, column, source, from, name): (u64, i64, i64, i64, i64) = (1, 0, 0, 0, 0)
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] == ';' { line += 1; column = 0; at += 1; continue }
+        if text[at] == ',' { at += 1; continue }
+        let parts: Vec<i64> = []
+        while at < text.len() && text[at] != ',' && text[at] != ';' { let .Some(n) = number_of(text, mut at) else { return false }; if parts.len() == 5 { return false }; parts.push(n) }
+        if parts.len() != 1 && parts.len() < 4 { return false }
+        column = column.wrapping_add(parts[0])
+        if parts.len() >= 4 { source = source.wrapping_add(parts[1]); from = from.wrapping_add(parts[2]) }
+        if parts.len() == 5 { name = name.wrapping_add(parts[4]) }
+        for i in 0..spots.len() {
+            if spots[i].line != line || column < 0 || column.to_u64() + 1 > spots[i].column { continue }
+            spots[i].source = if parts.len() >= 4 && source >= 0 { .Some(source.to_u64()) } else { .None }
+            spots[i].at = if from >= 0 { from.to_u64() + 1 } else { 0 }
+            spots[i].name = if parts.len() == 5 && name >= 0 { .Some(name.to_u64()) } else { .None }
+        }
+    }
+    true
+}
+
+priv fn texts_at(mut p: std.json.Pull, wanted: Vec<Option<u64>>, mut out: Vec<str>) fails { std.json.Bad } {
+    let scratch = std.bytes.Bytes.new()
+    if !(p.peek_kind()? is .Array) { p.skip_value()?; return }
+    p.enter_array()?
+    let n: u64 = 0
+    while p.next_elem_kind()? is .Some(kind) {
+        if kind is .Str && wanted.contains(.Some(n)) {
+            let text = std.text.from_utf8_lossy(p.read_str_bytes(mut scratch)?)
+            for i in 0..wanted.len() { if wanted[i] == .Some(n) { out[i] = text.clone() } }
+        } else { p.skip_value()? }
+        n += 1
+    }
+}
+
+pub fn places_in(map: [u8], at: Vec<(u64, u64)>) -> Option<Vec<SourcePlace>> {
+    try { read_map(map, at)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn read_map(map: [u8], at: Vec<(u64, u64)>) -> Option<Vec<SourcePlace>> fails { std.json.Bad } {
+    let spots = [Spot { line, column } for (line, column) in at]
+    let scratch = std.bytes.Bytes.new()
+    let good = false
+    let root = ""
+    let p = std.json.Pull.new(map)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if key.eq(b"mappings") { good = walk_mappings(p.read_str_bytes(mut scratch)?, mut spots) }
+        else if key.eq(b"sourceRoot") && p.peek_kind()? is .Str { root = std.text.from_utf8_lossy(p.read_str_bytes(mut scratch)?) }
+        else { p.skip_value()? }
+    }
+    if !good { return .None }
+    let sources = [s.source for s in spots]
+    let names = [s.name for s in spots]
+    let (files, called, codes): (Vec<str>, Vec<str>, Vec<str>) = (["" for _ in spots], ["" for _ in spots], ["" for _ in spots])
+    let p = std.json.Pull.new(map)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if key.eq(b"sources") { texts_at(mut p, sources, mut files)? }
+        else if key.eq(b"names") { texts_at(mut p, names, mut called)? }
+        else if key.eq(b"sourcesContent") { texts_at(mut p, sources, mut codes)? }
+        else { p.skip_value()? }
+    }
+    let out: Vec<SourcePlace> = []
+    for i in 0..spots.len() {
+        if spots[i].source.is_none() || files[i] == "" { out.push(SourcePlace {}); continue }
+        let file = if root == "" || root.ends_with("/") { "$root${files[i]}" } else { "$root/${files[i]}" }
+        while file.starts_with("../") || file.starts_with("./") { file = file[(file.find("/") ?? 0) + 1..file.len()].clone() }
+        out.push(SourcePlace { file, line: spots[i].at, name: called[i].clone(), code: nth_line(codes[i], spots[i].at) })
+    }
+    .Some(out)
+}
+
+priv fn nth_line(text: str, line: u64) -> str {
+    let n: u64 = 1
+    for l in text.split("\n") { if n == line { return l.trim().clone() }; n += 1 }
+    ""
+}
+
+priv struct Call { priv line: u64, priv file: str, priv from: u64, priv to: u64, priv at: (u64, u64), priv place: SourcePlace = SourcePlace {} }
+
+priv fn call_in(line: str, index: u64) -> Option<Call> {
+    let end = line.len()
+    if line.ends_with(" [library]") { end -= 10 }
+    if end > 0 && line.byte(end - 1) == ')' { end -= 1 }
+    let numbers: [u64; 2] = [0; 2]
+    let at = end
+    for k in [1u64, 0] {
+        let from = at
+        while from > 0 && line.byte(from - 1) >= '0' && line.byte(from - 1) <= '9' { from -= 1 }
+        let n = std.num.parse_u64(line[from..at]) ?? { return .None }
+        if from == 0 || line.byte(from - 1) != ':' { return .None }
+        numbers[k] = n
+        at = from - 1
+    }
+    let start = at
+    while start > 0 && line.byte(start - 1) != '(' && line.byte(start - 1) != ' ' && line.byte(start - 1) != '@' { start -= 1 }
+    let path = line[start..at].clone()
+    path = path[0..std.num.min(path.find("?") ?? path.len(), path.find("#") ?? path.len())].clone()
+    if !(path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs")) { return .None }
+    let name = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' { name = i + 1 } }
+    .Some(Call { line: index, file: path[name..path.len()].clone(), from: start, to: end, at: (numbers[0], numbers[1]) })
+}
+
+priv fn find_map(folder: str, name: str, deep: u64, mut seen: u64) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) ?? { return .None }
+    for e in entries { if e.name == name { return .Some("$folder/$name") } }
+    for e in entries {
+        seen += 1
+        if seen > MAX_FILES || deep == MAX_DEEP { return .None }
+        if e.kind is .Dir && find_map("$folder/${e.name}", name, deep + 1, mut seen) is .Some(path) { return .Some(path) }
+    }
+    .None
+}
+
+pub fn with_sources(folder: str, stack: str) -> str needs { std.sys.Fs } {
+    let lines = [l.clone() for l in stack.split("\n")]
+    let calls: Vec<Call> = []
+    for i in 0..lines.len() { if call_in(lines[i], i) is .Some(c) { calls.push(c) } }
+    let done: Vec<str> = []
+    for i in 0..calls.len() {
+        let file = calls[i].file.clone()
+        if done.contains(file) { continue }
+        done.push(file.clone())
+        let seen: u64 = 0
+        let .Some(path) = find_map(folder, "$file.map", 0, mut seen) else { continue }
+        let about = std.sys.Fs.stat(path) ?? { continue }
+        if about.len > MAX_MAP { continue }
+        let map = std.sys.Fs.read(path) ?? { continue }
+        let mine = [k for k in 0..calls.len() if calls[k].file == file]
+        let .Some(places) = places_in(map, [calls[k].at for k in mine]) else { continue }
+        for k in 0..mine.len() { calls[mine[k]].place = places[k].clone() }
+    }
+    let out: Vec<str> = []
+    let next: u64 = 0
+    let skip: Option<u64> = .None
+    for i in 0..lines.len() {
+        if skip is .Some(edge) { if !is_frame(lines[i]) && indent_of(lines[i]) > edge && lines[i].trim() != "" { continue }; skip = .None }
+        if next == calls.len() || calls[next].line != i { out.push(lines[i].clone()); continue }
+        let c = calls[next].clone()
+        next += 1
+        if c.place.file == "" { out.push(lines[i].clone()); continue }
+        let edge = indent_of(lines[i])
+        let caller = if next < calls.len() && calls[next].line <= i + 2 { calls[next].place.name.clone() } else { "" }
+        let was = lines[i][edge..c.from].trim().clone()
+        for mark in ["at ", "async "] { if was.starts_with(mark) { was = was[mark.len()..was.len()].clone() } }
+        while was.ends_with("(") || was.ends_with("@") || was.ends_with(" ") { was = was[0..was.len() - 1].clone() }
+        let name = if caller != "" { caller } else if was == "at" || was == "" { "?" } else { was }
+        let library = c.place.file.contains("node_modules/")
+        out.push("${lines[i][0..edge]}at $name (${c.place.file}:${c.place.line})${if library { " [library]" } else { "" }}")
+        if !library && c.place.code != "" { out.push("${lines[i][0..edge]}    ${c.place.code}") }
+        skip = .Some(edge)
+    }
+    std.text.join(out, "\n")
+}

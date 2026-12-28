@@ -2,7 +2,7 @@
 namespace checks
 
 priv const META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
-priv const TOOLS: [str; 13] = ["list_errors", "list_error_groups", "list_services", "get_service", "search_logs", "list_log_patterns", "search_traces", "get_trace", "list_metrics", "get_metric", "list_deploys", "uptime_status", "list_incidents"]
+priv const TOOLS: [str; 15] = ["list_errors", "list_error_groups", "get_error_group", "list_services", "get_service", "search_logs", "list_log_patterns", "search_traces", "get_trace", "list_metrics", "get_metric", "get_profiles", "list_deploys", "uptime_status", "list_incidents"]
 const T1: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 priv const T2: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 priv const GOOD: str = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{$META}}"
@@ -189,6 +189,10 @@ priv fn wrong_arguments(program: str, folder: str) needs { http.Client, std.sys.
     { errdefer gone.kill()
     let (said, bad) = gone.call("search_logs", "{}")?
     must(bad && said.contains("cannot read"), "no folder: $said")?
+    for tool in ["list_services", "list_error_groups", "list_deploys", "uptime_status"] {
+        let (said, bad) = gone.call(tool, "{}")?
+        must(bad && said.contains("there is no data folder $folder-none"), "J2: $tool: $said")?
+    }
     }
     gone.end()?
     must(!(std.sys.Fs.exists("$folder-none") ?? true), "M1: it made a folder")?

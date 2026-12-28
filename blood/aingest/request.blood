@@ -51,6 +51,7 @@ priv enum Form {
     Loki,
     /// Not telemetry but the report of a job, which `Peer.beat` names (H10).
     Beat,
+    Sentry,
 }
 
 /// A request whose head was accepted.
@@ -62,6 +63,10 @@ priv struct Accepted {
     priv keep: bool,
     priv form: Form = .Otlp,
     priv snappy: bool = false,
+    priv project: u64 = 0,
+    priv brotli: bool = false,
+    priv old: bool = false,
+    priv public: bool = false,
 }
 
 /// What a job said.
@@ -81,6 +86,7 @@ priv struct Peer {
     priv spare: u64 = 0,
     /// The id, and whether the job failed, while `request` is a report.
     priv beat: Report = Report { id: "", failed: false },
+    priv origin: Option<u64> = .None,
     /// The one HTTP/2 connection in here, once the client has shown that it speaks it (H11).
     priv grpc: Vec<Grpc> = [],
 }
@@ -165,7 +171,13 @@ priv fn read_head(mut peer: Peer, config: ServerConfig, stopping: bool, now: htt
             let encoding: acore.Encoding = encoding_of(rx, head) ?? .Json
             let has_body = head.chunked || head.content_length > 0
             let keep = head.keep_alive && !stopping
-            let accepted = match (try accept_head(rx, head, config, keep)) {
+            peer.origin = allowed_origin(rx, head, config)
+            if head.method is .Options && peer.origin is .Some(_) && !has_body {
+                peer.conn.at += end
+                peer.conn.scan = 0
+                return no_content(mut peer, config, keep, now, true)
+            }
+            let accepted = match (try accept_head(rx, head, config, keep, peer.origin is .Some(_))) {
                 .Ok(a) => a,
                 // H5: answered before the body is read. What is left of the
                 // body would look like the next request, so close.
@@ -208,6 +220,9 @@ priv fn read_body(mut peer: Peer, config: ServerConfig, stopping: bool, now: htt
         }
     }
 }
+
+pub const WRONG_KEY: str = "wrong or missing key"
+pub const WRONG_MEDIA: str = "use application/x-protobuf or application/json"
 
 /// H18
 priv fn too_many_at_once() -> Refused { Refused { status: 429, message: "too much is arriving at once" } }
@@ -276,6 +291,24 @@ priv fn authorized(rx: [u8], head: http.RequestHead, key: Option<KeyHash>) -> bo
     has_key(header_value(rx, head, "authorization"), key)
 }
 
+priv fn allowed_origin(rx: [u8], head: http.RequestHead, config: ServerConfig) -> Option<u64> {
+    let origin = header_value(rx, head, "origin")
+    for i in 0..config.origins.len() { if origin.eq(std.bytes.of_str(config.origins[i])) { return .Some(i) } }
+    .None
+}
+
+priv fn put_origin(mut peer: Peer, config: ServerConfig, w: http.ResponseWriter) {
+    let .Some(i) = peer.origin else { return }
+    let _ = http.push_header(mut peer.conn.tx, w, "access-control-allow-origin", config.origins[i])
+    let _ = http.push_header(mut peer.conn.tx, w, "access-control-expose-headers", "retry-after")
+    let _ = http.push_header(mut peer.conn.tx, w, "vary", "origin")
+}
+
+priv fn has_page_key(rx: [u8], head: http.RequestHead, config: ServerConfig, listed: bool, sentry: bool) -> bool {
+    let .Some(k) = config.page_key else { return false }
+    listed && (authorized(rx, head, config.page_key) || (sentry && KeyHash.of(sentry_key(rx, head)).same(k)))
+}
+
 /// H5: `Bearer <key>`, or `Basic` with the key as the password (H15).
 priv fn has_key(value: [u8], key: Option<KeyHash>) -> bool {
     let .Some(expected) = key else { return true }
@@ -292,14 +325,23 @@ priv fn has_key(value: [u8], key: Option<KeyHash>) -> bool {
 }
 
 /// Everything that can be refused before the body arrives.
-priv fn accept_head(rx: [u8], head: http.RequestHead, config: ServerConfig, keep: bool) -> Accepted fails { Refused } {
+priv fn accept_head(rx: [u8], head: http.RequestHead, config: ServerConfig, keep: bool, listed: bool) -> Accepted fails { Refused } {
+    if config.key is .None && !listed && header_value(rx, head, "origin").len() > 0 { fail Refused { status: 403, message: "this site may not send here; allow it with --browser-origin" } }
     // H1
     let path = http.path_bytes(rx, head)
     if path.starts_with(std.bytes.of_str(BEAT_PATH)) {
         if !(head.method is .Post) { fail Refused { status: 405, message: "use POST" } }
-        if !authorized(rx, head, config.key) { fail Refused { status: 401, message: "wrong or missing key" } }
+        if !authorized(rx, head, config.key) { fail Refused { status: 401, message: WRONG_KEY } }
         if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
         return Accepted { signal: .Logs, encoding: .Json, gzip: false, keep, form: .Beat }
+    }
+    if sentry_project(path) is .Some((project, old)) {
+        if !(head.method is .Post) { fail Refused { status: 405, message: "use POST" } }
+        let own = authorized(rx, head, config.key) || (config.key is .Some(k) && KeyHash.of(sentry_key(rx, head)).same(k))
+        if !own && !has_page_key(rx, head, config, listed, true) { fail Refused { status: 401, message: WRONG_KEY } }
+        if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
+        let brotli = is_word(header_token(rx, head, "content-encoding"), b"br")
+        return Accepted { signal: .Logs, encoding: .Json, gzip: !brotli && gzip_or_plain(rx, head)?, keep, form: .Sentry, project, brotli, old, public: !own }
     }
     let form: Form = if path.eq(b"/api/v1/write") { .RemoteWrite } else if path.eq(b"/loki/api/v1/push") { .Loki } else { .Otlp }
     if form != Form.Otlp { return accept_push(rx, head, config, form, keep)? }
@@ -309,29 +351,35 @@ priv fn accept_head(rx: [u8], head: http.RequestHead, config: ServerConfig, keep
         .Logs
     } else if path.eq(b"/v1/metrics") {
         .Metrics
+    } else if path.eq(b"/v1development/profiles") || path.eq(b"/v1/profiles") {
+        .Profiles
     } else {
         fail Refused { status: 404, message: "unknown path" }
     }
     if !(head.method is .Post) { fail Refused { status: 405, message: "use POST" } }
-    if !authorized(rx, head, config.key) { fail Refused { status: 401, message: "wrong or missing key" } }
+    if !authorized(rx, head, config.key) && !has_page_key(rx, head, config, listed, false) { fail Refused { status: 401, message: WRONG_KEY } }
     // H2
     let .Some(encoding) = encoding_of(rx, head) else {
-        fail Refused { status: 415, message: "use application/x-protobuf or application/json" }
+        fail Refused { status: 415, message: WRONG_MEDIA }
     }
+    let gzip = gzip_or_plain(rx, head)?
+    if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
+    Accepted { signal, encoding, gzip, keep }
+}
+
+priv fn gzip_or_plain(rx: [u8], head: http.RequestHead) -> bool fails { Refused } {
     let coding = header_token(rx, head, "content-encoding")
     let gzip = is_word(coding, b"gzip")
     if !gzip && coding.len() > 0 && !is_word(coding, b"identity") {
         fail Refused { status: 415, message: "use gzip or no compression" }
     }
-    // H4
-    if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
-    Accepted { signal, encoding, gzip, keep }
+    gzip
 }
 
 /// H13, H14: the same, for what Prometheus and the clients of Loki send. Answers are JSON.
 priv fn accept_push(rx: [u8], head: http.RequestHead, config: ServerConfig, form: Form, keep: bool) -> Accepted fails { Refused } {
     if !(head.method is .Post) { fail Refused { status: 405, message: "use POST" } }
-    if !authorized(rx, head, config.key) { fail Refused { status: 401, message: "wrong or missing key" } }
+    if !authorized(rx, head, config.key) { fail Refused { status: 401, message: WRONG_KEY } }
     let media = header_value(rx, head, "content-type")
     let coding = header_token(rx, head, "content-encoding")
     let snappy = is_word(coding, b"snappy")
@@ -347,7 +395,7 @@ priv fn accept_push(rx: [u8], head: http.RequestHead, config: ServerConfig, form
         if !plain && !gzip { fail Refused { status: 415, message: "use gzip or no compression for JSON" } }
     } else {
         // Clients of Loki always compress protobuf, and some do not say so.
-        if !proto { fail Refused { status: 415, message: "use application/x-protobuf or application/json" } }
+        if !proto { fail Refused { status: 415, message: WRONG_MEDIA } }
         if !plain && !snappy { fail Refused { status: 415, message: "use snappy compression for protobuf" } }
         snappy = true
     }
@@ -384,14 +432,22 @@ priv fn finish(mut peer: Peer, config: ServerConfig, request: Accepted, stopping
         .Ok(_) => .None,
         .Err(r) => .Some(r),
     }
-    if refused is .None && (request.form is .RemoteWrite | .Loki) { return no_content(mut peer, config, request.keep && !stopping, now) }
+    if refused is .None && (request.form is .RemoteWrite | .Loki) { return no_content(mut peer, config, request.keep && !stopping, now, false) }
     answer(mut peer, config, request.encoding, move refused, false, request.keep && !stopping, now)
 }
 
 priv fn store(request: Accepted, move body: std.bytes.Bytes, config: ServerConfig, stopping: bool) needs { Intake, std.sys.Clock } fails { Refused } {
     // E4
     if stopping { fail Refused { status: 503, message: "shutting down" } }
-    let content = if request.gzip { gunzip(body, config)? } else if request.snappy { unsnap(body, config)? } else { body.into_vec() }
+    let content = if request.gzip { gunzip(body, config)? } else if request.brotli { unbrotli(body, config)? } else if request.snappy { unsnap(body, config)? } else { body.into_vec() }
+    if request.form is .Sentry {
+        let Sentry { logs, spans, metrics, beats, .. } = from_sentry(content, request.project, config.max_body, request.old)?
+        for b in beats { if !request.public && Intake.beat(b.id, b.failed, wall_now()) is .Full { fail Refused { status: 429, message: "too many reports" } } }
+        if logs.records > 0 { let Pushed { body: written, .. } = move logs; keep(.Logs, .Protobuf, written.into_vec(), config)? }
+        if spans.records > 0 { let Pushed { body: written, .. } = move spans; keep(.Traces, .Protobuf, written.into_vec(), config)? }
+        if metrics.records > 0 { let Pushed { body: written, .. } = move metrics; keep(.Metrics, .Protobuf, written.into_vec(), config)? }
+        return
+    }
     let encoding = request.encoding
     // Of a push that is stored in part.
     let left_out: Option<str> = .None
@@ -407,19 +463,24 @@ priv fn store(request: Accepted, move body: std.bytes.Bytes, config: ServerConfi
         content = body.into_vec()
         encoding = .Protobuf
     }
+    keep(request.signal, encoding, move content, config)?
+    left_out_or_ok(left_out)?
+}
+
+priv fn keep(signal: acore.Signal, encoding: acore.Encoding, move content: Vec<u8>, config: ServerConfig) needs { Intake, std.sys.Clock } fails { Refused } {
     // H3
     let spots = Spots.with_names(config.mask, config.secret_names)
-    let traces = try { check_and_note(request.signal, encoding, content, mut spots)? } catch {
+    let traces = try { check_and_note(signal, encoding, content, mut spots)? } catch {
         e => fail Refused { status: 400, message: e.message() }
     }
-    mask(request.signal, encoding, mut content, mut spots)
-    let note = note_of(request.signal, encoding, content)
+    mask(signal, encoding, mut content, mut spots)
+    let note = note_of(signal, encoding, content)
     let sample_key: u64 = content.len()
     for i in 0..std.num.min(traces.len(), 8) { sample_key = (sample_key << 8) ^ traces[i].to_u64() }
-    if note is .Some(n) && !config.filter.keep(request.signal, n, sample_key) { return left_out_or_ok(left_out)? }
+    if note is .Some(n) && !config.filter.keep(signal, n, sample_key) { return }
     let batch = acore.Batch {
         received_at: wall_now(),
-        signal: request.signal,
+        signal,
         encoding,
         body: move content,
         traces,
@@ -430,7 +491,6 @@ priv fn store(request: Accepted, move body: std.bytes.Bytes, config: ServerConfi
         .Backpressure => fail Refused { status: 429, message: "queue is full" },
         .Closed => fail Refused { status: 503, message: "shutting down" },
     }
-    left_out_or_ok(left_out)?
 }
 
 /// H13: a client learns what was not stored, although the rest was.
@@ -443,6 +503,13 @@ priv fn unsnap(compressed: [u8], config: ServerConfig) -> Vec<u8> fails { Refuse
     try { snappy.decompress(compressed, config.max_body)? } catch {
         snappy.Error.OutputTooLarge => fail too_large(config),
         e => fail Refused { status: 400, message: "invalid snappy: ${std.text.show(e)}" },
+    }
+}
+
+priv fn unbrotli(compressed: [u8], config: ServerConfig) -> Vec<u8> fails { Refused } {
+    try { brotli.decompress(compressed, config.max_body)? } catch {
+        brotli.Error.OutputTooLarge => fail too_large(config),
+        e => fail Refused { status: 400, message: "invalid brotli: ${std.text.show(e)}" },
     }
 }
 
@@ -480,8 +547,12 @@ priv fn status_body(encoding: acore.Encoding, message: Option<str>) -> std.bytes
 }
 
 /// The answer to a push that was stored.
-priv fn no_content(mut peer: Peer, config: ServerConfig, keep: bool, now: http.Now) {
+priv fn no_content(mut peer: Peer, config: ServerConfig, keep: bool, now: http.Now, asked_first: bool) {
     let w = http.begin_response(mut peer.conn.tx, 204, now.date)
+    put_origin(mut peer, config, w)
+    if asked_first {
+        for (name, value) in [("access-control-allow-methods", "POST"), ("access-control-allow-headers", "authorization, content-type, content-encoding, x-sentry-auth"), ("access-control-max-age", "86400")] { let _ = http.push_header(mut peer.conn.tx, w, name, value) }
+    }
     if !keep { let _ = http.push_header(mut peer.conn.tx, w, "connection", "close") }
     http.finish_headers(mut peer.conn.tx, move w)
     answered(mut peer, config, keep, now)
@@ -512,6 +583,7 @@ priv fn answer(
         _ => ("", ""),
     }
     if extra.0.len() > 0 { let _ = http.push_header(mut peer.conn.tx, w, extra.0, extra.1) }
+    put_origin(mut peer, config, w)
     if !keep { let _ = http.push_header(mut peer.conn.tx, w, "connection", "close") }
     let _ = http.push_header(mut peer.conn.tx, w, "content-length", std.text.show(body.len()))
     http.finish_headers(mut peer.conn.tx, move w)

@@ -9,6 +9,8 @@
 36c88df4  new       1        2026-12-24T13:56:26.218Z  pay      CardError: card declined for order 1234
 65cc481d  new       2        2026-12-24T13:56:13.001Z  pay      payment failed for user 42 at 10.0.0.5</pre>
 <p>By default it shows the errors of the last 24 hours. Use <code>--since 2h</code> for a shorter time, <code>--service pay</code> for one service, and <code>--limit</code> for more rows. Add <code>--all</code> to also show the resolved and ignored groups.</p>
+<p>To see one group by the hour, and its last event with the stack trace, give its ID:</p>
+<pre>devour errors 36c88df4</pre>
 
 <h3 id="errors-grouping">How errors are grouped</h3>
 <p>Two errors are in the same group when they have the same service, the same origin (a span or a log), the same kind and the same message. Before the comparison, Devour treats words that contain numbers or an <code>@</code>, and text in quotes, as the same. So these two logs are one group:</p>

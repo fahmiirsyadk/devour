@@ -15,7 +15,7 @@ pub fn amount(v: f64, unit: str) -> str {
 }
 
 /// What the chart shows of `v`: a rate for a growing sum.
-fn Series.amount(s: Series, v: f64) -> str { if grows(s.newest) { "${amount(v, s.newest.unit)}/s" } else { amount(v, s.newest.unit) } }
+fn Series.amount(s: Series, v: f64) -> str { if grows(s.newest) || s.rates { "${amount(v, s.newest.unit)}/s" } else { amount(v, s.newest.unit) } }
 
 priv fn last_known(plot: Vec<(u64, Option<f64>)>) -> Option<f64> {
     for i in 0..plot.len() { let (_, v) = plot[plot.len() - 1 - i]; if v.is_some() { return v } }
@@ -57,7 +57,7 @@ priv fn labels(e: aingest.PointEntry) -> str {
 
 fn Tui.paint_metrics(mut t: Tui, mut g: terminal.Grid) {
     if t.metrics.is_empty() {
-        put(mut g, 1, 2, g.cols, if t.search != "" { "Nothing found." } else if t.stopped { "Nothing found yet, and not all was searched." } else { "No metrics in the last hour." }, style(.Soft, false))
+        put(mut g, 1, 2, g.cols, if t.search != "" { "Nothing found." } else if t.stopped { "Nothing found yet, and not all was searched." } else { "No metrics in this time." }, style(.Soft, false))
         return
     }
     let room = t.room()
@@ -105,7 +105,7 @@ priv fn paint_chart_page(s: Series, mut g: terminal.Grid) {
         put(mut g, 1, 3, cols, if grows(e) { "A rate needs two points, and there is one." } else { "No value to draw yet." }, style(.Soft, false))
     }
     let y = 4 + high
-    let kind = "${e.kind.text()}${if e.temporality is .Unset { "" } else { ", ${e.temporality.text()}" }}"
+    let kind = if s.added > 0 { "${s.added} series added up" } else { "${e.kind.text()}${if e.temporality is .Unset { "" } else { ", ${e.temporality.text()}" }}" }
     let lines: [(str, Ink); 3] = [("${s.plotted()}, ${plot.len()} points, $kind", .Soft), (point_value(e), .Usual), (plain(e.description), .Soft)]
     for i in 0..3u64 { if i + 1 < below { let (text, ink) = lines[i].clone(); put(mut g, 1, y + i, cols, text, style(ink, false)) } }
 }

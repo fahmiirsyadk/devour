@@ -88,7 +88,7 @@ priv const SAME_BODY: str = "SELECT body = ?3 FROM batch WHERE run = ?1 AND seq 
 
 /// Values of the column `signal`. Never change these numbers.
 priv fn signal_code(s: acore.Signal) -> i64 {
-    match s { .Traces => 1, .Logs => 2, .Metrics => 3 }
+    match s { .Traces => 1, .Logs => 2, .Metrics => 3, .Profiles => 4 }
 }
 
 /// Values of the column `encoding`. Never change these numbers.

@@ -113,10 +113,10 @@ priv fn add_alike(mut out: Often, o: ReadOptions, pattern: str, day: acore.Day) 
     out.at = .Some((day, back.before))
 }
 
-priv enum Entry { Log(aingest.LogEntry), Span(aingest.SpanEntry) }
+pub enum Entry { Log(aingest.LogEntry), Span(aingest.SpanEntry) }
 
 priv fn Entry.at_ns(e: Entry) -> u64 { match e { .Log(l) => l.at_ns(), .Span(s) => s.start_ns } }
-priv fn Entry.row(e: Entry) -> Row { match e { .Log(l) => log_row(l), .Span(s) => span_row(s) } }
+fn Entry.row(e: Entry) -> Row { match e { .Log(l) => log_row(l), .Span(s) => span_row(s) } }
 
 priv struct Pool { priv all: Vec<Entry> = [], priv unpacker: acore.Unpacker, priv damaged: u64 = 0 }
 

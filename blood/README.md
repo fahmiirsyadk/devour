@@ -14,7 +14,7 @@ Written in [Blood](https://github.com/anomalyco/blood) 0.0.25. Behavior is defin
 | `grin` | draws the mouth of Devour and the pictures of the website |
 | `atools`, `checks` | test tools, not part of the product |
 
-Dependencies are `http`, `bsqlite` and `snappy`, and `schedule`, `tls` and `tls.io`, which `http` brings. They come from
+Dependencies are `http`, `bsqlite`, `snappy` and `brotli`, and `schedule`, `tls` and `tls.io`, which `http` brings. They come from
 the same Blood release and are locked in `package.lock`. `verify` is only for tests.
 
 ## Build

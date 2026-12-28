@@ -154,9 +154,10 @@ priv fn protocol(program: str, folder: str) needs { std.sys.Net, std.sys.Process
         defer w.close()
         w.send(std.bytes.of_str(head))
         let framing = std.bytes.of_str(std.text.repeat("1;${std.text.repeat("x", 1_000)}\r\n \r\n", 10))
-        let rounds: u64 = 0
-        while rounds < 100_000 && w.send_within(framing, 2_000) { rounds += 1 }
-        must(rounds < 100_000, "H4: endless framing is read")?
+        let limit = std.sys.Clock.now() + 6_000_000_000
+        let open = true
+        while open && std.sys.Clock.now() < limit { open = w.send_within(framing, 2_000) }
+        must(!open, "H4: endless framing is read")?
     }
     stored(move s, kept, "H8")?
 }

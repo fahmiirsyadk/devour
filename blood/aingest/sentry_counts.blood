@@ -1,0 +1,188 @@
+namespace aingest
+
+priv const MAX_SERIES: u64 = 1_000
+priv const MAX_BUCKETS: u64 = 160
+priv const LEAST_NS: u64 = 5_000_000_000
+priv const MINUTE_NS: u64 = 60_000_000_000
+priv const ENDS: [str; 5] = ["exited", "errored", "crashed", "abnormal", "unhandled"]
+
+@derive(Copy, std.Eq)
+priv enum Counts { Counter, Gauge, Values }
+
+priv struct Tallied { priv what: Counts, priv name: Vec<u8>, priv unit: Vec<u8>, priv attributes: std.bytes.Bytes, priv last: f64, priv sum: f64, priv values: Vec<f64>, priv trace: Vec<u8>, priv span: Vec<u8> }
+
+priv struct Tallies { priv all: Vec<Tallied> = [], priv over: bool = false, priv from: u64 = std.u64.MAX, priv to: u64 = 0 }
+
+priv fn Tallies.add(mut t: Tallies, what: Counts, name: [u8], unit: [u8], move attributes: std.bytes.Bytes, value: f64, ns: u64, trace: [u8], span: [u8]) {
+    t.from = std.num.min(t.from, ns)
+    t.to = std.num.max(t.to, ns)
+    for i in 0..t.all.len() {
+        if t.all[i].what != what || !t.all[i].name.view_of().eq(name) || !t.all[i].unit.view_of().eq(unit) || !t.all[i].attributes.view_of().eq(attributes) { continue }
+        t.all[i].last = value
+        t.all[i].sum += value
+        if what is .Values { t.all[i].values.push(value) }
+        t.all[i].trace = trace.to_vec()
+        t.all[i].span = span.to_vec()
+        return
+    }
+    if t.all.len() >= MAX_SERIES { t.over = true; return }
+    t.all.push(Tallied { what, name: name.to_vec(), unit: unit.to_vec(), attributes: move attributes, last: value, sum: value, values: if what is .Values { [value] } else { [] }, trace: trace.to_vec(), span: span.to_vec() })
+}
+
+fn Sentry.keep_tallies(mut s: Sentry, t: Tallies, resource: [u8], least: u64) {
+    s.over = s.over || t.over
+    if t.all.is_empty() { return }
+    let scope = std.bytes.Bytes.new()
+    let from = std.num.min(t.from, t.to.saturating_sub(least))
+    for one in t.all {
+        let exemplar = std.bytes.Bytes.new()
+        put_fixed(mut exemplar, 2, t.to)
+        put_fixed(mut exemplar, 3, one.last.to_bits())
+        put_id(mut exemplar, 4, one.span, 16)
+        put_id(mut exemplar, 5, one.trace, 32)
+        let (point, data, metric) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        if !(one.what is .Gauge) { put_fixed(mut point, 2, from) }
+        put_fixed(mut point, 3, t.to)
+        put_bytes(mut metric, 1, one.name)
+        if one.unit.len() > 0 { put_bytes(mut metric, 3, one.unit) }
+        if one.what is .Values { put_spread(mut point, one) } else { put_amount(mut point, if one.what is .Gauge { one.last } else { one.sum }) }
+        if one.trace.len() == 32 { put_bytes(mut point, if one.what is .Values { 11 } else { 5 }, exemplar) }
+        point.push_bytes(one.attributes)
+        put_bytes(mut data, 1, point)
+        if !(one.what is .Gauge) { put_number(mut data, 2, 1) }
+        if one.what is .Counter { put_number(mut data, 3, 1) }
+        put_bytes(mut metric, match one.what { .Counter => 7, .Gauge => 5, .Values => 10 }, data)
+        put_bytes(mut scope, 2, metric)
+        s.metrics.records += 1
+    }
+    put_group(mut s.metrics.body, resource, scope)
+}
+
+priv fn put_amount(mut point: std.bytes.Bytes, v: f64) {
+    if v != std.f64.floor(v) || v >= 9.0e15 || v <= -9.0e15 { put_fixed(mut point, 4, v.to_bits()); return }
+    put_fixed(mut point, 6, if v < 0.0 { 0u64.wrapping_sub((-v).to_u64()) } else { v.to_u64() })
+}
+
+priv fn zigzag(n: i64) -> u64 { if n < 0 { (-(n + 1)).to_u64() * 2 + 1 } else { n.to_u64() * 2 } }
+
+priv fn place_of(v: f64, scale: i64) -> i64 { std.f64.ceil(std.f64.log2(v) * std.f64.exp2(scale.to_f64())).to_i64() - 1 }
+
+priv fn put_spread(mut point: std.bytes.Bytes, one: Tallied) {
+    let (least, most, sizes) = (std.f64.INFINITY, -std.f64.INFINITY, (std.f64.INFINITY, 0.0f64))
+    let zeros: u64 = 0
+    for v in one.values {
+        if v < least { least = v }
+        if v > most { most = v }
+        let size = if v < 0.0 { -v } else { v }
+        if size < 1.0e-300 { zeros += 1; continue }
+        sizes = (if size < sizes.0 { size } else { sizes.0 }, if size > sizes.1 { size } else { sizes.1 })
+    }
+    let scale: i64 = 3
+    while sizes.1 > 0.0 && place_of(sizes.1, scale) - place_of(sizes.0, scale) >= MAX_BUCKETS.to_i64() { scale -= 1 }
+    put_fixed(mut point, 4, one.values.len())
+    put_fixed(mut point, 5, one.sum.to_bits())
+    put_number(mut point, 6, zigzag(scale))
+    put_fixed(mut point, 7, zeros)
+    for (field, below) in [(8u32, false), (9, true)] {
+        let places = [place_of(if v < 0.0 { -v } else { v }, scale) for v in one.values if (v < 0.0) == below && (v >= 1.0e-300 || v <= -1.0e-300)]
+        if places.is_empty() { continue }
+        places.sort()
+        let (first, last) = (places[0], places[places.len() - 1])
+        let counts: Vec<u64> = Vec.filled((last - first + 1).to_u64(), 0u64)
+        for p in places { counts[(p - first).to_u64()] += 1 }
+        let (packed, buckets) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        for n in counts { put_varint(mut packed, n) }
+        put_number(mut buckets, 1, zigzag(first))
+        put_bytes(mut buckets, 2, packed)
+        put_bytes(mut point, field, buckets)
+    }
+    put_fixed(mut point, 12, least.to_bits())
+    put_fixed(mut point, 13, most.to_bits())
+}
+
+fn Sentry.measured(mut s: Sentry, m: [u8], at: Piece) fails { std.json.Bad } {
+    let list = pick(m, at, ["items"])?[0]
+    if !raw_at(m, list).starts_with(b"[") { return }
+    let p = std.json.Pull.with_surrogates(m[list.from..list.to], .Replace)
+    let t = Tallies {}
+    let resource: Option<std.bytes.Bytes> = .None
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let from = list.from + p.offset()
+        p.skip_value()?
+        let e = pick(m, Piece { from, to: list.from + p.offset() }, ["timestamp", "type", "name", "value", "unit", "trace_id", "span_id", "attributes"])?
+        if resource is .None { resource = .Some(s.said_by(m, e[7])?) }
+        let what: Counts = match std.text.from_utf8_lossy(text_at(m, e[1])?) { "counter" => .Counter, "gauge" => .Gauge, "distribution" => .Values, _ => continue }
+        let name = text_at(m, e[2])?
+        let given = raw_at(m, e[3])
+        let .Some(value) = float_of(if given.len() == 0 && what is .Counter { b"1"[0..] } else { given }) else { continue }
+        if name.len() == 0 || value != value || value == std.f64.INFINITY || value == -std.f64.INFINITY { continue }
+        let attributes = std.bytes.Bytes.new()
+        put_members(mut attributes, match what { .Values => 1, _ => 7 }, "", m, e[7], true, true)?
+        t.add(what, name, text_at(m, e[4])?, move attributes, value, time_at(m, e[0])?, text_at(m, e[5])?, text_at(m, e[6])?)
+    }
+    if resource is .Some(r) { s.keep_tallies(t, r, LEAST_NS) }
+}
+
+fn Sentry.sessions(mut s: Sentry, m: [u8], at: Piece) fails { std.json.Bad } {
+    let e = pick(m, at, ["attrs", "aggregates", "status", "errors", "timestamp", "started"])?
+    let from = pick(m, e[0], ["release", "environment"])?
+    let t = Tallies {}
+    if raw_at(m, e[1]).starts_with(b"[") {
+        for group in last_of(m, e[1], MAX_SERIES)? {
+            let g = pick(m, group, ENDS)?
+            let ns = time_at(m, pick(m, group, ["started"])?[0])? + MINUTE_NS
+            for i in 0..ENDS.len { t.ended(ENDS[i], integer_of(raw_at(m, g[i])) ?? 0, ns) }
+        }
+    } else {
+        let status = std.text.from_utf8_lossy(text_at(m, e[2])?)
+        if status == "exited" && (integer_of(raw_at(m, e[3])) ?? 0) > 0 { status = "errored" }
+        let ns = time_at(m, if e[4].to > e[4].from { e[4] } else { e[5] })?
+        for end in ENDS { if end == status { t.ended(end, 1, ns) } }
+    }
+    s.keep_tallies(t, s.resource([], text_at(m, from[0])?, text_at(m, from[1])?, [], []), MINUTE_NS)
+}
+
+priv fn Tallies.ended(mut t: Tallies, end: str, n: u64, ns: u64) {
+    if n == 0 { return }
+    let attributes = std.bytes.Bytes.new()
+    put_attribute(mut attributes, 7, b"status", std.bytes.of_str(end))
+    t.add(.Counter, b"sentry.sessions", b"{session}", move attributes, n.to_f64(), ns, [], [])
+}
+
+fn Sentry.check_in(mut s: Sentry, m: [u8], at: Piece) fails { std.json.Bad } {
+    let e = pick(m, at, ["monitor_slug", "status"])?
+    let status = text_at(m, e[1])?
+    let failed = status.view_of().eq(b"error")
+    if failed || status.view_of().eq(b"ok") { s.beats.push(Report { id: std.text.from_utf8_lossy(text_at(m, e[0])?), failed }) }
+}
+
+fn Sentry.said(mut s: Sentry, resource: [u8], ns: u64, text: [u8], more: Vec<(str, Vec<u8>)>, trace: (Vec<u8>, Vec<u8>)) {
+    let (r, body, scope) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    put_fixed(mut r, 1, ns)
+    put_number(mut r, 2, 9)
+    put_bytes(mut r, 3, b"info")
+    put_bytes(mut body, 1, text)
+    put_bytes(mut r, 5, body)
+    for (name, value) in more { put_text(mut r, 6, std.bytes.of_str(name)[..], value) }
+    put_id(mut r, 9, trace.0, 32)
+    put_id(mut r, 10, trace.1, 16)
+    put_bytes(mut r, 12, b"feedback")
+    put_bytes(mut scope, 2, r)
+    put_group(mut s.logs.body, resource, scope)
+    s.logs.records += 1
+}
+
+fn Sentry.feedback(mut s: Sentry, m: [u8], at: Piece) fails { std.json.Bad } {
+    let e = pick(m, at, EVENT)?
+    let c = pick(m, e[14], ["feedback", "trace"])?
+    let f = pick(m, c[0], ["message", "contact_email", "name", "url", "associated_event_id"])?
+    let trace = pick(m, c[1], ["trace_id", "span_id"])?
+    let resource = s.resource(tag_named(m, e[9], SERVICE_TAGS)?, text_at(m, e[5])?, text_at(m, e[6])?, text_at(m, e[7])?, text_at(m, e[8])?)
+    s.said(resource, time_at(m, e[0])?, text_at(m, f[0])?, [("user.email", text_at(m, f[1])?), ("user.name", text_at(m, f[2])?), ("url.full", text_at(m, f[3])?), ("sentry.event_id", text_at(m, f[4])?)], (text_at(m, trace[0])?, text_at(m, trace[1])?))
+}
+
+fn Sentry.report(mut s: Sentry, m: [u8], at: Piece) fails { std.json.Bad } {
+    let e = pick(m, at, ["comments", "email", "name", "event_id"])?
+    s.said(s.resource([], [], [], [], []), 0, text_at(m, e[0])?, [("user.email", text_at(m, e[1])?), ("user.name", text_at(m, e[2])?), ("sentry.event_id", text_at(m, e[3])?)], ([], []))
+}

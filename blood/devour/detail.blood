@@ -235,6 +235,7 @@ priv fn service_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.s
         if o.filter.service.is_none() { fail BadOption { message: "which service? `devour services` lists them" } }
         o
     } catch { e => { std.sys.Stdio.eprintln("devour service: ${e.message}\nRun `devour service --help`."); return 2 } }
+    if no_folder("service", o.data_dir) { return 1 }
     try { show_detail(o, json)? } catch { e => { std.sys.Stdio.eprintln("devour service: ${e.message()}"); 1 } }
 }
 

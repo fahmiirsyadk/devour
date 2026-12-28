@@ -43,7 +43,7 @@ priv fn too_much(limit: u64) -> Refused { Refused { status: 413, message: "more 
 // ---- Prometheus -------------------------------------------------------------
 
 /// All points of one metric of one target.
-priv struct Collected { priv target: u64, priv name: Vec<u8>, priv grows: bool, priv points: std.bytes.Bytes }
+priv struct Collected { priv target: u64, priv name: Vec<u8>, priv grows: bool, priv points: std.bytes.Bytes, priv native: bool = false }
 
 priv struct Target { priv job: Vec<u8>, priv instance: Vec<u8>, priv metrics: Vec<u64> = [] }
 
@@ -65,7 +65,7 @@ priv struct Gathered {
 }
 
 /// Where the points of this metric go.
-fn Gathered.place(mut g: Gathered, job: Vec<u8>, instance: Vec<u8>, name: Vec<u8>, grows: bool) -> u64 {
+fn Gathered.place(mut g: Gathered, job: Vec<u8>, instance: Vec<u8>, name: Vec<u8>, grows: bool, native: bool = false) -> u64 {
     // A label cannot contain this byte, and so the parts stay apart.
     let who: Vec<u8> = job.clone()
     who.push(0xff)
@@ -80,9 +80,10 @@ fn Gathered.place(mut g: Gathered, job: Vec<u8>, instance: Vec<u8>, name: Vec<u8
     }
     who.push(0xff)
     who.push_bytes(name)
+    if native { who.push(0xff) }
     if g.places.get_cloned(who) is .Some(i) { return i }
     g.size += name.len() + 32
-    g.metrics.push(Collected { target, name: name.clone(), grows, points: std.bytes.Bytes.new() })
+    g.metrics.push(Collected { target, name: name.clone(), grows, points: std.bytes.Bytes.new(), native })
     let at = g.metrics.len() - 1
     g.targets[target].metrics.push(at)
     g.places.insert(who, at)
@@ -95,6 +96,10 @@ fn Gathered.add(mut g: Gathered, metric: u64, attributes: [u8], value: u64, ns: 
     put_fixed(mut point, 3, ns)
     if value == STALE { put_number(mut point, 8, 1) } else { put_fixed(mut point, 4, value) }
     point.push_bytes(attributes)
+    g.keep(metric, point)
+}
+
+fn Gathered.keep(mut g: Gathered, metric: u64, point: [u8]) -> bool {
     put_bytes(mut g.metrics[metric].points, 1, point)
     g.points += 1
     g.size += point.len() + 4
@@ -115,7 +120,12 @@ fn Gathered.done(g: Gathered) -> std.bytes.Bytes fails { Refused } {
             if points.len() == 0 { continue }
             let metric = std.bytes.Bytes.new()
             put_bytes(mut metric, 1, g.metrics[i].name)
-            if g.metrics[i].grows {
+            if g.metrics[i].native {
+                let all = std.bytes.Bytes.new()
+                all.push_bytes(points)
+                put_number(mut all, 2, 2)
+                put_bytes(mut metric, 10, all)
+            } else if g.metrics[i].grows {
                 let sum = std.bytes.Bytes.new()
                 sum.push_bytes(points)
                 put_number(mut sum, 2, 2) // cumulative
@@ -140,16 +150,22 @@ priv fn from_remote_write(m: [u8], limit: u64) -> Pushed fails { Refused } {
         let room = true
         while room && next_part(m, mut at, m.len)? is .Some(series) {
             if series.number != 1 || series.wire != LENGTH { continue }
-            let attributes = std.bytes.Bytes.new()
+            let (attributes, labels) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
             let (name, job, instance): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
             let inner = series.from
             while next_part(m, mut inner, series.to)? is .Some(p) {
-                if p.number == 4 { native += 1 }
                 if p.number != 1 || p.wire != LENGTH { continue }
                 let (key, value) = pair_of(m, p)?
-                if key.eq(b"__name__") { name = value } else if key.eq(b"job") { job = value } else if key.eq(b"instance") { instance = value } else { put_attribute(mut attributes, 7, key, value) }
+                if key.eq(b"__name__") { name = value } else if key.eq(b"job") { job = value } else if key.eq(b"instance") { instance = value } else { put_attribute(mut attributes, 7, key, value); put_attribute(mut labels, 1, key, value) }
             }
             if name.len() == 0 { nameless += 1; continue }
+            inner = series.from
+            while room && next_part(m, mut inner, series.to)? is .Some(p) {
+                if p.number != 4 || p.wire != LENGTH { continue }
+                let .Some(point) = native_point(m, p, labels)? else { native += 1; continue }
+                let place = g.place(job, instance, name, false, true)
+                room = g.keep(place, point)
+            }
             let metric = g.place(job, instance, name, goes_up(name))
             inner = series.from
             while room && next_part(m, mut inner, series.to)? is .Some(p) {
@@ -163,9 +179,70 @@ priv fn from_remote_write(m: [u8], limit: u64) -> Pushed fails { Refused } {
     }
     if read is .Err(w) { fail Refused { status: 400, message: Invalid { encoding: .Protobuf, why: w }.message() } }
     let body = g.done()?
-    let left_out: Option<str> = if native + nameless == 0 { .None } else { .Some("stored ${g.points} samples, but not $native native histograms and $nameless series without a name") }
+    let left_out: Option<str> = if native + nameless == 0 { .None } else { .Some("stored ${g.points} samples, but not $native native histograms with their own buckets and $nameless series without a name") }
     Pushed { body: move body, records: g.points, left_out }
 }
+
+priv fn native_point(m: [u8], h: Part, labels: [u8]) -> Option<std.bytes.Bytes> fails { Why } {
+    let (count, sum, schema, zeros, ms): (u64, u64, i64, u64, u64) = (0, 0, 0, 0, 0)
+    let spans: [Vec<(i64, u64)>; 2] = [[], []]
+    let counts: [Vec<u64>; 2] = [[], []]
+    let running: [i64; 2] = [0; 2]
+    let at = h.from
+    while next_part(m, mut at, h.to)? is .Some(p) {
+        let side: u64 = if p.number >= 11 { 1 } else { 0 }
+        match p.number {
+            1 => count = p.value,
+            2 => count = whole_count(p.value),
+            3 => sum = p.value,
+            4 => schema = unzigzag(p.value),
+            6 => zeros = p.value,
+            7 => zeros = whole_count(p.value),
+            8 | 11 => {
+                let (offset, length, inner) = (0i64, 0u64, p.from)
+                while next_part(m, mut inner, p.to)? is .Some(f) { if f.number == 1 { offset = unzigzag(f.value) } else if f.number == 2 { length = f.value } }
+                spans[side].push((offset, length))
+            }
+            9 | 12 => {
+                let values: Vec<u64> = []
+                if p.wire != LENGTH { values.push(p.value) } else { let inner = p.from; while inner < p.to { values.push(varint(m, mut inner, p.to)?) } }
+                for v in values { running[side] = running[side].wrapping_add(unzigzag(v)); counts[side].push(if running[side] > 0 { running[side].to_u64() } else { 0 }) }
+            }
+            10 | 13 => { let bits: Vec<u64> = []; eights(m, p, mut bits); for b in bits { counts[side].push(whole_count(b)) } }
+            15 => ms = p.value,
+            _ => (),
+        }
+    }
+    if schema < -4 || schema > 8 { return .None }
+    let point = std.bytes.Bytes.new()
+    point.push_bytes(labels)
+    put_fixed(mut point, 3, ns_of_ms(ms))
+    if sum == STALE { put_number(mut point, 10, 1); return .Some(point) }
+    put_fixed(mut point, 4, count)
+    put_fixed(mut point, 5, sum)
+    put_number(mut point, 6, zigzag(schema))
+    put_fixed(mut point, 7, zeros)
+    for side in 0u64..2 {
+        let (index, first, dense): (i64, Option<i64>, Vec<u64>) = (0, .None, [])
+        let used: u64 = 0
+        for (offset, length) in spans[side] {
+            index = index.wrapping_add(offset)
+            if first.is_none() { first = .Some(index) } else { if offset < 0 || dense.len() + offset.to_u64() > MOST_BUCKETS { return .None }; for _ in 0..offset.to_u64() { dense.push(0) } }
+            if length > MOST_BUCKETS || dense.len() + length > MOST_BUCKETS { return .None }
+            for _ in 0..length { dense.push(if used < counts[side].len() { counts[side][used] } else { 0 }); used += 1 }
+            index = index.wrapping_add(length.to_i64())
+        }
+        let .Some(start) = first else { continue }
+        let (packed, buckets) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        for n in dense { put_varint(mut packed, n) }
+        put_number(mut buckets, 1, zigzag(start - 1))
+        put_bytes(mut buckets, 2, packed)
+        put_bytes(mut point, if side == 1 { 8 } else { 9 }, buckets)
+    }
+    .Some(point)
+}
+
+priv fn whole_count(bits: u64) -> u64 { let v = std.f64.from_bits(bits); if v > 0.0 && v < 9.0e15 { (v + 0.5).to_u64() } else { 0 } }
 
 /// The two texts of a label.
 priv fn pair_of(m: [u8], p: Part) -> (Vec<u8>, Vec<u8>) fails { Why } {

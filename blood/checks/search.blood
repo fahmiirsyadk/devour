@@ -113,7 +113,7 @@ priv fn wrong_times(program: str, folder: str) needs { std.sys.Process } fails {
         let r = run(program, ["logs", "--since", bad.clone(), "--data-dir", folder.clone()], .None)?
         must(r.code == 2 && r.err.contains("--since"), "D11: `$bad`: ${r.code} ${r.err}")?
     }
-    must(run(program, ["services", "--data-dir", "$folder-none"], .None)?.code == 0, "D12: without a folder")?
+    must(run(program, ["services", "--data-dir", "$folder-none"], .None)?.code == 1, "J2: services without a folder")?
 }
 
 /// A version that fails, in one of two environments (D15), and errors, metrics and alerts of one of them.

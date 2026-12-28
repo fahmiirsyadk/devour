@@ -6,6 +6,7 @@ USAGE: checks <what> <program>
 
 WHAT:
   alerts alerts on logs and metrics, with a webhook and `kill -9`
+  cli    help, the guide and the doctor, as an agent meets them
   notices pauses, and destinations: JSON, Telegram, and mail over TLS
   errors errors in groups, and alerts on requests and errors
   ingest gRPC, Prometheus remote write and Loki push, sent by curl
@@ -35,6 +36,7 @@ pub fn main() -> u8 {
         provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true, ..http.ClientFetchConfig.default() }) } {
             let good = match args[0] {
                 "alerts" => check_alerts(program, root),
+                "cli" => check_cli(program, root),
                 "errors" => check_errors(program, root),
                 "ingest" => check_ingest(program, root),
                 "mcp" => check_mcp(program, root),

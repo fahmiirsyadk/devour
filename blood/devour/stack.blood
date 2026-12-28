@@ -1,0 +1,28 @@
+namespace devour
+
+priv const LIBRARIES: [str; 9] = [" [library]", "/node_modules/", "node:internal/", "/site-packages/", "/dist-packages/", "<frozen ", "/go/pkg/mod/", "/.cargo/registry/", "/rustc/"]
+
+fn indent_of(line: str) -> u64 { let n: u64 = 0; while n < line.len() && (line.byte(n) == ' ' || line.byte(n) == '\t') { n += 1 }; n }
+
+fn is_frame(line: str) -> bool { let rest = line[indent_of(line)..line.len()]; rest.starts_with("at ") || rest.starts_with("File \"") }
+
+priv fn of_library(line: str) -> bool { for mark in LIBRARIES { if line.contains(mark) { return true } }; false }
+
+pub fn fold_libraries(text: str, how: str) -> str {
+    let lines = [l.clone() for l in text.split("\n")]
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let (from, frames) = (i, 0u64)
+        while i < lines.len() && is_frame(lines[i]) && of_library(lines[i]) {
+            let edge = indent_of(lines[i])
+            frames += 1
+            i += 1
+            while i < lines.len() && !is_frame(lines[i]) && lines[i].trim() != "" && indent_of(lines[i]) > edge { i += 1 }
+        }
+        if frames > 1 { out.push("${lines[from][0..indent_of(lines[from])]}… $frames frames in libraries ($how)"); continue }
+        if i == from { i += 1 }
+        for k in from..i { out.push(lines[k].clone()) }
+    }
+    std.text.join(out, "\n")
+}

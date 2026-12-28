@@ -47,7 +47,7 @@ pub fn mask(signal: acore.Signal, encoding: acore.Encoding, mut body: [u8], mut 
 }
 
 priv fn message_of(signal: acore.Signal) -> Msg {
-    match signal { .Traces => .Traces, .Logs => .Logs, .Metrics => .Metrics }
+    match signal { .Traces => .Traces, .Logs => .Logs, .Metrics => .Metrics, .Profiles => .Profiles }
 }
 
 // ---- names ------------------------------------------------------------------

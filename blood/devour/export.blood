@@ -2,13 +2,13 @@
 /// Bounded memory (one batch at a time, D5); pipe directly to DuckDB, Parquet, or S3.
 namespace devour
 
-priv const EXPORT_HELP: str = "Stream one UTC day of stored logs and/or spans as NDJSON to stdout.
+priv const EXPORT_HELP: str = "Stream one UTC day of stored logs, spans and/or metrics as NDJSON to stdout.
 
 USAGE: devour export --day <YYYY-MM-DD> [options]
 
 OPTIONS:
   --day <YYYY-MM-DD>     UTC day to export (required)
-  --signal <kind>        logs, spans, or all (default: all)
+  --signal <kind>        logs, spans, metrics, or all (default: all)
   --service <name>       only this service
   --env <name>           only this environment
   --data-dir <directory> default devour-data
@@ -17,7 +17,7 @@ Works while `devour serve` runs. Exit code is 1 if any batch was unreadable.
 "
 
 @derive(Copy, std.Eq)
-priv enum ExportSignal { Logs, Spans, All }
+priv enum ExportSignal { Logs, Spans, Metrics, All }
 
 priv struct ExportOptions {
     priv data_dir: str = "devour-data",
@@ -48,8 +48,8 @@ priv fn parse_export(args: [str]) -> ExportOptions fails { BadOption } {
             }
             "--signal" => {
                 signal = match value {
-                    "logs" => .Logs, "spans" => .Spans, "all" => .All,
-                    _ => fail BadOption { message: "--signal $value: use logs, spans or all" },
+                    "logs" => .Logs, "spans" => .Spans, "metrics" => .Metrics, "all" => .All,
+                    _ => fail BadOption { message: "--signal $value: use logs, spans, metrics or all" },
                 }
             }
             "--service" => filter.service = .Some(value),
@@ -86,7 +86,17 @@ priv fn export_signal(mut reader: astore.Reader, signal: acore.Signal, filter: a
                     exported += 1
                 }
             }
-            .Metrics => ()
+            .Metrics => {
+                let entries = try { aingest.read_points(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, filter)? } catch { _ => { damaged += 1; continue } }
+                for e in entries {
+                    let one = std.bytes.Bytes.new()
+                    put_point(mut one, e, .None, .None)
+                    if tag { out.push_str("{\"signal\":\"metric\","); out.push_bytes(one.view_range(1, one.len())) } else { out.push_bytes(one) }
+                    out.push_byte('\n')
+                    exported += 1
+                }
+            }
+            .Profiles => (),
         }
         if out.len() > 0 {
             if (try std.sys.Stdio.write_out(out)).is_err() { return (exported, damaged) }
@@ -112,6 +122,7 @@ priv fn export_command(args: [str]) -> u8 needs { std.sys.Host } {
     let o = try { parse_export(args)? } catch {
         e => { std.sys.Stdio.eprintln("devour export: ${e.message}\nRun `devour export --help`."); return 2 }
     }
+    if no_folder("export", o.data_dir) { return 1 }
     let days = try { stored_or_none(o.data_dir)? } catch {
         e => { std.sys.Stdio.eprintln("devour export: ${e.message()}"); return 1 }
     }
@@ -135,6 +146,12 @@ priv fn export_command(args: [str]) -> u8 needs { std.sys.Host } {
     }
     if o.signal == .Spans || o.signal == .All {
         let res = try { export_signal(mut reader, .Traces, o.filter, tag)? } catch {
+            e => { std.sys.Stdio.eprintln("devour export: ${e.message()}"); return 1 }
+        }
+        exported += res.0; damaged += res.1
+    }
+    if o.signal == .Metrics || o.signal == .All {
+        let res = try { export_signal(mut reader, .Metrics, o.filter, tag)? } catch {
             e => { std.sys.Stdio.eprintln("devour export: ${e.message()}"); return 1 }
         }
         exported += res.0; damaged += res.1

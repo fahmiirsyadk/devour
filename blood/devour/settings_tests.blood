@@ -1,0 +1,130 @@
+namespace devour.tests
+
+priv fn settings_text(name: str, more: str) -> str { "{\"checks\":[{\"name\":\"$name\",\"url\":\"$SITE\",\"every_seconds\":1,\"timeout_ms\":500,\"fail_after\":1,\"recover_after\":1}$more],\"webhook\":{\"url\":\"$HOOK\"}}" }
+
+priv fn put_text_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text)[..].to_vec())? }
+
+priv fn hook_waits_for(part: str) -> bool needs { http.ClientStubCtrl, std.sys.Clock } {
+    for _ in 0u64..1_000 {
+        for text in hook_got() { if text.contains(part) { return true } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn no_pages() -> devour.Pages { devour.Pages { limit: 1_000_000, hide: true, secret_names: [] } }
+
+test "U14: new settings hold while it runs, and wrong ones change nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-settings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (dir, file) = (tmp.path().clone(), "${tmp.path()}/uptime.json")
+        put_text_file(file, settings_text("first", ""))?
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            answers(503, 200)
+            let queue = devour.IngestQueue.new(4, acore.OverflowPolicy.Reject)?
+            defer queue.release()
+            let first = devour.Settings.read(file)?
+            let watch = devour.Watch.hearing(first.config)
+            defer watch.release()
+            let opened = open_channel()
+            defer std.sync.Channel.release(move opened)
+            let now = acore.Millis { ms: (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+            scope {
+                let running = fork { watch.keep_watching(first, dir, opened, queue, no_pages()) }
+                assert (opened.recv() ?? .Some("nothing came")).is_none()
+                assert hook_waits_for("\"check\":\"first\"")
+                assert watch.beat("job", true, now) == .Unknown
+                for wrong in ["", "{\"checks\":[{\"name\":\"cut", "{\"checks\":[]}", "{\"checks\":[{\"name\":\"other\",\"url\":\"$SITE\"}],\"allow_private_addresses\":true}"] {
+                    try { put_text_file(file, wrong)? } catch { _ => assert false }
+                    std.sys.Clock.sleep(std.time.millis(2_300))
+                    assert watch.beat("job", true, now) == .Unknown
+                }
+                try { std.sys.Fs.remove(file)? } catch { _ => assert false }
+                std.sys.Clock.sleep(std.time.millis(1_200))
+                try { put_text_file(file, settings_text("second", ",{\"name\":\"nightly\",\"heartbeat\":\"job\",\"every_seconds\":86400,\"fail_after\":1}"))? } catch { _ => assert false }
+                let from = std.sys.Clock.now()
+                assert hook_waits_for("\"check\":\"second\"")
+                assert std.sys.Clock.now() - from < 5_000_000_000
+                assert watch.beat("job", true, now) == .Taken
+                assert hook_waits_for("the job reported a failure")
+                watch.stop()
+                running.join_ok()
+            }
+            let told = [text.clone() for text in hook_got()]
+            for name in ["first", "second", "nightly"] { let n: u64 = 0; for text in told { if text.contains("\"check\":\"$name\"") { n += 1 } }; std.test.assert_eq(name, n, 1u64) }
+        }
+    }
+}
+
+test "U14 N1 E5 R10: settings that change at any moment tell an incident once, and lose no report" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-settings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (dir, file) = (tmp.path().clone(), "${tmp.path()}/uptime.json")
+        let job = ",{\"name\":\"nightly\",\"heartbeat\":\"job\",\"every_seconds\":86400,\"fail_after\":1}"
+        put_text_file(file, settings_text("site", job))?
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            answers(503, 200)
+            let queue = devour.IngestQueue.new(4, acore.OverflowPolicy.Reject)?
+            defer queue.release()
+            let first = devour.Settings.read(file)?
+            let watch = devour.Watch.hearing(first.config)
+            defer watch.release()
+            let opened = open_channel()
+            defer std.sync.Channel.release(move opened)
+            let r = std.rand.seeded(7)
+            scope {
+                let running = fork { watch.keep_watching(first, dir, opened, queue, no_pages()) }
+                assert (opened.recv() ?? .Some("nothing came")).is_none()
+                assert hook_waits(1)
+                let failed = false
+                for turn in 0u64..6 {
+                    try { put_text_file(file, settings_text("site", "$job${std.text.repeat(" ", turn + 1)}"))? } catch { _ => assert false }
+                    std.sys.Clock.sleep(std.time.millis((1_500 + r.below(1_500)).to_i64()))
+                    failed = !failed
+                    assert watch.beat("job", failed, acore.Millis { ms: (std.sys.Clock.wall().ns / 1_000_000).to_u64() }) == .Taken
+                    assert hook_waits(2 + turn)
+                }
+                answers(200, 200)
+                assert hook_waits(8)
+                std.sys.Clock.sleep(std.time.millis(1_500))
+                watch.stop()
+                running.join_ok()
+            }
+            let told = [text.clone() for text in hook_got()]
+            std.test.assert_eq("notices", told.len(), 8u64)
+            assert told[0].contains("\"check\":\"site\"") && told[7].contains("\"check\":\"site\"") && told[7].contains("\"event\":\"recovered\"")
+        }
+    }
+}
+
+test "N10: quiet hours hold from the first moment, and only for their destination" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-quiet")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            answers(503, 200)
+            let minute = std.sys.Clock.wall().ns.to_u64() / 60_000_000_000 % 1_440
+            let at = [(minute + 1_380) % 1_440, (minute + 60) % 1_440]
+            let hours = ["${if m / 60 < 10 { "0" } else { "" }}${m / 60}:${if m % 60 < 10 { "0" } else { "" }}${m % 60}" for m in at]
+            let quiet = ",\"quiet_hours\":[{\"from\":\"${hours[0]}\",\"until\":\"${hours[1]}\"}]"
+            for (all, wanted) in [("", 1u64), (quiet.clone(), 0)] {
+                let config = awatch.Config.parse(std.bytes.of_str("{\"checks\":[{\"name\":\"a$wanted\",\"url\":\"$SITE\",\"every_seconds\":1,\"timeout_ms\":500,\"fail_after\":1}],\"notify\":[{\"type\":\"json\",\"name\":\"day\",\"url\":\"$HOOK\"},{\"type\":\"json\",\"name\":\"night\",\"url\":\"$HOOK\"$quiet}]$all}"))?
+                let before = hook_got().len()
+                let watch = devour.Watch.new()
+                defer watch.release()
+                let opened = open_channel()
+                defer std.sync.Channel.release(move opened)
+                scope {
+                    let running = fork { watch.run(config, dir, opened) }
+                    std.sys.Clock.sleep(std.time.millis(2_500))
+                    watch.stop()
+                    running.join_ok()
+                }
+                std.test.assert_eq("notices", hook_got().len() - before, wanted)
+            }
+        }
+    }
+}

@@ -53,6 +53,7 @@ main() {
     echo "Installed $dir/devour"
     case ":$PATH:" in *":$dir:"*) ;; *) echo "Add it to your PATH: export PATH=\"$dir:\$PATH\"" ;; esac
     echo "Begin with: devour serve"
+    echo "How to set it up, for agents and people: devour guide"
 }
 
 stop() { echo "install.sh: $*" >&2; exit 1; }

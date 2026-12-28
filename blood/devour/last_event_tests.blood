@@ -1,0 +1,142 @@
+namespace devour.tests
+
+priv fn thrown(service: str, kind: str, n: u64) -> str {
+    "{\"name\":\"work\",\"traceId\":\"00000000000000000000000000000001\",\"spanId\":\"0000000000000002\",\"startTimeUnixNano\":\"1000000000\",\"endTimeUnixNano\":\"1005000000\",\"status\":{\"code\":2},\"attributes\":[{\"key\":\"n\",\"value\":{\"intValue\":\"$n\"}}],\"events\":[{\"name\":\"exception\",\"attributes\":[{\"key\":\"exception.type\",\"value\":{\"stringValue\":\"$kind\"}},{\"key\":\"exception.stacktrace\",\"value\":{\"stringValue\":\"$kind\\n\\tat $service.main($n)\"}}]}]}"
+}
+
+priv fn written_down(kind: str, n: u64) -> str {
+    "{\"severityNumber\":17,\"body\":{\"stringValue\":\"it broke\"},\"attributes\":[{\"key\":\"n\",\"value\":{\"intValue\":\"$n\"}},{\"key\":\"exception.type\",\"value\":{\"stringValue\":\"$kind\"}}]}"
+}
+
+priv fn number_of(e: devour.LastEvent) -> str {
+    let .Some(found) = e.found else { return "" }
+    let all = match found { .Log(l) => l.attributes.clone(), .Span(s) => s.attributes.clone() }
+    for a in all { if a.key == "n" { return a.value.text.clone() } }
+    ""
+}
+
+test "K8: the last event of every group is the one that came last" {
+    provide { std.sys.Host } {
+        let same_time: u64 = 0
+        for seed in 0u64..8 {
+            let tmp = std.r#test.TempDir.with_prefix("devour-last")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let r = std.rand.seeded(seed)
+            let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+            let at = now - 1_800_000
+            let last: Map<str, (u64, u64)> = Map.new<str, (u64, u64)>()
+            let n: u64 = 0
+            for _ in 0..12 {
+                let all: Vec<acore.Batch> = []
+                for _ in 0..1 + r.below(12) {
+                    if r.below(3) > 0 { at += r.below(4) } else { at += r.below(9_000) }
+                    let service = ["pay", "shop"][r.below(2)].clone()
+                    let logs = r.below(2) == 0
+                    let parts: Vec<str> = []
+                    for _ in 0..1 + r.below(3) {
+                        let kind = ["Timeout", "Refused", "Broken"][r.below(3)].clone()
+                        n += 1
+                        parts.push(if logs { written_down(kind, n) } else { thrown(service, kind, n) })
+                        let key = "$service ${if logs { "log" } else { "span" }} $kind"
+                        if last.get_cloned(key) is .Some((_, before)) && before == at { same_time += 1 }
+                        last.insert(key, (n, at))
+                    }
+                    let body = std.text.join(parts, ",")
+                    all.push(if logs { with_note(at, .Logs, group(service, "Logs", "logRecords", body)) } else { with_note(at, .Traces, group(service, "Spans", "spans", body)) })
+                }
+                store_it(tmp.path(), all)?
+                let _ = devour.group_round(tmp.path())?
+            }
+            let found = devour.find_errors(tmp.path(), acore.Millis { ms: 0 }, .None, .None, false)?
+            assert found.len() == last.len()
+            for g in found {
+                let one = devour.find_one(tmp.path(), g.id, acore.Millis { ms: 0 })?
+                let want = last.get_cloned("${g.service} ${g.source} ${g.kind}") ?? (0, 0)
+                std.test.assert_eq("seed $seed, ${g.service} ${g.source} ${g.kind}", number_of(one.event), "${want.0}")
+                assert g.last.ms == want.1 && !one.event.stopped && one.line.group.count == g.total
+            }
+        }
+        assert same_time > 0
+    }
+}
+
+test "K8: an event that is deleted or that there is no time for" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-gone")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+        store_it(tmp.path(), [with_note(now, .Traces, group("pay", "Spans", "spans", thrown("pay", "Timeout", 7)))])?
+        let _ = devour.group_round(tmp.path())?
+        let g = devour.find_errors(tmp.path(), acore.Millis { ms: 0 }, .None, .None, false)?[0].clone()
+        let late = devour.find_one(tmp.path(), g.id, acore.Millis { ms: 0 }, 0)?
+        assert late.event.stopped && late.event.found is .None
+        assert number_of(devour.find_one(tmp.path(), g.id, acore.Millis { ms: 0 })?.event) == "7"
+        let why = ""
+        try { let _ = devour.find_one(tmp.path(), "ffffffffffffffff", acore.Millis { ms: 0 })? } catch { devour.BadOption { message } => why = message, e => fail e }
+        assert why == "no group begins with ffffffffffffffff"
+        for day in astore.stored_days(tmp.path())? { std.sys.Fs.remove("${tmp.path()}/${astore.partition_file_name(day)}")? }
+        let gone = devour.find_one(tmp.path(), g.id, acore.Millis { ms: 0 })?
+        assert !gone.event.stopped && gone.event.found is .None && gone.line.group.total == 1
+    }
+}
+
+test "K8 T25: an opened error gets its stack trace, and the chosen line stays" {
+    let since = acore.Millis { ms: NOON - 60_000 }
+    let g = a_group("aaaa1111bbbb2222", "pay", "charge card", 7, NOON)
+    let t = devour.Tui.new(150, 44)
+    t.view = .Errors
+    t.show_rows([devour.error_row(acore.ErrorLine { group: g.clone() }, since, some_hours())])
+    assert t.wanted_event() is .None
+    let _ = t.on_key('\r', false)
+    let .Some(of) = t.wanted_event() else { assert false; return }
+    assert of.ids[0] == g.id && of.last == g.last
+    for _ in 0..4 { let _ = t.on_key('j', false) }
+    let _ = screen(mut t, 150, 44)
+    let e = aingest.SpanEntry { name: "charge", version: "1.4.2", span_id: "00f067aa0ba902b7", attributes: [
+        aingest.Attribute { key: "exception.escaped", value: aingest.AttributeValue { text: "true", quoted: true } },
+        aingest.Attribute { key: "http.route", value: aingest.AttributeValue { text: "/pay", quoted: true } },
+        aingest.Attribute { key: "exception.stacktrace", value: aingest.AttributeValue { text: "Timeout\n\tat bank.ask(bank.go:41)\n\tat \u{1b}[2Jpay.main(pay.go:7)", quoted: true } },
+    ] }
+    t.show_event(of, devour.LastEvent { found: .Some(.Span(e)) }, "")
+    assert t.wanted_event() is .None
+    let s = screen(mut t, 150, 44)
+    for want in ["at bank.ask(bank.go:41)", r"at \u001b[2Jpay.main(pay.go:7)", "/pay", "1.4.2"] { std.test.assert_eq(want, has(s, want), true) }
+    assert has(s, "exception.escaped") && t.service is .None
+    let _ = t.on_key('f', false)
+    assert t.service == .Some("pay")
+    let u = devour.Tui.new(150, 44)
+    u.view = .Errors
+    u.level = 17
+    u.show_rows([devour.error_row(acore.ErrorLine { group: g.clone() }, since, some_hours())])
+    let _ = u.on_key('\r', false)
+    u.show_event(of, devour.LastEvent { found: .Some(.Span(aingest.SpanEntry { name: "charge", attributes: [
+        aingest.Attribute { key: "coupon", value: aingest.AttributeValue { text: "LEBARAN25", quoted: true } },
+        aingest.Attribute { key: "exception.stacktrace", value: aingest.AttributeValue { text: "E\n  at pay (pay.js:1)\n  at a (/node_modules/a.js:1)\n  at b (/node_modules/b.js:1)", quoted: true } },
+    ] })) }, "")
+    let s = screen(mut u, 150, 44)
+    assert has(s, "… 2 frames in libraries (l: show)") && !has(s, "a.js") && has(s, "at pay (pay.js:1)")
+    let folded = u.top_len()
+    assert u.on_key('l', false) is .Nothing
+    std.test.assert_eq("level", u.level, 17u64)
+    std.test.assert_eq("lines", u.top_len(), folded + 1)
+    let s = screen(mut u, 150, 44)
+    assert has(s, "a.js") && has(s, "b.js") && !has(s, "frames in libraries")
+    let _ = u.on_key(terminal.KEY_END, false)
+    let _ = u.on_key('l', false)
+    assert u.top_len() == folded
+    let _ = u.on_key(terminal.KEY_HOME, false)
+    let steps: u64 = 0
+    while u.attribute is .None && steps < 30 {
+        for _ in 0..steps { let _ = u.on_key('j', false) }
+        let coupon = false
+        for l in screen(mut u, 150, 44) { if l.starts_with("▎coupon") { coupon = true } }
+        if coupon { assert u.on_key('f', false) is .Reload } else { let _ = u.on_key(terminal.KEY_HOME, false); steps += 1 }
+    }
+    assert u.attribute == .Some(("coupon", "LEBARAN25")) && u.view == .Spans && u.level == 0
+    let gone = devour.Tui.new(150, 44)
+    gone.view = .Errors
+    gone.show_rows([devour.error_row(acore.ErrorLine { group: g.clone() }, since, some_hours())])
+    let _ = gone.on_key('\r', false)
+    gone.show_event(of, devour.LastEvent {}, "")
+    assert has(screen(mut gone, 150, 44), "not stored any more")
+}

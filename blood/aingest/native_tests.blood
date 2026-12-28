@@ -1,0 +1,87 @@
+namespace aingest
+
+priv fn spans_of(counts: Vec<(i64, u64)>) -> (Vec<(i64, u64)>, Vec<i64>) {
+    let (spans, deltas): (Vec<(i64, u64)>, Vec<i64>) = ([], [])
+    let (end, last): (Option<i64>, i64) = (.None, 0)
+    for (index, n) in counts {
+        let gap = if end is .Some(e) { index - e } else { index }
+        if end.is_none() || gap > 0 { spans.push((gap, 0)) }
+        spans[spans.len() - 1].1 += 1
+        deltas.push(n.to_i64() - last)
+        last = n.to_i64()
+        end = .Some(index + 1)
+    }
+    (spans, deltas)
+}
+
+priv fn native(schema: i64, values: Vec<f64>) -> std.bytes.Bytes {
+    let h = std.bytes.Bytes.new()
+    let (sum, zeros): (f64, u64) = (0.0, 0)
+    let sides: [Vec<i64>; 2] = [[], []]
+    for v in values {
+        sum += v
+        if v == 0.0 { zeros += 1; continue }
+        sides[if v < 0.0 { 0u64 } else { 1 }].push(std.f64.ceil(std.f64.log2(if v < 0.0 { -v } else { v }) * std.f64.exp2(schema.to_f64())).to_i64())
+    }
+    put_number(mut h, 1, values.len())
+    put_fixed(mut h, 3, sum.to_bits())
+    put_number(mut h, 4, zigzag(schema))
+    put_number(mut h, 6, zeros)
+    for side in 0u64..2 {
+        sides[side].sort()
+        let counts: Vec<(i64, u64)> = []
+        for i in sides[side] { let n = counts.len(); if n > 0 && counts[n - 1].0 == i { counts[n - 1].1 += 1 } else { counts.push((i, 1)) } }
+        let (spans, deltas) = spans_of(counts)
+        let packed = std.bytes.Bytes.new()
+        for d in deltas { put_varint(mut packed, zigzag(d)) }
+        for (offset, length) in spans {
+            let one = std.bytes.Bytes.new()
+            put_number(mut one, 1, zigzag(offset))
+            put_number(mut one, 2, length)
+            put_bytes(mut h, if side == 1 { 11 } else { 8 }, one)
+        }
+        if packed.len() > 0 { put_bytes(mut h, if side == 1 { 12 } else { 9 }, packed) }
+    }
+    put_number(mut h, 15, 5_000)
+    h
+}
+
+test "H13 D10: a native histogram of Prometheus has the percentiles of its values" {
+    for seed in 0u64..300 {
+        let r = std.rand.seeded(seed)
+        let schema = r.below(9).to_i64() - 2
+        let values: Vec<f64> = []
+        for _ in 0..1 + r.below(50) {
+            let size = (1 + r.below(100_000)).to_f64() / (1 + r.below(1_000)).to_f64()
+            values.push(match r.below(6) { 0 => 0.0, 1 => -size, _ => size })
+        }
+        let request = field(1, both(both(both(pair(1, "__name__", "took"), pair(1, "job", "shop")), pair(1, "route", "/pay")), field(4, native(schema, values))))
+        let p = from_remote_write(request, 100_000)?
+        assert p.records == 1 && p.left_out is .None
+        check(.Metrics, .Protobuf, p.body)?
+        let e = read_points(.Protobuf, p.body, Filter {})?[0].clone()
+        assert e.kind is .ExponentialHistogram && e.temporality is .Cumulative && e.service == "shop" && e.count == values.len() && e.time_ns == 5_000_000_000 && join_all(e.attributes) == "route=/pay;"
+        let sorted = values.clone()
+        sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        for part in [0.5f64, 0.95] {
+            let right = sorted[std.num.max(std.f64.ceil(part * values.len().to_f64()).to_u64(), 1) - 1]
+            let got = e.at_most(part) ?? std.f64.INFINITY
+            let size = if right < 0.0 { -right } else { right }
+            let wide = std.f64.exp2(std.f64.exp2(-schema.to_f64()))
+            if got < right - size * 1.0e-9 || got > right + size * wide + 1.0e-12 { std.test.fail_msg("seed $seed, schema $schema: p$part is $right, and not $got"); return }
+        }
+    }
+}
+
+test "H13: damaged native histograms are refused or stored whole" {
+    let good = field(1, both(pair(1, "__name__", "h"), field(4, native(3, [1.0, 2.0, 500.0, -3.0, 0.0]))))
+    let whole = good.into_vec()
+    let stored: u64 = 0
+    for seed in 0u64..2_000 {
+        let r = std.rand.seeded(seed)
+        let bad = whole.clone()
+        for _ in 0..1 + r.below(3) { bad[r.below(bad.len())] = r.below(256).to_u8() }
+        if (try from_remote_write(bad, 100_000)) is .Ok(p) && (try check(.Metrics, .Protobuf, p.body)).is_ok() { let _ = read_points(.Protobuf, p.body, Filter {})?; stored += 1 }
+    }
+    assert stored > 200
+}

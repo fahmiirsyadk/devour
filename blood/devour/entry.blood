@@ -73,7 +73,8 @@ priv fn entry_text(r: Row, width: u64) -> EntryText {
     for (_, i) in order {
         let name = r.fields[i].0.clone()
         let ink = field_ink(r.bad, name)
-        let all = value_lines(whole_value(r, i), width - names)
+        let value = whole_value(r, i)
+        let all = value_lines(if r.libraries || !value.contains("\n") { value } else { fold_libraries(value, "l: show") }, width - names)
         for k in 0..all.len() { lines.push(EntryLine { field: i, name: if k == 0 { name.clone() } else { "" }, text: all[k].clone(), ink }) }
         if all.len() >= VALUE_LINES { lines.push(EntryLine { field: i, name: "", text: "(the rest is left out)", ink: .Soft }) }
     }
@@ -141,10 +142,65 @@ pub fn Tui.wanted_often(t: Tui) -> Option<Origin> {
     if of.pattern == "" || (often_key(of) == t.often_for && !(t.often is .Some(o) && o.goes_on())) { .None } else { .Some(of) }
 }
 
-fn Tui.wants(t: Tui) -> bool { t.wanted_trace().is_some() || t.wanted_near().is_some() || t.wanted_often().is_some() }
+pub fn Tui.wanted_event(t: Tui) -> Option<ErrorCounts> {
+    let n = t.pages.len()
+    if n != 1 { return .None }
+    let .Some(r) = t.pages[0].row.clone() else { return .None }
+    let .Some(of) = r.group.clone() else { return .None }
+    if of.ids.is_empty() || event_key(of) == t.event_for { .None } else { .Some(of) }
+}
+
+priv fn event_key(of: ErrorCounts) -> str { "${of.ids[0]}/${of.last.ms}" }
+
+pub fn Tui.show_event(mut t: Tui, of: ErrorCounts, event: LastEvent, problem: str) {
+    t.event_for = event_key(of)
+    if t.pages.len() != 1 { return }
+    let .Some(r) = t.pages[0].row.clone() else { return }
+    let width = entry_width(t.cols, t.height)
+    let field = r.fields[field_at(r, t.pages[0].cursor, width)].0.clone()
+    let within = t.pages[0].cursor - first_line_of(r, field, width)
+    if event.found is .Some(e) {
+        let (kind, message) = (field_of(r, "kind"), field_of(r, "message"))
+        let (row, all) = (e.row(), e.attributes())
+        for name in ["version", "span"] { let value = field_of(row, name); if value != "" { r.fields.push((name.clone(), value)) } }
+        for a in all {
+            if (a.key == "exception.type" && plain(a.value.text) == kind) || (a.key == "exception.message" && plain(a.value.text) == message) { continue }
+            r.fields.push((plain(a.key), plain(a.value.text)))
+            r.attributes.push((a.key.clone(), a.value.text.clone()))
+        }
+    } else {
+        r.fields.push(("last event", if problem != "" { "cannot read: $problem" } else if event.stopped { "there was no time to find it" } else { "not stored any more" }))
+    }
+    t.pages[0].cursor = first_line_of(r, field, width) + within
+    t.pages[0].row = .Some(r)
+}
+
+fn Tui.turn_libraries(mut t: Tui) {
+    let n = t.pages.len()
+    let .Some(r) = t.pages[n - 1].row.clone() else { return }
+    let width = entry_width(t.cols, t.height)
+    let field = r.fields[field_at(r, t.pages[n - 1].cursor, width)].0.clone()
+    let within = t.pages[n - 1].cursor - first_line_of(r, field, width)
+    r.libraries = !r.libraries
+    let last = entry_text(r, width).lines.len().saturating_sub(1)
+    t.pages[n - 1].cursor = std.num.min(first_line_of(r, field, width) + within, last)
+    t.pages[n - 1].row = .Some(r)
+}
+
+priv fn field_of(r: Row, name: str) -> str { for (n, value) in r.fields { if n == name { return value.clone() } }; "" }
+
+priv fn first_line_of(r: Row, field: str, width: u64) -> u64 {
+    let lines = entry_text(r, width).lines
+    for i in 0..lines.len() { if lines[i].name == field { return i } }
+    0
+}
+
+fn Tui.wants(t: Tui) -> bool { t.wanted_event().is_some() || t.wanted_trace().is_some() || t.wanted_near().is_some() || t.wanted_often().is_some() }
 
 fn load_one(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock } {
-    if t.wanted_trace() is .Some(id) {
+    if t.wanted_event() is .Some(of) {
+        try { t.show_event(of, last_event(data_dir, of.ids[0], of.source, of.last, BESIDE_NS)?, "") } catch { e => t.show_event(of, LastEvent {}, plain(e.message())) }
+    } else if t.wanted_trace() is .Some(id) {
         try { t.show_beside(id, .Some(load_trace(data_dir, id, BESIDE_NS)?), "") } catch { e => t.show_beside(id, .None, plain(e.message())) }
     } else if t.wanted_near() is .Some((r, of)) {
         try { t.show_near(r, of, load_near(data_dir, r, of, BESIDE_NS)?, "") } catch { e => t.show_near(r, of, Near {}, plain(e.message())) }

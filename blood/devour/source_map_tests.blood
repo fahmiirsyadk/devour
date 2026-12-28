@@ -1,0 +1,88 @@
+namespace devour.tests
+
+priv const MAP: str = r#"{"version":3,"sources":["../src/price.ts","../src/main.ts"],"sourcesContent":["type Coupon = { percent: number }\nconst coupons: Record<string, Coupon> = { HEMAT10: { percent: 10 } }\n\nexport function priceOf(total: number, code: string): number {\n  const coupon = coupons[code]\n  return total - total * coupon.percent / 100\n}\n","import { priceOf } from './price'\n\nfunction checkout(order: { total: number, coupon: string }) {\n  const price = priceOf(order.total, order.coupon)\n  return `pay ${price}`\n}\n\nasync function onClick() {\n  await null\n  return checkout({ total: 500, coupon: 'LEBARAN25' })\n}\n\nonClick().catch(e => console.log(e.stack))\n"],"mappings":"MACA,IAAMA,EAAkC,CAAE,QAAS,CAAE,QAAS,EAAG,CAAE,EAE5D,SAASC,EAAQC,EAAeC,EAAsB,CAC3D,IAAMC,EAASJ,EAAQG,CAAI,EAC3B,OAAOD,EAAQA,EAAQE,EAAO,QAAU,GAC1C,CCJA,SAASC,EAASC,EAA0C,CAE1D,MAAO,OADOC,EAAQD,EAAM,MAAOA,EAAM,MAAM,CAC5B,EACrB,CAEA,eAAeE,GAAU,CACvB,aAAM,KACCH,EAAS,CAAE,MAAO,IAAK,OAAQ,WAAY,CAAC,CACrD,CAEAG,EAAQ,EAAE,MAAMC,GAAK,QAAQ,IAAIA,EAAE,KAAK,CAAC","names":["coupons","priceOf","total","code","coupon","checkout","order","priceOf","onClick","e"]}"#
+priv const PLAIN: str = "TypeError: Cannot read properties of undefined (reading 'percent')\n    at c (https://shop.example/assets/app-3f2a.js:1:76)\n    at e (https://shop.example/assets/app-3f2a.js?v=2:1:115)\n    at u (https://shop.example/assets/app-3f2a.js:1:174)"
+priv const MAPPED: str = "TypeError: Cannot read properties of undefined (reading 'percent')\n    at priceOf (src/price.ts:6)\n        return total - total * coupon.percent / 100\n    at checkout (src/main.ts:4)\n        const price = priceOf(order.total, order.coupon)\n    at u (src/main.ts:10)\n        return checkout({ total: 500, coupon: 'LEBARAN25' })"
+
+test "K9: a stack trace of esbuild is shown as in the source, as Node.js does it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-maps")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all("${tmp.path()}/a/b")?
+        std.test.assert_eq("no map", devour.with_sources(tmp.path(), PLAIN), PLAIN)
+        std.sys.Fs.write("${tmp.path()}/a/b/app-3f2a.js.map", std.bytes.of_str(MAP)[..].to_vec())?
+        std.test.assert_eq("mapped", devour.with_sources(tmp.path(), PLAIN), MAPPED)
+        std.test.assert_eq("again", devour.with_sources(tmp.path(), MAPPED), MAPPED)
+        std.test.assert_eq("Firefox", devour.with_sources(tmp.path(), "c@https://shop.example/assets/app-3f2a.js:1:76"), "at c (src/price.ts:6)\n    return total - total * coupon.percent / 100")
+        std.test.assert_eq("old code", devour.with_sources(tmp.path(), "    at c (/x/app-3f2a.js:1:76)\n        minified()\n    at y (/x/other.js:1:2)"), "    at c (src/price.ts:6)\n        return total - total * coupon.percent / 100\n    at y (/x/other.js:1:2)")
+        for same in ["", "x", "at (", ":1:2", "    at c (app-3f2a.js:9:9)", "    at c (../app-3f2a.js.map:1:76)", "    at c (/app-3f2a.js:1)", "    at c (/app-3f2a.js:99999999999999999999:1)"] { std.test.assert_eq("same", devour.with_sources(tmp.path(), same), same) }
+        for bad in ["", "{}", "[]", MAP[0..700].clone(), MAP.replace("MACA", "M!CA"), MAP.replace("\"mappings\":\"", "\"mappings\":\"ggggggggggggggggggggggg,")] {
+            std.sys.Fs.write("${tmp.path()}/a/b/app-3f2a.js.map", std.bytes.of_str(bad)[..].to_vec())?
+            std.test.assert_eq("damaged", devour.with_sources(tmp.path(), PLAIN), PLAIN)
+        }
+    }
+}
+
+priv fn vlq(move n: i64) -> str {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let v = if n < 0 { (-n).to_u64() * 2 + 1 } else { n.to_u64() * 2 }
+    let out = ""
+    while true {
+        let d = v % 32
+        v = v / 32
+        if v > 0 { d += 32 }
+        out.push(letters[d..d + 1])
+        if v == 0 { break }
+    }
+    out
+}
+
+test "K9: every place in random maps is found as a table of the same map says" {
+    let found: u64 = 0
+    for seed in 0u64..150 {
+        let r = std.rand.seeded(seed)
+        let table: Vec<(u64, u64, u64, u64, u64)> = []
+        let (text, before): (str, (i64, i64, i64)) = ("", (0, 0, 0))
+        let lines = 1 + r.below(4)
+        for line in 1..=lines {
+            let (column, last) = (0u64, 0i64)
+            for k in 0..r.below(12) {
+                column += 1 + r.below(200)
+                let (source, at, name) = (r.below(3), r.below(500), r.below(4))
+                if k > 0 { text.push(",") }
+                text.push("${vlq(column.to_i64() - last)}${vlq(source.to_i64() - before.0)}${vlq(at.to_i64() - before.1)}A${vlq(name.to_i64() - before.2)}")
+                last = column.to_i64()
+                before = (source.to_i64(), at.to_i64(), name.to_i64())
+                table.push((line, column + 1, source, at + 1, name))
+            }
+            if line < lines { text.push(";") }
+        }
+        let map = "{\"names\":[\"n0\",\"n1\",\"n2\",\"n3\"],\"mappings\":\"$text\",\"sources\":[\"s0\",\"s1\",\"s2\"],\"version\":3}"
+        let asked = [(1 + r.below(lines + 1), 1 + r.below(2_000)) for _ in 0..12]
+        let .Some(got) = devour.places_in(std.bytes.of_str(map), asked) else { assert false; return }
+        for i in 0..asked.len() {
+            let want = " 0 "
+            for (line, column, source, at, name) in table { if line == asked[i].0 && column <= asked[i].1 { want = "s$source $at n$name"; found += 1 } }
+            std.test.assert_eq("seed $seed, ${asked[i].0}:${asked[i].1}", "${got[i].file} ${got[i].line} ${got[i].name}", want)
+        }
+    }
+    assert found > 500
+}
+
+test "K9 K8: the last event has the names of the source, and what is stored does not change" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-maps")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+        let body = "{\"severityNumber\":17,\"body\":{\"stringValue\":\"x\"},\"attributes\":[{\"key\":\"exception.stacktrace\",\"value\":{\"stringValue\":\"${PLAIN.replace("\n", "\\n")}\"}}]}"
+        store_it(tmp.path(), [with_note(now, .Logs, group("shop", "Logs", "logRecords", body))])?
+        let _ = devour.group_round(tmp.path())?
+        let id = devour.find_errors(tmp.path(), acore.Millis { ms: 0 }, .None, .None, false)?[0].id.clone()
+        for (with_map, want) in [(false, PLAIN), (true, MAPPED), (false, PLAIN)] {
+            let folder = "${tmp.path()}/${devour.MAPS_FOLDER}"
+            if with_map { std.sys.Fs.make_dir_all(folder)?; std.sys.Fs.write("$folder/app-3f2a.js.map", std.bytes.of_str(MAP)[..].to_vec())? } else if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+            let .Some(.Log(e)) = devour.find_one(tmp.path(), id, acore.Millis { ms: 0 })?.event.found else { assert false; return }
+            std.test.assert_eq("stack", e.attributes[0].value.text, want)
+        }
+    }
+}

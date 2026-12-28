@@ -1,0 +1,449 @@
+namespace aingest
+
+@derive(Copy)
+priv struct Piece { priv from: u64 = 1, priv to: u64 = 1 }
+
+priv const MAX_ITEM: u64 = 1_048_576
+priv const CRUMBS: u64 = 30
+priv const FRAMES: u64 = 100
+priv const CAUSES: u64 = 10
+priv const THREADS: u64 = 100
+priv const LINKS: u64 = 100
+priv const SENTRY_PATH: str = "/api/"
+priv const SENTRY_STATUS: str = "sentry.status"
+priv const FAILED: [str; 6] = ["internal_error", "unknown_error", "error", "unavailable", "deadline_exceeded", "data_loss"]
+priv const EVENT: [str; 19] = ["timestamp", "level", "message", "logentry", "exception", "release", "environment", "server_name", "platform", "tags", "extra", "user", "fingerprint", "transaction", "contexts", "breadcrumbs", "event_id", "request", "threads"]
+priv const SPAN: [str; 16] = ["span_id", "parent_span_id", "trace_id", "op", "description", "start_timestamp", "timestamp", "status", "data", "tags", "transaction", "spans", "name", "end_timestamp", "attributes", "links"]
+
+priv fn sentry_project(path: [u8]) -> Option<(u64, bool)> {
+    if !path.starts_with(std.bytes.of_str(SENTRY_PATH)) { return .None }
+    let rest = path[SENTRY_PATH.len()..path.len()]
+    let end = std.bytes.find_byte(rest, 0, rest.len(), '/')
+    let what = rest[end..rest.len()]
+    let old = what.eq(b"/store/") || what.eq(b"/store")
+    if end == 0 || end > 18 || !(old || what.eq(b"/envelope/") || what.eq(b"/envelope")) { return .None }
+    for b in rest[0..end] { if b < '0' || b > '9' { return .None } }
+    integer_of(rest[0..end]).map { move n => (n, old) }
+}
+
+priv fn sentry_key(rx: [u8], head: http.RequestHead) -> [u8] from { rx } {
+    let from = head.target.off.to_u64() + head.path_len.to_u64()
+    let to = head.target.off.to_u64() + head.target.len.to_u64()
+    for text in [header_value(rx, head, "x-sentry-auth"), rx[std.num.min(from, to)..to]] {
+        let at = std.bytes.find(text, 0, text.len(), b"sentry_key=")
+        if at == text.len() { continue }
+        let end = at + 11
+        while end < text.len() && text[end] != ',' && text[end] != '&' && text[end] != ' ' { end += 1 }
+        return text[at + 11..end]
+    }
+    rx[0..0]
+}
+
+priv fn not_sentry(why: str) -> Refused { Refused { status: 400, message: "not an envelope of Sentry: $why" } }
+
+struct Sentry { priv project: u64, priv limit: u64, priv logs: Pushed = nothing(), priv spans: Pushed = nothing(), priv metrics: Pushed = nothing(), priv beats: Vec<Report> = [], priv over: bool = false }
+
+priv fn nothing() -> Pushed { Pushed { body: std.bytes.Bytes.new(), records: 0 } }
+
+priv const KINDS: [str; 10] = ["event", "transaction", "log", "span", "trace_metric", "check_in", "feedback", "user_report", "session", "sessions"]
+
+priv fn from_sentry(m: [u8], project: u64, limit: u64, old: bool = false) -> Sentry fails { Refused } {
+    let s = Sentry { project, limit }
+    if old { s.take("event", m, Piece { from: 0, to: m.len })?; return s }
+    let at = std.bytes.find_byte(m, 0, m.len, 0x0a)
+    if (try pick(m, Piece { from: 0, to: at }, [])).is_err() { fail not_sentry("the first line is not JSON") }
+    at += 1
+    while at < m.len {
+        if m[at] == 0x0a { at += 1; continue }
+        let line = std.bytes.find_byte(m, at, m.len, 0x0a)
+        let head = match (try pick(m, Piece { from: at, to: line }, ["type", "length"])) { .Ok(h) => h, .Err(_) => fail not_sentry("the head of an item is not JSON") }
+        let from = std.num.min(line + 1, m.len)
+        let to = std.bytes.find_byte(m, from, m.len, 0x0a)
+        if head[1].to > head[1].from {
+            let size = integer_of(m[head[1].from..head[1].to].trim_ascii()) ?? std.u64.MAX
+            if size > m.len - from || (from + size < m.len && m[from + size] != 0x0a) { fail not_sentry("an item does not have the length that it says") }
+            to = from + size
+        }
+        at = to + 1
+        let kind = m[head[0].from..head[0].to].trim_ascii()
+        for known in KINDS { if kind.eq(std.bytes.of_str("\"$known\"")) { s.take(known, m, Piece { from, to })? } }
+    }
+    s
+}
+
+fn Sentry.take(mut s: Sentry, kind: str, m: [u8], at: Piece) fails { Refused } {
+    if at.to - at.from > MAX_ITEM { fail Refused { status: 413, message: "an item of Sentry is larger than $MAX_ITEM bytes" } }
+    let done: Result<(), std.json.Bad> = match kind {
+        "event" => try s.event(m, at)
+        "transaction" => try s.transaction(m, at)
+        "log" => try s.entries(m, at, false)
+        "span" => try s.entries(m, at, true)
+        "trace_metric" => try s.measured(m, at)
+        "check_in" => try s.check_in(m, at)
+        "feedback" => try s.feedback(m, at)
+        "user_report" => try s.report(m, at)
+        _ => try s.sessions(m, at)
+    }
+    if done.is_err() { fail not_sentry("the content of an item is not JSON") }
+    if s.over { fail Refused { status: 413, message: "more than $MAX_SERIES series in one item of Sentry" } }
+    if s.logs.body.len() > s.limit || s.spans.body.len() > s.limit || s.metrics.body.len() > s.limit { fail too_much(s.limit) }
+}
+
+priv fn pick(m: [u8], at: Piece, names: [str]) -> Vec<Piece> fails { std.json.Bad } {
+    let out = [Piece {} for _ in names]
+    if at.from == at.to && at.from > 0 { return out }
+    let p = std.json.Pull.with_surrogates(m[at.from..at.to], .Replace)
+    let scratch = std.bytes.Bytes.new()
+    if !(p.peek_kind()? is .Object) { p.skip_value()?; return out }
+    p.enter_object()?
+    while p.next_field_key_bytes(mut scratch)? is .Some(key) {
+        let which: Option<u64> = .None
+        for i in 0..names.len { if key.eq(std.bytes.of_str(names[i])) { which = .Some(i) } }
+        let from = at.from + p.offset()
+        p.skip_value()?
+        if which is .Some(i) { out[i] = Piece { from, to: at.from + p.offset() } }
+    }
+    out
+}
+
+priv fn raw_at(m: [u8], at: Piece) -> [u8] from { m } {
+    let raw = m[at.from..at.to].trim_ascii()
+    if raw.eq(b"null") { raw[0..0] } else { raw }
+}
+
+priv fn text_at(m: [u8], at: Piece) -> Vec<u8> fails { std.json.Bad } {
+    let raw = raw_at(m, at)
+    if raw.len() == 0 || raw[0] != '"' { return raw.to_vec() }
+    let p = std.json.Pull.with_surrogates(raw, .Replace)
+    let scratch = std.bytes.Bytes.new()
+    p.read_str_bytes(mut scratch)?.to_vec()
+}
+
+priv fn last_of(m: [u8], at: Piece, most: u64) -> Vec<Piece> fails { std.json.Bad } {
+    let list = at
+    let raw = raw_at(m, at)
+    if raw.len() > 0 && raw[0] == '{' { list = pick(m, at, ["values"])?[0] }
+    let out: Vec<Piece> = []
+    raw = raw_at(m, list)
+    if raw.len() == 0 || raw[0] != '[' { return out }
+    let p = std.json.Pull.with_surrogates(m[list.from..list.to], .Replace)
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let from = list.from + p.offset()
+        p.skip_value()?
+        if out.len() == 2 * most { out = out[most..2 * most].to_vec() }
+        out.push(Piece { from, to: list.from + p.offset() })
+    }
+    out[out.len().saturating_sub(most)..out.len()].to_vec()
+}
+
+priv fn put_known(mut out: std.bytes.Bytes, number: u32, name: [u8], m: [u8], at: Piece) fails { std.json.Bad } {
+    let raw = raw_at(m, at)
+    if raw.len() == 0 || name.len() == 0 { return }
+    let value = std.bytes.Bytes.new()
+    if raw[0] == 't' || raw[0] == 'f' { put_number(mut value, 2, if raw[0] == 't' { 1 } else { 0 }) }
+    else if raw[0] == '"' || raw[0] == '{' || raw[0] == '[' { put_bytes(mut value, 1, text_at(m, at)?) }
+    else if integer_of(raw) is .Some(n) { put_number(mut value, 3, n) }
+    else if float_of(raw) is .Some(x) { put_fixed(mut value, 4, x.to_bits()) }
+    let pair = std.bytes.Bytes.new()
+    put_bytes(mut pair, 1, name)
+    put_bytes(mut pair, 2, value)
+    put_bytes(mut out, number, pair)
+}
+
+priv const ADDED: [str; 5] = ["sentry.", "user.", "thread.", "process.", "server.address"]
+
+priv fn put_members(mut out: std.bytes.Bytes, number: u32, before: str, m: [u8], at: Piece, inner: bool = false, own: bool = false) fails { std.json.Bad } {
+    let raw = raw_at(m, at)
+    if raw.len() == 0 { return }
+    if raw[0] == '[' {
+        for pair in last_of(m, at, 200)? { let two = last_of(m, pair, 2)?; if two.len() == 2 { put_known(mut out, number, text_at(m, two[0])?, m, two[1])? } }
+        return
+    }
+    if raw[0] != '{' { return }
+    let p = std.json.Pull.with_surrogates(m[at.from..at.to], .Replace)
+    let scratch = std.bytes.Bytes.new()
+    p.enter_object()?
+    while p.next_field_key_bytes(mut scratch)? is .Some(key) {
+        let name = std.bytes.of_str(before)[..].to_vec()
+        name.push_bytes(key)
+        let from = at.from + p.offset()
+        p.skip_value()?
+        let value = Piece { from, to: at.from + p.offset() }
+        if own { let added = false; for a in ADDED { if name.view_of().starts_with(std.bytes.of_str(a)) { added = true } }; if added { continue } }
+        if inner { value = pick(m, value, ["value"])?[0] }
+        put_known(mut out, number, name, m, value)?
+    }
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, number: u32, name: [u8], value: [u8]) { if value.len() > 0 { put_attribute(mut out, number, name, value) } }
+
+priv fn put_id(mut out: std.bytes.Bytes, number: u32, text: [u8], size: u64) { if text.len() == size && id_of(text) is .Some(id) { put_bytes(mut out, number, id) } }
+
+priv fn tag_named(m: [u8], tags: Piece, names: [str]) -> Vec<u8> fails { std.json.Bad } {
+    for found in pick(m, tags, names)? { let text = text_at(m, found)?; if text.len() > 0 { return text } }
+    if raw_at(m, tags).starts_with(b"[") {
+        for pair in last_of(m, tags, 200)? {
+            let two = last_of(m, pair, 2)?
+            if two.len() != 2 { continue }
+            let name = text_at(m, two[0])?
+            for n in names { if name.view_of().eq(std.bytes.of_str(n)) { return text_at(m, two[1])? } }
+        }
+    }
+    []
+}
+
+priv const SERVICE_TAGS: [str; 2] = ["service", "service.name"]
+
+fn Sentry.resource(s: Sentry, service: [u8], release: [u8], environment: [u8], host: [u8], language: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at = std.bytes.find_byte(release, 0, release.len(), '@')
+    let project = "project-${s.project}"
+    put_attribute(mut out, 1, b"service.name", if service.len() > 0 { service } else if at > 0 && at < release.len() { release[0..at] } else { std.bytes.of_str(project)[..] })
+    put_text(mut out, 1, b"service.version", if at < release.len() { release[at + 1..release.len()] } else { release })
+    put_text(mut out, 1, b"deployment.environment.name", environment)
+    put_text(mut out, 1, b"host.name", host)
+    put_text(mut out, 1, b"telemetry.sdk.language", language)
+    out
+}
+
+priv fn time_at(m: [u8], at: Piece) -> u64 fails { std.json.Bad } {
+    let text = text_at(m, at)?
+    if text.len() > 10 && text[4] == '-' { return ns_of_date(text) }
+    let dot = std.bytes.find_byte(text, 0, text.len(), '.')
+    let part = fraction_ns(text[std.num.min(dot + 1, text.len())..text.len()])
+    if integer_of(text[0..dot]) is .Some(seconds) && part is .Some(ns) { return if seconds > 9_223_372_035 { 0 } else { seconds * 1_000_000_000 + ns } }
+    let x = float_of(text) ?? 0.0
+    if x > 0.0 && x < 9_223_372_035.0 { (x * 1_000_000_000.0).to_u64() } else { 0 }
+}
+
+priv fn fraction_ns(digits: [u8]) -> Option<u64> {
+    let (ns, each) = (0u64, 100_000_000u64)
+    for b in digits { if b < '0' || b > '9' { return .None }; ns += (b - '0').to_u64() * each; each /= 10 }
+    .Some(ns)
+}
+
+priv fn ns_of_date(text: [u8]) -> u64 {
+    let date = std.text.from_utf8_lossy(text)
+    let zoned = date.len() > 19 && (date.ends_with("Z") || date.byte(date.len() - 6) == '+' || date.byte(date.len() - 6) == '-')
+    let when = try { std.time.parse_rfc3339(if zoned { date } else { "${date}Z" })? } catch { _ => return 0 }
+    if when.ns > 0 { when.ns.to_u64() } else { 0 }
+}
+
+fn Sentry.event(mut s: Sentry, m: [u8], at: Piece) fails { std.json.Bad } {
+    let e = pick(m, at, EVENT)?
+    let (tags, user) = (e[9], e[11])
+    let r = std.bytes.Bytes.new()
+    put_fixed(mut r, 1, time_at(m, e[0])?)
+    let level = text_at(m, e[1])?
+    let severity = severity_of(level)
+    put_number(mut r, 2, if severity == 0 { 17 } else { severity })
+    put_bytes(mut r, 3, if level.len() == 0 { b"error"[0..] } else { level.view_of() })
+    let written = if raw_at(m, e[3]).len() > 0 { e[3] } else { e[2] }
+    let message = if raw_at(m, written).starts_with(b"{") { tag_named(m, written, ["formatted", "message"])? } else { text_at(m, written)? }
+    let causes = last_of(m, e[4], CAUSES)?
+    let (kind, value): (Vec<u8>, Vec<u8>) = ([], [])
+    let stack = std.bytes.Bytes.new()
+    for i in 0..causes.len() {
+        let x = pick(m, causes[causes.len() - 1 - i], ["type", "value", "stacktrace"])?
+        let (its_kind, its_value) = (text_at(m, x[0])?, text_at(m, x[1])?)
+        if i == 0 { kind = its_kind.clone(); value = its_value.clone() } else { stack.push_str("Caused by: ") }
+        put_title(mut stack, its_kind, its_value)
+        stack.push_byte(0x0a)
+        put_frames(mut stack, m, pick(m, x[2], ["frames"])?[0])?
+    }
+    let body = std.bytes.Bytes.new()
+    if message.len() > 0 { put_bytes(mut body, 1, message) } else {
+        let title = std.bytes.Bytes.new()
+        put_title(mut title, kind, value)
+        put_bytes(mut body, 1, title)
+    }
+    put_bytes(mut r, 5, body)
+    if causes.len() > 0 {
+        put_text(mut r, 6, b"exception.type", kind)
+        put_text(mut r, 6, b"exception.message", value)
+    } else {
+        let threads = last_of(m, e[18], THREADS)?
+        if !threads.is_empty() { put_frames(mut stack, m, pick(m, pick(m, threads[0], ["stacktrace"])?[0], ["frames"])?[0])? }
+    }
+    if stack.len() > 0 { stack.truncate(stack.len() - 1) }
+    put_text(mut r, 6, b"exception.stacktrace", stack)
+    put_text(mut r, 6, b"transaction", text_at(m, e[13])?)
+    put_text(mut r, 6, b"sentry.event_id", text_at(m, e[16])?)
+    let request = pick(m, e[17], ["method", "url"])?
+    put_text(mut r, 6, b"http.request.method", text_at(m, request[0])?)
+    put_text(mut r, 6, b"url.full", text_at(m, request[1])?)
+    put_text(mut r, 6, b"devour.fingerprint", own_group(m, e[12])?)
+    put_members(mut r, 6, "user.", m, user)?
+    put_members(mut r, 6, "", m, tags)?
+    put_members(mut r, 6, "", m, e[10])?
+    put_text(mut r, 6, b"sentry.breadcrumbs", crumbs_of(m, e[15])?)
+    let trace = pick(m, pick(m, e[14], ["trace"])?[0], ["trace_id", "span_id"])?
+    put_id(mut r, 9, text_at(m, trace[0])?, 32)
+    put_id(mut r, 10, text_at(m, trace[1])?, 16)
+    let scope = std.bytes.Bytes.new()
+    put_bytes(mut scope, 2, r)
+    put_group(mut s.logs.body, s.resource(tag_named(m, tags, SERVICE_TAGS)?, text_at(m, e[5])?, text_at(m, e[6])?, text_at(m, e[7])?, text_at(m, e[8])?), scope)
+    s.logs.records += 1
+}
+
+priv fn put_title(mut out: std.bytes.Bytes, kind: [u8], value: [u8]) {
+    out.push_bytes(kind)
+    if kind.len() > 0 && value.len() > 0 { out.push_str(": ") }
+    out.push_bytes(value)
+}
+
+priv fn put_frames(mut out: std.bytes.Bytes, m: [u8], at: Piece) fails { std.json.Bad } {
+    let frames = last_of(m, at, FRAMES)?
+    for i in 0..frames.len() {
+        let f = pick(m, frames[frames.len() - 1 - i], ["function", "filename", "abs_path", "module", "lineno", "colno", "in_app", "context_line"])?
+        let name = text_at(m, f[0])?
+        out.push_str("    at ")
+        out.push_bytes(if name.len() > 0 { name.view_of() } else { b"?"[0..] })
+        out.push_str(" (")
+        for k in 1u64..4 { let file = text_at(m, f[k])?; if file.len() > 0 { out.push_bytes(file); break } }
+        for k in 4u64..6 { let n = text_at(m, f[k])?; if n.len() > 0 { out.push_byte(':'); out.push_bytes(n) } }
+        let own = !raw_at(m, f[6]).eq(b"false")
+        out.push_str(if own { ")\n" } else { ") [library]\n" })
+        let line = text_at(m, f[7])?
+        let code = line.view_of().trim_ascii()
+        if code.len() > 0 && own { out.push_str("        "); out.push_bytes(code[0..std.num.min(code.len(), 300)]); out.push_byte(0x0a) }
+    }
+}
+
+priv fn own_group(m: [u8], at: Piece) -> Vec<u8> fails { std.json.Bad } {
+    let out: Vec<u8> = []
+    for part in last_of(m, at, 20)? {
+        let text = text_at(m, part)?
+        if text.view_of().starts_with(b"{{") { return [] }
+        if out.len() > 0 { out.push(' ') }
+        out.push_bytes(text)
+    }
+    out
+}
+
+priv fn crumbs_of(m: [u8], at: Piece) -> std.bytes.Bytes fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    for crumb in last_of(m, at, CRUMBS)? {
+        let c = pick(m, crumb, ["timestamp", "category", "message", "data"])?
+        let s = time_at(m, c[0])? / 1_000_000_000 % 86_400
+        for n in [s / 3_600, s / 60 % 60, s % 60] { if n < 10 { out.push_byte('0') }; out.push_str("$n:") }
+        out.truncate(out.len() - 1)
+        for k in 1u64..4 { let text = text_at(m, c[k])?; if text.len() > 0 && !text.view_of().eq(b"{}") { out.push_byte(' '); out.push_bytes(text); if k == 1 { out.push_byte(':') } } }
+        out.push_byte(0x0a)
+    }
+    if out.len() > 0 { out.truncate(out.len() - 1) }
+    out
+}
+
+priv const SAID: [str; 5] = ["service", "service.name", "sentry.release", "sentry.environment", "server.address"]
+
+fn Sentry.entries(mut s: Sentry, m: [u8], at: Piece, spans: bool) fails { std.json.Bad } {
+    let list = pick(m, at, ["items"])?[0]
+    if !raw_at(m, list).starts_with(b"[") { return }
+    let p = std.json.Pull.with_surrogates(m[list.from..list.to], .Replace)
+    let scope = std.bytes.Bytes.new()
+    let resource: Option<std.bytes.Bytes> = .None
+    let records: u64 = 0
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let from = list.from + p.offset()
+        p.skip_value()?
+        let one = Piece { from, to: list.from + p.offset() }
+        if resource is .None { resource = .Some(s.said_by(m, pick(m, one, ["attributes"])?[0])?) }
+        if spans { put_own_span(mut scope, m, one)? } else { put_entry(mut scope, m, one)? }
+        records += 1
+        if scope.len() > s.limit { break }
+    }
+    let .Some(r) = resource else { return }
+    if spans { put_group(mut s.spans.body, r, scope); s.spans.records += records } else { put_group(mut s.logs.body, r, scope); s.logs.records += records }
+}
+
+fn Sentry.said_by(s: Sentry, m: [u8], attributes: Piece) -> std.bytes.Bytes fails { std.json.Bad } {
+    let said = [text_at(m, pick(m, x, ["value"])?[0])? for x in pick(m, attributes, SAID)?]
+    s.resource(if said[0].len() > 0 { said[0] } else { said[1] }, said[2], said[3], said[4], [])
+}
+
+priv fn put_entry(mut scope: std.bytes.Bytes, m: [u8], at: Piece) fails { std.json.Bad } {
+    let e = pick(m, at, ["timestamp", "level", "body", "severity_number", "trace_id", "span_id", "attributes"])?
+    let r = std.bytes.Bytes.new()
+    put_fixed(mut r, 1, time_at(m, e[0])?)
+    let level = text_at(m, e[1])?
+    put_number(mut r, 2, std.num.min(integer_of(raw_at(m, e[3])) ?? severity_of(level), 24))
+    put_bytes(mut r, 3, level)
+    let body = std.bytes.Bytes.new()
+    put_bytes(mut body, 1, text_at(m, e[2])?)
+    put_bytes(mut r, 5, body)
+    put_members(mut r, 6, "", m, e[6], true)?
+    put_id(mut r, 9, text_at(m, e[4])?, 32)
+    put_id(mut r, 10, text_at(m, e[5])?, 16)
+    put_bytes(mut scope, 2, r)
+}
+
+priv fn put_own_span(mut scope: std.bytes.Bytes, m: [u8], at: Piece) fails { std.json.Bad } {
+    let own = pick(m, at, SPAN)?
+    put_span_of(mut scope, m, at, text_at(m, own[12])?, (own[5], if own[13].to > own[13].from { own[13] } else { own[6] }), own[9])?
+}
+
+priv fn kind_of(op: [u8]) -> u64 {
+    if op.starts_with(b"http.server") { return 2 }
+    if op.eq(b"http.client") || op.starts_with(b"db") || op.starts_with(b"cache") || op.starts_with(b"grpc.client") { return 3 }
+    if op.starts_with(b"queue.publish") || op.starts_with(b"queue.submit") { return 4 }
+    if op.starts_with(b"queue") { 5 } else { 1 }
+}
+
+priv fn put_span_of(mut scope: std.bytes.Bytes, m: [u8], at: Piece, name: [u8], times: (Piece, Piece), tags: Piece) fails { std.json.Bad } {
+    let e = pick(m, at, SPAN)?
+    let r = std.bytes.Bytes.new()
+    let typed_op = pick(m, pick(m, e[14], ["sentry.op"])?[0], ["value"])?[0]
+    let op = text_at(m, if typed_op.to > typed_op.from { typed_op } else { e[3] })?
+    let about = text_at(m, e[4])?
+    put_id(mut r, 1, text_at(m, e[2])?, 32)
+    put_id(mut r, 2, text_at(m, e[0])?, 16)
+    put_id(mut r, 4, text_at(m, e[1])?, 16)
+    put_bytes(mut r, 5, if name.len() > 0 { name } else if about.len() > 0 { about.view_of() } else { op.view_of() })
+    put_number(mut r, 6, kind_of(op))
+    put_fixed(mut r, 7, time_at(m, times.0)?)
+    put_fixed(mut r, 8, time_at(m, times.1)?)
+    if typed_op.to == typed_op.from && raw_at(m, pick(m, e[8], ["sentry.op"])?[0]).len() == 0 { put_text(mut r, 9, b"sentry.op", op) }
+    put_members(mut r, 9, "", m, e[8])?
+    put_members(mut r, 9, "", m, tags)?
+    put_members(mut r, 9, "", m, e[14], true)?
+    for found in last_of(m, e[15], LINKS)? {
+        let l = pick(m, found, ["trace_id", "span_id"])?
+        let link = std.bytes.Bytes.new()
+        put_id(mut link, 1, text_at(m, l[0])?, 32)
+        put_id(mut link, 2, text_at(m, l[1])?, 16)
+        put_bytes(mut r, 13, link)
+    }
+    let status = text_at(m, e[7])?
+    let failed = false
+    for word in FAILED { if status.view_of().eq(std.bytes.of_str(word)) { failed = true } }
+    let answer = pick(m, pick(m, e[14], ["http.response.status_code"])?[0], ["value"])?[0]
+    if answer.to == answer.from { answer = pick(m, e[8], ["http.response.status_code"])?[0] }
+    if kind_of(op) == 2 && integer_of(raw_at(m, answer)) is .Some(n) && n < 500 { failed = false }
+    let said = std.bytes.Bytes.new()
+    if failed { put_bytes(mut said, 2, status); put_number(mut said, 3, 2); put_text(mut r, 9, SENTRY_STATUS, status) }
+    put_bytes(mut r, 15, said)
+    put_bytes(mut scope, 2, r)
+}
+
+fn Sentry.transaction(mut s: Sentry, m: [u8], at: Piece) fails { std.json.Bad } {
+    let (e, t) = (pick(m, at, EVENT)?, pick(m, at, SPAN)?)
+    let scope = std.bytes.Bytes.new()
+    put_span_of(mut scope, m, pick(m, e[14], ["trace"])?[0], text_at(m, t[10])?, (t[5], t[6]), t[9])?
+    s.spans.records += 1
+    if raw_at(m, t[11]).starts_with(b"[") {
+        let p = std.json.Pull.with_surrogates(m[t[11].from..t[11].to], .Replace)
+        p.enter_array()?
+        while p.next_elem_kind()? is .Some(_) {
+            let from = t[11].from + p.offset()
+            p.skip_value()?
+            let one = Piece { from, to: t[11].from + p.offset() }
+            put_own_span(mut scope, m, one)?
+            s.spans.records += 1
+            if scope.len() > s.limit { break }
+        }
+    }
+    put_group(mut s.spans.body, s.resource(tag_named(m, t[9], SERVICE_TAGS)?, text_at(m, e[5])?, text_at(m, e[6])?, text_at(m, e[7])?, text_at(m, e[8])?), scope)
+}

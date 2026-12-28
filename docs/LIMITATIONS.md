@@ -14,12 +14,15 @@ dependencies. IDs refer to [SPEC.md](../SPEC.md). Performance numbers live in
 - **No TLS and no logins.** Devour binds to `127.0.0.1` by default; put a TLS reverse proxy or SSH
   tunnel in front for remote access.
 - **Notification services simulated.** Real senders verified end-to-end are OpenTelemetry Collector,
-  Prometheus `v3.17.0` (`remote_write`), and Grafana Alloy `v1.23.0` (`loki.write`). Slack, Discord,
+  Prometheus `v3.17.0` (`remote_write`), Grafana Alloy `v1.23.0` (`loki.write`), `@sentry/node`
+  `10.76.2`, `sentry-sdk` `3.1.0` for Python, `@sentry/browser` `11.29.0` in Chrome, and Node.js `v24.22.0`
+  V8 CPU profiler (OTLP v1.12 profiles); other SDKs of Sentry were not tried. Slack, Discord,
   Teams, Telegram, PagerDuty and public mail servers are tested only against simulated servers.
 
 ## Receiving and storing
 
-- Native Prometheus histograms and remote write 2.0 are not accepted.
+- Prometheus remote write 2.0 is not accepted, nor native histograms with their own buckets.
+- Profiles, replays and attachments of Sentry are not stored.
 - One stored batch is at most 64 MiB, a limit of `bsqlite`. `serve` refuses `--max-body` over
   67,107,840 bytes, and `--batch` × `--max-body` over 512 MiB.
 - Memory can exceed P1 (20 MiB) under floods of large bodies because `--memory` (C19) bounds queued
@@ -34,8 +37,7 @@ dependencies. IDs refer to [SPEC.md](../SPEC.md). Performance numbers live in
 - No PromQL, LogQL or TraceQL, no Grafana data source, no custom dashboards, and no service map.
 - No inverted full-text index: searching for rare text scans batches in the time range (Protobuf
   batches that do not contain the literal substring or attribute key are skipped before decoding).
-- Metrics: series are not aggregated across labels, only the last hour is plotted, percentiles are
-  upper bounds, exponential histograms have no percentiles, and exemplars are stored but not shown.
+- Metrics: series can only be added up, and percentiles are upper bounds.
 - MCP: logs can contain untrusted instructions for a model (M8).
 
 ## Checks and alerts
@@ -48,10 +50,9 @@ dependencies. IDs refer to [SPEC.md](../SPEC.md). Performance numbers live in
 - If writing `uptime.db` hangs, notices wait until the write completes or fails, and the stall is
   reported (L2, U7).
 - A heartbeat sent while Devour is down is lost (`curl --retry 5 --retry-connrefused` helps).
-- Quiet hours are the same each UTC day, and neither they nor pauses can be set for one destination.
-  Pauses follow the wall clock, so a forward clock jump ends them early.
-- Email supports only `AUTH PLAIN`. If a server refuses one recipient, the whole message is retried.
-- Alerts cannot compare two metrics or use histogram percentiles. Rules are loaded once at startup.
+- Quiet hours are the same each UTC day, and a pause is for all destinations. Pauses follow the wall clock, so a forward clock jump ends them early.
+- Email signs in with `AUTH PLAIN` or `AUTH LOGIN`. If a server refuses one recipient, the whole message is retried.
+- `allow_private_addresses` changes only with a restart.
 
 ## Testing
 

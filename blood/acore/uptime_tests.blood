@@ -158,23 +158,24 @@ priv fn play_pauses(seed: u64, bug: u64) -> Option<str> fails { acore.ConfigErro
     let time: u64 = 1_000
     let pause: Option<acore.Pause> = .None
     // Of each incident: when it began, when it ended, whether it could be told.
-    let model: Vec<(u64, Option<u64>, bool)> = []
+    let model: Vec<(u64, Option<u64>, [bool; 2])> = []
     let sent: Vec<(u64, acore.Notice)> = []
     let down = false
     for _ in 0u32..150 {
         time += 1 + r.below(60_000)
         if r.below(6) == 0 {
-            pause = if r.below(3) == 0 { .None } else { .Some(acore.Pause { check: if r.below(2) == 0 { .None } else { .Some("a") }, from: at(time), until: at(time + r.below(400_000)) }) }
+            pause = if r.below(3) == 0 { .None } else { .Some(acore.Pause { check: if r.below(2) == 0 { .None } else { .Some("a") }, from: at(time), until: at(time + r.below(400_000)), to: match r.below(3) { 0 => .Some("x"), 1 => .Some("y"), _ => .None } }) }
         }
         // One about another check never matters.
         let all: Vec<acore.Pause> = [acore.Pause { check: .Some("b"), from: at(0), until: at(std.u64.MAX) }]
         if pause is .Some(p) { all.push(p.clone()) }
         b.pause(all.clone(), if bug == 1 { at(std.u64.MAX) } else { at(time) })
-        let quiet = if pause is .Some(p) { time >= p.from.ms && time < p.until.ms } else { false }
+        let quiet: [bool; 2] = [false; 2]
+        if pause is .Some(p) && time >= p.from.ms && time < p.until.ms { quiet = [p.to != .Some("y"), p.to != .Some("x")] }
         if r.below(3) == 0 { down = !down }
         let _ = b.observe(saw(0, time, !down))
         let last = model.len()
-        if down && (last == 0 || model[last - 1].1.is_some()) { model.push((time, .None, false)) }
+        if down && (last == 0 || model[last - 1].1.is_some()) { model.push((time, .None, [false; 2])) }
         if !down && last > 0 && model[last - 1].1.is_none() { model[last - 1].1 = .Some(time) }
         let restart = r.below(12) == 0
         if restart {
@@ -188,9 +189,9 @@ priv fn play_pauses(seed: u64, bug: u64) -> Option<str> fails { acore.ConfigErro
         }
         for i in 0..model.len() {
             let (since, until, _) = model[i]
-            if !quiet && (until.is_none() || until == .Some(time)) && since <= time { model[i].2 = true }
+            for k in 0u64..2 { if !quiet[k] && (until.is_none() || until == .Some(time)) && since <= time { model[i].2[k] = true } }
         }
-        for (when, n) in sent { if when == time && quiet { return .Some("N8: ${n.check} told during a pause (seed $seed)") } }
+        for (when, n) in sent { if when == time && quiet[if n.to == "x" { 0u64 } else { 1 }] { return .Some("N8: ${n.check} told during a pause (seed $seed)") } }
     }
     b.pause([], at(time))
     for to in ["x", "y"] { while b.next_for(to, at(time)) is .Some(n) { sent.push((time, n.clone())); b.settle(n) } }
@@ -198,7 +199,7 @@ priv fn play_pauses(seed: u64, bug: u64) -> Option<str> fails { acore.ConfigErro
         let want: Vec<(u64, bool)> = []
         for i in 0..model.len() {
             let (since, until, told) = model[i]
-            if !told && until.is_some() { continue }
+            if !told[if to == "x" { 0u64 } else { 1 }] && until.is_some() { continue }
             want.push((since, true))
             if until.is_some() { want.push((since, false)) }
         }

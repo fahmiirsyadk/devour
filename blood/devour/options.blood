@@ -15,6 +15,10 @@ OPTIONS:
   --uptime <file>             check URLs, judge alerts on logs and metrics, report trouble, and
                               fetch pages of /metrics (see `devour uptime --help`)
   --ingest-key-hash <hash>    from `devour key`; required unless on loopback
+  --browser-origin <site>     web pages of this site may send too, such as https://shop.example
+                              (repeatable, up to 16)
+  --browser-key-hash <hash>   a second key, for these pages: it is public, and good for errors,
+                              logs, spans and metrics, but not for reports of jobs
   --secrets <policy>          mask (default): passwords, tokens and the like are replaced
                               by * before they are stored; keep: store all as it comes
   --secret-name <word>        extra attribute/key suffix to mask (repeatable, up to 64)
@@ -110,6 +114,8 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
     let uptime: Option<str> = .None
     let keep = false
     let secret_names: Vec<str> = []
+    let origins: Vec<str> = []
+    let page_key: Option<aingest.KeyHash> = .None
     let min_log_severity: u64 = 0
     let sample_traces: u64 = 100
     let wanted: Option<u64> = .None
@@ -124,6 +130,8 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
             "--data-dir" => data_dir = value,
             // Without the value: it may be a key given by mistake.
             "--ingest-key-hash" => key = .Some(try { aingest.KeyHash.parse(value)? } catch { e => fail BadOption { message: "$name: ${e.message}" } }),
+            "--browser-key-hash" => page_key = .Some(try { aingest.KeyHash.parse(value)? } catch { e => fail BadOption { message: "$name: ${e.message}" } }),
+            "--browser-origin" => origins.push(value),
             "--uptime" => uptime = .Some(value),
             "--retention-days" => retention = .Some(number_in(name, value, 1, acore.MAX_RETENTION_DAYS.to_u64())?.to_u32()),
             "--secrets" => match value {
@@ -157,6 +165,8 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
         for i in 1..listen.len() { s = s.also_on(address_of(listen[i])?)? }
         if keep { s = s.keeping_secrets() }
         for name in secret_names { s = s.with_secret_name(name)? }
+        for origin in origins { s = s.with_origin(origin)? }
+        if page_key is .Some(k) { s = s.with_page_key(k)? }
         if min_log_severity > 0 { s = s.with_min_log_severity(min_log_severity)? }
         if sample_traces != 100 { s = s.with_trace_sample_pct(sample_traces)? }
         s

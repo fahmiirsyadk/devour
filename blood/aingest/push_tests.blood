@@ -46,12 +46,14 @@ priv fn point_text(x: PointEntry) -> str {
 
 test "H13 what cannot be stored is counted, and the rest is stored" {
     let m = series([("job", "x")], [(1.0, 1)])
-    let odd = both(pair(1, "__name__", "h"), field(4, []))
+    let own_buckets = std.bytes.Bytes.new()
+    put_number(mut own_buckets, 4, zigzag(-53))
+    let odd = both(pair(1, "__name__", "h"), field(4, own_buckets))
     m.push_bytes(field(1, odd))
     m.push_bytes(series([("__name__", "ok")], [(1.0, 1)]))
     let p = from_remote_write(m, 100_000)?
     assert p.records == 1
-    assert p.left_out == .Some("stored 1 samples, but not 1 native histograms and 1 series without a name")
+    assert p.left_out == .Some("stored 1 samples, but not 1 native histograms with their own buckets and 1 series without a name")
     assert from_remote_write([], 1024)?.records == 0
     let small = try from_remote_write(series([("__name__", "ok")], [(1.0, i) for i in 0..100]), 1024)
     assert small is .Err(r) && r.status == 413

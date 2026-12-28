@@ -16,16 +16,18 @@ KEYS:
   1 to 6       logs, spans, metrics, uptime, services, errors in groups
   f            the filters: service, environment, time, level, search
   c            show or hide the charts above the list
+  a            add up all series of each metric, or show every one
   m            compare the services by p95, failures, requests or error logs
   up down      choose an entry (also j k, PageUp, PageDown, Home, End)
   Enter        everything about the entry; Enter again: its whole trace.
-               For a metric, a chart of the last hour; for a service, its
+               For a metric, its chart, and then a trace of it; for a service, its
                operations and calls
   /            search in the text    Esc  back
   s v t l e    one filter without opening them all: the service, the next
                environment, how far back, the least level, only errors
   n  p         in an entry: the next one, and the previous one
   f            in an entry: only entries that have this field
+  l            in an entry: show or hide the libraries in a stack trace
   r  i         in errors: the chosen one is resolved, or ignored (then y for yes);
                u right after it: undo
   d            in errors: also those that are resolved or ignored; u opens one again
@@ -78,6 +80,7 @@ pub struct Row {
     pub wrong: str = "",
     pub origin: Option<Origin> = .None,
     pub group: Option<ErrorCounts> = .None,
+    pub libraries: bool = false,
 }
 
 /// A span in its trace.
@@ -164,6 +167,8 @@ pub struct Tui {
     priv beside: Option<Trace> = .None,
     priv beside_for: str = "",
     priv beside_problem: str = "",
+    priv event_for: str = "",
+    pub added_up: bool = false,
     priv near: Near = Near {},
     priv near_for: str = "",
     priv near_problem: str = "",
@@ -279,9 +284,11 @@ pub fn Tui.on_key(mut t: Tui, code: u32, ctrl: bool) -> Act {
     }
     if !t.pages.is_empty() {
         if is_key(code, 'n') || is_key(code, 'p') { t.step(is_key(code, 'n')); return .Nothing }
+        if is_key(code, 'l') { t.turn_libraries(); return .Nothing }
         return if is_key(code, 'f') { t.only_this() } else { .Nothing }
     }
     if t.view == .Uptime || t.view == .Services { return .Nothing }
+    if is_key(code, 'a') && t.view == .Metrics { t.added_up = !t.added_up; return .Reload }
     if is_key(code, '/') { t.typing = .Some(t.search.clone()); return .Nothing }
     if is_key(code, 'e') && t.view != .Metrics && t.view != .Errors { t.errors = !t.errors; t.level = if t.errors { 17 } else { 0 }; return .Reload }
     .Nothing
@@ -349,12 +356,17 @@ fn Tui.open(mut t: Tui) -> Act {
         if t.view != .Uptime && t.cursor < t.rows.len() {
             t.pages.push(Page { row: .Some(t.rows[t.cursor].clone()) })
             t.beside_for = ""
+            t.event_for = ""
             t.near_for = ""
             t.often_for = ""
         }
         return .Nothing
     }
     if t.pages[n - 1].service.is_some() { return t.open_group() }
+    if t.pages[n - 1].metric is .Some(key) {
+        for s in t.metrics { if series_key(s.newest) == key && s.newest.exemplar is .Some(x) { return .OpenTrace { id: x.trace_id.clone() } } }
+        return .Nothing
+    }
     if t.pages[n - 1].row is .Some(r) {
         // From an entry of a trace there is no need to open the same trace once more.
         if r.trace_id == "" || n > 1 { return .Nothing }
@@ -466,7 +478,7 @@ priv fn Tui.paint_foot(t: Tui, mut g: terminal.Grid) {
             else { "Esc: back   q: quit" }
         } else if t.view == .Uptime { "?: keys   q: quit" }
         else if t.view == .Services { "Enter: in detail   ${if t.can_filter() { "f: filter   " } else { "" }}m: compare by   ?: keys   q: quit" }
-        else if t.view == .Metrics { "Enter: chart   ${if t.can_filter() { "f: filter   " } else { "" }}/: search   ?: keys   q: quit" }
+        else if t.view == .Metrics { "Enter: chart   a: ${if t.added_up { "every series" } else { "add up" }}   ${if t.can_filter() { "f: filter   " } else { "" }}/: search   ?: keys   q: quit" }
         else if t.layout().wide { "↑↓: choose   Enter: open   ${marks}f: filter   /: search   ?: all keys   q: quit" }
         else if t.view == .Errors { "Enter: open   $marks?: keys   q: quit" }
         else { "Enter: open   /: search   e: errors   ?: keys   q: quit" }
@@ -539,7 +551,7 @@ priv fn Tui.paint_top_page(mut t: Tui, mut g: terminal.Grid) {
     if p.row.is_some() { t.paint_entry(mut g); return }
     let .Some(key) = p.metric else { paint_page(p, mut g); return }
     for s in t.metrics { if series_key(s.newest) == key { paint_chart_page(s, mut g); return } }
-    put(mut g, 1, 2, g.cols, "This metric reported nothing in the last hour.", style(.Soft, false))
+    put(mut g, 1, 2, g.cols, "This metric reported nothing in this time.", style(.Soft, false))
 }
 
 /// Whether the picture changes by itself.
@@ -826,7 +838,11 @@ priv fn paint_help(mut g: terminal.Grid) {
 /// The time of day in UTC, to the millisecond. The page of an entry has all of it.
 priv fn clock_text(ns: u64) -> str {
     let all = time_text(ns)
-    if all.len() < 24 { all } else { all[11..23].clone() }
+    if all.len() < 20 { return all }
+    let clock = all[11..std.num.min(all.len() - 1, 23)].clone()
+    if !clock.contains(".") { clock.push(".") }
+    while clock.len() < 12 { clock.push("0") }
+    clock
 }
 
 priv fn pairs_of(attributes: Vec<aingest.Attribute>) -> Vec<(str, str)> { [(plain(a.key), plain(a.value.text)) for a in attributes] }
@@ -853,6 +869,13 @@ pub fn log_row(e: aingest.LogEntry) -> Row {
     }
 }
 
+priv fn span_extras(e: aingest.SpanEntry) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("event", event_text(e, v)) for v in e.events]
+    for l in e.links { out.push(("link", link_text(l))) }
+    for pair in pairs_of(e.attributes) { out.push(pair.clone()) }
+    out
+}
+
 pub fn span_row(e: aingest.SpanEntry) -> Row {
     let bad = e.status == 2
     let took = took_text(e.took_ns())
@@ -862,7 +885,7 @@ pub fn span_row(e: aingest.SpanEntry) -> Row {
             ("name", plain(e.name)), ("began", time_text(e.start_ns)), ("took", took.clone()), ("service", plain(e.service)), ("version", plain(e.version)), ("environment", plain(e.environment)),
             ("status", if bad { "ERROR ${plain(e.status_message)}" } else { plain(e.status_message) }),
             ("trace", e.trace_id.clone()), ("span", e.span_id.clone()), ("parent", e.parent_id.clone()),
-        ], pairs_of(e.attributes)),
+        ], span_extras(e)),
         attributes: [(a.key.clone(), a.value.text.clone()) for a in e.attributes],
         what: if bad { "FAILED in ${plain(e.service)} after $took" } else { "${plain(e.service)}, took $took" }, at_ns: e.start_ns,
         wrong: wrong_of(e.attributes, e.name, if bad { e.status_message } else { "" }), origin: span_origin(e),
@@ -953,7 +976,7 @@ priv fn load_list(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock }
         let found = find_series(o, HISTORY)?
         t.more = found.more
         t.stopped = found.stopped
-        t.show_metrics(found.entries)
+        t.show_metrics(if t.added_up { sum_series(found.entries, []) } else { found.entries })
     } else if t.view == .Logs {
         o.filter.severity = t.level
         let found = find_logs(o)?

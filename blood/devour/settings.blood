@@ -1,0 +1,79 @@
+namespace devour
+
+priv const LOOK_AGAIN_NS: u64 = 1_000_000_000
+priv const START_AGAIN_NS: u64 = 5_000_000_000
+
+pub struct Settings { pub file: str, pub config: awatch.Config, priv hash: [u8; 32] }
+
+pub struct Unusable { pub message: str }
+
+pub fn Settings.read(file: str) -> Settings needs { std.sys.Fs } fails { Unusable } {
+    let data = try { std.sys.Fs.read(file)? } catch { e => fail Unusable { message: "${e.path}: ${std.sys.IoKind.message(e.kind)}" } }
+    Settings.of(file, data)?
+}
+
+priv fn Settings.of(file: str, data: [u8]) -> Settings fails { Unusable } {
+    let config = try { awatch.Config.parse(data)? } catch { e => fail Unusable { message: "$file: ${e.message}" } }
+    Settings { file: file.clone(), config, hash: std.crypto.sha256(data) }
+}
+
+pub struct Pages { pub limit: u64, pub hide: bool, pub secret_names: Vec<str> }
+
+pub fn Watch.keep_watching(w: Watch, first: Settings, data_dir: str, opened: std.sync.Channel<Option<str>>, queue: IngestQueue, pages: Pages) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let now = first.clone()
+    let started = false
+    loop {
+        let round = Watch.hearing(now.config)
+        w.hear(now.config)
+        let said = std.sync.Channel.new<Option<str>>(1)
+        let next: Option<Settings> = .None
+        scope {
+            let running = fork { round.run_for(w, now.config, data_dir, said) }
+            let fetching = fork { round.scrape_all(now.config.sources, queue, pages.limit, pages.hide, pages.secret_names) }
+            let problem = said.recv() ?? .Some("the uptime checks did not start")
+            if !started { let _ = opened.try_send(problem.clone()) }
+            if problem is .Some(why) {
+                if started { std.sys.Stdio.eprintln("settings: $why; trying again"); if !w.quit.wait_timeout(START_AGAIN_NS) { next = .Some(now.clone()) } }
+            } else {
+                started = true
+                next = w.new_settings(now)
+            }
+            round.stop()
+            running.join_ok()
+            fetching.join_ok()
+        }
+        std.sync.Channel.release(move said)
+        round.release()
+        let .Some(s) = next else { break }
+        now = s
+    }
+    w.finish()
+}
+
+priv fn Watch.new_settings(w: Watch, now: Settings) -> Option<Settings> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (looked, refused, waiting): (Option<(u64, i64)>, [u8; 32], [u8; 32]) = (.None, now.hash, now.hash)
+    let trouble = false
+    while !w.quit.wait_timeout(LOOK_AGAIN_NS) {
+        let about = match (try std.sys.Fs.stat(now.file)) {
+            .Ok(s) => { trouble = false; (s.len, s.modified.ns) }
+            .Err(e) => { if !trouble { std.sys.Stdio.eprintln("settings: ${now.file}: ${std.sys.IoKind.message(e.kind)}; keeping the old ones") }; trouble = true; continue }
+        }
+        if looked == .Some(about) && waiting == refused { continue }
+        looked = .Some(about)
+        let data = std.sys.Fs.read(now.file) ?? { continue }
+        let hash = std.crypto.sha256(data)
+        if hash == now.hash { refused = hash; waiting = hash; continue }
+        if hash == refused { waiting = hash; continue }
+        if hash != waiting { waiting = hash; continue }
+        refused = hash
+        match (try Settings.of(now.file, data)) {
+            .Ok(s) => {
+                if s.config.allow_private != now.config.allow_private { std.sys.Stdio.eprintln("settings: ${now.file}: allow_private_addresses changes only with a restart; keeping the old ones"); continue }
+                std.sys.Stdio.eprintln("settings: ${now.file} changed: watching ${s.config.targets.len()} checks and ${s.config.alerts.len()} alerts")
+                return .Some(s)
+            }
+            .Err(e) => std.sys.Stdio.eprintln("settings: ${e.message}; keeping the old ones")
+        }
+    }
+    .None
+}

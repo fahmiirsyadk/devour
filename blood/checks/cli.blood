@@ -1,0 +1,171 @@
+namespace checks
+
+priv const READING: [str; 12] = ["services", "service shop", "deploys", "logs", "patterns", "spans", "export --day 2026-12-28", "metrics", "profiles", "errors", "uptime", "slo"]
+
+priv fn words_of(text: str) -> Vec<str> { [w.clone() for w in text.split_whitespace()] }
+
+pub fn commands_in(help: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside = false
+    for line in help.split("\n") {
+        if line == "COMMANDS:" { inside = true; continue }
+        if inside && line.starts_with("  ") { out.push(words_of(line)[0].clone()) }
+    }
+    out
+}
+
+pub fn used_in(guide: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in guide.split("\n") {
+        if line.starts_with("    devour ") { out.push(line.trim().clone()); continue }
+        let parts = [p.clone() for p in line.split("`")]
+        for i in 0..parts.len() { if i % 2 == 1 && parts[i].starts_with("devour ") { out.push(parts[i].clone()) } }
+    }
+    out
+}
+
+pub fn unknown_option(used: str, help: str) -> Option<str> {
+    let known = words_of(help.replace(",", " ").replace("[", " ").replace("]", " "))
+    for w in words_of(used) { if w.starts_with("--") && w != "--help" && !known.contains(w) { return .Some(w.clone()) } }
+    .None
+}
+
+priv fn helps(program: str) -> Vec<(str, str)> needs { std.sys.Process } fails { Failed } {
+    let all = run(program, ["help"], .None)?
+    for same in ["--help", "-h"] { let r = run(program, [same.clone()], .None)?; must(r.code == 0 && r.out == all.out, "J1: $same: ${r.code}")? }
+    must(run(program, [], .None)?.out == all.out, "J1: nothing asked")?
+    must(run(program, ["--version"], .None)?.out == run(program, ["version"], .None)?.out, "J1: --version")?
+    let commands = commands_in(all.out)
+    must(commands.len() > 18, "J1: only ${std.text.show(commands)}")?
+    let out: Vec<(str, str)> = []
+    for c in commands {
+        let one = run(program, [c.clone(), "--help"], .None)?
+        must(one.code == 0 && one.err == "" && (one.out.contains("USAGE: devour $c") || c == "help"), "J1: $c --help: ${one.code}: ${cut(one.out)}${one.err}")?
+        for (a, b) in [(c.clone(), "-h"), ("help", c.clone())] { let r = run(program, [a.clone(), b.clone()], .None)?; must(r.code == 0 && r.out == one.out, "J1: $a $b: ${r.code}")? }
+        out.push((c.clone(), one.out.clone()))
+    }
+    for wrong in ["nonsense", "--nonsense"] { let r = run(program, [wrong.clone()], .None)?; must(r.code == 2 && r.out == "" && r.err.contains("devour guide"), "J1: $wrong: ${r.code}")? }
+    out
+}
+
+priv fn guide_is_true(program: str, helps: Vec<(str, str)>) needs { std.sys.Process } fails { Failed } {
+    let guide = run(program, ["guide"], .None)?
+    must(guide.code == 0 && guide.out.len() <= 6_145, "J3: ${guide.code}, ${guide.out.len()} bytes")?
+    let used = used_in(guide.out)
+    must(used.len() > 15, "J3: only ${used.len()} commands in the guide")?
+    for u in used {
+        let command = words_of(u)[1].clone()
+        let help: Option<str> = .None
+        for (c, h) in helps { if c == command { help = .Some(h.clone()) } }
+        let .Some(h) = help else { fail Failed { message: "J3: the guide uses `$u`, which does not exist" } }
+        if unknown_option(u, h) is .Some(option) { fail Failed { message: "J3: the guide uses `$u`, but $command has no $option" } }
+    }
+}
+
+priv fn no_folder_is_said(program: str, root: str) needs { std.sys.Process, std.sys.Fs } fails { Failed } {
+    let (none, empty, settings) = ("$root/none", "$root/empty", "$root/cli.json")
+    std.sys.Fs.make_dir_all(empty) ?? ()
+    std.sys.Fs.write(settings, std.bytes.of_str("{\"slos\":[{\"name\":\"a\",\"service\":\"shop\",\"target_percent\":99,\"window_days\":7}]}")) ?? ()
+    for command in READING {
+        for json in [false, true] {
+            let args = words_of(command)
+            if command == "slo" { args.push("--uptime"); args.push(settings.clone()) }
+            if json && !command.starts_with("export") { args.push("--json") }
+            args.push("--data-dir")
+            let there = [a.clone() for a in args]
+            args.push(none.clone())
+            there.push(empty.clone())
+            let r = run(program, args, .None)?
+            must(r.code == 1 && r.out == "" && r.err.contains("there is no data folder $none\n") && r.err.contains("--data-dir"), "J2: $command: ${r.code}: ${r.out}${r.err}")?
+            let r = run(program, there, .None)?
+            must(r.code == 0 && !r.err.contains("no data folder"), "J2: $command in an empty folder: ${r.code}: ${r.err}")?
+        }
+    }
+    must(!(std.sys.Fs.exists(none) ?? true), "J2: reading made a folder")?
+}
+
+priv fn doctor(program: str, more: Vec<str>, env: Vec<str>) -> (i64, str, Vec<str>) needs { std.sys.Process } fails { Failed } {
+    let args: Vec<str> = ["doctor", "--json"]
+    for a in more { args.push(a.clone()) }
+    let r = run(program, args, .Some([e.clone() for e in env if e != ""]))?
+    must(!"${r.out}${r.err}".contains("s3cret"), "J5: the key is shown: ${cut(r.out)}")?
+    let v = parsed(r.out)?
+    must((text_at(v, "ok") == "true") == (r.code == 0), "J4: code ${r.code} for ${cut(r.out)}")?
+    let says: Vec<str> = []
+    for c in items_at(v, "checks") {
+        must((text_at(c, "ok") == "true") == (text_at(c, "next") == ""), "J4: ${std.text.show(c)}")?
+        says.push("${text_at(c, "name")}${if text_at(c, "ok") == "true" { "+" } else { "-" }}")
+    }
+    let found = [text_at(c, "found") for c in items_at(v, "checks")]
+    (r.code, std.text.join(says, " "), found)
+}
+
+priv fn doctor_finds(program: str, root: str) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let (folder, other, key) = ("$root/doctor", "$root/empty", "s3cret-key-of-the-check")
+    for (url, says) in [("http://127.0.0.1:1/", "no connection"), ("http://me:s3cret@127.0.0.1:1", ""), ("127.0.0.1:1", "not an address")] {
+        let closed = doctor(program, ["--data-dir", "$root/none"], ["OTEL_EXPORTER_OTLP_ENDPOINT=$url"])?
+        must(closed.0 == 1 && closed.1 == "server- folder-" && closed.2[0].contains("127.0.0.1:1: $says"), "J4 J5: nothing runs: ${std.text.show(closed)}")?
+    }
+    let s = Server.start_with(program, folder, ["--ingest-key-hash", std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(key)))])?
+    {
+        errdefer s.kill()
+        let at = "OTEL_EXPORTER_OTLP_ENDPOINT=${s.url}"
+        let cases: Vec<(str, str)> = [("", "server+ key- folder+ test- data-"), ("OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20s3cret", "server+ key- folder+ test- data-"), ("OTEL_EXPORTER_OTLP_HEADERS=a=b,Authorization=Bearer%20$key", "server+ key+ folder+ test+ data-")]
+        for (header, want) in cases {
+            let got = doctor(program, ["--send", "--data-dir", folder.clone()], [at.clone(), header.clone()])?
+            must(got.0 == 1 && got.1 == want, "J4 J6: ${cut(header)}: ${std.text.show(got)}")?
+        }
+        let env: Vec<str> = [at.clone(), cases[2].0.clone()]
+        let start = std.sys.Clock.now()
+        let elsewhere = doctor(program, ["--send", "--data-dir", other.clone()], env)?
+        let took = (std.sys.Clock.now() - start) / 1_000_000
+        must(elsewhere.1 == "server+ key+ folder+ test- data-" && took >= 9_000 && took < 13_000, "J6 L7: another folder: ${std.text.show(elsewhere)} after $took ms")?
+        let before = items_at(parsed(run(program, ["logs", "--json", "--data-dir", folder.clone()], .None)?.out)?, "logs").len()
+        let request = http.ClientRequest.post("${s.url}/v1/logs").with_json_body(logs("shop", [log(wall_ns(), 9, "hello", "")])).with_bearer(key) ?? { fail Failed { message: "header" } }
+        must((http.Client.execute(request) ?? { fail Failed { message: "sending" } }).status == 200, "sending with the key")?
+        let limit = std.sys.Clock.now() + 5_000_000_000
+        let good = doctor(program, ["--data-dir", folder.clone()], env)?
+        while good.0 != 0 && std.sys.Clock.now() < limit { pause(50); good = doctor(program, ["--data-dir", folder.clone()], env)? }
+        must(good.0 == 0 && good.1 == "server+ key+ folder+ data+" && good.2[3].ends_with("from shop"), "J4: all is good: ${std.text.show(good)}")?
+        let after = items_at(parsed(run(program, ["logs", "--json", "--data-dir", folder.clone()], .None)?.out)?, "logs").len()
+        must(before == 2 && after == 3, "J4 J6: $before logs, then $after")?
+        let port = s.url["http://".len()..s.url.len()].clone()
+        let taken = run(program, ["serve", "--listen", port.clone(), "--data-dir", "$root/taken"], .None)?
+        must(taken.code == 1 && taken.err.contains(port) && taken.err.contains("devour doctor"), "C15: ${taken.err}")?
+    }
+    s.end()?
+}
+
+priv fn others_are_not_devour(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) needs { std.sys.Process, std.sys.Clock, std.sys.Net } fails { Failed } {
+    for (status, page) in [(200u16, "{}"), (404, ""), (415, "no"), (401, "no")] {
+        hook.with { mut h => h.status = status; h.page = page.clone() }
+        let got = doctor(program, ["--data-dir", "$root/empty"], ["OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:$port"])?
+        must(got.1 == "server- folder+ data-" && got.2[0].contains("status $status, but not like Devour"), "J4: another server: ${std.text.show(got)}")?
+    }
+    let silent = try { std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})? } catch { _ => fail Failed { message: "no port" } }
+    defer std.sys.Net.close_quiet(move silent)
+    let start = std.sys.Clock.now()
+    let got = doctor(program, ["--data-dir", "$root/empty"], ["OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:${std.sys.Net.local_port(silent) ?? 0}"])?
+    let took = (std.sys.Clock.now() - start) / 1_000_000
+    must(got.1.starts_with("server-") && got.2[0].contains("timeout") && took >= 4_000 && took < 8_000, "L7: a silent server: ${std.text.show(got)} after $took ms")?
+}
+
+pub fn check_cli(program: str, root: str) -> bool needs { http.Client, std.sys.Host, std.tasks.Tasks } {
+    let hook = std.sync.Mutex.new(Hook {})
+    let port = std.sync.Channel.new<u16>(1)
+    let found: Vec<(str, str)> = []
+    let good = told("every command helps, in three ways", try { found = helps(program)? })
+    good = told("the guide names only what exists", try guide_is_true(program, found)) && good
+    good = told("a data folder that is not there", try no_folder_is_said(program, root)) && good
+    good = told("the doctor beside Devour", try doctor_finds(program, root)) && good
+    let result = scope {
+        let listening = fork { listen(hook, port) }
+        let result = try others_are_not_devour(program, root, hook, port.recv() ?? 0)
+        hook.with { mut h => h.over = true }
+        listening.join_ok()
+        result
+    }
+    let _ = std.sync.Mutex.into_inner(move hook)
+    std.sync.Channel.release(move port)
+    told("the doctor beside another server, and a silent one", result) && good
+}

@@ -3,6 +3,16 @@
 What comes next, in order. Nothing here is a promise. A feature enters [SPEC.md](SPEC.md) before its code is
 written.
 
+## Ready for the next release
+
+- **Set up by an agent, without MCP (`J1`–`J6`):** `devour guide`, `devour doctor`, and messages that say what to run next.
+- **Errors with their stack trace (`K8`):** the last event of a group in the terminal, `devour errors <id>`, the JSON API and MCP.
+- **Sentry SDKs (`H21`–`H27`):** errors, logs, traces, metrics, sessions, feedback and check-ins, after only the DSN is changed.
+- **Web pages (`H24`, `H28`, `K9`):** they may send from the sites that you name, and source maps show the code of the source.
+- **Metrics (`D23`, `D10`):** series added up by attribute, longer times, percentiles of exponential and native histograms, and the trace of an exemplar.
+- **Alerts (`W12`, `W13`, `N10`, `U14`):** percentiles, one metric divided by another, quiet hours for one destination, and new rules without a restart.
+- **All events and links of a span (`D2`),** and metrics in `devour export` (`D20`).
+
 ## Shipped in v0.1.3
 
 - **A new terminal view (`T12`–`T24`):** six views, charts with deploys, one menu of filters, and an entry with its trace and surroundings.
@@ -32,7 +42,7 @@ written.
 
 ## 1. Finding the cause
 
-- **Metrics grouped** by attribute, and exemplars that lead to a trace.
+- **CPU profiles** over OTLP: which functions took the time of a service, and of one span.
 
 ## 2. A daily overview
 
@@ -51,4 +61,4 @@ written.
 
 ## Not planned
 
-Session replay, product analytics, cloud cost, on-call schedules, mobile apps, profiling and SSO.
+Session replay, product analytics, cloud cost, on-call schedules, mobile apps and SSO.

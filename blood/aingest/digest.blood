@@ -27,7 +27,7 @@ priv fn note_groups(signal: acore.Signal, m: [u8], mut maker: acore.NoteMaker) f
             let record = scope.from
             while next_part(m, mut record, scope.to)? is .Some(r) {
                 if r.number != 2 || r.wire != LENGTH { continue }
-                match signal { .Logs => note_log(m, r, mut maker)?, .Traces => note_span(m, r, mut maker)?, .Metrics => maker.point() }
+                match signal { .Logs => note_log(m, r, mut maker)?, .Traces => note_span(m, r, mut maker)?, .Metrics | .Profiles => maker.point() }
             }
         }
     }

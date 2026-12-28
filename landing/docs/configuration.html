@@ -10,6 +10,8 @@
 <tbody>
 <tr><td><code>--listen</code></td><td>127.0.0.1:4318 and 127.0.0.1:4317</td><td>An address and port. It can be given four times, and each takes every protocol. Another address than this computer needs a key.</td></tr>
 <tr><td><code>--ingest-key-hash</code></td><td>none</td><td>The hash from <code>devour key</code>. Senders then need the key. See <a href="#send">send data</a>.</td></tr>
+<tr><td><code>--browser-origin</code></td><td>none</td><td>Web pages of this site may send too, such as <code>https://shop.example</code> (repeatable, up to 16).</td></tr>
+<tr><td><code>--browser-key-hash</code></td><td>none</td><td>A second key for those pages. It cannot report for heartbeats.</td></tr>
 <tr><td><code>--data-dir</code></td><td>devour-data</td><td>The folder for the data. See <a href="#storage">storage</a>.</td></tr>
 <tr><td><code>--retention-days</code></td><td>keep all</td><td>Keeps so many days that have data, and deletes older ones.</td></tr>
 <tr><td><code>--uptime</code></td><td>none</td><td>The JSON file with checks, alerts, SLOs, quiet hours, notices and scrape targets.</td></tr>

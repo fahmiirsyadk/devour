@@ -214,6 +214,7 @@ pub const SERVICE_HEAD: [str; 7] = ["REQUESTS", "FAILED", "P50", "P95", "P99", "
 priv fn services_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     for a in args { if a == "--help" { say(SERVICES_HELP.trim_end()); return 0 } }
     let o = try { parse_read(args, .Services, wall_now())? } catch { e => { std.sys.Stdio.eprintln("devour services: ${e.message}\nRun `devour services --help`."); return 2 } }
+    if no_folder("services", o.data_dir) { return 1 }
     try { show_services(o, json)? } catch { e => { std.sys.Stdio.eprintln("devour services: ${e.message()}"); 1 } }
 }
 

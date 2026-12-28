@@ -17,7 +17,7 @@ Every property has an ID, and a test names the ID that it checks.
 | H | ingest servers | U | uptime checks |
 | I | invariants | V | releases and updates |
 | K | error groups | W | alerts |
-| L | liveness | | |
+| L | liveness | J | help and setting up |
 
 R1 to R8 here are about retention. The working rules in AGENTS.md also use R1 to R20.
 
@@ -25,8 +25,9 @@ R1 to R8 here are about retention. The working rules in AGENTS.md also use R1 to
 
 One program for light observability and uptime monitoring, written in Blood (`blood/`). It:
 
-- takes traces, logs and metrics over **OTLP/HTTP** (port 4318) and **OTLP/gRPC** (port 4317),
-  metrics from Prometheus remote write, and logs from Loki clients. What is stored is always OTLP;
+- takes traces, logs, metrics and profiles over **OTLP/HTTP** (port 4318) and **OTLP/gRPC** (port 4317),
+  metrics from Prometheus remote write, logs from Loki clients, and errors, logs and traces from Sentry
+  SDKs. What is stored is always OTLP;
 - stores them in **SQLite, one file for each UTC day**;
 - checks uptime itself: HTTP, TCP, DNS, certificates, and heartbeats of scheduled jobs;
 - is read from the **terminal** first, from the command line with `--json`, by agents over a
@@ -41,7 +42,7 @@ several regions.
 | Package | Contents | I/O |
 |---|---|---|
 | `acore` | queue, incidents, error groups, alerts, validation of settings, retention | **No** |
-| `aingest` | OTLP servers over HTTP and gRPC, Prometheus, Loki, covering secrets | Yes |
+| `aingest` | OTLP servers over HTTP and gRPC, Prometheus, Loki, Sentry, covering secrets | Yes |
 | `astore` | SQLite for each day, readers, error groups | Yes |
 | `awatch` | network checks, webhooks, scraping of `/metrics` | Yes |
 | `devour` | the program: commands, views, wiring | Yes |
@@ -95,7 +96,7 @@ A check has exactly one of `url`, `tcp`, `dns`, `certificate` or `heartbeat`.
 - **U5** Uptime is computed only from observations that exist. Time without any shows as unknown. Percentages
   are rounded down, so 100% means that nothing failed.
 - **U6** URLs, addresses, tokens and passwords from the settings are never stored or printed, only the names of
-  checks and destinations. The settings file is read once, at the start.
+  checks and destinations.
 - **U7** A failure to write `uptime.db` stops neither checks nor notices: memory is the reference. What could
   not be written is tried again at the next observation, and writing twice changes nothing.
 - **U8** A `tcp` check (`host:port`) is `Up` when a connection opens in time. Nothing is sent. All
@@ -111,6 +112,9 @@ A check has exactly one of `url`, `tcp`, `dns`, `certificate` or `heartbeat`.
 - **U12** The deadline of a heartbeat follows the monotonic clock (E2). After a restart it goes on from the last
   stored observation. Before the first report, and when the deadline passed while Devour was not running, it
   waits for one more full turn instead of failing.
+- **U14** The settings file is looked at every second. Once it changed, stayed the same for a second and is valid, its
+  checks, alerts, scrapes and destinations hold (L8), as after a restart (E5, W4, U12). A wrong or missing file is
+  reported once and changes nothing. `allow_private_addresses` changes only with a restart.
 - **U13** A report is answered with 200 when accepted, 404 when no heartbeat has that `id`, and 429 when too
   many are waiting. Accepted does not mean stored: reports of about the last second are lost if the process is
   killed.
@@ -126,6 +130,11 @@ same state machine as a check, so I1 to I5, U7, N1 to N4 and E5 hold for alerts 
   T11 draws: the rate per second for a growing sum, the average for a histogram or summary, else the value
   itself. It is violated when any one series is over `above` or under `below`. A series keeps its last value for
   `within_seconds`.
+- **W12** With `percentile` (such as 95), the value of a histogram is the upper bound (D10) of that percentile of what
+  came between its last two points. Beyond the last bucket it is the largest value, or else the last bound.
+- **W13** With `divided_by`, the values of all series of `metric` are added up and divided by those of that other
+  metric, for each service and environment. One without series of `metric` is 0; without the other metric, or at
+  zero, nothing is known (W3).
 - **W3** Unknown is not good. A metric without a value in `within_seconds`, or a partition that cannot be read,
   leaves the alert as it is. With `alert_without_data`, a silent metric is a violation. Zero logs is a known
   count once the server has run for one `within_seconds`; until then a firing log alert is not closed. A damaged
@@ -182,6 +191,14 @@ same state machine as a check, so I1 to I5, U7, N1 to N4 and E5 hold for alerts 
     below, or in the same span while the first is a log.
   - Without that, or without time to look (100 ms between two pictures, 700 ms for an answer), they stay apart.
 
+- **K8** One group in detail also has its last event: the span or log as D2 reads it, with its stack trace. It
+  is looked for in the batches received when the group was last seen (K4), for at most 1 second, so nothing more
+  is stored for it. Once those are deleted (R1), or when time ran out, the answer says so.
+- **K9** When the data folder has a folder `source-maps`, frames of `<name>.js` in the stack trace of a last event
+  (K8) are shown by `<name>.js.map` from there or from below: file, line, name of the function and line of
+  code as in the source. What is stored does not change. A map that is missing, damaged or over 64 MiB leaves
+  the frame as it is.
+
 ### Notices
 
 - **N1** Every `Down` and `Recovered` is sent to each destination, in order for one check, *at least once*: it
@@ -200,7 +217,8 @@ same state machine as a check, so I1 to I5, U7, N1 to N4 and E5 hold for alerts 
 - **N7** `email` is sent over SMTP, always inside TLS 1.3 unless `tls` is `off`: from the first byte
   (`implicit`, the default on port 465), or with `STARTTLS` (`starttls`, the default elsewhere). If the server
   does not offer that, or sends anything between its answer and the handshake, nothing is sent. It is accepted
-  with `250`, and only when every recipient was taken.
+  with `250`, and only when every recipient was taken. A login uses `AUTH PLAIN`, or `AUTH LOGIN` where only that
+  is offered.
 - **N8** `devour uptime --pause <name> --for <time>` holds back the notices about one check or alert, and
   `--pause-all` about everything; the rest goes on. An incident that begins and ends meanwhile is never told,
   also after a restart. One that began before the pause, or is still open when it ends, is told then, within 2
@@ -211,7 +229,7 @@ same state machine as a check, so I1 to I5, U7, N1 to N4 and E5 hold for alerts 
   paused and until when.
 - **N10** Quiet hours (`"quiet_hours": [{"from": "HH:MM", "until": "HH:MM"}]` in `uptime.json`, up to 16) hold
   back all notices in that time of each UTC day, as N8 does. They may pass midnight (`22:00` to `06:00`). Equal
-  or invalid times are refused at the start.
+  or invalid times are refused at the start. In a destination of `notify` they hold only for it.
 
 ## 5. Ingest and storage
 
@@ -298,7 +316,7 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
 
 ### Ingest servers
 
-- **H1** `POST /v1/traces`, `/v1/logs`, `/v1/metrics`. Another path is 404, another method 405.
+- **H1** `POST /v1/traces`, `/v1/logs`, `/v1/metrics`, `/v1development/profiles` (and `/v1/profiles`). Another path is 404, another method 405.
 - **H2** `application/x-protobuf` and `application/json`; anything else is 415. A body may be `gzip`;
   another compression is 415. The answer has the encoding of the request.
 - **H3** 200 only for a body that matches the OTLP schema entirely: structure, and the type of every known
@@ -324,7 +342,7 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
 - **H10** `POST /heartbeat/<id>` and `/heartbeat/<id>/fail` (U11) obey H4 to H6. The body is ignored. Other
   methods are 405, so that a crawler cannot send a false report.
 - **H11** OTLP over gRPC, without TLS (h2c), on the same addresses as HTTP/1.1, and stored the same. Only
-  `Export` of `TraceService`, `LogsService` and `MetricsService` is answered. Messages may use `gzip`. H3, H4,
+  `Export` of `TraceService`, `LogsService`, `MetricsService` and `ProfilesService` (`v1development`) is answered. Messages may use `gzip`. H3, H4,
   H5, H7, H8 and G1 hold.
   - A wrong body is `INVALID_ARGUMENT`, one too large `RESOURCE_EXHAUSTED`, a wrong key `UNAUTHENTICATED`,
     another service `UNIMPLEMENTED`.
@@ -341,8 +359,9 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
     `service.instance.id`, and other labels are attributes.
   - Names that end in `_total`, `_count`, `_sum` or `_bucket` are growing sums, others gauges. A stale marker is
     a point without a value (D8). Exemplars and metadata are skipped.
-  - Native histograms and series without a name are not stored. The other samples are, and the answer is 400
-    with the number that were not.
+  - A native histogram with an exponential schema (-4 to 8) becomes an exponential histogram. One with other
+    buckets and series without a name are not stored. The other samples are, and the answer is 400 with the
+    number that were not.
 - **H14** Loki push at `POST /loki/api/v1/push`: JSON, or Protobuf with Snappy, answered with 204.
   - Each line becomes an OTLP log with the same text and time, stream labels its resource attributes, and
     structured metadata its attributes. A valid `trace_id` in the metadata is its trace.
@@ -370,10 +389,42 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   `host_cpu_utilization_ratio`, `host_memory_used_bytes`, `host_memory_total_bytes`, `host_load1`,
   `host_disk_read_bytes_total`, `host_disk_write_bytes_total`, `host_network_receive_bytes_total` and
   `host_network_transmit_bytes_total`.
+- **H21** Sentry SDKs send to `POST /api/<project>/envelope/`, with the DSN `http://<key>@<host>:<port>/<project>`
+  and any number as project. The key (H5) is `sentry_key` in `X-Sentry-Auth` or the query. The body may be `gzip`
+  or `br`. H4, H6, H8, H15 and H18 hold.
+  - An `event`, or an entry of a `log` item, is a log. A `transaction`, or an entry of a `span` item, is spans.
+  - Items of H22 to H26 over 1 MiB are 413. Others, such as profiles, replays and attachments, are not stored.
+- **H25** `service.name` of Sentry data is the tag or attribute `service`, else the part of `release` before `@`, else
+  `project-<project>`. The rest of `release` is the version. Old SDKs send one event to `/api/<project>/store/`.
+- **H22** Of an event, the newest exception is `exception.type` and `exception.message`. `exception.stacktrace` has
+  all of them, else the first thread, the newest call first. A frame that is not of the application ends with
+  `[library]`.
+  - Tags, `extra`, `user` and the last 30 breadcrumbs are attributes. A `fingerprint` without `{{ default }}` is
+    the group (K2). Local variables, headers, cookies and bodies are not stored.
+- **H26** A span of Sentry failed when its status is `internal_error`, `unknown_error`, `error`, `unavailable`,
+  `deadline_exceeded` or `data_loss`, unless it is a server that answered below 500. It makes no error group (K1),
+  because the SDK sends the error itself.
+- **H23** Other items of Sentry: a `check_in` that is `ok` or `error` reports for the heartbeat (U11) named by its
+  `monitor_slug`. An ended `session`, and `sessions`, count in the sum `sentry.sessions` by `status`. A
+  `feedback` or `user_report` is a log with the event name `feedback`.
+- **H27** Entries of a `trace_metric` item with one name and the same attributes are one point over at least 5
+  seconds: a growing sum, a last value, or an exponential histogram. Attributes that the SDK adds are left out,
+  because they would make new series. More than 1,000 series in an item are 413.
+- **H24** Web pages may send OTLP over HTTP and to Sentry's addresses from the sites of `--browser-origin` (C20), which
+  the answers allow (CORS). Without an ingest key, any other `Origin` is 403, so that no page can write to a
+  Devour on the same computer.
+- **H28** `--browser-key-hash` is a second key for those sites only. Everybody can read it in the page, so it is not
+  taken for heartbeats, check-ins, Prometheus and Loki.
 - **H20** `--drop-logs-below <severity>` (`debug`, `info`, `warn`, `error`, `fatal`) drops log batches whose
   highest level is below it. `--sample-traces <1..=100>` (default 100) keeps that percentage of the trace
   batches, chosen deterministically, and every batch with an error span or a span >= 500 ms. What is dropped is
   answered with 200 and never queued.
+- **H29** OTLP Profiles (`v1.12`, `v1development`): `POST /v1development/profiles` (and `/v1/profiles`) over
+  HTTP/1.1 (`application/x-protobuf` and `application/json`, `gzip` or plain) and
+  `/opentelemetry.proto.collector.profiles.v1development.ProfilesService/Export` over gRPC. Bodies are
+  validated against the `ExportProfilesServiceRequest` / `ProfilesDictionary` schema (H3), secret-masked in
+  place (G1), indexed by `Link.trace_id` in `trace_filter` (S9) and by service, environment and version in
+  `batch_note` (S11), and stored as signal 4 alongside traces, logs and metrics.
 
 C19 sets the most memory that ingest uses for telemetry, and `serve` prints it at the start. Three bodies (C7) for each
 server thread, two for the writer and 16 KiB for each connection are set aside. The queue (Q5) and arriving bodies (H18)
@@ -410,6 +461,8 @@ share the rest, the latter at most half of it.
 - **D2** What is shown is what was sent, except for covered secrets (G1): times in nanoseconds, IDs,
   numbers and text are neither rounded nor cut. Protobuf and JSON with the same content give the same
   result. A field that was not sent shows empty.
+  - A span also has its `events` and `links`, when there are any. The first `exception` event is not among them,
+    because its attributes are those of the span (T21).
 - **D3** The result is the `--limit` matches that were received last, ordered by the time of their source.
   A cut result always says so, and also when the last batch was received. Damaged batches are skipped and
   counted, and make the exit code 1.
@@ -419,15 +472,16 @@ share the rest, the latter at most half of it.
 - **D6** A day that retention deletes during a read is skipped and is not an error. The result can hold part
   of that day.
 - **D7** `devour metrics` shows the last value of every series that reported in the hour before the newest
-  metric batch. A series is one service, environment, metric name, type and set of attributes, in any order. With
+  metric batch, or since `--since`. A series is one service, environment, metric name, type and set of attributes, in any order. With
   `--points yes` it shows single points, by the rules of D3.
 - **D8** Values are shown as they were sent (D2). A point that its sender marked as having no value shows
   empty, not zero.
 - **D9** A rate per second is computed only from two stored points in a row of one series, when the sum is
   cumulative, its start is the same and it did not fall; or from one point when the sum is a delta. Otherwise it
   is empty, so a restart never shows as a spike.
-- **D10** A histogram shows its count, average, smallest and largest value, and the upper bounds of the
-  buckets that hold p50, p95 and p99.
+- **D10** A histogram, also an exponential one with at most 2,000 buckets, shows its count, average, smallest and
+  largest value, and the upper bounds of the buckets that hold p50, p95 and p99.
+  - A point with exemplars names the last one that has a trace: its value, trace and span.
 - **D11** `--since` and `--until` choose by when data was *received*, as a duration (`15m`, `2h`, `7d`) or a
   UTC time (`2026-12-24T07:00`). The limits are found by bisection, so data outside is not read. If the
   clock ever went backwards, a limit can be off.
@@ -479,9 +533,9 @@ share the rest, the latter at most half of it.
 - **D19** One trace (`devour spans --trace <id> --json`, `GET /api/spans?trace=<id>`, or MCP `get_trace`) comes
   with its `critical_path`: the spans that determined how long the root span took, each with its blocking
   `self_ns` and `share`. Their `self_ns` add up to the duration of the root span.
-- **D20** `devour export --day <YYYY-MM-DD> [--signal logs|spans|all] [--service <name>] [--env <name>]` writes
+- **D20** `devour export --day <YYYY-MM-DD> [--signal logs|spans|metrics|all] [--service <name>] [--env <name>]` writes
   one UTC day to stdout as NDJSON, the oldest batch first, one batch at a time (D5), also while `serve` writes
-  (D1). With `--signal all`, each line has `"signal":"log"` or `"signal":"span"`. Unreadable batches are
+  (D1). With `--signal all`, each line has `"signal":"log"`, `"span"` or `"metric"`. Unreadable batches are
   skipped, counted on stderr, and make the exit code 1.
 - **D21** A Service Level Objective (`"slos"` in `uptime.json`, up to 32) has a `service`, `target_percent`
   (more than 0, less than 100), `window_days` (1 to 30, default 30), and optionally `environment` and
@@ -489,9 +543,27 @@ share the rest, the latter at most half of it.
   - `devour slo --uptime <file> [--json]` computes `good`, `total`, `sli_percent`, `budget_remaining_percent`
     and `burn_rate` from notes (S12). It exits with code 3 when a budget is used up (`budget_remaining_percent <
     0`).
+- **D23** `devour metrics --sum-by <attributes>` (`sum_by` over HTTP and MCP, `a` in the terminal) adds up the series
+  of one metric, service and environment with the same values of these attributes, or all for an empty text.
+  - Gauges add values, and growing sums rates (D9), each the last one of 5 minutes. A delta counts evenly over
+    its time. Histograms add counts, so percentiles stay upper bounds.
 - **D22** `devour spans --child <text>` keeps only spans with a descendant in the same trace, up to 64 levels
   below, whose name or service contains the text. `--child-error yes` keeps only those with a failed descendant.
   Both can be combined with any other filter.
+- **D24** `devour profiles` shows the functions using the most CPU (or another `sample_type` chosen with
+  `--type`) in the time range (default: the last hour, or `--since`/`--until`/`--day`), filtered by
+  `--service`, `--env`, `--trace`, `--type`, and `--contains`.
+  - For each sample, its weight is the sum of positive `values`, or the count of `timestamps_unix_nano` when
+    `values` is empty.
+  - The leaf function of the stack (first location, first inlined line) gets the weight in `self` (flat).
+    Every distinct function anywhere in the stack gets the weight at most once in `total` (cumulative), so
+    recursion is never double-counted.
+  - Time units (`nanoseconds`, `microseconds`, `milliseconds`, `seconds`) are normalized to `nanoseconds` when
+    mixed. Otherwise profiles with a unit different from the first matching profile are skipped unless `--type`
+    chooses one.
+  - Ordered by `self` descending, then `total` descending, then name ascending (`--sort total` sorts by `total`
+    descending). At most 2,000 distinct functions are kept apart in memory; overflow is counted in `other_self`
+    and `other_count` (P2, D5).
 
 ## 6. What "accurate" means
 
@@ -506,6 +578,25 @@ share the rest, the latter at most half of it.
 - Output is plain when it is not a terminal, or with `TERM=dumb`, `NO_COLOR` (not empty),
   `FORCE_COLOR=0`, `CI`, `CLAUDECODE` or `DEVOUR_PLAIN`. Nothing moves with `NO_MOTION`, `REDUCE_MOTION`, or
   under 40 columns.
+
+### Help and setting up (`devour help`, `devour guide`, `devour doctor`)
+
+For people and agents who have only the program, without its website.
+
+- **J1** `devour <command> --help`, `devour <command> -h` and `devour help <command>` say the same for every command, end
+  with code 0 and do nothing else. `--help` and `-h` alone are `help`, and `--version` is `version`.
+- **J2** A command that reads data and finds no data folder does not say that there is no data. It names the full path
+  and `--data-dir`, ends with code 1, and stdout stays empty. MCP tools answer it as in M7. A folder without
+  data is not an error.
+- **J3** `devour guide` prints one text of at most 6 KiB: how to run Devour as a service, send data, check that it arrives,
+  find an error and be told of new ones. Every command, option and field in it exists.
+- **J4** `devour doctor` looks at the server, the key, the data folder and what came in the last 15 minutes, in this order.
+  For each it says what it found, and what to run next if that is not good. The code is 0 only if all are good. It
+  changes nothing.
+- **J5** It finds the server and the key as OpenTelemetry SDKs do: in `OTEL_EXPORTER_OTLP_ENDPOINT` and
+  `OTEL_EXPORTER_OTLP_HEADERS`, and else at `http://127.0.0.1:4318`. It never shows the key.
+- **J6** With `--send` it also sends one log of the service `devour-doctor` and looks for it in the data folder. This proves
+  that the server stores there.
 
 ### Terminal (`devour tui`)
 
@@ -532,6 +623,9 @@ share the rest, the latter at most half of it.
 - **T11** The metrics view shows every series (D7) with its last value and a small chart of the last hour. A
   series opens as a large live chart. It draws the value of a gauge, the rate (D9) of a growing sum, and the
   average between two points of a histogram, and the title says which. Missing points stay empty.
+  - The time is that of the filter, else the last hour. Of more than 240 points every second one is left out,
+    as often as needed.
+  - Enter on the chart opens the trace of its last exemplar, if it has one.
 - **T12** From 100 columns and 20 rows the screen has the views, one line with the active filters, and the list.
   Smaller screens have only the list.
   - From 34 rows (26 for spans and metrics) two charts are above the list: logs or requests per second with
@@ -563,6 +657,9 @@ share the rest, the latter at most half of it.
 - **T21** The full view says where it is (`logs › its text`, `372 of 500`). After the text comes what went
   wrong, then short values, stack traces with their lines (at most 2000), and ids. Attributes of the first
   `exception` event of a span count as its own.
+  - Two or more frames of libraries in a row are one line that counts them, and `l` shows them. Theirs are those
+    with `[library]` (H22) or a known folder, such as `node_modules` or `site-packages`. `devour errors <id>`
+    does the same, and `--json` leaves nothing out.
   - `n` and `p` go to the next and the previous entry, on the same field.
   - From 100 columns and 20 rows its trace and what is around it (T23) are beside it.
 - **T22** From 20 rows it begins with at most four lines: level, service and age; the error; where in its trace
@@ -577,6 +674,8 @@ share the rest, the latter at most half of it.
   fails, the others stay and the problem is shown (T7).
 - **T25** The errors view shows the last 24 hours of each error by hour, whatever the time filter: from 120
   columns in its line, and as charts of the chosen one and of all. The last hour says `so far`.
+  - An opened error gets the attributes and the stack trace of its last event (K8), read as in T24. `f` on one of
+    them shows the logs, or the spans, that have it.
   - What was passed on counts once (K7). It is looked for within a minute of the last trace, again after 10
     seconds, or 2 when time ran out.
 - **T26** `r` marks the chosen error as resolved and `i` as ignored. It asks first: `y` marks, and any other key
@@ -604,10 +703,10 @@ For processing data elsewhere, or for your own frontend.
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`,
   and `Cache-Control: no-store`.
 - **B4** The API is `GET
-  /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,uptime,status,state,events}`.
-  - `logs`, `spans`, `service`, `deploys`, `errors` and `uptime` equal `--json` (D1 to D6, D14 to D16, K1).
+  /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,profiles,uptime,status,state,events}`.
+  - `logs`, `spans`, `service`, `deploys`, `errors`, `profiles` and `uptime` equal `--json` (D1 to D6, D14 to D16, D24, K1).
   - Telemetry and errors accept `env` (D14), `/api/service` requires `service`, and `/api/errors` accepts
-    `all=yes|no`. A wrong, unknown or repeated parameter gets 400 with a reason.
+    `all=yes|no`, or `id`, alone or with `since`, for one group (K8). A wrong, unknown or repeated parameter gets 400 with a reason.
   - `limit` is 1 to 1,000 (default 200), and a list is at most 4 MiB. A search stops after 3 seconds between two
     batches, with `stopped_early: true`.
   - Up to `--threads` requests (1 to 8, default 4) are answered at once. All threads end on `SIGINT` or
@@ -625,7 +724,7 @@ For processing data elsewhere, or for your own frontend.
 ### MCP (`devour mcp`)
 
 The tools are `list_errors`, `list_error_groups`, `list_services`, `get_service`, `search_logs`,
-`list_log_patterns`, `search_traces`, `get_trace`, `list_metrics`, `get_metric`, `list_deploys`,
+`list_log_patterns`, `search_traces`, `get_trace`, `list_metrics`, `get_metric`, `get_profiles`, `list_deploys`,
 `uptime_status` and `list_incidents`.
 
 - **M1** A separate program that the client starts, over stdin and stdout, or over Streamable HTTP (`POST /mcp`
@@ -682,7 +781,8 @@ Invalid settings are refused at the start, with a message that says what to chan
   settings file are refused, and so is a field that is there twice, so that a typing error is not ignored.
 - **C13** At most 50 alerts, with names unique among alerts and checks. `within_seconds` is 10 to 3,600 (default
   300) and at least `every_seconds` (default 10, limits of C1). `fail_after` and `recover_after` follow C3
-  (default 1). A log rule needs `at_least` of 1 or more; a metric rule needs exactly one of `above` and `below`.
+  (default 1). A log rule needs `at_least` of 1 or more; a metric rule needs exactly one of `above` and `below`, and
+  at most one of `percentile` (above 0, below 100) and `divided_by`.
   Fields of another kind are refused.
 - **C14** Fields of another kind of check are refused. The default interval is an hour for `certificate` and a
   minute for the others.
@@ -691,7 +791,7 @@ Invalid settings are refused at the start, with a message that says what to chan
   - A `heartbeat` needs a unique `id` of 1 to 64 lowercase letters, digits, `-` or `_`, and `every_seconds` of
     60 seconds to 40 days. `grace_seconds` is 0 to 7 days (default 300), and `fail_after` is 1 by default.
 - **C15** `--listen` may be given up to 4 times. Without it: `127.0.0.1:4318` and `127.0.0.1:4317`. H5 holds
-  for each. If an address is in use, `serve` stops and names it.
+  for each. If an address is in use, `serve` stops, names it and says what to run next.
 - **C16** At most 50 `scrape` targets: a unique `name` (C12), a `url` like a check, `every_seconds` 5 to 3,600
   (default 15), `timeout_ms` less than that (default 10 seconds, or half the interval if shorter), at most 20
   `labels`, and `bearer` for a key. Private addresses, including this machine, need
@@ -706,6 +806,8 @@ Invalid settings are refused at the start, with a message that says what to chan
     `password`, which go together. `tls` is `implicit`, `starttls` or `off`; `off` needs
     `allow_private_addresses` and no password.
   - `webhook` is a shorter way to write one `json`, `slack` or `discord` destination.
+- **C20** `--browser-origin` may be given up to 16 times: scheme, host and port, in small letters, never `*`.
+  `--browser-key-hash` needs it and `--ingest-key-hash`, and must be another key.
 - **C19** `--memory` is 16 MiB to 64 GiB. The default is 64 MiB, or more if other settings need it. It must hold what is
   set aside, one arriving body, and twice the largest batch in the queue; else `serve` does not start and says how much
   is needed.
@@ -772,6 +874,10 @@ and longer requests. F1 and F3 are not built yet (batch-level tail-aware samplin
 - **L6** An alert is sent at most `fail_after × every_seconds` after the data that violates it was received,
   plus the time to store and read it (W5) and to send. Assumes that reading keeps up, and L3. A late
   heartbeat is known within one second of its deadline (U11).
+- **L7** `devour doctor` waits at most 5 seconds for each answer of the server, and with `--send` at most 10 seconds for
+  its log. If one of these passes, that is a problem that it names.
+- **L8** New settings (U14) hold at most 5 seconds after the file was written, and meanwhile nothing that arrives is
+  refused or lost for it.
 
 ## 13. Events in the environment
 

@@ -1,0 +1,215 @@
+namespace aingest
+
+priv const ENVELOPE_HEAD: str = "{\"event_id\":\"9ec79c33ec9942ab8353589fcb2e04dc\",\"dsn\":\"http://k@h/7\"}\n"
+priv const FAILURE: str = r#"{"event_id":"9ec79c33ec9942ab8353589fcb2e04dc","timestamp":"2026-12-28T11:15:48.943Z","platform":"python","level":"fatal","release":"shop@1.4.2","environment":"test","server_name":"box","transaction":"POST /pay","tags":{"region":"eu","n":3},"extra":{"cart":{"password":"hunter2","items":[1,2]},"ok":true,"share":0.5,"none":null},"user":{"id":"42"},"request":{"url":"http://shop/pay","method":"POST","headers":{"Cookie":"abc"},"data":"body"},"fingerprint":["{{ default }}"],"contexts":{"trace":{"trace_id":"0AF7651916cd43dd8448eb211c80319c","span_id":"b7ad6b7169203331"},"os":{"name":"x"}},"breadcrumbs":{"values":[{"timestamp":1798456548.5,"category":"cart","message":"opened"},{"timestamp":"2026-12-28T11:15:49Z","category":"http","data":{"status_code":503}}]},"exception":{"values":[{"type":"TimeoutError","value":"no answer\nat all","stacktrace":{"frames":[{"function":"main","filename":"main.py","lineno":3,"in_app":true,"context_line":"    run()","vars":{"card":"4111"}},{"function":"ask","filename":"bank.py","lineno":41,"colno":7,"in_app":false,"context_line":"raise"}]}},{"type":"PayError","value":"caf\u00e9 \"closed\"","stacktrace":{"frames":[{"abs_path":"/x.py"}]}}]}}"#
+priv const WRITTEN: str = r#"{"items":[{"timestamp":1798456548.946351,"trace_id":"0af7651916cd43dd8448eb211c80319c","level":"warn","body":"slow","severity_number":13,"attributes":{"ms":{"value":812,"type":"integer"},"sentry.release":{"value":"shop@1.4.2","type":"string"},"sentry.environment":{"value":"test","type":"string"}}},{"timestamp":2,"level":"error","body":"password=hunter2"}]}"#
+priv const TRACED: str = r#"{"type":"transaction","transaction":"POST /pay","start_timestamp":100.25,"timestamp":101,"release":"9f3c","tags":[["service","till"],["region","eu"]],"contexts":{"trace":{"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"b7ad6b7169203331","op":"http.server","status":"internal_error","data":{"http.route":"/pay"}}},"spans":[{"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"00f067aa0ba902b7","parent_span_id":"b7ad6b7169203331","op":"db.query","description":"SELECT 1","start_timestamp":100.5,"timestamp":100.75,"status":"not_found"},{"span_id":"00f067aa0ba902b8","op":"work","start_timestamp":100.5,"timestamp":100.75}]}"#
+
+priv fn item(kind: str, body: str, sized: bool) -> str { "{\"type\":\"$kind\"${if sized { ",\"length\":${body.len()}" } else { "" }}}\n$body\n" }
+
+priv fn said_of(all: Vec<Attribute>, key: str) -> str { for a in all { if a.key == key { return a.value.text.clone() } }; "" }
+
+test "H21 H22: an event, logs and a transaction, read back" {
+    for sized in [true, false] {
+        let text = "$ENVELOPE_HEAD${item("session", "{}", sized)}${item("event", FAILURE, sized)}${item("attachment", "xyz", true)}${item("log", WRITTEN, sized)}${item("transaction", TRACED, sized)}"
+        let Sentry { logs, spans, .. } = from_sentry(std.bytes.of_str(text), 7, 100_000)?
+        assert logs.records == 3 && spans.records == 3
+        check(.Logs, .Protobuf, logs.body)?
+        check(.Traces, .Protobuf, spans.body)?
+        let all = read_logs(.Protobuf, logs.body, Filter {})?
+        let e = all[0].clone()
+        assert e.service == "shop" && e.version == "1.4.2" && e.environment == "test" && e.severity == 21 && e.severity_text == "fatal"
+        std.test.assert_eq("time", e.time_ns, 1_798_456_548_943_000_000u64)
+        assert e.trace_id == "0af7651916cd43dd8448eb211c80319c" && e.span_id == "b7ad6b7169203331"
+        std.test.assert_eq("text", e.body.text, "PayError: caf\u{e9} \"closed\"")
+        for (key, want) in [("exception.type", "PayError"), ("exception.message", "caf\u{e9} \"closed\""), ("transaction", "POST /pay"), ("http.request.method", "POST"), ("url.full", "http://shop/pay"),
+            ("user.id", "42"), ("region", "eu"), ("n", "3"), ("ok", "true"), ("share", "0.5"), ("none", ""), ("cart", "{\"password\":\"hunter2\",\"items\":[1,2]}"), ("devour.fingerprint", ""),
+            ("exception.stacktrace", "PayError: caf\u{e9} \"closed\"\n    at ? (/x.py)\nCaused by: TimeoutError: no answer\nat all\n    at ask (bank.py:41:7) [library]\n    at main (main.py:3)\n        run()"),
+            ("sentry.breadcrumbs", "11:15:48 cart: opened\n11:15:49 http: {\"status_code\":503}")] { std.test.assert_eq(key, said_of(e.attributes, key), want) }
+        for secret in ["4111", "Cookie", "abc", "body"] { for a in e.attributes { assert !a.value.text.contains(secret) } }
+        assert all[1].body.text == "slow" && all[1].severity == 13 && all[1].service == "shop" && all[1].version == "1.4.2" && all[1].environment == "test" && said_of(all[1].attributes, "ms") == "812"
+        assert all[1].time_ns == 1_798_456_548_946_351_000 && all[2].severity == 17 && all[2].time_ns == 2_000_000_000
+        let traced = read_spans(.Protobuf, spans.body, Filter {})?
+        assert traced[0].name == "POST /pay" && traced[0].kind == 2 && traced[0].status == 2 && traced[0].status_message == "internal_error" && traced[0].service == "till" && traced[0].version == "9f3c"
+        assert traced[0].start_ns == 100_250_000_000 && traced[0].end_ns == 101_000_000_000 && traced[0].parent_id == "" && said_of(traced[0].attributes, "http.route") == "/pay" && said_of(traced[0].attributes, "region") == "eu"
+        assert traced[1].name == "SELECT 1" && traced[1].kind == 3 && traced[1].status == 0 && traced[1].parent_id == "b7ad6b7169203331" && traced[1].took_ns() == 250_000_000
+        assert traced[2].name == "work" && traced[2].kind == 1
+        let failed = read_errors(.Logs, .Protobuf, logs.body)?
+        assert failed.len() == 2 && failed[0].kind == "PayError" && failed[0].given == ""
+        assert said_of(traced[0].attributes, "sentry.status") == "internal_error" && said_of(traced[1].attributes, "sentry.status") == ""
+        assert read_errors(.Traces, .Protobuf, spans.body)?.is_empty()
+    }
+}
+
+priv const STREAMED: str = r#"{"version":2,"items":[{"trace_id":"95ad78467a2a4e328ce0c69652a72034","span_id":"8386e45ecec07705","name":"POST /bayar","status":"error","is_segment":true,"start_timestamp":1798459050.280405,"end_timestamp":1798459050.290568,"links":[{"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"b7ad6b7169203331"}],"attributes":{"sentry.op":{"value":"http.server","type":"string"},"sentry.environment":{"value":"production","type":"string"},"sentry.release":{"value":"kasir@2.3.0","type":"string"},"rows":{"value":3,"type":"integer"}}},{"trace_id":"95ad78467a2a4e328ce0c69652a72034","span_id":"9a974cd112ef92f3","parent_span_id":"8386e45ecec07705","name":"SELECT kupon","status":"ok","start_timestamp":1798459050.28,"end_timestamp":1798459050.29,"attributes":{"sentry.op":{"value":"db.query","type":"string"}}}]}"#
+
+test "H21 H26: spans that are sent one by one, as sentry-sdk 3.1 for Python does" {
+    let Sentry { logs, spans, .. } = from_sentry(std.bytes.of_str("{}\n{\"item_count\":2,\"type\":\"span\",\"length\":${STREAMED.len()}}\n$STREAMED\n"), 7, 100_000)?
+    assert logs.records == 0 && spans.records == 2
+    check(.Traces, .Protobuf, spans.body)?
+    let all = read_spans(.Protobuf, spans.body, Filter {})?
+    assert all[0].name == "POST /bayar" && all[0].kind == 2 && all[0].status == 2 && all[0].service == "kasir" && all[0].version == "2.3.0" && all[0].environment == "production" && all[0].parent_id == ""
+    assert all[0].start_ns == 1_798_459_050_280_405_000 && all[0].end_ns == 1_798_459_050_290_568_000 && said_of(all[0].attributes, "rows") == "3" && said_of(all[0].attributes, "sentry.op") == "http.server"
+    assert all[1].name == "SELECT kupon" && all[1].kind == 3 && all[1].status == 0 && all[1].parent_id == "8386e45ecec07705" && all[1].took_ns() == 10_000_000
+    assert read_errors(.Traces, .Protobuf, spans.body)?.is_empty()
+    for (op, code, want) in [("http.server", 404u64, 0u64), ("http.server", 500, 2), ("http.server", 0, 2), ("http.client", 404, 2)] {
+        let text = "{\"items\":[{\"name\":\"x\",\"status\":\"error\",\"attributes\":{\"sentry.op\":{\"value\":\"$op\"}${if code == 0 { "" } else { ",\"http.response.status_code\":{\"value\":$code,\"type\":\"integer\"}" }}}}]}"
+        std.test.assert_eq("$op $code", read_spans(.Protobuf, from_sentry(std.bytes.of_str("{}\n{\"type\":\"span\"}\n$text"), 7, 10_000)?.spans.body, Filter {})?[0].status, want)
+    }
+}
+
+test "H22: a message without an exception has the stack of its thread" {
+    let event = "{\"message\":\"hi\",\"threads\":{\"values\":[{\"stacktrace\":{\"frames\":[{\"function\":\"main\",\"filename\":\"a.py\",\"lineno\":1},{\"function\":\"say\",\"filename\":\"a.py\",\"lineno\":9,\"context_line\":\" hi()\"}]}}]}}"
+    let e = read_logs(.Protobuf, from_sentry(std.bytes.of_str("{}\n{\"type\":\"event\"}\n$event"), 7, 10_000)?.logs.body, Filter {})?[0].clone()
+    std.test.assert_eq("stack", said_of(e.attributes, "exception.stacktrace"), "    at say (a.py:9)\n        hi()\n    at main (a.py:1)")
+    assert e.body.text == "hi" && said_of(e.attributes, "exception.type") == ""
+}
+
+test "H22 H25: what an event may leave out, and its own group" {
+    for (event, text, service, severity) in [
+        ("{}", "", "project-7", 17u64), ("{\"message\":\"hi\",\"level\":\"info\"}", "hi", "project-7", 9), ("{\"logentry\":{\"message\":\"a %s\",\"formatted\":\"a b\"},\"message\":null}", "a b", "project-7", 17),
+        ("{\"message\":{\"message\":\"old\"},\"release\":\"1.0\"}", "old", "project-7", 17), ("{\"exception\":[{\"type\":\"X\"}],\"release\":\"a@b@c\"}", "X", "a", 17),
+        ("{\"exception\":{\"values\":[]},\"tags\":{\"service\":\"s\"},\"release\":\"a@b\"}", "", "s", 17), ("{\"exception\":null,\"tags\":null,\"breadcrumbs\":[],\"contexts\":{},\"release\":\"@1\"}", "", "project-7", 17),
+    ] {
+        let Sentry { logs, .. } = from_sentry(std.bytes.of_str("{}\n{\"type\":\"event\"}\n$event"), 7, 10_000)?
+        let e = read_logs(.Protobuf, logs.body, Filter {})?[0].clone()
+        std.test.assert_eq(event, "${e.body.text}|${e.service}|${e.severity}", "$text|$service|$severity")
+    }
+    let own = "{\"type\":\"event\"}\n{\"message\":\"m\",\"fingerprint\":[\"db\",\"down\"]}"
+    assert read_errors(.Logs, .Protobuf, from_sentry(std.bytes.of_str("{}\n$own"), 7, 10_000)?.logs.body)?[0].given == "db down"
+    for (text, want) in [("\"2026-12-28T12:15:48+01:00\"", 1_798_456_548_000_000_000u64), ("\"2026-12-28T11:15:48\"", 1_798_456_548_000_000_000), ("\"2026-12-28T11:15:48.5\"", 1_798_456_548_500_000_000), ("1.5e3", 1_500_000_000_000), ("\"12.25\"", 12_250_000_000), ("-5", 0), ("1e300", 0), ("\"soon\"", 0), ("null", 0)] {
+        std.test.assert_eq(text, time_at(std.bytes.of_str(text), Piece { from: 0, to: text.len() })?, want)
+    }
+}
+
+test "H21: wrong envelopes are refused, and none is too much" {
+    for (text, status) in [("", 400u16), ("x", 400), ("{}\n{", 400), ("{}\n{\"type\":\"event\"}\n{", 400), ("{}\n{\"type\":\"event\",\"length\":3}\n{}", 400), ("{}\n{\"type\":\"event\",\"length\":1}\n{}", 400), ("{}\n{\"type\":\"event\",\"length\":-1}\n{}", 400), ("{}\n{\"type\":\"log\"}\n{\"items\":[{\"body\":}]}", 400)] {
+        assert (try from_sentry(std.bytes.of_str(text), 1, 10_000)) is .Err(r) && r.status == status
+    }
+    for text in ["{}", "{}\n", "{}\n\n\n", "{}\n{\"type\":\"session\"}\n{}", "{}\n{\"type\":\"attachment\",\"length\":0}\n\n{\"type\":\"client_report\"}\n{}\n", "{}\n{}\n{}", "{}\n{\"type\":\"log\"}\n{\"items\":[]}"] {
+        let Sentry { logs, spans, .. } = from_sentry(std.bytes.of_str(text), 1, 10_000)?
+        std.test.assert_eq(text, logs.records + spans.records, 0u64)
+    }
+    let long = "{}\n{\"type\":\"event\"}\n{\"message\":\"${std.text.repeat("x", 1_100_000)}\"}"
+    assert (try from_sentry(std.bytes.of_str(long), 1, 4_194_304)) is .Err(r) && r.status == 413
+    assert (try from_sentry(std.bytes.of_str("{}\n{\"type\":\"event\"}\n{\"message\":\"${std.text.repeat("x", 900)}\"}"), 1, 500)) is .Err(r) && r.status == 413
+}
+
+test "H21: a million tiny parts do not block the server" {
+    provide { std.sys.Host } {
+        let many = std.text.repeat("{},", 340_000)
+        for body in ["{\"spans\":[$many{}]}", "{\"breadcrumbs\":[$many{}],\"exception\":[$many{}],\"tags\":[$many{}]}", "{\"items\":[$many{}]}", "{\"exception\":[{\"stacktrace\":{\"frames\":[$many{}]}}]}"] {
+            for kind in ["event", "log", "transaction", "span", "trace_metric", "sessions", "feedback"] {
+                let text = "{}\n{\"type\":\"$kind\"}\n$body"
+                let from = std.sys.Clock.now()
+                let done = try from_sentry(std.bytes.of_str(text), 1, 4_194_304)
+                assert done is .Err(r) && r.status == 413 || done is .Ok(_)
+                assert std.sys.Clock.now() - from < 3_000_000_000
+            }
+        }
+    }
+}
+
+test "H21: damaged envelopes give an answer, and what is stored is whole" {
+    let whole = std.bytes.of_str("$ENVELOPE_HEAD${item("event", FAILURE, false)}${item("log", WRITTEN, false)}${item("transaction", TRACED, false)}${item("span", STREAMED, false)}")
+    let (refused, stored) = (0u64, 0u64)
+    for seed in 0u64..3_000 {
+        let r = std.rand.seeded(seed)
+        let bytes = whole[..].to_vec()
+        for _ in 0..1 + r.below(4) {
+            let at = r.below(bytes.len())
+            match r.below(4) {
+                0 => bytes[at] = r.below(256).to_u8()
+                1 => bytes[at] = [b"{"[0], b"}"[0], b"["[0], b"]"[0], b"\""[0], b"\n"[0], b","[0], b"\\"[0]][r.below(8)]
+                2 => bytes = bytes[0..at].to_vec()
+                _ => { let end = std.num.min(at + r.below(40), bytes.len()); let rest = bytes[end..bytes.len()].to_vec(); bytes = bytes[0..at].to_vec(); bytes.push_bytes(rest) }
+            }
+            if bytes.is_empty() { break }
+        }
+        match (try from_sentry(bytes, 7, 1_000_000)) {
+            .Err(e) => { assert e.status == 400; refused += 1 }
+            .Ok(Sentry { logs, spans, metrics, .. }) => { check(.Metrics, .Protobuf, metrics.body)?; check(.Logs, .Protobuf, logs.body)?; check(.Traces, .Protobuf, spans.body)?; stored += 1 }
+        }
+    }
+    assert refused > 200 && stored > 200
+}
+
+test "H21 H5 H15 over HTTP: paths, keys, compression and pieces" {
+    let open = test_config(65_536)?
+    let closed = ServerConfig.new(std.sys.SocketAddr.localhost(0), .Some(KeyHash.of(b"key")), 65_536, 4, 100)?
+    let text = std.bytes.of_str("{}\n${item("event", "{\"message\":\"password=hunter2\"}", true)}")
+    let packed = std.compress.gzip.compress(text)
+    let taken = std.sync.Mutex.new(Taken {})
+    let cases: [(bool, str, str, str, bool, str); 18] = [
+        (false, "POST", "/api/7/envelope/", "", false, "200"), (false, "POST", "/api/7/envelope", "", false, "200"), (false, "POST", "/api/7/envelope/?sentry_key=x", "content-encoding: gzip\r\n", true, "200"),
+        (false, "POST", "/api/7/envelope/", "content-encoding: zstd\r\n", false, "415"), (false, "POST", "/api/7/envelope/", "content-encoding: br\r\n", false, "400"), (false, "POST", "/api/7/envelope/", "content-encoding: gzip\r\n", false, "400"),
+        (false, "GET", "/api/7/envelope/", "", false, "405"), (false, "POST", "/api/x/envelope/", "", false, "404"), (false, "POST", "/api//envelope/", "", false, "404"), (false, "POST", "/api/7/minidump/", "", false, "404"),
+        (true, "POST", "/api/7/envelope/", "", false, "401"), (true, "POST", "/api/7/envelope/?sentry_version=7&sentry_key=key&sentry_client=a", "", false, "200"), (true, "POST", "/api/7/envelope/?sentry_key=other", "", false, "401"),
+        (true, "POST", "/api/7/envelope/?sentry_key=keys", "", false, "401"), (true, "POST", "/api/7/envelope/", "x-sentry-auth: Sentry sentry_version=7, sentry_key=key, sentry_client=a\r\n", false, "200"),
+        (true, "POST", "/api/7/envelope/", "x-sentry-auth: Sentry sentry_key=\r\n", false, "401"), (true, "POST", "/api/7/envelope/", "authorization: Bearer key\r\n", false, "200"), (true, "POST", "/api/7/envelope/", "x-sentry-auth: Sentry sentry_key=no\r\n", false, "401"),
+    ]
+    let good: u64 = 0
+    provide { Fake(taken), At42 } {
+        for (keyed, method, path, headers, zipped, want) in cases {
+            let config = if keyed { closed.clone() } else { open.clone() }
+            let body = if zipped { packed.view_of() } else { text[..] }
+            let all = std.bytes.of_str("$method $path HTTP/1.1\r\nhost: x\r\n${headers}content-length: ${body.len()}\r\n\r\n")[..].to_vec()
+            all.push_bytes(body)
+            for piece in [1u64, 7, all.len()] {
+                let peer = open_peer(config, 0)
+                let at: u64 = 0
+                while at < all.len() && peer.conn.tx.is_empty() { let end = std.num.min(at + piece, all.len()); feed(mut peer, config, all[at..end], 1); at = end }
+                assert starts(peer, "HTTP/1.1 $want ")
+                if want == "200" { good += 1 }
+            }
+        }
+    }
+    let got = std.sync.Mutex.into_inner(move taken).batches
+    assert got.len() == good
+    for b in got { assert read_logs(.Protobuf, b.body, Filter {})?[0].body.text == "password=*******" }
+}
+
+priv const PRESSED: str = "1b46000004fe9b5b5f892f0f91c503c1540d1f148e21f314e4586263914675a6316749e2bf85a14f3d9825810e60fc63773bdf1e1a8dca90eb78841197fbde969509"
+priv const PRESSED_WORDS: str = "1b9000801c076e2cda9be472360dd50a61777b4aa7af4540e6fa826e2ce4fc700e46ab74c192646e63dbf114c9081ade67ab0f3c85b02c40b3c0a15387f218beedff449b2b4b0b"
+priv const PRESSED_ZEROS: str = "cbffff3f002400e2b14072effff8ffff078004401c1680eefd5ffeb3c400900088c302d0258901"
+
+priv fn from_hex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = Vec.filled(text.len() / 2, 0u8)
+    let _ = std.enc.hex_decode(text, mut out)?
+    out
+}
+
+priv fn pressed_answer(config: ServerConfig, body: [u8], path: str) -> str needs { Intake, std.sys.Clock } {
+    let peer = open_peer(config, 0)
+    let all = std.bytes.of_str("POST $path HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-encoding: br\r\ncontent-length: ${body.len()}\r\n\r\n")[..].to_vec()
+    all.push_bytes(body)
+    feed(mut peer, config, all, 1)
+    let said = std.text.from_utf8_lossy(peer.conn.tx.view_of())
+    if said.len() < 12 { "" } else { said[9..12].clone() }
+}
+
+test "H21 H4: Brotli from another encoder, cut, damaged and far too large" {
+    let config = test_config(65_536)?
+    let (first, second, zeros) = (from_hex(PRESSED)?, from_hex(PRESSED_WORDS)?, from_hex(PRESSED_ZEROS)?)
+    let taken = std.sync.Mutex.new(Taken {})
+    let (good, refused): (u64, u64) = (0, 0)
+    provide { Fake(taken), At42 } {
+        for body in [first.clone(), second.clone()] {
+            std.test.assert_eq("whole", pressed_answer(config, body, "/api/7/envelope/"), "200")
+            good += 1
+            for n in 1..body.len() { std.test.assert_eq("cut at $n", pressed_answer(config, body[0..n], "/api/7/envelope/"), "400") }
+            for seed in 0u64..1_500 {
+                let r = std.rand.seeded(seed)
+                let bad = body.clone()
+                for _ in 0..1 + r.below(3) { bad[r.below(bad.len())] = r.below(256).to_u8() }
+                match pressed_answer(config, bad, "/api/7/envelope/") { "200" => good += 1, "400" | "413" => refused += 1, other => std.test.fail_msg("seed $seed: $other") }
+            }
+        }
+        std.test.assert_eq("twenty million zeros", pressed_answer(config, zeros, "/api/7/envelope/"), "413")
+        std.test.assert_eq("only for Sentry", pressed_answer(config, first, "/v1/logs"), "415")
+    }
+    let got = std.sync.Mutex.into_inner(move taken).batches
+    assert refused > 1_000 && got.len() <= good
+    let e = read_logs(.Protobuf, got[0].body, Filter {})?[0].clone()
+    assert e.body.text == "password=*******" && e.service == "till" && e.version == "2.0"
+}

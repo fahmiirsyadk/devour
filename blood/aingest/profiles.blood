@@ -1,0 +1,321 @@
+/// Reads OTLP v1.12 profiles from stored requests and feeds `acore.ProfileAggregator`
+/// (SPEC H29, D24, D2). Handles both Protobuf and JSON identically.
+namespace aingest
+
+/// Filter for reading stored profiles (SPEC D24).
+pub struct ProfileFilter {
+    pub service: Option<str> = .None,
+    pub environment: Option<str> = .None,
+    /// Lowercase 32-hex-digit trace ID matched against `ProfilesDictionary.link_table`.
+    pub trace_id: Option<str> = .None,
+    /// Exact `Profile.sample_type` name, e.g. `"cpu"`.
+    pub sample_type: Option<str> = .None,
+    /// Substring matched against function name or source file in the stack.
+    pub contains: Option<str> = .None,
+}
+
+priv struct DictFn {
+    priv name_idx: u64 = 0,
+    priv sys_idx: u64 = 0,
+    priv file_idx: u64 = 0,
+    priv start_line: u64 = 0,
+}
+
+priv struct DictLoc {
+    priv mapping_idx: u64 = 0,
+    priv address: u64 = 0,
+    /// `(function_index, line)` pairs, leaf-most inlined function first.
+    priv lines: Vec<(u64, u64)> = [],
+}
+
+priv struct Dict {
+    priv strings: Vec<str> = [],
+    priv functions: Vec<DictFn> = [],
+    priv locations: Vec<DictLoc> = [],
+    priv stacks: Vec<Vec<u64>> = [],
+    priv links: Vec<str> = [],
+    priv mappings: Vec<u64> = [],
+}
+
+priv fn Dict.str_at(d: Dict, idx: u64) -> str {
+    if idx < d.strings.len() { d.strings[idx].clone() } else { "" }
+}
+
+/// Reads all matching profiles in one stored batch into `agg` (SPEC D2, D24).
+pub fn read_profiles(
+    encoding: acore.Encoding, body: [u8], filter: ProfileFilter, mut agg: acore.ProfileAggregator,
+) fails { Invalid } {
+    match to_protobuf_if_json(.Profiles, encoding, body)? {
+        .Some(m) => try { decode_profiles(m, filter, mut agg)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } },
+        .None => try { decode_profiles(body, filter, mut agg)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } },
+    }
+}
+
+priv fn decode_profiles(m: [u8], filter: ProfileFilter, mut agg: acore.ProfileAggregator) fails { Why } {
+    // First pass: check if any ResourceProfiles matches service/env, and locate dictionary.
+    let dict_parts: Vec<Part> = []
+    let groups: Vec<Part> = []
+    let at: u64 = 0
+    let base_filter = Filter { service: filter.service.clone(), environment: filter.environment.clone() }
+    while next_part(m, mut at, m.len)? is .Some(p) {
+        if p.number == 1 && p.wire == LENGTH {
+            if matching_origin(m, p, base_filter)?.is_some() {
+                groups.push(p)
+            }
+        } else if p.number == 2 && p.wire == LENGTH {
+            dict_parts.push(p)
+        }
+    }
+    if groups.is_empty() { return }
+
+    // Decode dictionary (merging if split across multiple field-2 occurrences, per protobuf).
+    let dict = Dict {}
+    for dp in dict_parts {
+        decode_dictionary(m, dp, filter.trace_id.is_some(), mut dict)?
+    }
+
+    // Fast exit when filtering by trace_id and no link in the dictionary matches.
+    if filter.trace_id is .Some(want_trace) {
+        let found = false
+        for tid in dict.links { if tid == want_trace { found = true; break } }
+        if !found { return }
+    }
+
+    // Second pass: decode matching ResourceProfiles -> ScopeProfiles -> Profile -> Sample.
+    let stack_buf: Vec<acore.ProfileFrame> = []
+    for group in groups {
+        let inner = group.from
+        while next_part(m, mut inner, group.to)? is .Some(scope) {
+            if scope.number != 2 || scope.wire != LENGTH { continue }
+            let prof_at = scope.from
+            while next_part(m, mut prof_at, scope.to)? is .Some(prof) {
+                if prof.number != 2 || prof.wire != LENGTH { continue }
+                decode_profile(m, prof, dict, filter, mut agg, mut stack_buf)?
+            }
+        }
+    }
+}
+
+priv fn decode_dictionary(m: [u8], part: Part, want_links: bool, mut d: Dict) fails { Why } {
+    let at = part.from
+    while next_part(m, mut at, part.to)? is .Some(p) {
+        if p.wire != LENGTH { continue }
+        match p.number {
+            1 => d.mappings.push(decode_mapping_filename(m, p)?),
+            2 => d.locations.push(decode_location(m, p)?),
+            3 => d.functions.push(decode_function(m, p)?),
+            4 => if want_links { d.links.push(decode_link_trace(m, p)?) },
+            5 => d.strings.push(utf8_str(m[p.from..p.to])?),
+            7 => d.stacks.push(decode_stack(m, p)?),
+            _ => (),
+        }
+    }
+}
+
+priv fn decode_mapping_filename(m: [u8], part: Part) -> u64 fails { Why } {
+    let filename_idx: u64 = 0
+    let at = part.from
+    while next_part(m, mut at, part.to)? is .Some(p) {
+        if p.number == 4 && p.wire == VARINT { filename_idx = p.value }
+    }
+    filename_idx
+}
+
+priv fn decode_function(m: [u8], part: Part) -> DictFn fails { Why } {
+    let f = DictFn {}
+    let at = part.from
+    while next_part(m, mut at, part.to)? is .Some(p) {
+        if p.wire != VARINT { continue }
+        match p.number {
+            1 => f.name_idx = p.value,
+            2 => f.sys_idx = p.value,
+            3 => f.file_idx = p.value,
+            4 => f.start_line = if p.value < 0x8000_0000_0000_0000 { p.value } else { 0 },
+            _ => (),
+        }
+    }
+    f
+}
+
+priv fn decode_location(m: [u8], part: Part) -> DictLoc fails { Why } {
+    let loc = DictLoc {}
+    let at = part.from
+    while next_part(m, mut at, part.to)? is .Some(p) {
+        match p.number {
+            1 if p.wire == VARINT => loc.mapping_idx = p.value,
+            2 if p.wire == VARINT => loc.address = p.value,
+            3 if p.wire == LENGTH => loc.lines.push(decode_line(m, p)?),
+            _ => (),
+        }
+    }
+    loc
+}
+
+priv fn decode_line(m: [u8], part: Part) -> (u64, u64) fails { Why } {
+    let (fn_idx, line) = (0u64, 0u64)
+    let at = part.from
+    while next_part(m, mut at, part.to)? is .Some(p) {
+        if p.wire != VARINT { continue }
+        if p.number == 1 { fn_idx = p.value }
+        else if p.number == 2 && p.value < 0x8000_0000_0000_0000 { line = p.value }
+    }
+    (fn_idx, line)
+}
+
+priv fn decode_stack(m: [u8], part: Part) -> Vec<u64> fails { Why } {
+    let out: Vec<u64> = []
+    let at = part.from
+    while next_part(m, mut at, part.to)? is .Some(p) {
+        if p.number != 1 { continue }
+        if p.wire == VARINT {
+            out.push(p.value)
+        } else if p.wire == LENGTH {
+            let inner = p.from
+            while inner < p.to { out.push(varint(m, mut inner, p.to)?) }
+        }
+    }
+    out
+}
+
+priv fn decode_link_trace(m: [u8], part: Part) -> str fails { Why } {
+    let trace_id = ""
+    let at = part.from
+    while next_part(m, mut at, part.to)? is .Some(p) {
+        if p.number == 1 && p.wire == LENGTH && p.to > p.from {
+            trace_id = std.enc.hex_str(m[p.from..p.to])
+        }
+    }
+    trace_id
+}
+
+priv fn decode_value_type(m: [u8], part: Part) -> (u64, u64) fails { Why } {
+    let (type_idx, unit_idx) = (0u64, 0u64)
+    let at = part.from
+    while next_part(m, mut at, part.to)? is .Some(p) {
+        if p.wire != VARINT { continue }
+        if p.number == 1 { type_idx = p.value }
+        else if p.number == 2 { unit_idx = p.value }
+    }
+    (type_idx, unit_idx)
+}
+
+priv fn decode_profile(
+    m: [u8], part: Part, dict: Dict, filter: ProfileFilter,
+    mut agg: acore.ProfileAggregator, mut stack_buf: Vec<acore.ProfileFrame>,
+) fails { Why } {
+    // First pass over profile fields to get sample_type (can appear in any field order).
+    let (type_idx, unit_idx) = (0u64, 0u64)
+    let sample_parts: Vec<Part> = []
+    let at = part.from
+    while next_part(m, mut at, part.to)? is .Some(p) {
+        if p.number == 1 && p.wire == LENGTH {
+            let (ti, ui) = decode_value_type(m, p)?
+            type_idx = ti
+            unit_idx = ui
+        } else if p.number == 2 && p.wire == LENGTH {
+            sample_parts.push(p)
+        }
+    }
+    let stype = dict.str_at(type_idx)
+    let unit = dict.str_at(unit_idx)
+    if filter.sample_type is .Some(want) && stype != want { return }
+    let .Some(scale) = agg.begin_profile(stype, unit) else { return }
+
+    for sp in sample_parts {
+        decode_sample(m, sp, dict, filter, scale, mut agg, mut stack_buf)?
+    }
+}
+
+priv fn decode_sample(
+    m: [u8], part: Part, dict: Dict, filter: ProfileFilter, scale: u64,
+    mut agg: acore.ProfileAggregator, mut stack_buf: Vec<acore.ProfileFrame>,
+) fails { Why } {
+    let (stack_idx, link_idx) = (0u64, 0u64)
+    let (value_sum, has_values, ts_count) = (0u64, false, 0u64)
+    let at = part.from
+    while next_part(m, mut at, part.to)? is .Some(p) {
+        match p.number {
+            1 if p.wire == VARINT => stack_idx = p.value,
+            3 if p.wire == VARINT => link_idx = p.value,
+            4 if p.wire == VARINT => {
+                has_values = true
+                if p.value < 0x8000_0000_0000_0000 { value_sum = value_sum.saturating_add(p.value) }
+            }
+            4 if p.wire == LENGTH => {
+                let inner = p.from
+                while inner < p.to {
+                    has_values = true
+                    let v = varint(m, mut inner, p.to)?
+                    if v < 0x8000_0000_0000_0000 { value_sum = value_sum.saturating_add(v) }
+                }
+            }
+            5 if p.wire == EIGHT_BYTES => ts_count += 1,
+            5 if p.wire == LENGTH => ts_count += (p.to - p.from) / 8,
+            _ => (),
+        }
+    }
+    if filter.trace_id is .Some(want_trace) {
+        if link_idx == 0 || link_idx >= dict.links.len() || dict.links[link_idx] != want_trace { return }
+    }
+    let raw_weight = if has_values { value_sum } else { ts_count }
+    if raw_weight == 0 { return }
+    let weight = raw_weight.saturating_mul(scale)
+
+    stack_buf.clear()
+    if stack_idx > 0 && stack_idx < dict.stacks.len() {
+        for loc_idx in dict.stacks[stack_idx] {
+            if loc_idx == 0 || loc_idx >= dict.locations.len() { continue }
+            let loc = dict.locations[loc_idx]
+            if !loc.lines.is_empty() {
+                for (fn_idx, line) in loc.lines {
+                    if fn_idx > 0 && fn_idx < dict.functions.len() {
+                        let f = dict.functions[fn_idx]
+                        let name = dict.str_at(f.name_idx)
+                        if name.is_empty() { name = dict.str_at(f.sys_idx) }
+                        let file = dict.str_at(f.file_idx)
+                        if name.is_empty() { name = if !file.is_empty() { file.clone() } else { "<unknown>" } }
+                        let ln = if line > 0 { line } else { f.start_line }
+                        stack_buf.push(acore.ProfileFrame { name, file, line: ln })
+                    } else {
+                        stack_buf.push(acore.ProfileFrame { name: "<unknown>" })
+                    }
+                }
+            } else {
+                let file = if loc.mapping_idx > 0 && loc.mapping_idx < dict.mappings.len() {
+                    dict.str_at(dict.mappings[loc.mapping_idx])
+                } else { "" }
+                let name = if loc.address > 0 { "0x${hex_u64(loc.address)}" } else if !file.is_empty() { file.clone() } else { "<unknown>" }
+                stack_buf.push(acore.ProfileFrame { name, file })
+            }
+        }
+    }
+    if stack_buf.is_empty() {
+        stack_buf.push(acore.ProfileFrame { name: "<unknown>" })
+    }
+    if filter.contains is .Some(part) {
+        let matched = false
+        for f in stack_buf {
+            if f.name.contains(part) || f.file.contains(part) { matched = true; break }
+        }
+        if !matched { return }
+    }
+    agg.add_sample(weight, stack_buf)
+}
+
+priv fn utf8_str(bytes: [u8]) -> str fails { Why } {
+    try { std.bytes.validate_utf8(bytes)?; std.text.from_utf8_lossy(bytes) } catch { std.Malformed { .. } => fail Why.NotUtf8 }
+}
+
+priv fn hex_u64(n: u64) -> str {
+    let digits = b"0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let started = false
+    for shift in [60u32, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0] {
+        let d = (n >> shift) & 0xf
+        if d != 0 || started || shift == 0 {
+            started = true
+            out.push_byte(digits[d])
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}

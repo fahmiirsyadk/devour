@@ -66,6 +66,8 @@ priv fn grpc(url: str, file: str, key: str, times: u64) -> str needs { std.sys.P
 
 priv fn times_in(text: str, what: str) -> u64 { text.split(what).len() - 1 }
 
+priv const PRESSED: str = "1b46000004fe9b5b5f892f0f91c503c1540d1f148e21f314e4586263914675a6316749e2bf85a14f3d9825810e60fc63773bdf1e1a8dca90eb78841197fbde969509"
+
 priv fn walk_ingest(program: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
     let made = parsed(run(program, ["key", "--json"], .None)?.out)?
     let (key, hash, folder) = (text_at(made, "key"), text_at(made, "hash"), "$root/ingest")
@@ -104,6 +106,23 @@ priv fn walk_ingest(program: str, root: str) needs { std.sys.Fs, std.sys.Process
         must(said == "204", "H14: $said")?
         let said = curl(["-w", "%{http_code}", "-H", "content-type: application/json", "-d", loki.clone(), "${urls[1]}/loki/api/v1/push"])?
         must(said.ends_with("401"), "H15: without a key: $said")?
+        let sentry = "{}\n{\"type\":\"event\"}\n{\"timestamp\":${wall_ns() / 1_000_000_000},\"release\":\"till@2.0\",\"exception\":{\"values\":[{\"type\":\"PayError\",\"value\":\"no answer\",\"stacktrace\":{\"frames\":[{\"function\":\"charge\",\"filename\":\"pay.py\",\"lineno\":41}]}}]}}\n"
+        for (header, query, want) in [("x-sentry-auth: Sentry sentry_version=7, sentry_key=$key", "", "200"), ("x-a: b", "?sentry_key=$key", "200"), ("x-a: b", "?sentry_key=x", "401"), ("x-a: b", "", "401")] {
+            let said = curl(["-w", "%{http_code}", "-H", "content-type: application/x-sentry-envelope", "-H", header.clone(), "--data-binary", sentry.clone(), "${urls[0]}/api/7/envelope/$query"])?
+            must(said.ends_with(want.clone()), "H21: $want: $said")?
+        }
+        let pressed: Vec<u8> = Vec.filled(PRESSED.len() / 2, 0u8)
+        let _ = std.enc.hex_decode(PRESSED, mut pressed) ?? 0
+        std.sys.Fs.write("$root/pressed", pressed) ?? { fail Failed { message: "cannot write" } }
+        let said = curl(["-w", "%{http_code}", "-H", "content-encoding: br", "-H", "x-sentry-auth: Sentry sentry_key=$key", "--data-binary", "@$root/pressed", "${urls[1]}/api/7/envelope/"])?
+        must(said.ends_with("200"), "H21: Brotli: $said")?
+        let seconds = wall_ns() / 1_000_000_000
+        let counts = joined(["{\"timestamp\":$seconds,\"type\":\"counter\",\"name\":\"orders\",\"value\":10,\"trace_id\":\"0af7651916cd43dd8448eb211c80319c\",\"attributes\":{\"shop\":{\"value\":\"$s\"},\"way\":{\"value\":\"$w\"}}}" for (s, w) in [("a", "card"), ("b", "card"), ("a", "cash")]])
+        let said = curl(["-w", "%{http_code}", "-H", "x-sentry-auth: Sentry sentry_key=$key", "--data-binary", "{}\n{\"type\":\"trace_metric\"}\n{\"items\":[$counts]}", "${urls[1]}/api/8/envelope/"])?
+        must(said.ends_with("200"), "H23: metrics: $said")?
+        let prof = "{\"resourceProfiles\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"checkout\"}}]},\"scopeProfiles\":[{\"profiles\":[{\"sampleType\":{\"typeStrindex\":1,\"unitStrindex\":2},\"samples\":[{\"stackIndex\":1,\"linkIndex\":1,\"values\":[\"50000000\"]}]}]}]}],\"dictionary\":{\"stringTable\":[\"\",\"cpu\",\"nanoseconds\",\"sha256_block\",\"hash.go\",\"serve_http\",\"http.go\"],\"functionTable\":[{},{\"nameStrindex\":3,\"filenameStrindex\":4,\"startLine\":\"12\"},{\"nameStrindex\":5,\"filenameStrindex\":6,\"startLine\":\"80\"}],\"locationTable\":[{},{\"lines\":[{\"functionIndex\":1,\"line\":\"24\"}]},{\"lines\":[{\"functionIndex\":2,\"line\":\"95\"}]}],\"stackTable\":[{},{\"locationIndices\":[1,2]}],\"linkTable\":[{},{\"traceId\":\"0af7651916cd43dd8448eb211c80319c\",\"spanId\":\"0102030405060708\"}]}}"
+        let prof_res = curl(["-w", "%{http_code}", "-H", "content-type: application/json", "-H", "authorization: Bearer $key", "--data-binary", prof, "${urls[0]}/v1development/profiles"])?
+        must(prof_res.ends_with("200"), "H29: profiles: $prof_res")?
         c.signal(15)
     }
     let r = c.end()?
@@ -116,8 +135,24 @@ priv fn walk_ingest(program: str, root: str) needs { std.sys.Fs, std.sys.Process
     must(short == 42 && long == 6, "H11: $short and $long logs, and not 42 and 6")?
     let one = parsed(run(program, ["logs", "--json", "--service", "nginx", "--severity", "error", "--data-dir", folder.clone()], .None)?.out)?
     must(text_at(one, "logs.0.body") == "level=error upstream down" && text_at(one, "logs.0.trace_id") == "0af7651916cd43dd8448eb211c80319c", "H14: ${cut(std.text.show(one))}")?
-    let m = run(program, ["metrics", "--data-dir", folder, "--service", "node"], .None)?.out
+    let two = parsed(run(program, ["logs", "--json", "--service", "till", "--severity", "error", "--data-dir", folder.clone()], .None)?.out)?
+    must(items_at(two, "logs").len() == 3 && all_at(two, "logs", "body").contains("password=*******") && all_at(two, "logs", "body").contains("PayError: no answer") && text_at(two, "logs.0.version") == "2.0" && std.text.show(two).contains("at charge (pay.py:41)"), "H22: ${cut(std.text.show(two))}")?
+    let m = run(program, ["metrics", "--data-dir", folder.clone(), "--service", "node"], .None)?.out
     must(m.contains("node_load1: 41.5") && m.contains("disk=sda"), "H13: ${cut(m)}")?
+    let every = parsed(run(program, ["metrics", "--json", "--name", "orders", "--data-dir", folder.clone()], .None)?.out)?
+    must(items_at(every, "metrics").len() == 3 && text_at(every, "metrics.0.per_second") == "2.0" && text_at(every, "metrics.0.exemplar.trace_id") == "0af7651916cd43dd8448eb211c80319c", "H23 D10: ${cut(std.text.show(every))}")?
+    let by = parsed(run(program, ["metrics", "--json", "--name", "orders", "--sum-by", "way", "--data-dir", folder.clone()], .None)?.out)?
+    must(all_at(by, "metrics", "value") == ["4.0", "2.0"] && all_at(by, "metrics", "series_added_up") == ["2", "1"] && text_at(by, "metrics.0.shows") == "per second", "D23: ${cut(std.text.show(by))}")?
+    must(run(program, ["metrics", "--sum-by", "", "--points", "yes", "--data-dir", folder.clone()], .None)?.code == 2, "D23: points added up")?
+    let day = acore.day_of(acore.Millis { ms: wall_ns() / 1_000_000 }).iso()
+    let lines = run(program, ["export", "--day", day, "--data-dir", folder.clone()], .None)?.out.trim_end().split("\n")
+    let kinds: [u64; 3] = [0; 3]
+    for l in lines { let v = parsed(l)?; match text_at(v, "signal") { "log" => kinds[0] += 1, "span" => kinds[1] += 1, "metric" => kinds[2] += 1, other => fail Failed { message: "D20: $other" } } }
+    must(kinds[0] == texts.len() && kinds[1] == 0 && kinds[2] == 4, "D20: ${kinds[0]} logs of ${texts.len()}, ${kinds[1]} spans, ${kinds[2]} points")?
+    let p_json = parsed(run(program, ["profiles", "--json", "--service", "checkout", "--trace", "0af7651916cd43dd8448eb211c80319c", "--data-dir", folder.clone()], .None)?.out)?
+    must(text_at(p_json, "sample_type") == "cpu" && text_at(p_json, "unit") == "nanoseconds" && text_at(p_json, "total") == "50000000" && text_at(p_json, "functions.0.name") == "sha256_block" && text_at(p_json, "functions.0.self") == "50000000" && text_at(p_json, "functions.1.name") == "serve_http" && text_at(p_json, "functions.1.total") == "50000000", "H29 D24: ${cut(std.text.show(p_json))}")?
+    let p_text = run(program, ["profiles", "--service", "checkout", "--data-dir", folder.clone()], .None)?.out
+    must(p_text.contains("sha256_block") && p_text.contains("50.0ms") && p_text.contains("hash.go:24"), "D24 text: ${cut(p_text)}")?
 }
 
 priv fn pair_part(name: str, value: str) -> std.bytes.Bytes { part(1, together([part(1, words(name)), part(2, words(value))])) }

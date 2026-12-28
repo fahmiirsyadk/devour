@@ -12,10 +12,10 @@ priv const REASON_MAX: u64 = 300
 priv struct Place { priv day: acore.Day, priv logs: i64, priv metrics: i64, priv notes: i64 }
 
 /// The last value of a series, and when it was received.
-priv struct Known { priv key: str, priv series: Series, priv last: Option<(f64, acore.Millis)>, priv received: acore.Millis }
+priv struct Known { priv key: str, priv newest: Option<aingest.PointEntry> = .None, priv series: Series, priv last: Option<(f64, acore.Millis)>, priv received: acore.Millis }
 
 /// The series of one alert.
-priv struct SeriesSet { priv known: Vec<Known> = [], priv places: Map<str, u64>, priv full: bool = false }
+priv struct SeriesSet { priv known: Vec<Known> = [], priv places: Map<str, u64>, priv full: bool = false, priv part: Option<f64> = .None }
 
 priv fn SeriesSet.take(mut s: SeriesSet, e: aingest.PointEntry, at: acore.Millis) {
     let key = series_key(e)
@@ -29,7 +29,9 @@ priv fn SeriesSet.take(mut s: SeriesSet, e: aingest.PointEntry, at: acore.Millis
         let _ = s.places.insert(key.clone(), i)
         s.known.push(Known { key, series: Series.new(e), last: .None, received: at })
     }
-    if s.known[i].series.now() is .Some(v) { s.known[i].last = .Some((v, at)) }
+    let value = if s.part is .Some(p) { percentile_since(s.known[i].newest, e, p / 100.0) } else { s.known[i].series.now() }
+    if s.part.is_some() { s.known[i].newest = .Some(e.clone()) }
+    if value is .Some(v) { s.known[i].last = .Some((v, at)) }
 }
 
 /// Forgets the series that sent nothing since `oldest`.
@@ -42,7 +44,7 @@ priv fn SeriesSet.forget(mut s: SeriesSet, oldest: acore.Millis) {
 }
 
 /// One alert and what is known for it.
-priv struct Judge { priv alert: awatch.Alert, priv filter: aingest.Filter, priv window: acore.LogWindow, priv series: SeriesSet, priv requests: Vec<(str, acore.RequestWindow)> = [], priv told_full: bool = false }
+priv struct Judge { priv alert: awatch.Alert, priv filter: aingest.Filter, priv window: acore.LogWindow, priv series: SeriesSet, priv under: SeriesSet, priv requests: Vec<(str, acore.RequestWindow)> = [], priv told_full: bool = false }
 
 pub struct Follower {
     priv judges: Vec<Judge>,
@@ -62,9 +64,32 @@ pub fn Follower.new(alerts: Vec<awatch.Alert>) -> Follower {
             .Metric { name, .. } => filter.name = .Some(name.clone())
             .Requests { .. } | .Errors => ()
         }
-        judges.push(Judge { alert: a.clone(), filter, window: acore.LogWindow.new(a.within_ms), series: SeriesSet { places: Map.new<str, u64>() } })
+        judges.push(Judge { alert: a.clone(), filter, window: acore.LogWindow.new(a.within_ms), series: SeriesSet { places: Map.new<str, u64>(), part: if a.rule is .Metric { percentile, .. } { percentile } else { .None } }, under: SeriesSet { places: Map.new<str, u64>() } })
     }
     Follower { judges }
+}
+
+priv fn Judge.divided_by(j: Judge) -> Option<str> { if j.alert.rule is .Metric { divided_by, .. } { divided_by.clone() } else { .None } }
+
+priv fn Judge.shares(mut j: Judge, oldest: acore.Millis) -> (Vec<f64>, Vec<str>) {
+    j.series.forget(oldest)
+    j.under.forget(oldest)
+    j.series.full = j.series.full || j.under.full
+    let all: Vec<(str, str, f64, f64)> = []
+    for (k, upper) in [(j.under.known.clone(), false), (j.series.known.clone(), true)] {
+        for x in k {
+            let .Some((v, at)) = x.last else { continue }
+            if at.ms < oldest.ms { continue }
+            let e = x.series.newest.clone()
+            let i = all.len()
+            for n in 0..all.len() { if all[n].0 == e.service && all[n].1 == e.environment { i = n } }
+            if i == all.len() { all.push((e.service.clone(), e.environment.clone(), 0.0, 0.0)) }
+            if upper { all[i].2 += v } else { all[i].3 += v }
+        }
+    }
+    let (values, of): (Vec<f64>, Vec<str>) = ([], [])
+    for (service, environment, a, b) in all { if b > 0.0 { values.push(a / b); of.push(if environment == "" { service.clone() } else { "$service in $environment" }) } }
+    (values, of)
 }
 
 priv fn Judge.reads(j: Judge, logs: bool) -> bool { match j.alert.rule { .Logs { .. } => logs, .Metric { .. } => !logs, _ => false } }
@@ -168,10 +193,12 @@ priv fn Follower.take(mut f: Follower, b: astore.Stored, logs: bool, mut u: acor
     } else {
         for e in aingest.read_points(encoding, body, f.shared(false))? {
             for i in 0..f.judges.len() {
-                if !f.judges[i].reads(false) || f.judges[i].filter.name != .Some(e.name.clone()) { continue }
+                if !f.judges[i].reads(false) { continue }
+                let lower = f.judges[i].divided_by() == .Some(e.name.clone())
+                if !lower && f.judges[i].filter.name != .Some(e.name.clone()) { continue }
                 if f.judges[i].filter.service is .Some(s) && s != e.service { continue }
                 if f.judges[i].filter.environment is .Some(w) && w != e.environment { continue }
-                f.judges[i].series.take(e, b.received_at)
+                if lower { f.judges[i].under.take(e, b.received_at) } else { f.judges[i].series.take(e, b.received_at) }
             }
         }
     }
@@ -182,12 +209,12 @@ priv fn Follower.shared(f: Follower, logs: bool) -> aingest.Filter {
     let out: Option<aingest.Filter> = .None
     for j in f.judges {
         if !j.reads(logs) { continue }
-        let .Some(o) = out else { out = .Some(j.filter.clone()); continue }
+        let .Some(o) = out else { let own = j.filter.clone(); if j.divided_by().is_some() { own.name = .None }; out = .Some(own); continue }
         out = .Some(aingest.Filter {
             service: if o.service == j.filter.service { o.service.clone() } else { .None },
             environment: if o.environment == j.filter.environment { o.environment.clone() } else { .None },
             contains: if o.contains == j.filter.contains { o.contains.clone() } else { .None },
-            name: if o.name == j.filter.name { o.name.clone() } else { .None },
+            name: if o.name == j.filter.name && j.divided_by().is_none() { o.name.clone() } else { .None },
             severity: std.num.min(o.severity, j.filter.severity),
         })
     }
@@ -210,7 +237,17 @@ pub fn Follower.judge(mut f: Follower, i: u64, now: acore.Millis, behind: bool) 
             }
             (said, now.ms < began + a.within_ms)
         }
-        .Metric { limit, without_data, .. } => {
+        .Metric { name, limit, without_data, divided_by: .Some(other), .. } => {
+            let (values, of) = f.judges[i].shares(acore.Millis { ms: now.ms.saturating_sub(a.within_ms) })
+            let (judged, worst) = acore.judge_values(values, limit, without_data, behind)
+            let said: Option<Option<str>> = match judged {
+                .Broken => .Some(.Some(if worst is .Some(w) { over_share(values[w], limit, of[w], name, other) } else { "no data for $span" }))
+                .Fine => .Some(.None)
+                .Unknown => .None
+            }
+            (said, false)
+        }
+        .Metric { limit, without_data, percentile, .. } => {
             let oldest = acore.Millis { ms: now.ms.saturating_sub(a.within_ms) }
             f.judges[i].series.forget(oldest)
             let values: Vec<f64> = []
@@ -220,7 +257,7 @@ pub fn Follower.judge(mut f: Follower, i: u64, now: acore.Millis, behind: bool) 
             }
             let (judged, worst) = acore.judge_values(values, limit, without_data, behind)
             let said: Option<Option<str>> = match judged {
-                .Broken => .Some(.Some(if worst is .Some(w) { f.judges[i].series.known[of[w]].series.over(values[w], limit) } else { "no data for $span" }))
+                .Broken => .Some(.Some(if worst is .Some(w) { "${if percentile is .Some(p) { "p${short_number(p)} " } else { "" }}${f.judges[i].series.known[of[w]].series.over(values[w], limit)}" } else { "no data for $span" }))
                 .Fine => .Some(.None)
                 .Unknown => .None
             }
@@ -255,6 +292,11 @@ priv fn over_requests(what: acore.RequestMeasure, v: f64, limit: acore.Limit, se
     let (word, x) = match limit { .Above(x) => ("above", x), .Below(x) => ("below", x) }
     let (name, unit) = match what { .P50 => ("p50 ", " ms"), .P95 => ("p95 ", " ms"), .P99 => ("p99 ", " ms"), .FailedPercent => ("", "% failed"), .PerSecond => ("", " requests a second") }
     shortened("$name${short_number(v)}$unit $word ${short_number(x)}${if what == acore.RequestMeasure.FailedPercent { "%" } else { unit }} (${if service == "" { "no name" } else { plain(service) }}, last $span)")
+}
+
+priv fn over_share(v: f64, limit: acore.Limit, service: str, name: str, other: str) -> str {
+    let (word, x) = match limit { .Above(x) => ("above", x), .Below(x) => ("below", x) }
+    shortened("${short_number(v)} $word ${short_number(x)} (${if service == "" { "no name" } else { plain(service) }}, ${plain(name)} / ${plain(other)})")
 }
 
 /// At most `REASON_MAX` characters.

@@ -104,9 +104,9 @@ priv fn walk(signal: acore.Signal, encoding: acore.Encoding, body: [u8], mut see
     }
 }
 
-/// Whether this field is the id of the trace that a span or a log belongs to.
+/// Whether this field is the id of the trace that a span, log or profile link belongs to.
 priv fn is_own_trace(message: Msg, field: Shape) -> bool {
-    match message { .Span => field.number == 1, .LogRecord => field.number == 9, _ => false }
+    match message { .Span => field.number == 1, .LogRecord => field.number == 9, .ProfileLink => field.number == 1, _ => false }
 }
 
 /// Spans of a trace mostly come together, so many repeats end here.
@@ -219,7 +219,7 @@ priv fn check_pair(input: [u8], mut at: u64, end: u64, depth: u32, mut seen: Vec
 
 priv fn wire_of(kind: Kind) -> u32 {
     match kind {
-        .Int | .Bool => VARINT,
+        .Int | .Signed | .Bool => VARINT,
         .Fixed64 | .Double => EIGHT_BYTES,
         .Fixed32 => FOUR_BYTES,
         .Text | .Bytes | .Id | .Message { .. } => LENGTH,
@@ -352,7 +352,7 @@ priv fn json_value(kind: Kind, own_trace: bool, mut p: std.json.Pull, mut scratc
             p.skip_value()?
         }
         // 64-bit integers are strings in this encoding.
-        .Int | .Fixed64 | .Fixed32 => {
+        .Int | .Signed | .Fixed64 | .Fixed32 => {
             let ok = match found {
                 .Number => is_whole(p.read_f64()?),
                 .Str => is_integer_text(p.read_str_bytes(mut scratch)?),

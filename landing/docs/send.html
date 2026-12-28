@@ -10,6 +10,7 @@
 <tr><td>OTLP over gRPC</td><td><code>127.0.0.1:4317</code></td><td>the OTLP gRPC services</td></tr>
 <tr><td>Prometheus remote write</td><td><code>http://127.0.0.1:4318</code></td><td><code>/api/v1/write</code></td></tr>
 <tr><td>Loki push</td><td><code>http://127.0.0.1:4318</code></td><td><code>/loki/api/v1/push</code></td></tr>
+<tr><td>Sentry SDKs</td><td><code>http://127.0.0.1:4318</code></td><td><code>/api/&lt;project&gt;/envelope/</code></td></tr>
 </tbody>
 </table>
 
@@ -59,6 +60,17 @@ service:
   -H "Content-Type: application/json" \
   --data "{\"streams\":[{\"stream\":{\"service_name\":\"worker\",\"level\":\"error\"},\"values\":[[\"$(date +%s%N)\",\"loki line from worker\"]]}]}"</pre>
 <p>The server answers <code>204 No Content</code>. Read the log back with <code>devour logs --service worker</code>. It shows the line as <code>ERROR</code>. Verified end-to-end with Grafana Alloy 1.23.</p>
+
+<h3 id="send-sentry">Sentry SDKs</h3>
+<p>Change only the DSN. The project can be any number:</p>
+<pre>SENTRY_DSN=http://devour@127.0.0.1:4318/1</pre>
+<p>Errors arrive with their stack trace, and logs, traces, metrics, sessions and feedback too. A check-in of a cron monitor counts as a report of the <a href="#uptime">heartbeat</a> with the same name. With an ingest key, the key takes the place of <code>devour</code>. The service is the tag <code>service</code>, or the name in the release: <code>shop@1.4.2</code> is <code>shop</code>. Verified end-to-end with <code>@sentry/node</code> 10.76, <code>sentry-sdk</code> 3.1 for Python, and <code>@sentry/browser</code> 11.29 in Chrome.</p>
+<p>For web pages, name their site, and give them a key of their own, because everybody can read it in the page:</p>
+<pre>devour serve --listen 0.0.0.0:4318 --ingest-key-hash &lt;hash&gt; \
+  --browser-origin https://shop.example --browser-key-hash &lt;other hash&gt;</pre>
+<p>To see the code of the source and not of the minified file, copy the source maps into the data folder:</p>
+<pre>mkdir -p devour-data/source-maps
+cp dist/assets/*.map devour-data/source-maps/</pre>
 
 <h3 id="send-scrape">Read <code>/metrics</code> pages with scrape</h3>
 <p>If a program already has a <code>/metrics</code> page in the Prometheus text format, Devour can read it for you. Add a <code>scrape</code> list to the file that you pass to <code>devour serve --uptime</code>:</p>

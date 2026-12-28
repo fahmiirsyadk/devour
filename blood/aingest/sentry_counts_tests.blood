@@ -1,0 +1,95 @@
+namespace aingest
+
+priv fn sent(kind: str, body: str) -> Sentry fails { Refused } { from_sentry(std.bytes.of_str("{}\n{\"type\":\"$kind\"}\n$body\n"), 7, 1_000_000)? }
+
+priv fn entry(at: f64, kind: str, name: str, value: str, more: str) -> str {
+    "{\"timestamp\":$at,\"type\":\"$kind\",\"name\":\"$name\"${if value == "" { "" } else { ",\"value\":$value" }},\"unit\":\"millisecond\",\"trace_id\":\"0af7651916cd43dd8448eb211c80319c\",\"span_id\":\"b7ad6b7169203331\",\"attributes\":{\"sentry.timestamp.sequence\":{\"value\":$at,\"type\":\"integer\"},\"sentry.release\":{\"value\":\"shop@1\",\"type\":\"string\"},\"user.id\":{\"value\":\"7\",\"type\":\"string\"}$more}}"
+}
+
+test "H27: metrics of Sentry are few series, with sums, last values and spreads" {
+    let route = ",\"route\":{\"value\":\"/pay\",\"type\":\"string\"}"
+    let all: Vec<str> = [entry(100.0, "counter", "orders", "2", route), entry(101.0, "counter", "orders", "", route), entry(102.0, "counter", "orders", "1", ""), entry(103.0, "gauge", "queue", "4", ""), entry(104.0, "gauge", "queue", "3.5", ""),
+        entry(104.0, "distribution", "took", "10", ""), entry(105.0, "distribution", "took", "20", ""), entry(107.0, "distribution", "took", "400", ""), entry(107.0, "odd", "x", "1", ""), entry(107.0, "gauge", "", "1", ""), entry(107.0, "gauge", "bad", "\"x\"", "")]
+    let s = sent("trace_metric", "{\"version\":2,\"items\":[${std.text.join(all, ",")}]}")?
+    check(.Metrics, .Protobuf, s.metrics.body)?
+    assert s.metrics.records == 4 && s.logs.records == 0
+    let got = read_points(.Protobuf, s.metrics.body, Filter {})?
+    let said = ["${p.service} ${p.version} ${p.name} ${p.unit} ${p.kind.text()} ${p.temporality.text()} ${p.monotonic} ${if p.value is .Some(v) { v.text } else { "" }} ${join_all(p.attributes)}" for p in got]
+    assert said == ["shop 1 orders millisecond sum delta true 3 route=/pay;", "shop 1 orders millisecond sum delta true 1 ", "shop 1 queue millisecond gauge  false 3.5 ", "shop 1 took millisecond exponential_histogram delta false  "]
+    assert got[0].start_ns == 100_000_000_000 && got[0].time_ns == 107_000_000_000
+    let took = got[3].clone()
+    assert took.count == 3 && took.sum == .Some(430.0) && took.min == .Some(10.0) && took.max == .Some(400.0)
+    let p50 = took.at_most(0.5) ?? 0.0
+    let p99 = took.at_most(0.99) ?? 0.0
+    assert p50 >= 20.0 && p50 < 22.0 && p99 >= 400.0 && p99 < 437.0
+    assert read_points(.Protobuf, sent("trace_metric", "{\"items\":[${entry(50.0, "counter", "n", "1", "")}]}")?.metrics.body, Filter {})?[0].start_ns == 45_000_000_000
+}
+
+test "H27 D10: percentiles of any values are at most one bucket too high" {
+    for seed in 0u64..200 {
+        let r = std.rand.seeded(seed)
+        let values: Vec<f64> = []
+        let wide = r.below(3)
+        for _ in 0..1 + r.below(60) {
+            let size = (1 + r.below(1_000_000)).to_f64() / match wide { 0 => 1_000.0, 1 => 7.0, _ => (1 + r.below(100_000_000)).to_f64() }
+            values.push(match r.below(8) { 0 => 0.0, 1 => -size, _ => size })
+        }
+        let items = [entry(100.0, "distribution", "v", "$v", "") for v in values]
+        let e = read_points(.Protobuf, sent("trace_metric", "{\"items\":[${std.text.join(items, ",")}]}")?.metrics.body, Filter {})?[0].clone()
+        let sorted = values.clone()
+        sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let sum: u64 = 0
+        for n in e.counts { sum += n }
+        assert e.count == values.len() && sum == values.len() && e.min == .Some(sorted[0]) && e.max == .Some(sorted[sorted.len() - 1])
+        for part in [0.5f64, 0.95, 0.99] {
+            let at = std.num.max(std.f64.ceil(part * values.len().to_f64()).to_u64(), 1) - 1
+            let (right, got) = (sorted[at], e.at_most(part) ?? 0.0)
+            let size = if right < 0.0 { -right } else { right }
+            if got < right - size * 1.0e-9 || got > right + size * 1.1 + 1.0e-12 { std.test.fail_msg("seed $seed: p$part is $right, and not $got"); return }
+        }
+    }
+}
+
+test "D10: an exponential histogram is the same in JSON and in protobuf" {
+    let text = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"n\",\"exponentialHistogram\":{\"aggregationTemporality\":2,\"dataPoints\":[{\"count\":\"10\",\"sum\":9,\"scale\":-1,\"zeroCount\":\"1\",\"timeUnixNano\":\"9\",\"positive\":{\"offset\":-2,\"bucketCounts\":[\"2\",\"0\",\"6\"]},\"negative\":{\"offset\":1,\"bucketCounts\":[1]}}]}}]}]}]}"
+    let e = read_points(.Json, std.bytes.of_str(text), Filter {})?[0].clone()
+    assert e.bounds == [-4.0, 0.0, 0.25, 1.0, 4.0] && e.counts == [1, 1, 2, 0, 6, 0]
+    assert e.at_most(0.1) == .Some(-4.0) && e.at_most(0.4) == .Some(0.25) && e.at_most(0.5) == .Some(4.0)
+}
+
+test "H23: check-ins, sessions, feedback and the old address" {
+    for (body, want) in [("{\"monitor_slug\":\"backup\",\"status\":\"ok\"}", "backup false"), ("{\"monitor_slug\":\"backup\",\"status\":\"error\",\"duration\":3}", "backup true"), ("{\"monitor_slug\":\"backup\",\"status\":\"in_progress\"}", ""), ("{}", "")] {
+        let s = sent("check_in", body)?
+        std.test.assert_eq(body, std.text.join(["${b.id} ${b.failed}" for b in s.beats], ","), want)
+        assert s.logs.records + s.spans.records + s.metrics.records == 0
+    }
+    for (kind, body, want) in [
+        ("session", "{\"started\":\"2026-12-28T10:00:00Z\",\"status\":\"exited\",\"errors\":0,\"attrs\":{\"release\":\"shop@1\",\"environment\":\"test\"}}", "shop test 1 exited"),
+        ("session", "{\"started\":\"2026-12-28T10:00:00Z\",\"status\":\"exited\",\"errors\":2,\"attrs\":{\"release\":\"shop@1\"}}", "shop  1 errored"),
+        ("session", "{\"started\":\"2026-12-28T10:00:00Z\",\"status\":\"crashed\",\"errors\":1,\"attrs\":{\"release\":\"shop@1\"}}", "shop  1 crashed"),
+        ("session", "{\"started\":\"2026-12-28T10:00:00Z\",\"status\":\"ok\",\"init\":true,\"attrs\":{\"release\":\"shop@1\"}}", ""),
+        ("sessions", "{\"aggregates\":[{\"started\":\"2026-12-28T10:00:00Z\",\"exited\":5,\"crashed\":1},{\"started\":\"2026-12-28T10:01:00Z\",\"exited\":7}],\"attrs\":{\"release\":\"shop@1\"}}", "shop  12 exited,shop  1 crashed"),
+    ] {
+        let got = read_points(.Protobuf, sent(kind, body)?.metrics.body, Filter {})?
+        std.test.assert_eq(body, std.text.join(["${p.service} ${p.environment} ${if p.value is .Some(v) { v.text } else { "" }} ${said_of(p.attributes, "status")}" for p in got], ","), want)
+        for p in got { assert p.name == "sentry.sessions" && p.monotonic && p.start_ns < p.time_ns }
+    }
+    let f = read_logs(.Protobuf, sent("feedback", "{\"timestamp\":5,\"release\":\"shop@1\",\"contexts\":{\"feedback\":{\"message\":\"it broke\",\"contact_email\":\"a@b.c\",\"url\":\"http://x/y\"},\"trace\":{\"trace_id\":\"0af7651916cd43dd8448eb211c80319c\"}}}")?.logs.body, Filter {})?[0].clone()
+    assert f.body.text == "it broke" && f.event == "feedback" && f.severity == 9 && f.service == "shop" && said_of(f.attributes, "user.email") == "a@b.c" && said_of(f.attributes, "url.full") == "http://x/y" && f.trace_id != ""
+    let r = read_logs(.Protobuf, sent("user_report", "{\"event_id\":\"9ec79c33ec9942ab8353589fcb2e04dc\",\"comments\":\"help\",\"name\":\"Ann\"}")?.logs.body, Filter {})?[0].clone()
+    assert r.body.text == "help" && r.service == "project-7" && said_of(r.attributes, "user.name") == "Ann"
+    let old = from_sentry(std.bytes.of_str(FAILURE), 7, 100_000, true)?
+    assert old.logs.records == 1 && read_logs(.Protobuf, old.logs.body, Filter {})?[0].body.text.starts_with("PayError")
+    assert sentry_project(b"/api/7/store/") == .Some((7, true)) && sentry_project(b"/api/7/envelope/") == .Some((7, false)) && sentry_project(b"/api/7/minidump/") is .None
+}
+
+test "H27: too many series are refused, and quickly" {
+    provide { std.sys.Host } {
+        let from = std.sys.Clock.now()
+        let few = [entry(1.0, "counter", "n${i % 1_000}", "1", "") for i in 0u64..2_500]
+        assert sent("trace_metric", "{\"items\":[${std.text.join(few, ",")}]}")?.metrics.records == 1_000
+        let many = [entry(1.0, "counter", "n$i", "1", "") for i in 0u64..1_001]
+        assert (try sent("trace_metric", "{\"items\":[${std.text.join(many, ",")}]}")) is .Err(r) && r.status == 413
+        assert std.sys.Clock.now() - from < 2_000_000_000
+    }
+}

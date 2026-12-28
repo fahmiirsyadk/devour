@@ -49,7 +49,11 @@ pub struct ServerConfig {
     priv secret_names: Vec<str> = [],
     /// Ingest drop & tail-aware trace sampling policy (H20).
     priv filter: acore.IngestFilter = acore.IngestFilter {},
+    priv origins: Vec<str> = [],
+    priv page_key: Option<KeyHash> = .None,
 }
+
+pub const MAX_ORIGINS: u64 = 16
 
 /// Most addresses to listen on (C15).
 pub const MAX_LISTEN: u64 = 4
@@ -153,6 +157,29 @@ pub fn ServerConfig.with_secret_name(c: ServerConfig, name: str) -> ServerConfig
         fail BadSetting { message: "more than $MAX_SECRET_NAMES custom secret names" }
     }
     more.secret_names.push(word)
+    more
+}
+
+pub fn ServerConfig.with_origin(c: ServerConfig, origin: str) -> ServerConfig fails { BadSetting } {
+    let host = if origin.starts_with("https://") { origin[8..origin.len()].clone() } else if origin.starts_with("http://") { origin[7..origin.len()].clone() } else { "" }
+    let good = host.len() > 0 && origin.len() <= 200
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == ':' || b == '[' || b == ']') { good = false }
+    }
+    if !good { fail BadSetting { message: "--browser-origin $origin: give one site as browsers name it, such as https://shop.example, in small letters and without a path" } }
+    if c.origins.len() >= MAX_ORIGINS { fail BadSetting { message: "more than $MAX_ORIGINS sites" } }
+    let more = c.clone()
+    if !more.origins.contains(origin) { more.origins.push(origin.clone()) }
+    more
+}
+
+pub fn ServerConfig.with_page_key(c: ServerConfig, key: KeyHash) -> ServerConfig fails { BadSetting } {
+    if c.origins.is_empty() { fail BadSetting { message: "--browser-key-hash needs --browser-origin" } }
+    let .Some(own) = c.key else { fail BadSetting { message: "--browser-key-hash needs --ingest-key-hash" } }
+    if own.same(key) { fail BadSetting { message: "--browser-key-hash must be another key than --ingest-key-hash, because everybody can read it in the page" } }
+    let more = c.clone()
+    more.page_key = .Some(key)
     more
 }
 

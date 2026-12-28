@@ -104,6 +104,26 @@ test "N7: a whole letter, with STARTTLS, a login and two recipients" {
     assert said == ["EHLO devour\r\n", "STARTTLS\r\n", "(TLS)", "EHLO devour\r\n", "AUTH PLAIN AHUAcA==\r\n", "MAIL FROM:<devour@a.example>\r\n", "RCPT TO:<x@b.example>\r\n", "RCPT TO:<y@b.example>\r\n", "DATA\r\n", "Subject: x\r\n\r\nbody\r\n.\r\n"]
 }
 
+test "N7: a server that offers only LOGIN is told the name and the password one after the other" {
+    let m = mail(",\"user\":\"u\",\"password\":\"p\"")?
+    let begin: Vec<str> = ["220 hi\r\n", "250-m\r\n250-STARTTLS\r\n250 AUTH LOGIN\r\n", "220 go\r\n", "250-m\r\n250 AUTH LOGIN\r\n"]
+    let whole = begin.clone()
+    for more in ["334 VXNlcm5hbWU6\r\n", "334 UGFzc3dvcmQ6\r\n", "235 ok\r\n", "250 ok\r\n", "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 taken\r\n"] { whole.push(more.clone()) }
+    let (said, end) = play(m, whole)?
+    assert end == awatch.Turn.Sent && said[4..8].to_vec() == ["AUTH LOGIN\r\n", "dQ==\r\n", "cA==\r\n", "MAIL FROM:<devour@a.example>\r\n"]
+    for i in 4..7 {
+        let some = whole[0..i].to_vec()
+        some.push("535 5.7.8 s3cret\r\n")
+        let (said, end) = play(m, some)?
+        assert end == awatch.Turn.Failed("the mail server refused the login with 535")
+        assert said.contains("cA==\r\n") == (i == 6)
+    }
+    let none = begin.clone()
+    none[3] = "250-m\r\n250 AUTH XOAUTH2\r\n"
+    let (said, end) = play(m, none)?
+    assert end is .Failed(why) && why.contains("neither") && !said.contains("dQ==\r\n")
+}
+
 test "N7: without STARTTLS nothing is said, and every refusal ends it" {
     let m = mail(",\"user\":\"u\",\"password\":\"p\"")?
     let (said, end) = play(m, ["220 hi\r\n", "250-mail.example\r\n250 AUTH PLAIN\r\n"])?

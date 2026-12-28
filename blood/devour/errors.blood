@@ -17,10 +17,11 @@ OPTIONS:
   --data-dir <directory> default devour-data
   --json                 one JSON document instead of text
 
-With an id, or the beginning of one, it shows that group by the hour. Two errors are the
-same when service, environment, kind and message are, without numbers, ids and what is in quotes. An
-application can decide that itself with the attribute devour.fingerprint. `devour serve`
-does the counting; to be told of new ones, see `errors` in `devour uptime --help`.
+With an id, or the beginning of one, it shows that group by the hour, and its last event with
+the stack trace. Two errors are the same when service, environment, kind and message are,
+without numbers, ids and what is in quotes. An application can decide that itself with the
+attribute devour.fingerprint. `devour serve` does the counting; to be told of new ones, see
+`errors` in `devour uptime --help`.
 "
 
 /// How often to look for errors, and the longest time to read before storing what was found.
@@ -91,7 +92,7 @@ priv fn group_day(data_dir: str, day: acore.Day, from: Option<i64>, first: acore
             if std.sys.Clock.now() >= until || tally.all.len() >= GROUPS_AT_ONCE { return (at, true) }
             at = n.id
             let .Some(signal) = n.signal else { continue }
-            if signal is .Metrics || !has_errors(n.tallies) { continue }
+            if signal is .Metrics | .Profiles || !has_errors(n.tallies) { continue }
             let .Some(b) = reader.previous(signal, n.id + 1, .None)? else { continue }
             if b.id != n.id { continue }
             let seen = errors_in(signal, b, mut unpacker)
@@ -189,6 +190,7 @@ priv fn errors_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sy
     for a in args { if a == "--help" { say(ERRORS_HELP.trim_end()); return 0 } }
     let now = wall_now()
     let o = try { parse_errors(args, now)? } catch { e => { std.sys.Stdio.eprintln("devour errors: ${e.message}\nRun `devour errors --help`."); return 2 } }
+    if no_folder("errors", o.data_dir) { return 1 }
     let since = o.since ?? acore.Millis { ms: now.ms.saturating_sub(86_400_000) }
     try { if o.id == "" { show_errors(o, since, json)? } else { one_error(o, since, now, json)? } } catch { e => { std.sys.Stdio.eprintln("devour errors: ${e.message()}"); 1 } }
 }
@@ -215,12 +217,8 @@ priv fn error_msg(msg: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprint
 
 /// Shows or marks one group.
 priv fn one_error(o: ErrorOptions, since: acore.Millis, now: acore.Millis, json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { astore.StoreError } {
-    let reader = match move astore.ErrorReader.open(o.data_dir)? { .Some(r) => move r, .None => return error_msg("no errors were counted yet") }
-    defer reader.close()
-    let found = reader.named(o.id)?
-    if found.len() != 1 { return error_msg("${if found.is_empty() { "no group" } else { "more than one group" }} begins with ${o.id}") }
-    let g = found[0].clone()
-    let line = whole_line(o.data_dir, g)?
+    let one = try { find_one(o.data_dir, o.id, since, if o.mark.is_some() { 0 } else { EVENT_NS })? } catch { BadOption { message } => return error_msg(message), e => fail e }
+    let (line, g) = (one.line.clone(), one.line.group.clone())
     if o.mark is .Some(mark) {
         let ids: Vec<str> = [g.id.clone()]
         for l in line.on { ids.push(l.id.clone()) }
@@ -232,16 +230,8 @@ priv fn one_error(o: ErrorOptions, since: acore.Millis, now: acore.Millis, json:
         }
         return 0
     }
-    let hours = reader.hours(g.id, since.ms / 3_600_000)?
-    g.count = 0
-    for (_, n) in hours { g.count += n }
+    if json { let out = one_document(one, since, std.u64.MAX); out.push_byte(0x0a); return written(out) }
     let out = std.bytes.Bytes.new()
-    if json {
-        line.group = g.clone()
-        put_error_line(mut out, line, since)
-        say("${out.into_str_lossy()},\"hours\":[${hours_json(hours)}]}")
-        return 0
-    }
     out.push_str("${plain(g.title())}\n\n")
     for (name, value) in [
         ("id", g.id.clone()), ("state", g.state(since)), ("service", plain(g.service)), ("from", if g.source == "log" { "logs" } else { "spans" }), ("count", "${g.count}, ${g.total} in all"),
@@ -250,9 +240,10 @@ priv fn one_error(o: ErrorOptions, since: acore.Millis, now: acore.Millis, json:
     for l in line.on { out.push_str("${padded("went on to", 11)} ${place_text(l)}, ${l.id[0..8]}, ${l.state(since)}\n") }
     if g.trace_id != "" { out.push_str("\nSee it with: devour spans --trace ${g.trace_id}\n") }
     let most: u64 = 1
-    for (_, n) in hours { most = std.num.max(most, n) }
+    for (_, n) in one.hours { most = std.num.max(most, n) }
     out.push_str("\n")
-    for (hour, n) in hours { out.push_str("${awatch.time_text(acore.Millis { ms: hour * 3_600_000 })[0..16]}  ${padded("$n", 7)} ${std.text.repeat("#", std.num.max(n * 40 / most, 1))}\n") }
+    for (hour, n) in one.hours { out.push_str("${awatch.time_text(acore.Millis { ms: hour * 3_600_000 })[0..16]}  ${padded("$n", 7)} ${std.text.repeat("#", std.num.max(n * 40 / most, 1))}\n") }
+    put_event_text(mut out, one.event, g)
     written(out)
 }
 

@@ -58,6 +58,8 @@ priv struct AlertJson {
     priv above: Option<f64> = .None,
     priv below: Option<f64> = .None,
     priv alert_without_data: Option<bool> = .None,
+    priv percentile: Option<f64> = .None,
+    priv divided_by: Option<str> = .None,
     priv severity: Option<str> = .None,
     priv contains: Option<str> = .None,
     priv at_least: Option<u64> = .None,
@@ -95,6 +97,7 @@ priv struct NotifyJson {
     priv to: Vec<str> = [],
     priv user: Option<str> = .None,
     priv password: Option<str> = .None,
+    priv quiet_hours: Vec<QuietJson> = [],
 }
 
 priv fn obj_entries(v: std.json.Value, what: str) -> (Vec<str>, Vec<std.json.Value>) fails { BadConfig } {
@@ -276,6 +279,8 @@ priv fn parse_alert(v: std.json.Value) -> AlertJson fails { BadConfig } {
             "above" => a.above = opt_f64(x, k)?
             "below" => a.below = opt_f64(x, k)?
             "alert_without_data" => a.alert_without_data = opt_bool(x, k)?
+            "percentile" => a.percentile = opt_f64(x, k)?
+            "divided_by" => a.divided_by = opt_str(x, k)?
             "severity" => a.severity = opt_str(x, k)?
             "contains" => a.contains = opt_str(x, k)?
             "at_least" => a.at_least = opt_u64(x, k)?
@@ -350,6 +355,7 @@ priv fn parse_notify(v: std.json.Value) -> NotifyJson fails { BadConfig } {
             "to" => for item in list_items(x, k)? { n.to.push(as_str(item, k)?) }
             "user" => n.user = opt_str(x, k)?
             "password" => n.password = opt_str(x, k)?
+            "quiet_hours" => n.quiet_hours = each(x, k) { y => try parse_quiet(y) }?
             _ => fail BadConfig { message: "notify: unknown field $k" }
         }
     }
@@ -365,6 +371,7 @@ pub struct Destination {
     pub name: str,
     pub kind: Kind,
     priv url: str,
+    pub quiet_hours: Vec<acore.QuietWindow> = [],
 }
 
 /// What it is called on screen.
@@ -394,7 +401,7 @@ pub const LEVELS: [(str, u64); 6] = [("trace", 1), ("debug", 5), ("info", 9), ("
 pub enum Rule {
     /// `severity` is 0 for any.
     Logs { severity: u64, contains: Option<str>, at_least: u64 },
-    Metric { name: str, limit: acore.Limit, without_data: bool },
+    Metric { name: str, limit: acore.Limit, without_data: bool, percentile: Option<f64>, divided_by: Option<str> },
     /// W9
     Requests { what: acore.RequestMeasure, limit: acore.Limit, at_least: u64 },
     /// W10
@@ -485,15 +492,11 @@ pub fn Config.parse(data: [u8]) -> Config fails { BadConfig } {
     if file.notify.len() > MAX_DESTINATIONS { fail BadConfig { message: "${file.notify.len()} destinations in notify, at most $MAX_DESTINATIONS are possible" } }
     for n in file.notify {
         let made = n.checked(file.allow_private_addresses)?
+        made.quiet_hours = quiet_windows(n.quiet_hours, "notify: ${made.name}: ")?
         for other in destinations { if other.name == made.name { fail n.mistake("another destination has this name") } }
         destinations.push(made)
     }
-    if file.quiet_hours.len() > acore.MAX_QUIET_HOURS { fail BadConfig { message: "${file.quiet_hours.len()} quiet_hours, at most ${acore.MAX_QUIET_HOURS} are possible" } }
-    let quiet_hours: Vec<acore.QuietWindow> = []
-    for q in file.quiet_hours {
-        let .Some(w) = acore.QuietWindow.parse(q.from, q.until) else { fail BadConfig { message: "quiet_hours: from and until must be distinct UTC HH:MM times (00:00 to 23:59)" } }
-        quiet_hours.push(w)
-    }
+    let quiet_hours = quiet_windows(file.quiet_hours, "")?
     if file.slos.len() > acore.MAX_SLOS { fail BadConfig { message: "${file.slos.len()} slos, at most ${acore.MAX_SLOS} are possible" } }
     let slos: Vec<acore.SloSpec> = []
     for s in file.slos {
@@ -506,6 +509,16 @@ pub fn Config.parse(data: [u8]) -> Config fails { BadConfig } {
         slos.push(acore.SloSpec { name: s.name.clone(), service: s.service.clone(), environment: s.environment.clone(), target_percent: s.target_percent, window_days: s.window_days, latency_ms: s.latency_ms })
     }
     Config { checks, targets, alerts, sources, destinations, quiet_hours, slos, allow_private: file.allow_private_addresses }
+}
+
+priv fn quiet_windows(all: Vec<QuietJson>, whose: str) -> Vec<acore.QuietWindow> fails { BadConfig } {
+    if all.len() > acore.MAX_QUIET_HOURS { fail BadConfig { message: "$whose${all.len()} quiet_hours, at most ${acore.MAX_QUIET_HOURS} are possible" } }
+    let out: Vec<acore.QuietWindow> = []
+    for q in all {
+        let .Some(w) = acore.QuietWindow.parse(q.from, q.until) else { fail BadConfig { message: "${whose}quiet_hours: from and until must be distinct UTC HH:MM times (00:00 to 23:59)" } }
+        out.push(w)
+    }
+    out
 }
 
 priv fn NotifyJson.title(n: NotifyJson) -> str { n.name.clone() ?? n.r#type.clone() }
@@ -694,6 +707,7 @@ priv fn AlertJson.checked(a: AlertJson, every_ms: u64) -> Alert fails { BadConfi
     let kinds: u64 = 0
     for there in [a.metric.is_some(), a.requests.is_some(), a.errors.is_some()] { if there { kinds += 1 } }
     if kinds > 1 { fail a.mistake("needs only one of metric, requests and errors") }
+    if a.metric.is_none() && (a.percentile.is_some() || a.divided_by.is_some()) { fail a.mistake("percentile and divided_by need a metric") }
     let rule: Rule = if a.requests is .Some(word) { a.on_requests(word)? } else if a.errors is .Some(word) {
         if word != "new" { fail a.mistake("errors can only be new") }
         if a.severity.is_some() || a.contains.is_some() || a.at_least.is_some() || a.above.is_some() || a.below.is_some() || a.alert_without_data.is_some() { fail a.mistake("errors goes only with service, within_seconds and every_seconds") }
@@ -702,7 +716,10 @@ priv fn AlertJson.checked(a: AlertJson, every_ms: u64) -> Alert fails { BadConfi
         if a.severity.is_some() || a.contains.is_some() || a.at_least.is_some() { fail a.mistake("severity, contains and at_least are for logs, not for a metric") }
         if metric == "" { fail a.mistake("metric is empty") }
         let limit: acore.Limit = if a.above is .Some(x) && a.below.is_none() { .Above(x) } else if a.below is .Some(x) && a.above.is_none() { .Below(x) } else { fail a.mistake("a metric needs either above or below") }
-        .Metric { name: metric.clone(), limit, without_data: a.alert_without_data ?? false }
+        if a.percentile is .Some(p) && !(p > 0.0 && p < 100.0) { fail a.mistake("percentile must be more than 0 and less than 100, such as 95") }
+        if a.percentile.is_some() && a.divided_by.is_some() { fail a.mistake("percentile and divided_by do not go together") }
+        if a.divided_by is .Some(other) && (other == "" || other == metric) { fail a.mistake("divided_by must name another metric") }
+        .Metric { name: metric.clone(), limit, without_data: a.alert_without_data ?? false, percentile: a.percentile, divided_by: a.divided_by.clone() }
     } else {
         if a.above.is_some() || a.below.is_some() || a.alert_without_data.is_some() { fail a.mistake("above, below and alert_without_data need a metric") }
         let .Some(at_least) = a.at_least else { fail a.mistake("needs at_least, for logs, or one of metric, requests and errors") }

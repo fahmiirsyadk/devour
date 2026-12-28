@@ -9,9 +9,9 @@ pub struct Millis { pub ms: u64 }
 @derive(Copy, std.Eq, std.Show)
 pub struct Day { pub n: u32 }
 
-/// The three kinds of telemetry in OTLP.
+/// The four kinds of telemetry in OTLP.
 @derive(Copy, std.Eq, std.Show)
-pub enum Signal { Traces, Logs, Metrics }
+pub enum Signal { Traces, Logs, Metrics, Profiles }
 
 /// How a request body is encoded.
 @derive(Copy, std.Eq, std.Show)

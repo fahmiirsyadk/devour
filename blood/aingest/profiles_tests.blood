@@ -1,0 +1,136 @@
+/// Tests for OTLP v1.12 profiles validation, masking, trace filter, note, and reading
+/// (SPEC H29, D2, D24, S9, S11, G1).
+namespace aingest
+
+priv const SAMPLE_PROFILE_JSON: str = "{
+  \"resourceProfiles\": [{
+    \"resource\": {
+      \"attributes\": [
+        {\"key\": \"service.name\", \"value\": {\"stringValue\": \"checkout\"}},
+        {\"key\": \"deployment.environment.name\", \"value\": {\"stringValue\": \"prod\"}},
+        {\"key\": \"service.version\", \"value\": {\"stringValue\": \"2.1.0\"}}
+      ]
+    },
+    \"scopeProfiles\": [{
+      \"scope\": {\"name\": \"cpu-profiler\", \"version\": \"1.0\"},
+      \"profiles\": [{
+        \"sampleType\": {\"typeStrindex\": 1, \"unitStrindex\": 2},
+        \"timeUnixNano\": \"1700000000000000000\",
+        \"durationNano\": \"1000000000\",
+        \"periodType\": {\"typeStrindex\": 1, \"unitStrindex\": 2},
+        \"period\": \"10000000\",
+        \"profileId\": \"0102030405060708090a0b0c0d0e0f10\",
+        \"samples\": [
+          {\"stackIndex\": 1, \"linkIndex\": 1, \"values\": [\"30000000\"]},
+          {\"stackIndex\": 2, \"linkIndex\": 0, \"timestampsUnixNano\": [\"1700000000100000000\", \"1700000000200000000\"]}
+        ]
+      }]
+    }]
+  }],
+  \"dictionary\": {
+    \"stringTable\": [\"\", \"cpu\", \"nanoseconds\", \"hash_password\", \"crypto.go\", \"handle_request\", \"http.go\", \"main\", \"main.go\"],
+    \"functionTable\": [
+      {},
+      {\"nameStrindex\": 3, \"filenameStrindex\": 4, \"startLine\": \"42\"},
+      {\"nameStrindex\": 5, \"filenameStrindex\": 6, \"startLine\": \"100\"},
+      {\"nameStrindex\": 7, \"filenameStrindex\": 8, \"startLine\": \"10\"}
+    ],
+    \"locationTable\": [
+      {},
+      {\"lines\": [{\"functionIndex\": 1, \"line\": \"55\"}]},
+      {\"lines\": [{\"functionIndex\": 2, \"line\": \"120\"}]},
+      {\"lines\": [{\"functionIndex\": 3, \"line\": \"15\"}]}
+    ],
+    \"stackTable\": [
+      {},
+      {\"locationIndices\": [1, 2, 3]},
+      {\"locationIndices\": [2, 3]}
+    ],
+    \"linkTable\": [
+      {\"traceId\": \"00000000000000000000000000000000\", \"spanId\": \"0000000000000000\"},
+      {\"traceId\": \"abcdef0123456789abcdef0123456789\", \"spanId\": \"0102030405060708\"}
+    ]
+  }
+}"
+
+test "H29 D2 D24: JSON and Protobuf profiles decode identically" {
+    let json = std.bytes.of_str(SAMPLE_PROFILE_JSON)
+    assert (try check(.Profiles, .Json, json)).is_ok()
+    let pb: Vec<u8> = try { to_protobuf(.Profiles, json)?.into_vec() } catch { _ => { assert false; [] } }
+    assert (try check(.Profiles, .Protobuf, pb)).is_ok()
+
+    // Trace filter indexes ProfileLink.traceId (S9).
+    let spots = Spots.new(false)
+    let filter_bits: Vec<u8> = try { check_and_note(.Profiles, .Protobuf, pb, mut spots)? } catch { _ => { assert false; [] } }
+    let tid_bytes: [u8; 16] = [0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89]
+    let .Some(h) = acore.trace_hash(tid_bytes) else { assert false; return }
+    assert acore.may_contain(filter_bits, h)
+
+    // Batch note records service, environment, version (S11, S13).
+    let .Some(note) = note_of(.Profiles, .Protobuf, pb) else { assert false; return }
+    assert acore.may_have(note.tallies, .Some("checkout"), .Some("prod"))
+    assert !acore.may_have(note.tallies, .Some("other"), .None)
+
+    // Decode both JSON and Protobuf and compare every field (D2).
+    let agg_json = acore.ProfileAggregator.new()
+    assert (try read_profiles(.Json, json, ProfileFilter {}, mut agg_json)).is_ok()
+    let s_json = agg_json.finish(.SelfFirst, 10)
+
+    let agg_pb = acore.ProfileAggregator.new()
+    assert (try read_profiles(.Protobuf, pb, ProfileFilter {}, mut agg_pb)).is_ok()
+    let s_pb = agg_pb.finish(.SelfFirst, 10)
+
+    assert s_json.sample_type == "cpu" && s_pb.sample_type == "cpu"
+    assert s_json.unit == "nanoseconds" && s_pb.unit == "nanoseconds"
+    assert s_json.profiles == 1 && s_pb.profiles == 1
+    assert s_json.samples == 2 && s_pb.samples == 2
+    assert s_json.total_value == 30_000_002 && s_pb.total_value == 30_000_002
+    assert s_json.functions.len() == 3 && s_pb.functions.len() == 3
+    for i in 0..3 {
+        assert s_json.functions[i].name == s_pb.functions[i].name
+        assert s_json.functions[i].file == s_pb.functions[i].file
+        assert s_json.functions[i].line == s_pb.functions[i].line
+        assert s_json.functions[i].self_value == s_pb.functions[i].self_value
+        assert s_json.functions[i].total_value == s_pb.functions[i].total_value
+    }
+    assert s_pb.functions[0].name == "hash_password"
+    assert s_pb.functions[0].self_value == 30_000_000
+    assert s_pb.functions[0].total_value == 30_000_000
+    assert s_pb.functions[1].name == "handle_request"
+    assert s_pb.functions[1].self_value == 2
+    assert s_pb.functions[1].total_value == 30_000_002
+    assert s_pb.functions[2].name == "main"
+    assert s_pb.functions[2].self_value == 0
+    assert s_pb.functions[2].total_value == 30_000_002
+}
+
+test "H29 D24: filtering by trace_id, service, type, and contains" {
+    let json = std.bytes.of_str(SAMPLE_PROFILE_JSON)
+    let agg_trace = acore.ProfileAggregator.new()
+    let f_trace = ProfileFilter { trace_id: .Some("abcdef0123456789abcdef0123456789") }
+    assert (try read_profiles(.Json, json, f_trace, mut agg_trace)).is_ok()
+    let s = agg_trace.finish(.SelfFirst, 10)
+    assert s.samples == 1
+    assert s.total_value == 30_000_000
+    assert s.functions[0].name == "hash_password"
+
+    // Non-matching service yields empty summary.
+    let agg_svc = acore.ProfileAggregator.new()
+    assert (try read_profiles(.Json, json, ProfileFilter { service: .Some("other") }, mut agg_svc)).is_ok()
+    assert agg_svc.finish(.SelfFirst, 10).samples == 0
+
+    // Non-matching sample_type yields empty summary.
+    let agg_type = acore.ProfileAggregator.new()
+    assert (try read_profiles(.Json, json, ProfileFilter { sample_type: .Some("alloc") }, mut agg_type)).is_ok()
+    assert agg_type.finish(.SelfFirst, 10).samples == 0
+
+    // Contains filter keeps only matching stacks.
+    let agg_c = acore.ProfileAggregator.new()
+    assert (try read_profiles(.Json, json, ProfileFilter { contains: .Some("crypto.go") }, mut agg_c)).is_ok()
+    assert agg_c.finish(.SelfFirst, 10).samples == 1
+}
+
+test "H29 H3: invalid profile body is refused" {
+    assert (try check(.Profiles, .Json, b"{\"resourceProfiles\": \"not-an-array\"}")).is_err()
+    assert (try check(.Profiles, .Protobuf, [0xffu8, 0xff, 0xff])).is_err()
+}

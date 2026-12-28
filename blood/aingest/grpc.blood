@@ -165,6 +165,7 @@ priv fn signal_of(path: [u8]) -> Option<acore.Signal> {
     if path.eq(b"/opentelemetry.proto.collector.trace.v1.TraceService/Export") { return .Some(.Traces) }
     if path.eq(b"/opentelemetry.proto.collector.logs.v1.LogsService/Export") { return .Some(.Logs) }
     if path.eq(b"/opentelemetry.proto.collector.metrics.v1.MetricsService/Export") { return .Some(.Metrics) }
+    if path.eq(b"/opentelemetry.proto.collector.profiles.v1development.ProfilesService/Export") { return .Some(.Profiles) }
     .None
 }
 
@@ -172,7 +173,7 @@ priv fn signal_of(path: [u8]) -> Option<acore.Signal> {
 priv fn call_of(id: u32, headers: Vec<http.H2Field>, config: ServerConfig) -> Call fails { Refused } {
     if !field_of(headers, ":method").eq(b"POST") { fail Refused { status: 405, message: "use POST" } }
     let .Some(signal) = signal_of(field_of(headers, ":path")) else { fail Refused { status: 404, message: "unknown service or method" } }
-    if !has_key(field_of(headers, "authorization"), config.key) { fail Refused { status: 401, message: "wrong or missing key" } }
+    if !has_key(field_of(headers, "authorization"), config.key) { fail Refused { status: 401, message: WRONG_KEY } }
     let gzip = match http.h2.grpc_encoding(field_of(headers, "grpc-encoding")) {
         .Gzip => true,
         .Identity => false,

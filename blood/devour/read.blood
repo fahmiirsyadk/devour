@@ -48,6 +48,7 @@ priv struct ReadOptions {
     priv filter: aingest.Filter = aingest.Filter {},
     /// The points of metrics, and not the newest of each series (D7).
     priv points: bool = false,
+    priv sum_by: Option<Vec<str>> = .None,
     /// Only what was received from then on, and before then (D11).
     priv since: Option<acore.Millis> = .None,
     priv until_at: Option<acore.Millis> = .None,
@@ -81,6 +82,7 @@ priv fn parse_read(args: [str], what: What, now: acore.Millis) -> ReadOptions fa
                 if value != "yes" { fail BadOption { message: "--points $value: only `yes` is possible" } }
                 o.points = true
             }
+            "--sum-by" if what == .Metrics => o.sum_by = .Some([w.trim().clone() for w in value.split(",") if w.trim() != ""]),
             "--trace" if what == .Logs || what == .Spans => {
                 let id = std.text.ascii_lower_str(value)
                 if id.len() != 32 || !is_hex_text(id) { fail BadOption { message: "--trace $value: a trace id has 32 hexadecimal digits" } }
@@ -124,6 +126,7 @@ priv fn parse_read(args: [str], what: What, now: acore.Millis) -> ReadOptions fa
         }
     }
     if what == .Metrics && !o.points && !limited { o.limit = 1_000 }
+    if o.points && o.sum_by.is_some() { fail BadOption { message: "--sum-by does not go with --points" } }
     o
 }
 
@@ -410,8 +413,17 @@ priv fn span_line(e: aingest.SpanEntry) -> str {
     out.push(" trace=${e.trace_id} span=${e.span_id}")
     if e.parent_id != "" { out.push(" parent=${e.parent_id}") }
     out.push(attributes_text(e.attributes))
+    for v in e.events { out.push(" event=${event_text(e, v)}") }
+    for l in e.links { out.push(" link=${link_text(l)}") }
     out
 }
+
+fn event_text(e: aingest.SpanEntry, v: aingest.SpanEvent) -> str {
+    let late = if v.time_ns < e.start_ns || v.time_ns == 0 { "" } else { "+${took_text(v.time_ns - e.start_ns)} " }
+    "$late${plain(v.name)}${attributes_text(v.attributes)}"
+}
+
+fn link_text(l: aingest.SpanLink) -> str { "trace ${l.trace_id} span ${l.span_id}${attributes_text(l.attributes)}" }
 
 priv fn put_field(mut out: std.bytes.Bytes, name: str, value: str) {
     std.json.push_str(mut out, name)
@@ -441,6 +453,11 @@ priv fn put_attribute_value(mut out: std.bytes.Bytes, v: aingest.AttributeValue)
 
 /// A list, because the same key can come twice.
 priv fn put_attributes(mut out: std.bytes.Bytes, attributes: Vec<aingest.Attribute>) {
+    put_attribute_list(mut out, attributes)
+    out.push_byte('}')
+}
+
+priv fn put_attribute_list(mut out: std.bytes.Bytes, attributes: Vec<aingest.Attribute>) {
     out.push_str("\"attributes\":[")
     let first = true
     for a in attributes {
@@ -452,7 +469,7 @@ priv fn put_attributes(mut out: std.bytes.Bytes, attributes: Vec<aingest.Attribu
         put_attribute_value(mut out, a.value)
         out.push_byte('}')
     }
-    out.push_str("]}")
+    out.push_byte(']')
 }
 
 priv fn put_log(mut out: std.bytes.Bytes, e: aingest.LogEntry) {
@@ -486,6 +503,26 @@ priv fn put_span(mut out: std.bytes.Bytes, e: aingest.SpanEntry) {
     put_field(mut out, "trace_id", e.trace_id)
     put_field(mut out, "span_id", e.span_id)
     put_field(mut out, "parent_id", e.parent_id)
+    if !e.events.is_empty() {
+        out.push_str("\"events\":[")
+        for i in 0..e.events.len() {
+            out.push_str(if i == 0 { "{" } else { ",{" })
+            put_field(mut out, "time_ns", "${e.events[i].time_ns}")
+            put_field(mut out, "name", e.events[i].name)
+            put_attributes(mut out, e.events[i].attributes)
+        }
+        out.push_str("],")
+    }
+    if !e.links.is_empty() {
+        out.push_str("\"links\":[")
+        for i in 0..e.links.len() {
+            out.push_str(if i == 0 { "{" } else { ",{" })
+            put_field(mut out, "trace_id", e.links[i].trace_id)
+            put_field(mut out, "span_id", e.links[i].span_id)
+            put_attributes(mut out, e.links[i].attributes)
+        }
+        out.push_str("],")
+    }
     put_attributes(mut out, e.attributes)
 }
 
@@ -604,6 +641,7 @@ priv fn read_command(what: What, args: [str], json: bool) -> u8 needs { std.sys.
     let o = try { parse_read(args, what, wall_now())? } catch {
         e => { std.sys.Stdio.eprintln("devour $name: ${e.message}\nRun `devour $name --help`."); return 2 }
     }
+    if no_folder(name, o.data_dir) { return 1 }
     try { if json { read_json(what, o)? } else { read_text(what, o)? } } catch { e => { std.sys.Stdio.eprintln("devour $name: ${e.message()}"); 1 } }
 }
 

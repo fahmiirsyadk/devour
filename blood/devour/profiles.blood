@@ -1,0 +1,270 @@
+/// `devour profiles`: show functions consuming the most CPU or other profiled resource (SPEC D24).
+namespace devour
+
+pub const PROFILES_HELP: str = "Show the functions consuming the most CPU (or another sample type) from stored OTLP profiles.
+
+USAGE: devour profiles [options]
+
+OPTIONS:
+  --service <name>       only this service
+  --env <name>           only this environment; an empty name is data without one
+  --trace <id>           only samples linked to this trace (32 hex digits)
+  --type <name>          only this sample type, such as cpu
+  --contains <text>      only samples whose stack has a function or file containing this text
+  --sort <self|total>    order by self (flat, default) or total (cumulative)
+  --day <YYYY-MM-DD>     only what was received on this day (UTC)
+  --since, --until <..>  only what was received from then on, or before (default: last 1h)
+  --limit <number>       1 to 1000, default 50
+  --data-dir <directory> default devour-data
+  --json                 one JSON document instead of text
+
+It can be used while `devour serve` runs. The exit code is 1 if some stored data
+could not be read.
+"
+
+priv const PROFILES_DEFAULT_WINDOW_MS: u64 = 3_600_000
+priv const PROFILES_MAX_LIMIT: u64 = 1_000
+
+priv struct ProfileOptions {
+    priv data_dir: str = "devour-data",
+    priv day: Option<acore.Day> = .None,
+    priv since: Option<acore.Millis> = .None,
+    priv until_at: Option<acore.Millis> = .None,
+    priv filter: aingest.ProfileFilter = aingest.ProfileFilter {},
+    priv sort: acore.ProfileSort = .SelfFirst,
+    priv limit: u64 = 50,
+    priv until: Option<u64> = .None,
+}
+
+priv fn parse_profiles(args: [str], now: acore.Millis) -> ProfileOptions fails { BadOption } {
+    let o = ProfileOptions {}
+    let i: u64 = 0
+    while i < args.len {
+        let name = args[i].clone()
+        i += 1
+        if name == "--json" { continue }
+        if i == args.len { fail BadOption { message: "$name needs a value, or is not an option" } }
+        let value = args[i].clone()
+        i += 1
+        match name {
+            "--data-dir" => o.data_dir = value,
+            "--service" => o.filter.service = .Some(value),
+            "--env" => o.filter.environment = .Some(value),
+            "--type" => o.filter.sample_type = .Some(value),
+            "--contains" => o.filter.contains = .Some(value),
+            "--sort" => {
+                o.sort = match value {
+                    "self" => .SelfFirst,
+                    "total" => .TotalFirst,
+                    _ => fail BadOption { message: "--sort $value: use self or total" },
+                }
+            }
+            "--trace" => {
+                let id = std.text.ascii_lower_str(value)
+                if id.len() != 32 || !is_hex_text(id) { fail BadOption { message: "--trace $value: a trace id has 32 hexadecimal digits" } }
+                o.filter.trace_id = .Some(id)
+            }
+            "--day" => {
+                let .Some(day) = astore.parse_partition_file_name("telemetry-$value.db") else { fail BadOption { message: "--day $value: not a date such as 2026-12-23" } }
+                o.day = .Some(day)
+            }
+            "--since" => o.since = .Some(moment_of(name, value, now)?),
+            "--until" => o.until_at = .Some(moment_of(name, value, now)?),
+            "--limit" => {
+                o.limit = number(name, value)?
+                if o.limit < 1 || o.limit > PROFILES_MAX_LIMIT { fail BadOption { message: "--limit $value is outside 1..=$PROFILES_MAX_LIMIT" } }
+            }
+            _ => fail BadOption { message: "unknown option $name" },
+        }
+    }
+    if o.day.is_none() && o.since.is_none() {
+        o.since = .Some(acore.Millis { ms: now.ms.saturating_sub(PROFILES_DEFAULT_WINDOW_MS) })
+    }
+    o
+}
+
+priv struct ProfilesResult {
+    priv summary: acore.ProfileSummary,
+    priv newest: Option<acore.Millis>,
+    priv damaged: u64,
+    priv stopped: bool,
+}
+
+priv fn collect_profiles(o: ProfileOptions) -> ProfilesResult needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let ro = ReadOptions {
+        data_dir: o.data_dir.clone(),
+        day: o.day,
+        since: o.since,
+        until_at: o.until_at,
+        until: o.until,
+        filter: aingest.Filter {
+            service: o.filter.service.clone(),
+            environment: o.filter.environment.clone(),
+            trace_id: o.filter.trace_id.clone(),
+        },
+    }
+    let agg = acore.ProfileAggregator.new()
+    let newest: Option<acore.Millis> = .None
+    let damaged: u64 = 0
+    let stopped = false
+    for day in days_of(ro)? {
+        match (try add_profiles_day(mut agg, mut newest, mut damaged, mut stopped, o, ro, day)) {
+            .Ok(_) => ()
+            .Err(e) => if !disappeared(o.data_dir, day) { fail e }
+        }
+        if stopped { break }
+    }
+    ProfilesResult {
+        summary: agg.finish(o.sort, o.limit),
+        newest,
+        damaged,
+        stopped,
+    }
+}
+
+priv fn add_profiles_day(
+    mut agg: acore.ProfileAggregator, mut newest: Option<acore.Millis>, mut damaged: u64, mut stopped: bool,
+    o: ProfileOptions, ro: ReadOptions, day: acore.Day,
+) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(o.data_dir, day)?
+    defer reader.close()
+    let (trace, want, unpacker) = (trace_of(ro.filter), want_of(ro.filter), acore.Unpacker.new())
+    let before = start_of(mut reader, ro)?
+    if newest is .None { newest = newest_before(mut reader, .Profiles, before, ro)? }
+    while reader.previous_with(.Profiles, before, trace, want)? is .Some(batch) {
+        if is_too_old(batch, ro) { break }
+        if o.until is .Some(t) && std.sys.Clock.now() >= t { stopped = true; break }
+        before = batch.id
+        let ok = try {
+            aingest.read_profiles(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter, mut agg)?
+            true
+        } catch { _ => false }
+        if !ok { damaged += 1 }
+    }
+}
+
+priv fn profiles_document(o: ProfileOptions) -> (std.bytes.Bytes, u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let res = collect_profiles(o)?
+    (render_profiles_json(res), res.damaged)
+}
+
+priv fn render_profiles_json(res: ProfilesResult) -> std.bytes.Bytes {
+    let s = res.summary
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"sample_type\":")
+    std.json.push_str_with(mut out, s.sample_type, std.json.PutStrOptions {})
+    out.push_str(",\"unit\":")
+    std.json.push_str_with(mut out, s.unit, std.json.PutStrOptions {})
+    out.push_str(",\"profiles\":${s.profiles},\"samples\":${s.samples},\"total\":${s.total_value},\"functions\":[")
+    for i in 0..s.functions.len() {
+        if i > 0 { out.push_byte(',') }
+        let f = s.functions[i]
+        let self_pct = acore.profile_percent(f.self_value, s.total_value)
+        let total_pct = acore.profile_percent(f.total_value, s.total_value)
+        out.push_str("{\"name\":")
+        std.json.push_str_with(mut out, f.name, std.json.PutStrOptions {})
+        out.push_str(",\"file\":")
+        std.json.push_str_with(mut out, f.file, std.json.PutStrOptions {})
+        out.push_str(",\"line\":${f.line},\"self\":${f.self_value},\"self_percent\":")
+        push_pct(mut out, self_pct)
+        out.push_str(",\"total\":${f.total_value},\"total_percent\":")
+        push_pct(mut out, total_pct)
+        out.push_str(",\"samples\":${f.samples}}")
+    }
+    out.push_str("],\"other_self\":${s.other_self},\"other_count\":${s.other_count},\"stopped_early\":${if res.stopped { "true" } else { "false" }}")
+    if res.newest is .Some(n) { out.push_str(",\"newest_received_ms\":${n.ms}") }
+    if res.damaged > 0 { out.push_str(",\"damaged\":${res.damaged}") }
+    out.push_byte('}')
+    out
+}
+
+priv fn push_pct(mut out: std.bytes.Bytes, pct: f64) {
+    let tenths = (pct * 10.0 + 0.5).to_u64()
+    out.push_str("${tenths / 10}.${tenths % 10}")
+}
+
+priv fn fmt_profile_value(value: u64, unit: str) -> str {
+    if unit == "nanoseconds" || unit == "ns" {
+        if value >= 1_000_000_000 {
+            let ms = value / 1_000_000
+            return "${ms / 1_000}.${pad3(ms % 1_000)}s"
+        }
+        if value >= 1_000_000 {
+            let tenths = (value + 50_000) / 100_000
+            return "${tenths / 10}.${tenths % 10}ms"
+        }
+        if value >= 1_000 {
+            let tenths = (value + 50) / 100
+            return "${tenths / 10}.${tenths % 10}us"
+        }
+        return "${value}ns"
+    }
+    if unit == "microseconds" || unit == "us" { return "${value}us" }
+    if unit == "milliseconds" || unit == "ms" { return "${value}ms" }
+    if unit == "bytes" {
+        if value >= 1_048_576 { return "${value / 1_048_576}.${(value % 1_048_576) * 10 / 1_048_576}MiB" }
+        if value >= 1_024 { return "${value / 1_024}.${(value % 1_024) * 10 / 1_024}KiB" }
+        return "${value}B"
+    }
+    "${value}"
+}
+
+priv fn pad3(n: u64) -> str {
+    if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _ in 0..(width - s.len()) { out.push_byte(' ') }
+    out.push_str(s)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn fmt_pct_col(pct: f64) -> str {
+    let tenths = (pct * 10.0 + 0.5).to_u64()
+    pad_left("${tenths / 10}.${tenths % 10}%", 6)
+}
+
+priv fn render_profiles_text(res: ProfilesResult) -> str {
+    let s = res.summary
+    if s.samples == 0 {
+        return if res.damaged > 0 { "no matching profiles (${res.damaged} unreadable batches)" } else { "no matching profiles" }
+    }
+    let out = std.bytes.Bytes.new()
+    let kind = if s.sample_type.is_empty() { "profile" } else { plain(s.sample_type) }
+    let unit_label = if s.unit.is_empty() { "" } else { " (${plain(s.unit)})" }
+    out.push_str("$kind$unit_label: ${fmt_profile_value(s.total_value, s.unit)} across ${s.profiles} profiles, ${s.samples} samples\n")
+    out.push_str("  SELF  SELF TIME   TOTAL TOTAL TIME  FUNCTION\n")
+    for f in s.functions {
+        let sp = fmt_pct_col(acore.profile_percent(f.self_value, s.total_value))
+        let sv = pad_left(fmt_profile_value(f.self_value, s.unit), 10)
+        let tp = fmt_pct_col(acore.profile_percent(f.total_value, s.total_value))
+        let tv = pad_left(fmt_profile_value(f.total_value, s.unit), 10)
+        let loc = if f.file.is_empty() { "" } else if f.line > 0 { "  (${plain(f.file)}:${f.line})" } else { "  (${plain(f.file)})" }
+        out.push_str("$sp $sv  $tp $tv  ${plain(f.name)}$loc\n")
+    }
+    if s.other_count > 0 {
+        out.push_str("... and ${s.other_count} other samples (${fmt_profile_value(s.other_self, s.unit)} self)\n")
+    }
+    if res.stopped { out.push_str("(stopped early; narrow the time range)\n") }
+    if res.damaged > 0 { out.push_str("(${res.damaged} unreadable batches skipped)\n") }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn profiles_command(args: [str], json: bool) -> u8 needs { std.sys.Host } {
+    for a in args { if a == "--help" { say(PROFILES_HELP.trim_end()); return 0 } }
+    let o = try { parse_profiles(args, wall_now())? } catch {
+        e => { std.sys.Stdio.eprintln("devour profiles: ${e.message}\nRun `devour profiles --help`."); return 2 }
+    }
+    if no_folder("profiles", o.data_dir) { return 1 }
+    let res = try { collect_profiles(o)? } catch {
+        e => { std.sys.Stdio.eprintln("devour profiles: ${e.message()}"); return 1 }
+    }
+    if json {
+        say(std.text.from_utf8_lossy(render_profiles_json(res)))
+    } else {
+        say(render_profiles_text(res).trim_end())
+    }
+    if res.damaged > 0 { 1 } else { 0 }
+}

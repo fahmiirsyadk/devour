@@ -1,0 +1,80 @@
+namespace devour.tests
+
+priv fn spread_point(at_ms: u64, start: u64, bounds: Vec<u64>, counts: Vec<u64>, delta: bool) -> str {
+    let (sum, all): (u64, Vec<str>) = (0, [])
+    for n in counts { sum += n; all.push("\"$n\"") }
+    group("shop", "Metrics", "metrics", "{\"name\":\"took\",\"histogram\":{\"aggregationTemporality\":${if delta { 1u64 } else { 2 }},\"dataPoints\":[{\"startTimeUnixNano\":\"$start\",\"timeUnixNano\":\"${at_ms * 1_000_000}\",\"count\":\"$sum\",\"sum\":1,\"explicitBounds\":[${std.text.join(["$b" for b in bounds], ",")}],\"bucketCounts\":[${std.text.join(all, ",")}]}]}}")
+}
+
+test "W12: the percentile of what came between two points, against the values" {
+    provide { std.sys.Host } {
+        let broken: u64 = 0
+        for seed in 0u64..30 {
+            let tmp = std.r#test.TempDir.with_prefix("devour-percentile")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let r = std.rand.seeded(seed)
+            let delta = seed % 2 == 0
+            let bounds: Vec<u64> = [10, 50, 100, 500]
+            let f = devour.Follower.new(alerts("{\"name\":\"a\",\"metric\":\"took\",\"percentile\":95,\"above\":100,\"within_seconds\":60}")?)
+            let running: Vec<u64> = [0, 0, 0, 0, 0]
+            let t = 3 * DAY + 1_000_000
+            let (start, last): (u64, Option<Option<Option<str>>>) = (1, .None)
+            for k in 0u64..12 {
+                let at = t + k * 5_000
+                if !delta && r.below(6) == 0 { running = [0, 0, 0, 0, 0]; start += 1; last = .None }
+                let (values, counts): (Vec<u64>, Vec<u64>) = ([], [0, 0, 0, 0, 0])
+                for _ in 0..r.below(30) {
+                    let v = if r.below(12) == 0 { 101 + r.below(500) } else { r.below(100) }
+                    values.push(v)
+                    let i: u64 = 0
+                    while i < 4 && v > bounds[i] { i += 1 }
+                    counts[i] += 1
+                    running[i] += 1
+                }
+                let got = verdict(mut f, tmp.path(), at, [stored(at, .Metrics, spread_point(at, start, bounds, if delta { counts } else { running }, delta))])?
+                let first = !delta && last.is_none()
+                last = .Some(.None)
+                if values.is_empty() || first { continue }
+                values.sort()
+                let right = values[std.num.max((values.len() * 95 + 99) / 100, 1) - 1]
+                let want = right > 100
+                if want { broken += 1 }
+                if (got is .Some(.Some(_))) != want { std.test.fail_msg("seed $seed, step $k: p95 is $right, and it said ${std.text.show(got)}"); return }
+                if got is .Some(.Some(why)) { assert why.starts_with("p95 ") && why.contains("above 100 (shop)") }
+            }
+        }
+        assert broken > 30
+    }
+}
+
+priv fn spread_at(bounds: Vec<f64>, counts: Vec<u64>, at: u64) -> aingest.PointEntry { aingest.PointEntry { kind: .ExponentialHistogram, temporality: .Cumulative, start_ns: 1, time_ns: at, bounds: bounds.clone(), counts: counts.clone() } }
+
+priv fn two_sums(at: u64, service: str, failed: str, asked: str, host: str) -> Vec<acore.Batch> { [stored(at, .Metrics, one_point(service, "failed", true, at, failed, host)), stored(at, .Metrics, one_point(service, "asked", true, at, asked, host))] }
+
+test "W12: buckets that appear, a new scale, and nothing between two points" {
+    let a = spread_at([0.0, 1.0, 2.0], [0, 5, 5, 0], 10)
+    assert devour.percentile_since(.None, a, 0.5) is .None && devour.percentile_since(.Some(a.clone()), a, 0.5) is .None
+    assert devour.percentile_since(.Some(a.clone()), spread_at([0.0, 1.0, 2.0, 4.0], [0, 5, 5, 3, 0], 20), 0.5) == .Some(4.0)
+    assert devour.percentile_since(.Some(a.clone()), spread_at([0.0, 1.0, 2.0], [0, 5, 5, 0], 20), 0.5) is .None
+    assert devour.percentile_since(.Some(a.clone()), spread_at([0.0, 2.0], [0, 12, 0], 20), 0.5) is .None
+    assert devour.percentile_since(.Some(a.clone()), spread_at([0.0, 1.0, 2.0], [0, 4, 9, 0], 20), 0.5) is .None
+    assert devour.percentile_since(.Some(a.clone()), spread_at([0.0, 1.0, 2.0], [0, 5, 5, 2], 20), 0.5) == .Some(2.0)
+}
+
+test "W13: a share of two metrics for each service" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-share")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let f = devour.Follower.new(alerts("{\"name\":\"a\",\"metric\":\"failed\",\"divided_by\":\"asked\",\"above\":0.1,\"within_seconds\":60}")?)
+        let t = 3 * DAY + 1_000_000
+        assert verdict(mut f, dir, t, two_sums(t, "shop", "0", "0", "a"))? is .None
+        assert verdict(mut f, dir, t + 10_000, two_sums(t + 10_000, "shop", "5", "100", "a"))? == .Some(.None)
+        let _ = verdict(mut f, dir, t + 12_000, two_sums(t + 12_000, "shop", "0", "0", "b"))?
+        assert verdict(mut f, dir, t + 22_000, two_sums(t + 22_000, "shop", "30", "100", "b"))? == .Some(.Some("0.175 above 0.1 (shop, failed / asked)"))
+        assert verdict(mut f, dir, t + 90_000, [])? is .None
+        let g = devour.Follower.new(alerts("{\"name\":\"a\",\"metric\":\"nothing\",\"divided_by\":\"asked\",\"above\":0.1,\"within_seconds\":60},{\"name\":\"b\",\"metric\":\"failed\",\"above\":1,\"within_seconds\":60}")?)
+        assert verdict(mut g, dir, t + 22_000, [])? == .Some(.None)
+        assert g.judge(1, acore.Millis { ms: t + 22_000 }, false).0 is .Some(.Some(why)) && why.starts_with("3/s above 1 (shop")
+    }
+}

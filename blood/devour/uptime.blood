@@ -75,7 +75,8 @@ An alert looks at stored data. On logs: at_least so many in the last within_seco
 with the severity or higher, from the service, with the text of contains. An alert of any kind
 can have an environment, and then looks only at data of that one. On a metric: above
 or below a number, for any of its series; a sum that only grows counts per second, and a
-histogram is its average. Without data an alert stays as it is, or fires with
+histogram is its average, or its percentile (such as 95). divided_by names another metric, and
+then the number is their share. Without data an alert stays as it is, or fires with
 alert_without_data. On requests: p50_ms, p95_ms, p99_ms, failed_percent or per_second, above
 or below a number, for the service or for any of them, if there were at_least (10) in that
 time. On errors: new ones, and those that came back (see `devour errors --help`). It looks every_seconds (10), fires after fail_after (1) and is
@@ -88,9 +89,11 @@ network needs allow_private_addresses. See the numbers with `devour metrics`.
 notify lists who is told, up to 10. The types json, slack, discord and teams need a url. An email
 is only sent over TLS: from the start with port 465, otherwise with STARTTLS; \"tls\" can be
 implicit, starttls, or off for a server in a private network without a password. Give a \"name\"
-to each if there are two of one type. The older \"webhook\": { \"url\": .., \"format\": .. } still works.
+to each if there are two of one type. quiet_hours, a list of from and until (HH:MM in UTC), holds
+notices back each day, for all of them or inside one of them. The older \"webhook\": { \"url\": .., \"format\": .. } still works.
 
-There can be any of checks, alerts and scrape. Keep the file private: it holds secrets.
+There can be any of checks, alerts and scrape. Keep the file private: it holds secrets. A changed
+file holds within 5 seconds, without a restart.
 "
 
 /// How a check stands. After three missed turns nothing is known any more.
@@ -198,6 +201,7 @@ priv fn uptime_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sy
     }
     if pause.is_some() && resume.is_some() { return bad_uptime("pause and resume do not go together") }
     if pause.is_some() != long.is_some() { return bad_uptime(if long.is_some() { "--for needs --pause or --pause-all" } else { "a pause needs --for, such as --for 2h" }) }
+    if no_folder("uptime", data_dir) { return 1 }
     if pause.is_some() || resume.is_some() { return try { change_pauses(data_dir, pause, resume, long ?? 0)? } catch { e => { std.sys.Stdio.eprintln("devour uptime: ${e.message()}"); 1 } } }
     try { show_uptime(data_dir, limit, json)? } catch { e => { std.sys.Stdio.eprintln("devour uptime: ${e.message()}"); 1 } }
 }

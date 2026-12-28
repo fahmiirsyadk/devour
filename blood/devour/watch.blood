@@ -21,12 +21,13 @@ priv enum Event {
 priv const MAX_BEATS: u64 = 200
 
 /// One report of a job.
-priv struct Beat { priv index: u64, priv at: acore.Millis, priv failed: bool }
+priv struct Beat { priv id: str, priv at: acore.Millis, priv failed: bool }
 
 /// Shared by the tasks of one server.
 pub struct Watch {
     /// The ids of the heartbeats, and which targets they are.
     priv ids: Vec<(str, u64)>,
+    priv heard: std.sync.Mutex<Vec<str>>,
     priv beats: std.sync.Mutex<Vec<Beat>>,
     /// Once: when each target was last judged before this start.
     priv remembered: std.sync.Channel<Vec<Option<acore.Millis>>>,
@@ -51,9 +52,16 @@ pub fn Watch.hearing(config: awatch.Config) -> Watch {
     Watch.of(ids)
 }
 
+fn Watch.hear(w: Watch, config: awatch.Config) {
+    let ids: Vec<str> = []
+    for t in config.targets { if t.what is .Heartbeat { id, .. } { ids.push(id.clone()) } }
+    w.heard.with { mut all => all = ids.clone() }
+}
+
 priv fn Watch.of(move ids: Vec<(str, u64)>) -> Watch {
+    let names = [id.clone() for (id, _) in ids]
     Watch {
-        ids, beats: std.sync.Mutex.new<Vec<Beat>>([]), remembered: std.sync.Channel.new<Vec<Option<acore.Millis>>>(1),
+        ids, heard: std.sync.Mutex.new<Vec<str>>(names), beats: std.sync.Mutex.new<Vec<Beat>>([]), remembered: std.sync.Channel.new<Vec<Option<acore.Millis>>>(1),
         events: std.sync.Channel.new<Event>(2 * (acore.MAX_CHECKS + acore.MAX_ALERTS)), outbox: std.sync.Channel.new<acore.Notice>(awatch.MAX_DESTINATIONS + 1),
         quit: std.sync.WaitFlag.new(), done: std.sync.WaitFlag.new(), storing_since: std.sync.Mutex.new<Option<u64>>(.None),
     }
@@ -61,7 +69,8 @@ priv fn Watch.of(move ids: Vec<(str, u64)>) -> Watch {
 
 /// Only when no other task uses it any more.
 pub fn Watch.release(move w: Watch) {
-    let Watch { events, outbox, quit, done, storing_since, beats, remembered, .. } = move w
+    let Watch { events, outbox, quit, done, storing_since, beats, heard, remembered, .. } = move w
+    let _ = std.sync.Mutex.into_inner(move heard)
     let _ = std.sync.Mutex.into_inner(move beats)
     std.sync.Channel.release(move remembered)
     std.sync.Channel.release(move events)
@@ -95,16 +104,14 @@ priv fn wall_now() -> acore.Millis needs { std.sys.Clock } {
 
 /// A job reported (U13). Any thread may call it.
 pub fn Watch.beat(w: Watch, id: str, failed: bool, at: acore.Millis) -> aingest.Heard {
-    for (known, index) in w.ids {
-        if known != id { continue }
-        let room = w.beats.with { mut all => if all.len() >= MAX_BEATS { false } else { all.push(Beat { index, at, failed }); true } }
-        return if room { .Taken } else { .Full }
-    }
-    .Unknown
+    let known = w.heard.with { mut all => all.contains(id) }
+    if !known { return .Unknown }
+    let room = w.beats.with { mut all => if all.len() >= MAX_BEATS { false } else { all.push(Beat { id: id.clone(), at, failed }); true } }
+    if room { .Taken } else { .Full }
 }
 
 /// Judges the reports of jobs, and those that are late (U11, U12).
-priv fn Watch.judge_beats(w: Watch, config: awatch.Config) needs { std.sys.Clock } {
+priv fn Watch.judge_beats(w: Watch, o: Watch, config: awatch.Config) needs { std.sys.Clock } {
     if w.ids.is_empty() { return }
     let last = try { w.remembered.recv()? } catch { _ => return }
     let pulses: Vec<acore.Pulse> = []
@@ -117,11 +124,13 @@ priv fn Watch.judge_beats(w: Watch, config: awatch.Config) needs { std.sys.Clock
     loop {
         // What was accepted before the server stopped is still judged.
         let stopping = w.quit.wait_timeout(1_000_000_000)
-        let heard = w.beats.with { mut all => std.mem.replace<Vec<Beat>>(mut all, []) }
+        let heard = o.beats.with { mut all => std.mem.replace<Vec<Beat>>(mut all, []) }
         let now = std.sys.Clock.now() / 1_000_000
         for b in heard {
-            for n in 0..w.ids.len() { if w.ids[n].1 == b.index { pulses[n].beat(now) } }
-            let seen = acore.Observation { index: b.index, at: b.at, took_ms: 0, failure: if b.failed { .Some("the job reported a failure") } else { .None } }
+            let index: Option<u64> = .None
+            for n in 0..w.ids.len() { if w.ids[n].0 == b.id { pulses[n].beat(now); index = .Some(w.ids[n].1) } }
+            let .Some(i) = index else { continue }
+            let seen = acore.Observation { index: i, at: b.at, took_ms: 0, failure: if b.failed { .Some("the job reported a failure") } else { .None } }
             if w.events.send(.Saw(seen)).is_err() { return }
         }
         if stopping { return }
@@ -136,13 +145,15 @@ priv fn Watch.judge_beats(w: Watch, config: awatch.Config) needs { std.sys.Clock
 /// Runs until `Watch.stop`. First tells `opened` whether what was stored could be
 /// read: `None`, or what is wrong. Then nothing is checked, because an incident that
 /// is open would be reported again (E5).
-pub fn Watch.run(w: Watch, config: awatch.Config, data_dir: str, opened: std.sync.Channel<Option<str>>) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn Watch.run(w: Watch, config: awatch.Config, data_dir: str, opened: std.sync.Channel<Option<str>>) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { w.run_for(w, config, data_dir, opened) }
+
+fn Watch.run_for(w: Watch, o: Watch, config: awatch.Config, data_dir: str, opened: std.sync.Channel<Option<str>>) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
-        let recording = fork { w.record(config, data_dir, opened) }
+        let recording = fork { w.record(o, config, data_dir, opened) }
         let sending = fork { w.send_all(config, 0) }
         let following = fork { w.follow_pauses(config, data_dir) }
         let judging = fork { w.judge_all(config, data_dir) }
-        let hearing = fork { w.judge_beats(config) }
+        let hearing = fork { w.judge_beats(o, config) }
         w.look_all(config, 0)
         judging.join_ok()
         following.join_ok()
@@ -243,14 +254,19 @@ priv fn Watch.follow_pauses(w: Watch, config: awatch.Config, data_dir: str) need
                 continue
             }
         }
-        let now = wall_now()
-        let holding = [p.clone() for p in found if now.ms >= p.from.ms && now.ms < p.until.ms]
-        for q in config.quiet_hours { if q.active_pause(now) is .Some(p) { holding.push(p) } }
+        let holding = holding_at(config, found, wall_now())
         let names = std.text.show(holding)
         if names == before { continue }
         before = names
         if w.events.send(.Pauses(holding)).is_err() { return }
     }
+}
+
+priv fn holding_at(config: awatch.Config, found: Vec<acore.Pause>, now: acore.Millis) -> Vec<acore.Pause> {
+    let holding = [p.clone() for p in found if now.ms >= p.from.ms && now.ms < p.until.ms]
+    for q in config.quiet_hours { if q.active_pause(now) is .Some(p) { holding.push(p) } }
+    for d in config.destinations { for q in d.quiet_hours { if q.active_pause(now) is .Some(p) { holding.push(acore.Pause { to: .Some(d.name.clone()), ..p }) } } }
+    holding
 }
 
 priv fn read_pauses(data_dir: str) -> Vec<acore.Pause> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
@@ -260,7 +276,7 @@ priv fn read_pauses(data_dir: str) -> Vec<acore.Pause> needs { std.sys.Fs, std.s
 }
 
 /// Owns the book and the database.
-priv fn Watch.record(w: Watch, config: awatch.Config, data_dir: str, opened: std.sync.Channel<Option<str>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn Watch.record(w: Watch, o: Watch, config: awatch.Config, data_dir: str, opened: std.sync.Channel<Option<str>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let store = match move (try astore.UptimeStore.open(data_dir)) {
         .Ok(s) => move s
         .Err(e) => { let _ = opened.try_send(.Some(e.message())); return }
@@ -278,14 +294,16 @@ priv fn Watch.record(w: Watch, config: awatch.Config, data_dir: str, opened: std
     let book = acore.UptimeBook.new([c.clone() for c in config.checks], remembered, notices)
     book.tell_to([d.name.clone() for d in config.destinations])
     // Known before the first notice goes out.
-    match (try read_pauses(data_dir)) { .Ok(all) => book.pause(all.clone(), wall_now()), .Err(e) => std.sys.Stdio.eprintln("uptime: ${e.message()}; nothing is paused") }
+    let asked = match (try read_pauses(data_dir)) { .Ok(all) => all.clone(), .Err(e) => { std.sys.Stdio.eprintln("uptime: ${e.message()}; only quiet hours hold"); Vec.new<acore.Pause>() } }
+    let start = wall_now()
+    book.pause(holding_at(config, asked, start), start)
     // The destinations that have something to send.
     let busy: Vec<str> = []
     let trouble = false
     loop {
         // Stored before it is sent, so that a restart does not find it anew.
         book.release(wall_now())
-        let problem = w.keep(mut store, mut book)
+        let problem = o.keep(mut store, mut book)
         if problem is .Some(text) && !trouble { std.sys.Stdio.eprintln("uptime: $text; going on without storing") }
         if problem is .None && trouble { std.sys.Stdio.eprintln("uptime: storing again") }
         trouble = problem.is_some()
@@ -309,7 +327,7 @@ priv fn Watch.record(w: Watch, config: awatch.Config, data_dir: str, opened: std
                     busy = [b.clone() for b in busy if b != notice.to]
                 }
                 .Pauses(all) => {
-                    for p in all { std.sys.Stdio.eprintln("uptime: notices about ${plain(p.check.clone() ?? "everything")} are paused until ${awatch.time_text(p.until)}") }
+                    for p in all { std.sys.Stdio.eprintln("uptime: notices about ${plain(p.check.clone() ?? "everything")}${if p.to is .Some(d) { " to ${plain(d)}" } else { "" }} are paused until ${awatch.time_text(p.until)}") }
                     if all.is_empty() { std.sys.Stdio.eprintln("uptime: nothing is paused any more") }
                     book.pause(all, wall_now())
                 }

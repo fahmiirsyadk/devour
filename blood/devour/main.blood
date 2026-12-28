@@ -93,24 +93,20 @@ priv fn serve_more(helpers: aingest.Helpers, queue: IngestQueue, watch: Watch) -
     served.is_ok()
 }
 
-priv fn check_uptime(watch: Watch, config: Option<awatch.Config>, data_dir: str, opened: std.sync.Channel<Option<str>>) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    let .Some(c) = config else { let _ = opened.try_send(.None); watch.finish(); return }
-    watch.run(c, data_dir, opened)
-}
-
-priv fn read_uptime(file: str) -> awatch.Config needs { std.sys.Fs } fails { Failed } {
-    let data = try { std.sys.Fs.read(file)? } catch { e => fail Failed { message: io_text(e) } }
-    try { awatch.Config.parse(data)? } catch { e => fail Failed { message: "$file: ${e.message}" } }
+priv fn check_uptime(watch: Watch, settings: Option<Settings>, data_dir: str, opened: std.sync.Channel<Option<str>>, queue: IngestQueue, pages: Pages) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(s) = settings else { let _ = opened.try_send(.None); watch.finish(); return }
+    watch.keep_watching(s, data_dir, opened, queue, pages)
 }
 
 /// Returns the exit code.
-priv fn run(options: Options, uptime: Option<awatch.Config>) -> u8 needs { http.Client, std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Failed } {
+priv fn run(options: Options, settings: Option<Settings>) -> u8 needs { http.Client, std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Failed } {
     let queue = IngestQueue.within(options.queue, options.overflow, options.room) ?? { fail Failed { message: "queue" } }
     defer queue.release()
     let writer = Writer.new(options.batch) ?? { fail Failed { message: "batch" } }
     defer writer.release()
     let opened = std.sync.Channel.new<Option<str>>(1)
     defer std.sync.Channel.release(move opened)
+    let uptime: Option<awatch.Config> = if settings is .Some(s) { .Some(s.config.clone()) } else { .None }
     let watch = if uptime is .Some(c) { Watch.hearing(c) } else { Watch.new() }
     defer watch.release()
     let watch_opened = std.sync.Channel.new<Option<str>>(1)
@@ -118,16 +114,15 @@ priv fn run(options: Options, uptime: Option<awatch.Config>) -> u8 needs { http.
     let over = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move over)
     // Before the other tasks start: they inherit how signals are handled.
-    let server = try { aingest.Server.bind(options.server)? } catch { e => fail Failed { message: "listen: ${io_text(e)}" } }
+    let server = try { aingest.Server.bind(options.server)? } catch { e => fail Failed { message: "listen: ${io_text(e)}${if e.kind is .Other { code } && code == std.os.EADDRINUSE { ". Run `devour doctor` to see whether that is Devour, or choose another address with --listen" } else { "" }}" } }
     let addresses = server.addresses()
     scope {
         let writing = fork { write_all(writer, queue, options.data_dir, options.retention_days, opened) }
-        let checking = fork { check_uptime(watch, uptime, options.data_dir, watch_opened) }
+        let pages = Pages { limit: options.server.max_body(), hide: options.server.masks(), secret_names: options.server.secret_names() }
+        let checking = fork { check_uptime(watch, settings, options.data_dir, watch_opened, queue, pages) }
         let watching = fork { report_health(writer, watch, options.write_timeout_ms, over) }
-        let sources: Vec<awatch.Source> = if uptime is .Some(c) { c.sources.clone() } else { [] }
         let grouping = fork { watch.group_errors(options.data_dir) }
         let secret_names = options.server.secret_names()
-        let scraping = fork { watch.scrape_all(sources, queue, options.server.max_body(), options.server.masks(), secret_names) }
         let hosting = fork { watch.collect_host(options.host_metrics_s, queue, options.server.max_body(), options.server.masks(), secret_names) }
         let code: u8 = 1
         let problem = opened.recv() ?? .Some("the writer did not start")
@@ -169,7 +164,6 @@ priv fn run(options: Options, uptime: Option<awatch.Config>) -> u8 needs { http.
         writing.join_ok()
         watching.join_ok()
         checking.join_ok()
-        scraping.join_ok()
         hosting.join_ok()
         grouping.join_ok()
         code
@@ -181,11 +175,11 @@ priv fn serve(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.L
     let options = try { Options.parse(args)? } catch {
         e => { std.sys.Stdio.eprintln("devour serve: ${e.message}\nRun `devour serve --help`."); return 2 }
     }
-    let uptime: Option<awatch.Config> = .None
+    let uptime: Option<Settings> = .None
     if options.uptime is .Some(file) {
-        uptime = try { .Some(read_uptime(file)?) } catch { e => { std.sys.Stdio.eprintln("devour serve: ${e.message}"); return 2 } }
+        uptime = try { .Some(Settings.read(file)?) } catch { e => { std.sys.Stdio.eprintln("devour serve: ${e.message}"); return 2 } }
     }
-    let private = uptime is .Some(c) && c.allow_private
+    let private = uptime is .Some(s) && s.config.allow_private
     // Out here, because a task cannot make layers that use the system.
     provide { http.DnsLookup } {
         provide { http.Client.Reactor(awatch.client_config(private)) } {
@@ -208,6 +202,7 @@ priv fn key(json: bool) -> u8 needs { std.sys.Host } {
         say("key  : $key")
         say("hash : $hash")
         say("Give the key to your applications: OTEL_EXPORTER_OTLP_HEADERS=\"authorization=Bearer%20<key>\"")
+        say("In a Sentry SDK it is part of the DSN: http://<key>@<host>:4318/1")
         say("Give the hash to the server: devour serve --ingest-key-hash <hash>")
     }
     0
@@ -226,22 +221,42 @@ COMMANDS:
   spans     show stored spans (see `devour spans --help`)
   export    stream one day of logs/spans as NDJSON (see `devour export --help`)
   metrics   show stored metrics (see `devour metrics --help`)
+  profiles  show functions using the most CPU from OTLP profiles (see `devour profiles --help`)
   errors    show errors in groups, and mark them (see `devour errors --help`)
   uptime    show uptime checks and incidents (see `devour uptime --help`)
   slo       evaluate SLOs and error budgets (see `devour slo --help`)
   tui       show it all live in the terminal (see `devour tui --help`)
   web       read-only HTTP JSON API (see `devour web --help`)
   mcp       let AI agents search the data (see `devour mcp --help`)
+  guide     how to set it all up, for agents and people
+  doctor    look whether data arrives, and what to do if not (see `devour doctor --help`)
   update    replace this program with the newest release (see `devour update --help`)
   key       create an ingest key and its hash
   version   print version
-  help      this text"
+  help      this text, and with a command that of the command"
+
+priv const KEY_HELP: str = "Make a random ingest key and its hash.
+
+USAGE: devour key [--json]
+
+Give the key to your applications, and the hash to `devour serve --ingest-key-hash <hash>`."
+
+pub fn asked(args: Vec<str>) -> Vec<str> {
+    if args.is_empty() { return ["help"] }
+    let first = match args[0] { "--help" | "-h" => return ["help"], "--version" => "version", _ => args[0].clone() }
+    if args.len() > 1 && first == "help" && !args[1].starts_with("-") { return [args[1].clone(), "--help"] }
+    if args.len() == 2 && args[1] == "-h" { return [first, "--help"] }
+    let out: Vec<str> = [first]
+    for i in 1..args.len() { out.push(args[i].clone()) }
+    out
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
-        let args = std.os.args()
+        let args = asked(std.os.args())
         let json = args.contains("--json")
-        let command = if args.len() > 0 { args[0].clone() } else { "help" }
+        let command = args[0].clone()
+        let help = args.contains("--help")
         match command {
             "serve" => serve(args.view_of()[1..]),
             "services" => services_command(args.view_of()[1..], json),
@@ -252,6 +267,7 @@ pub fn main() -> u8 {
             "spans" => read_command(.Spans, args.view_of()[1..], json),
             "export" => export_command(args.view_of()[1..]),
             "metrics" => read_command(.Metrics, args.view_of()[1..], json),
+            "profiles" => profiles_command(args.view_of()[1..], json),
             "errors" => errors_command(args.view_of()[1..], json),
             "uptime" => uptime_command(args.view_of()[1..], json),
             "slo" => slo_command(args.view_of()[1..], json),
@@ -259,10 +275,13 @@ pub fn main() -> u8 {
             "web" => web_command(args.view_of()[1..]),
             "update" => update_command(args.view_of()[1..]),
             "mcp" => mcp_command(args.view_of()[1..]),
-            "key" => key(json),
+            "guide" => { say(if help { GUIDE_HELP } else { GUIDE.trim_end() }); 0 }
+            "doctor" => doctor_command(args.view_of()[1..], json),
+            "key" => if help { say(KEY_HELP); 0 } else { key(json) },
+            "version" if help => { say("Print the version.\n\nUSAGE: devour version [--json]"); 0 }
             "version" => { say(if json { "{\"name\":\"devour\",\"version\":\"$VERSION\"}" } else { "devour $VERSION" }); 0 }
             "help" => { say("devour $VERSION: lightweight observability and uptime monitoring\n$HELP"); 0 }
-            _ => { std.sys.Stdio.eprintln("devour: unknown command `$command`. Run `devour help`."); 2 }
+            _ => { std.sys.Stdio.eprintln("devour: unknown command `$command`. Run `devour help`, or `devour guide` to set it up."); 2 }
         }
     }
 }

@@ -5,7 +5,7 @@ namespace checks
 /// A request to `pay` that failed because of this, or went well.
 priv fn paid(ms: u64, trace: u64, failed: str) -> str {
     let id = "${std.text.repeat("0", 32)}$trace"
-    let event = if failed == "" { "" } else { ",\"events\":[{\"name\":\"exception\",\"attributes\":[${attribute("exception.type", "BankTimeout")},${attribute("exception.message", failed)}]}]" }
+    let event = if failed == "" { "" } else { ",\"events\":[{\"name\":\"exception\",\"attributes\":[${attribute("exception.type", "BankTimeout")},${attribute("exception.message", failed)},${attribute("exception.stacktrace", "BankTimeout\n\tat bank.ask(bank.go:$trace)")}]}]" }
     spans("pay", ["{\"traceId\":\"${id[id.len() - 32..id.len()]}\",\"spanId\":\"00f067aa0ba902b7\",\"name\":\"charge\",\"kind\":2,\"startTimeUnixNano\":\"1000000000\",\"endTimeUnixNano\":\"${1_000_000_000 + ms * 1_000_000}\",\"status\":{\"code\":${if failed == "" { "1" } else { "2" }}}$event}"])
 }
 
@@ -28,6 +28,13 @@ priv fn group_is(program: str, folder: str, kind: str, count: u64, state: str) -
     ""
 }
 
+priv fn all_ids(all: Vec<std.json.Value>) -> Vec<str> { [text_at(g, "id") for g in all] }
+
+priv fn attribute_of(one: std.json.Value, key: str) -> str {
+    for a in items_at(one, "last_event.attributes") { if text_at(a, "key") == key { return text_at(a, "value") } }
+    ""
+}
+
 priv fn mark(program: str, folder: str, option: str, id: str, want: str) needs { std.sys.Process } fails { Failed } {
     let r = run(program, ["errors", option.clone(), id[0..8].clone(), "--data-dir", folder.clone()], .None)?
     must(r.code == 0 && r.out.contains(want), "K5: $option: ${r.out}${r.err}")?
@@ -37,7 +44,7 @@ priv fn life(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) nee
     let (folder, file) = ("$root/errors", "$root/errors.json")
     std.sys.Fs.write(file, std.bytes.of_str("{\"alerts\":[{\"name\":\"new errors\",\"errors\":\"new\",\"within_seconds\":10,\"every_seconds\":1},{\"name\":\"slow\",\"requests\":\"p95_ms\",\"above\":500,\"at_least\":5,\"within_seconds\":10,\"every_seconds\":1}],\"webhook\":{\"url\":\"http://127.0.0.1:$port/\"},\"allow_private_addresses\":true}")) ?? ()
     let more: Vec<str> = ["--uptime", file.clone()]
-    must(groups(program, folder, [])?.is_empty(), "K1: errors before there is a folder")?
+    must(run(program, ["errors", "--json", "--data-dir", folder.clone()], .None)?.code == 1, "J2: errors before there is a folder")?
     let sent: u64 = 0
     let id = ""
     // Killed again and again while it counts (K3).
@@ -76,6 +83,10 @@ priv fn life(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) nee
         let one = parsed(run(program, ["errors", id.clone(), "--json", "--data-dir", folder.clone()], .None)?.out)?
         must(text_at(one, "last_trace_id").ends_with("77777") && items_at(one, "hours").len() >= 1, "K4: ${std.text.show(one)}")?
         mark(program, folder, "--reopen", id, "open again")?
+        let stack = "BankTimeout\n\tat bank.ask(bank.go:77777)"
+        must(attribute_of(one, "exception.stacktrace") == stack && text_at(one, "last_event.name") == "charge", "K8: ${std.text.show(one)}")?
+        let text = run(program, ["errors", id[0..8].clone(), "--data-dir", folder.clone()], .None)?.out
+        must(text.contains("LAST EVENT  ") && text.contains("\n      at bank.ask(bank.go:77777)\n"), "K8: $text")?
         // W9
         for i in 0u64..6 { s.send("/v1/traces", paid(900, 80_000 + i, ""))? }
         let got = hook_has(hook, 5, 4_000)?
@@ -85,6 +96,14 @@ priv fn life(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) nee
         must(hook_count(hook) == 5, "W3: resolved by silence")?
         for i in 0u64..6 { s.send("/v1/traces", paid(20, 90_000 + i, ""))? }
         must(text_at(parsed(hook_has(hook, 6, 4_000)?[5])?, "event") == "resolved", "W9: not resolved")?
+        let trace = "\"contexts\":{\"trace\":{\"trace_id\":\"0af7651916cd43dd8448eb211c80319c\",\"span_id\":\"b7ad6b7169203331\",\"op\":\"http.server\",\"status\":\"internal_error\"}}"
+        s.send("/api/1/envelope/", "{}\n{\"type\":\"transaction\"}\n{\"type\":\"transaction\",\"transaction\":\"POST /till\",\"release\":\"till@2\",\"start_timestamp\":1,\"timestamp\":2,$trace}")?
+        s.send("/api/1/envelope/", "{}\n{\"type\":\"event\"}\n{\"release\":\"till@2\",\"exception\":[{\"type\":\"TillError\",\"value\":\"empty\",\"stacktrace\":{\"frames\":[{\"function\":\"a\",\"filename\":\"a.js\",\"in_app\":false},{\"function\":\"b\",\"filename\":\"b.js\",\"in_app\":false},{\"function\":\"own\",\"filename\":\"own.js\"}]}}],$trace}")?
+        let till = group_is(program, folder, "TillError", 1, "new")?
+        must(all_ids(groups(program, folder, ["--service", "till"])?) == [till.clone()], "H22: one failure is more than one group")?
+        must(run(program, ["spans", "--errors", "yes", "--service", "till", "--data-dir", folder.clone()], .None)?.out.contains("POST /till"), "H22: the failed span is gone")?
+        let (text, whole) = (run(program, ["errors", till.clone(), "--data-dir", folder.clone()], .None)?.out, run(program, ["errors", till, "--json", "--data-dir", folder.clone()], .None)?.out)
+        must(text.contains("at own (own.js)\n      … 2 frames in libraries") && !text.contains("a.js") && !text.contains("\nmessage") && whole.contains("at a (a.js) [library]"), "T21: $text")?
     }
     s.end()?
     // The same in the terminal and for agents.
@@ -102,6 +121,7 @@ priv fn life(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) nee
         let _ = t.until("only this one") { l => any_has(l, "BankTimeout: no answer") && !any_has(l, "queue 0") }?
         t.keys("\r")
         let _ = t.sees("Enter: whole trace")?
+        let _ = t.sees("at bank.ask(bank.go:77777)")?
         t.keys("\r")
         let _ = t.sees("1 spans")?
     }
@@ -111,6 +131,22 @@ priv fn life(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) nee
         errdefer mcp.kill()
         let e = parsed(mcp.good("list_error_groups", "{\"service\":\"pay\"}")?)?
         must(all_at(e, "groups", "id") == [id.clone()], "list_error_groups")?
+        let want = run(program, ["errors", id.clone(), "--json", "--data-dir", folder.clone()], .None)?.out.trim_end()
+        must(mcp.good("get_error_group", "{\"id\":\"${id[0..8]}\"}")? == want, "M5: get_error_group: $want")?
+        for (arguments, why) in [("{}", "needs id"), ("{\"id\":\"--all\"}", "hexadecimal"), ("{\"id\":\"ffffffff\"}", "no group"), ("{\"id\":\"$id\",\"since\":\"x\"}", "since")] {
+            let (said, bad) = mcp.call("get_error_group", arguments)?
+            must(bad && said.contains(why), "M7: $arguments: $said")?
+        }
+        let w = web_start(program, folder)?
+        {
+            errdefer w.kill()
+            must(fetch("GET", "${w.url}/api/errors?id=${id[0..8]}", [])?.body == want, "B4: one error")?
+            for query in ["id=", "id=zz", "id=ffffffff", "id=$id&limit=3", "id=$id&id=$id", "id=$id&since=x"] {
+                let g = fetch("GET", "${w.url}/api/errors?$query", [])?
+                must(g.status == 400 && text_at(parsed(g.body)?, "error") != "", "B4: $query: ${g.status} ${g.body}")?
+            }
+        }
+        w.end()?
     }
     mcp.kill()
     let wrong: Vec<(Vec<str>, i64)> = [(["errors", "zz"], 2), (["errors", "--limit", "0"], 2), (["errors", "--resolve"], 2), (["errors", "ffffffffffffffff", "--data-dir", folder.clone()], 1)]

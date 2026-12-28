@@ -1,0 +1,73 @@
+namespace aingest
+
+priv fn said_to(config: ServerConfig, request: str) -> str needs { Intake, std.sys.Clock } {
+    let peer = open_peer(config, 0)
+    feed(mut peer, config, std.bytes.of_str(request), 1)
+    std.text.from_utf8_lossy(peer.conn.tx.view_of())
+}
+
+priv fn asking(method: str, path: str, headers: str, body: str) -> str { "$method $path HTTP/1.1\r\nhost: x\r\n${headers}content-length: ${body.len()}\r\n\r\n$body" }
+
+priv const EVENT_TEXT: str = "{}\n{\"type\":\"event\"}\n{\"message\":\"hi\"}\n{\"type\":\"check_in\"}\n{\"monitor_slug\":\"job\",\"status\":\"ok\"}"
+priv const PAGE: str = "origin: https://shop.example\r\n"
+
+priv struct Jobs { priv batches: u64 = 0, priv beats: u64 = 0 }
+
+priv layer Counting(all: view std.sync.Mutex<Jobs>): Intake {
+    fn offer(move _batch: acore.Batch) -> acore.Admit { all.with { mut j => j.batches += 1 }; .Accepted }
+    fn beat(_id: str, _failed: bool, _at: acore.Millis) -> Heard { all.with { mut j => j.beats += 1 }; .Taken }
+}
+
+test "H24 H28 C20: pages of named sites may send, and other pages may not" {
+    let base = test_config(65_536)?
+    let open = base.with_origin("https://shop.example")?
+    let closed = ServerConfig.new(std.sys.SocketAddr.localhost(0), .Some(KeyHash.of(b"key")), 65_536, 4, 100)?
+    let shared = closed.with_origin("https://shop.example")?.with_page_key(KeyHash.of(b"page"))?
+    let json = "content-type: application/json\r\n"
+    let logs = "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\"x\"}}]}]}]}"
+    let cases: Vec<(ServerConfig, str, str, bool)> = [
+        (base.clone(), asking("POST", "/api/1/envelope/", PAGE, EVENT_TEXT), "403", false),
+        (base.clone(), asking("POST", "/heartbeat/job", "origin: https://evil.example\r\n", ""), "403", false),
+        (base.clone(), asking("POST", "/v1/logs", "origin: null\r\n$json", logs), "403", false),
+        (base.clone(), asking("POST", "/v1/logs", json, logs), "200", false),
+        (base.clone(), asking("OPTIONS", "/v1/logs", PAGE, ""), "403", false),
+        (open.clone(), asking("POST", "/api/1/envelope/", PAGE, EVENT_TEXT), "200", true),
+        (open.clone(), asking("POST", "/v1/logs", "$PAGE$json", logs), "200", true),
+        (open.clone(), asking("POST", "/v1/logs", "${PAGE}content-type: text/plain\r\n", logs), "415", true),
+        (open.clone(), asking("POST", "/api/1/envelope/", "origin: https://shop.example.evil\r\n", EVENT_TEXT), "403", false),
+        (open.clone(), asking("POST", "/api/1/envelope/", "origin: http://shop.example\r\n", EVENT_TEXT), "403", false),
+        (open.clone(), asking("OPTIONS", "/v1/logs", PAGE, ""), "204", true),
+        (open.clone(), asking("OPTIONS", "/v1/logs", "origin: https://other.example\r\n", ""), "403", false),
+        (closed.clone(), asking("POST", "/api/1/envelope/?sentry_key=key", PAGE, EVENT_TEXT), "200", false),
+        (closed.clone(), asking("POST", "/api/1/envelope/?sentry_key=page", PAGE, EVENT_TEXT), "401", false),
+        (shared.clone(), asking("POST", "/api/1/envelope/?sentry_key=page", PAGE, EVENT_TEXT), "200", true),
+        (shared.clone(), asking("POST", "/api/1/envelope/?sentry_key=page", "", EVENT_TEXT), "401", false),
+        (shared.clone(), asking("POST", "/v1/logs", "$PAGE${json}authorization: Bearer page\r\n", logs), "200", true),
+        (shared.clone(), asking("POST", "/heartbeat/job", "${PAGE}authorization: Bearer page\r\n", ""), "401", true),
+        (shared.clone(), asking("POST", "/loki/api/v1/push", "$PAGE${json}authorization: Bearer page\r\n", "{\"streams\":[]}"), "401", true),
+        (shared.clone(), asking("POST", "/heartbeat/job", "authorization: Bearer key\r\n", ""), "200", false),
+    ]
+    let jobs = std.sync.Mutex.new(Jobs {})
+    provide { Counting(jobs), At42 } {
+        for (config, request, status, allowed) in cases {
+            let said = said_to(config, request)
+            std.test.assert_eq(request, said.starts_with("HTTP/1.1 $status "), true)
+            std.test.assert_eq(request, said.contains("access-control-allow-origin: https://shop.example\r\n"), allowed)
+            std.test.assert_eq(request, said.contains("access-control-allow-methods: POST"), status == "204")
+        }
+    }
+    let done = std.sync.Mutex.into_inner(move jobs)
+    assert done.batches == 6 && done.beats == 3
+}
+
+test "C20: which sites can be named" {
+    let base = test_config(65_536)?
+    for good in ["https://shop.example", "http://localhost:3000", "http://127.0.0.1", "http://[::1]:80"] { assert base.with_origin(good)?.origins.len() == 1 }
+    for bad in ["", "*", "https://", "shop.example", "https://shop.example/", "https://Shop.example", "https://a b", "https://*.example", "ftp://x", "null", "https://${std.text.repeat("a", 300)}"] { assert (try base.with_origin(bad)).is_err() }
+    let c = base.clone()
+    for i in 0..MAX_ORIGINS { c = c.with_origin("https://s$i.example")? }
+    assert (try c.with_origin("https://more.example")).is_err()
+    let key = KeyHash.of(b"key")
+    let keyed = ServerConfig.new(std.sys.SocketAddr.localhost(0), .Some(key), 65_536, 4, 100)?
+    assert (try c.with_page_key(key)).is_err() && (try keyed.with_page_key(KeyHash.of(b"page"))).is_err() && (try keyed.with_origin("https://a.b")?.with_page_key(key)).is_err() && (try keyed.with_origin("https://a.b")?.with_page_key(KeyHash.of(b"page"))).is_ok()
+}

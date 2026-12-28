@@ -4,6 +4,20 @@ priv fn parsed(text: str) -> awatch.Config fails { awatch.BadConfig } { awatch.C
 
 priv fn problem(text: str) -> str { match (try parsed(text)) { .Ok(_) => "", .Err(e) => e.message.clone() } }
 
+priv fn rule_read(rule: str) -> Result<awatch.Config, awatch.BadConfig> { try awatch.Config.parse(std.bytes.of_str("{\"alerts\":[{\"name\":\"a\",$rule}]}")) }
+
+priv fn hours_read(hours: str) -> Result<awatch.Config, awatch.BadConfig> { try awatch.Config.parse(std.bytes.of_str("{\"alerts\":[{\"name\":\"a\",\"at_least\":1}],\"notify\":[{\"type\":\"slack\",\"url\":\"https://x.example/s3cret\",\"quiet_hours\":$hours},{\"type\":\"json\",\"url\":\"https://y.example\"}]}")) }
+
+test "C13 N10: percentile, divided_by, and quiet hours of one destination" {
+    for good in ["\"metric\":\"m\",\"above\":1,\"percentile\":95", "\"metric\":\"m\",\"below\":1,\"percentile\":99.9", "\"metric\":\"m\",\"above\":0.1,\"divided_by\":\"n\""] { assert rule_read(good).is_ok() }
+    for (bad, why) in [("\"metric\":\"m\",\"above\":1,\"percentile\":0", "less than 100"), ("\"metric\":\"m\",\"above\":1,\"percentile\":100", "less than 100"), ("\"metric\":\"m\",\"above\":1,\"percentile\":95,\"divided_by\":\"n\"", "do not go together"),
+        ("\"metric\":\"m\",\"above\":1,\"divided_by\":\"m\"", "another metric"), ("\"metric\":\"m\",\"above\":1,\"divided_by\":\"\"", "another metric"), ("\"at_least\":1,\"percentile\":95", "need a metric"), ("\"requests\":\"p95_ms\",\"above\":1,\"divided_by\":\"n\"", "need a metric")] {
+        assert rule_read(bad) is .Err(e) && e.message.contains(why)
+    }
+    assert hours_read("[{\"from\":\"22:00\",\"until\":\"06:00\"}]") is .Ok(c) && c.destinations[0].quiet_hours.len() == 1 && c.destinations[1].quiet_hours.is_empty() && c.quiet_hours.is_empty()
+    assert hours_read("[{\"from\":\"22:00\",\"until\":\"22:00\"}]") is .Err(e) && e.message.contains("slack") && !e.message.contains("s3cret")
+}
+
 test "C12: defaults and everything that can be set" {
     let c = parsed("{\"checks\":[{\"name\":\"shop\",\"url\":\"https://shop.example/x?key=s3cret\"},{\"name\":\"b\",\"url\":\"http://b.example\",\"every_seconds\":5,\"timeout_ms\":900,\"fail_after\":2,\"recover_after\":4,\"expect_status\":204}],\"webhook\":{\"url\":\"https://h.example/s3cret\",\"format\":\"slack\"}}")?
     assert c.checks.len() == 2 && c.targets.len() == 2 && !c.allow_private
@@ -44,7 +58,7 @@ test "C13: alerts on logs and on metrics" {
     let c = parsed("{\"checks\":[{\"name\":\"shop\",\"url\":\"https://a.example\"}],\"alerts\":[{\"name\":\"errors\",\"at_least\":3},{\"name\":\"q\",\"metric\":\"queue.size\",\"service\":\"shop\",\"below\":2,\"alert_without_data\":true,\"within_seconds\":60,\"every_seconds\":5,\"fail_after\":2,\"recover_after\":3}]}")?
     assert c.checks.len() == 3 && c.targets.len() == 1 && c.alerts.len() == 2 && !c.checks[0].is_alert() && c.checks[1].is_alert() && c.checks[2].is_alert()
     assert c.alerts[0] == awatch.Alert { service: .None, rule: .Logs { severity: 0, contains: .None, at_least: 3 }, within_ms: 300_000, every_ms: 10_000 }
-    assert c.alerts[1] == awatch.Alert { service: .Some("shop"), rule: .Metric { name: "queue.size", limit: .Below(2.0), without_data: true }, within_ms: 60_000, every_ms: 5_000 }
+    assert c.alerts[1] == awatch.Alert { service: .Some("shop"), rule: .Metric { name: "queue.size", limit: .Below(2.0), without_data: true, percentile: .None, divided_by: .None }, within_ms: 60_000, every_ms: 5_000 }
     assert c.checks[2].name() == "q" && c.checks[2].interval_ms() == 5_000 && c.checks[2].fail_threshold() == 2 && c.checks[2].recover_threshold() == 3
     assert parsed(alert("\"at_least\":1,\"severity\":\"error\",\"contains\":\"x\""))?.alerts[0].rule == .Logs { severity: 17, contains: .Some("x"), at_least: 1 }
 }

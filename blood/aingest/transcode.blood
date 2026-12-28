@@ -5,7 +5,7 @@ namespace aingest
 
 /// `body` must be an export request for `signal`, as `check` accepts it.
 priv fn to_protobuf(signal: acore.Signal, body: [u8]) -> std.bytes.Bytes fails { Invalid } {
-    let message: Msg = match signal { .Traces => .Traces, .Logs => .Logs, .Metrics => .Metrics }
+    let message: Msg = match signal { .Traces => .Traces, .Logs => .Logs, .Metrics => .Metrics, .Profiles => .Profiles }
     let p = std.json.Pull.with_surrogates(body, .Reject)
     let scratch = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.with_capacity(body.len)
@@ -84,6 +84,11 @@ priv fn put_value(field: Shape, body: [u8], mut p: std.json.Pull, mut scratch: s
             let n = whole(found, body, mut p, mut scratch)?
             put_key(mut out, number, VARINT)
             put_varint(mut out, n)
+        }
+        .Signed => {
+            let n = whole(found, body, mut p, mut scratch)?
+            put_key(mut out, number, VARINT)
+            put_varint(mut out, if n > 0x7fff_ffff_ffff_ffff { (0u64.wrapping_sub(n)) * 2 - 1 } else { n * 2 })
         }
         .Fixed64 => {
             let n = whole(found, body, mut p, mut scratch)?

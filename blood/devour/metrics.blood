@@ -9,6 +9,8 @@ OPTIONS:
   --contains <text>      only metrics with this text in the name
   --name <name>          only the metric with this whole name
   --points yes           the points one by one instead, the last received ones
+  --sum-by <names>       add up the series that have the same values of these attributes,
+                         such as route,method; an empty text adds up all of a metric
   --service <name>       only this service
   --env <name>           only this environment; an empty name is data without one
   --day <YYYY-MM-DD>     only what was received on this day (UTC)
@@ -35,15 +37,26 @@ pub struct Series {
     pub newest: aingest.PointEntry,
     /// Newest first.
     priv samples: Vec<Sample>,
+    priv every: u64 = 1,
+    priv passed: u64 = 0,
+    priv label: str = "",
+    priv rates: bool = false,
+    pub added: u64 = 0,
 }
 
 pub fn Series.new(e: aingest.PointEntry) -> Series { Series { newest: e.clone(), samples: [sample_of(e)] } }
 
 /// Takes a point that was received before the others, but may be newer.
 pub fn Series.add(mut s: Series, e: aingest.PointEntry, most: u64) {
-    if s.samples.len() >= most { return }
-    s.samples.push(sample_of(e))
+    let exemplar = if s.newest.exemplar.is_some() { s.newest.exemplar.clone() } else { e.exemplar.clone() }
     if e.time_ns > s.newest.time_ns { s.newest = e.clone() }
+    s.newest.exemplar = exemplar
+    s.passed += 1
+    if s.passed % s.every != 0 || (most <= 2 && s.samples.len() >= most) { return }
+    s.samples.push(sample_of(e))
+    if s.samples.len() < most || most <= 2 { return }
+    s.samples = [s.samples[i] for i in 0..s.samples.len() if i % 2 == 0]
+    s.every *= 2
 }
 
 /// Takes the point that was received last, and keeps only what the newest value needs.
@@ -117,7 +130,7 @@ pub fn Series.per_second(s: Series) -> Option<f64> {
 }
 
 /// Oldest first, each time once.
-priv fn Series.in_order(s: Series) -> Vec<Sample> {
+fn Series.in_order(s: Series) -> Vec<Sample> {
     let all = s.samples.clone()
     acore.put_in_order(mut all, acore.order_of([x.time_ns for x in all]))
     let out: Vec<Sample> = []
@@ -128,7 +141,7 @@ priv fn Series.in_order(s: Series) -> Vec<Sample> {
 }
 
 /// What a chart of it shows (T11).
-pub fn Series.plotted(s: Series) -> str { if grows(s.newest) { "per second" } else if counts_values(s.newest) { "average" } else { "value" } }
+pub fn Series.plotted(s: Series) -> str { if s.label != "" { s.label.clone() } else if grows(s.newest) { "per second" } else if counts_values(s.newest) { "average" } else { "value" } }
 
 /// When, and how much; `None` where nothing is known.
 pub fn Series.plot(s: Series) -> Vec<(u64, Option<f64>)> {
@@ -172,7 +185,7 @@ priv fn add_series(mut found: Found<Series>, mut places: Map<str, u64>, o: ReadO
     let (before, unpacker) = (begin_day(mut reader, mut found, .Metrics, o)?, acore.Unpacker.new())
     while reader.previous_with(.Metrics, before, .None, want_of(o.filter))? is .Some(batch) {
         if is_too_old(batch, o) { return true }
-        if found.newest is .Some(n) && batch.received_at.ms.saturating_add(HOUR_MS) < n.ms { return true }
+        if o.since.is_none() && found.newest is .Some(n) && batch.received_at.ms.saturating_add(HOUR_MS) < n.ms { return true }
         if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; return true }
         before = batch.id
         let read = try { aingest.read_points(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { found.damaged += 1; continue } }
@@ -231,7 +244,7 @@ priv fn put_count(mut out: std.bytes.Bytes, n: u64) {
 }
 
 /// `rate`: of the newest point of a series, which has a field for it.
-priv fn put_point(mut out: std.bytes.Bytes, e: aingest.PointEntry, rate: Option<Option<f64>>) {
+fn put_point(mut out: std.bytes.Bytes, e: aingest.PointEntry, rate: Option<Option<f64>>, added: Option<(str, u64)>) {
     out.push_byte('{')
     put_field(mut out, "time_ns", "${e.time_ns}")
     put_field(mut out, "start_ns", "${e.start_ns}")
@@ -267,8 +280,8 @@ priv fn put_point(mut out: std.bytes.Bytes, e: aingest.PointEntry, rate: Option<
             out.push_byte('}')
         }
         out.push_str("],")
-        for (name, part) in PARTS { put_number(mut out, "${name}_at_most", e.at_most(part)) }
     }
+    if has_buckets(e) { for (name, part) in PARTS { put_number(mut out, "${name}_at_most", e.at_most(part)) } }
     if e.kind is .Summary {
         out.push_str("\"quantiles\":[")
         for i in 0..e.quantiles.len() {
@@ -283,8 +296,47 @@ priv fn put_point(mut out: std.bytes.Bytes, e: aingest.PointEntry, rate: Option<
         out.push_str("],")
     }
     if rate is .Some(r) { put_number(mut out, "per_second", r) }
+    if added is .Some((shows, n)) { put_field(mut out, "shows", shows); out.push_str("\"series_added_up\":$n,") }
+    if e.exemplar is .Some(x) {
+        out.push_str("\"exemplar\":{")
+        put_field(mut out, "time_ns", "${x.time_ns}")
+        put_field(mut out, "trace_id", x.trace_id)
+        put_field(mut out, "span_id", x.span_id)
+        out.push_str("\"value\":")
+        put_attribute_value(mut out, aingest.float_value(x.value))
+        out.push_str("},")
+    }
     put_attributes(mut out, e.attributes)
 }
+
+pub fn percentile_since(before: Option<aingest.PointEntry>, e: aingest.PointEntry, part: f64) -> Option<f64> {
+    if !has_buckets(e) || e.counts.len() != e.bounds.len() + 1 || e.bounds.is_empty() { return .None }
+    let now = e.clone()
+    if e.temporality is .Unset { return .None }
+    if e.temporality is .Cumulative {
+        let .Some(b) = before else { return .None }
+        if b.start_ns != e.start_ns || b.time_ns >= e.time_ns || b.counts.len() != b.bounds.len() + 1 { return .None }
+        let k: u64 = 0
+        for i in 0..e.bounds.len() {
+            while k < b.bounds.len() && b.bounds[k] < e.bounds[i] { if b.counts[k] > 0 { return .None }; k += 1 }
+            if k == b.bounds.len() || b.bounds[k] != e.bounds[i] { continue }
+            if b.counts[k] > e.counts[i] { return .None }
+            now.counts[i] = e.counts[i] - b.counts[k]
+            k += 1
+        }
+        while k < b.bounds.len() { if b.counts[k] > 0 { return .None }; k += 1 }
+        let last = e.bounds.len()
+        if b.counts[b.bounds.len()] > e.counts[last] { return .None }
+        now.counts[last] = e.counts[last] - b.counts[b.bounds.len()]
+        now.max = .None
+    }
+    let all: u64 = 0
+    for n in now.counts { all = all.saturating_add(n) }
+    if all == 0 { return .None }
+    .Some(now.at_most(part) ?? now.max ?? now.bounds[now.bounds.len() - 1])
+}
+
+priv fn has_buckets(e: aingest.PointEntry) -> bool { e.kind is .Histogram || e.kind is .ExponentialHistogram }
 
 priv const PARTS: [(str, f64); 3] = [("p50", 0.5), ("p95", 0.95), ("p99", 0.99)]
 
@@ -333,7 +385,7 @@ priv fn point_value(e: aingest.PointEntry) -> str {
     if e.count > 0 && e.sum is .Some(s) { out.push(" avg=${short_number(s / e.count.to_f64())}$unit") }
     if e.min is .Some(v) { out.push(" min=${short_number(v)}") }
     if e.max is .Some(v) { out.push(" max=${short_number(v)}") }
-    if e.kind is .Histogram && e.count > 0 && e.bounds.len() > 0 {
+    if has_buckets(e) && e.count > 0 && e.bounds.len() > 0 {
         for (name, part) in PARTS { out.push(if e.at_most(part) is .Some(b) { " $name<=${short_number(b)}" } else { " $name>${short_number(e.bounds[e.bounds.len() - 1])}" }) }
     }
     for (part, value) in e.quantiles { out.push(" p${short_number(part * 100.0)}=${short_number(value)}") }
@@ -343,6 +395,7 @@ priv fn point_value(e: aingest.PointEntry) -> str {
 priv fn point_line(e: aingest.PointEntry, rate: Option<f64>) -> str {
     let out = "${time_text(e.time_ns)} ${plain(e.service)} ${plain(e.name)}: ${point_value(e)}"
     if rate is .Some(r) { out.push(" (${short_number(r)}/s)") }
+    if e.exemplar is .Some(x) { out.push(" trace=${x.trace_id}") }
     out.push(attributes_text(e.attributes))
     out
 }
@@ -353,7 +406,7 @@ priv fn series_json(entries: Vec<Series>, max_bytes: u64) -> Shown {
     for n in 0..entries.len() {
         let one = std.bytes.Bytes.new()
         let s = entries[entries.len() - 1 - n].clone()
-        put_point(mut one, s.newest, .Some(s.per_second()))
+        put_point(mut one, s.newest, .Some(s.per_second()), if s.added > 0 { .Some((s.plotted(), s.added)) } else { .None })
         keep_part(mut parts, move one, max_bytes, mut used, mut left_out)
     }
     in_order(move parts, left_out)
@@ -364,10 +417,17 @@ priv fn points_json(entries: Vec<aingest.PointEntry>, max_bytes: u64) -> Shown {
     let (used, left_out) = (0u64, 0u64)
     for n in 0..entries.len() {
         let one = std.bytes.Bytes.new()
-        put_point(mut one, entries[entries.len() - 1 - n], .None)
+        put_point(mut one, entries[entries.len() - 1 - n], .None, .None)
         keep_part(mut parts, move one, max_bytes, mut used, mut left_out)
     }
     in_order(move parts, left_out)
+}
+
+fn find_shown_series(o: ReadOptions) -> Found<Series> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let .Some(by) = o.sum_by else { return find_series(o, 2)? }
+    let found = find_series(o, HISTORY)?
+    found.entries = sum_series(found.entries, by)
+    found
 }
 
 priv fn metrics_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
@@ -375,7 +435,7 @@ priv fn metrics_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.s
         let found = find_points(o)?
         return (document("points", points_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped), found.damaged)
     }
-    let found = find_series(o, 2)?
+    let found = find_shown_series(o)?
     (document("metrics", series_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped), found.damaged)
 }
 
@@ -386,7 +446,11 @@ priv fn metrics_text(o: ReadOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, st
         for e in found.entries { items.push_str(point_line(e, .None)); items.push_byte(0x0a) }
         return show("points", found.entries.len(), found.more, found.newest, found.damaged, items)
     }
-    let found = find_series(o, 2)?
-    for s in found.entries { items.push_str(point_line(s.newest, s.per_second())); items.push_byte(0x0a) }
+    let found = find_shown_series(o)?
+    for s in found.entries {
+        items.push_str(point_line(s.newest, s.per_second()))
+        if s.added > 0 { items.push_str(" (${s.plotted()}, ${s.added} series)") }
+        items.push_byte(0x0a)
+    }
     show("series", found.entries.len(), found.more, found.newest, found.damaged, items)
 }

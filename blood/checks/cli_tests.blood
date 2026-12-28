@@ -1,0 +1,15 @@
+namespace checks
+
+priv const SOME_HELP: str = "Show errors.\n\nUSAGE: devour errors [<id>] [options]\n\nOPTIONS:\n  --since, --until <..>  a time\n  --all                  all\n"
+
+test "J3: a command or option in the guide that does not exist is found" {
+    assert unknown_option("devour errors <id> --all --since 1h --until 2h --help", SOME_HELP) is .None
+    for (used, wrong) in [("devour errors --al", "--al"), ("devour errors --all --sinc 1h", "--sinc"), ("devour errors --resolve <id>", "--resolve"), ("devour errors --since, 1h", "--since,")] {
+        assert unknown_option(used, SOME_HELP) == .Some(wrong.clone())
+    }
+}
+
+test "J3: every command of the guide and of the help is looked at" {
+    assert used_in("Run `devour help` or `devour logs --json`, not `ls`.\n\n    devour errors\n    export A=1\n    devour key\ndevour not this") == ["devour help", "devour logs --json", "devour errors", "devour key"]
+    assert commands_in("devour 1\n\nUSAGE: devour <command>\n\nCOMMANDS:\n  serve     receive\n  tui       show") == ["serve", "tui"]
+}

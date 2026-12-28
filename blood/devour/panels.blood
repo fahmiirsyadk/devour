@@ -165,7 +165,16 @@ fn Tui.only_this(mut t: Tui) -> Act {
     let .Some(r) = p.row else { return .Nothing }
     let at = field_at(r, p.cursor, entry_width(t.cols, t.height))
     let first = r.fields.len() - r.attributes.len()
-    if at >= first { t.attribute = .Some(r.attributes[at - first].clone()) }
+    if at >= first {
+        t.attribute = .Some(r.attributes[at - first].clone())
+        if r.group is .Some(of) {
+            t.view = if of.source == "log" { .Logs } else { .Spans }
+            t.search = ""
+            t.errors = false
+            t.level = 0
+            t.count_at = 0
+        }
+    }
     else {
         let (name, value) = r.fields[at].clone()
         match name {

@@ -9,12 +9,15 @@
 </thead>
 <tbody>
 <tr><td>Logs</td><td><code>service</code>, <code>severity</code>, <code>contains</code>, <code>at_least</code>, <code>within_seconds</code></td><td>at least <code>at_least</code> matching logs were received in the last <code>within_seconds</code></td></tr>
-<tr><td>Metrics</td><td><code>metric</code>, <code>service</code>, <code>above</code> or <code>below</code>, <code>alert_without_data</code></td><td>any series of the metric is above or below the number</td></tr>
+<tr><td>Metrics</td><td><code>metric</code>, <code>service</code>, <code>above</code> or <code>below</code>, <code>percentile</code> or <code>divided_by</code>, <code>alert_without_data</code></td><td>any series of the metric is above or below the number</td></tr>
 <tr><td>Requests</td><td><code>requests</code>, <code>service</code>, <code>above</code> or <code>below</code>, <code>at_least</code></td><td>a request value of the service is above or below the number</td></tr>
 <tr><td>Errors</td><td><code>errors: "new"</code></td><td>a new error group appears, or a resolved one comes back</td></tr>
 </tbody>
 </table>
 <p>The request values are <code>p50_ms</code>, <code>p95_ms</code>, <code>p99_ms</code>, <code>failed_percent</code> and <code>per_second</code>. The percentiles are upper bounds, as in <a href="#services">services</a>. A request alert is judged only when the service had at least <code>at_least</code> requests in that time. The default is 10.</p>
+<p>For a histogram, <code>percentile</code> looks at that percentile and not at the average. <code>divided_by</code> compares two metrics, such as failed with all requests of a service:</p>
+<pre>{ "name": "slow answers", "metric": "http.server.duration", "percentile": 95, "above": 500 },
+{ "name": "failed jobs", "metric": "jobs.failed", "divided_by": "jobs.started", "above": 0.05 }</pre>
 <p>Every alert also has these settings:</p>
 <table>
 <thead>
@@ -62,6 +65,7 @@ slow shop       firing   2026-12-24T13:59:25.616Z  p95 106.5 ms above 50 ms (sho
 
 <h3 id="alerts-without-data">When there is no data</h3>
 <ul>
+<li>Save the file, and the new rules hold within 5 seconds, without a restart. A file with a mistake changes nothing, and the log of the server says why.</li>
 <li>A metric rule with no value in <code>within_seconds</code> does not change the alert. A firing alert stays firing, and a quiet one stays quiet.</li>
 <li>Set <code>"alert_without_data": true</code> on a metric rule to count silence as a breach. The alert then fires when the metric stops reporting.</li>
 <li>A log rule counts logs, so zero matching logs is a known count of zero, not missing data. The rule fires when the count reaches <code>at_least</code>. After a start, a firing log alert is not resolved until Devour has been running for one <code>within_seconds</code>.</li>

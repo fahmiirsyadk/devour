@@ -67,6 +67,7 @@ priv fn slo_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.C
     let cfg = try { awatch.Config.parse(raw)? } catch {
         e => { std.sys.Stdio.eprintln("devour slo: $path: ${e.message}"); return 2 }
     }
+    if no_folder("slo", data_dir) { return 1 }
     let now = wall_now()
     let results: Vec<(acore.SloSpec, acore.SloReport, bool)> = []
     let exhausted = false

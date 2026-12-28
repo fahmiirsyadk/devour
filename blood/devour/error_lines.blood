@@ -16,6 +16,8 @@ pub struct ErrorCounts {
     pub ids: Vec<str> = [],
     pub places: str = "",
     pub done: bool = false,
+    pub source: str = "",
+    pub last: acore.Millis = acore.Millis { ms: 0 },
 }
 
 pub struct Passed {
@@ -238,7 +240,7 @@ pub fn error_row(l: acore.ErrorLine, since: acore.Millis, hours: Vec<u64>) -> Ro
     for f in filled([("from", if g.source == "log" { "logs" } else { "spans" }), ("first", awatch.time_text(g.first)), ("last", awatch.time_text(last)), ("trace", g.trace_id.clone()), ("id", g.id.clone())], []) { fields.push(f.clone()) }
     Row {
         time: awatch.time_text(last)[11..19].clone(), mark: "${short_number(g.count.to_f64())} $state", bad: !done, service, text: plain(g.title()), trace_id: g.trace_id.clone(), fields,
-        what: "$state in ${plain(g.service)}, last seen", at_ns: last.ms * 1_000_000, group: .Some(ErrorCounts { count: g.count, state, hours: hours.clone(), went, ids, places, done }),
+        what: "$state in ${plain(g.service)}, last seen", at_ns: last.ms * 1_000_000, group: .Some(ErrorCounts { count: g.count, state, hours: hours.clone(), went, ids, places, done, source: g.source.clone(), last: g.last }),
     }
 }
 

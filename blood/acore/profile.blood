@@ -1,0 +1,206 @@
+/// Pure, deterministic CPU profile aggregation (SPEC D24, P2).
+///
+/// No I/O, bounded memory (at most `MAX_PROFILE_FUNCTIONS` distinct functions),
+/// and recursion-safe cumulative (`total_value`) accounting.
+namespace acore
+
+/// Maximum distinct functions tracked individually per query (SPEC D24, P2).
+pub const MAX_PROFILE_FUNCTIONS: u64 = 2_000
+
+/// How functions are ordered in the output (SPEC D24).
+@derive(Copy, std.Eq, std.Show)
+pub enum ProfileSort { SelfFirst, TotalFirst }
+
+/// One resolved stack frame (leaf first in a sample's stack).
+pub struct ProfileFrame {
+    pub name: str,
+    pub file: str = "",
+    pub line: u64 = 0,
+}
+
+/// Aggregated cost of one function across all matching profiles.
+pub struct FunctionCost {
+    pub name: str,
+    pub file: str,
+    pub line: u64,
+    pub self_value: u64,
+    pub total_value: u64,
+    pub samples: u64,
+}
+
+/// Final aggregated profile report.
+pub struct ProfileSummary {
+    pub sample_type: str,
+    pub unit: str,
+    pub profiles: u64,
+    pub samples: u64,
+    pub total_value: u64,
+    pub functions: Vec<FunctionCost>,
+    pub other_self: u64,
+    pub other_count: u64,
+}
+
+/// Scale factor to convert a time unit to nanoseconds, or `None` for non-time units.
+pub fn time_unit_scale(unit: str) -> Option<u64> {
+    match unit {
+        "nanoseconds" | "ns" => .Some(1),
+        "microseconds" | "us" | "µs" => .Some(1_000),
+        "milliseconds" | "ms" => .Some(1_000_000),
+        "seconds" | "s" => .Some(1_000_000_000),
+        _ => .None,
+    }
+}
+
+/// Bounded accumulator for OTLP profile samples (SPEC D24).
+pub struct ProfileAggregator {
+    priv sample_type: str = "",
+    priv unit: str = "",
+    priv normalized_ns: bool = false,
+    priv profiles: u64 = 0,
+    priv samples: u64 = 0,
+    priv total_value: u64 = 0,
+    priv functions: Vec<FunctionCost> = [],
+    priv index: std.Map<str, u64> = std.Map.new<str, u64>(),
+    priv other_self: u64 = 0,
+    priv other_count: u64 = 0,
+    priv max_functions: u64 = MAX_PROFILE_FUNCTIONS,
+}
+
+pub fn ProfileAggregator.new() -> ProfileAggregator { ProfileAggregator {} }
+
+/// Custom cap, for tests that exercise overflow without 2,000 frames.
+pub fn ProfileAggregator.with_cap(cap: u64) -> ProfileAggregator {
+    ProfileAggregator { max_functions: if cap == 0 { 1 } else { cap } }
+}
+
+/// Begins a profile with `sample_type` and `unit`.
+/// Returns `Some(scale)` to multiply its sample weights by, or `None` if its
+/// unit is incompatible with already-accepted profiles (SPEC D24).
+pub fn ProfileAggregator.begin_profile(mut a: ProfileAggregator, sample_type: str, unit: str) -> Option<u64> {
+    if a.profiles == 0 {
+        a.sample_type = sample_type.clone()
+        a.unit = unit.clone()
+        a.profiles = 1
+        return .Some(1)
+    }
+    if a.unit == unit {
+        a.profiles += 1
+        return .Some(1)
+    }
+    let .Some(new_scale) = time_unit_scale(unit) else { return .None }
+    if a.normalized_ns {
+        a.profiles += 1
+        return .Some(new_scale)
+    }
+    let .Some(old_scale) = time_unit_scale(a.unit) else { return .None }
+    if old_scale > 1 {
+        a.scale_all(old_scale)
+    }
+    a.unit = "nanoseconds"
+    a.normalized_ns = true
+    a.profiles += 1
+    .Some(new_scale)
+}
+
+priv fn ProfileAggregator.scale_all(mut a: ProfileAggregator, factor: u64) {
+    a.total_value = a.total_value.saturating_mul(factor)
+    a.other_self = a.other_self.saturating_mul(factor)
+    for i in 0..a.functions.len() {
+        a.functions[i].self_value = a.functions[i].self_value.saturating_mul(factor)
+        a.functions[i].total_value = a.functions[i].total_value.saturating_mul(factor)
+    }
+}
+
+priv fn frame_key(f: ProfileFrame) -> str {
+    if f.file.is_empty() && f.line == 0 { return f.name.clone() }
+    "${f.name}\u{0}${f.file}\u{0}${f.line}"
+}
+
+/// Adds one sample with positive `weight` and leaf-first `stack`.
+/// The leaf frame (`stack[0]`) gets `self_value`; every distinct frame in
+/// `stack` gets `total_value` at most once (SPEC D24).
+pub fn ProfileAggregator.add_sample(mut a: ProfileAggregator, weight: u64, stack: [ProfileFrame]) {
+    if weight == 0 { return }
+    a.samples += 1
+    a.total_value = a.total_value.saturating_add(weight)
+    if stack.len == 0 { return }
+    let seen: Vec<u64> = []
+    for pos in 0..stack.len {
+        let key = frame_key(stack[pos])
+        let slot: Option<u64> = match (try a.index.get(key)) {
+            .Ok(idx) => .Some(idx),
+            .Err(_) => {
+                if a.functions.len() < a.max_functions {
+                    let idx = a.functions.len()
+                    a.functions.push(FunctionCost {
+                        name: stack[pos].name.clone(),
+                        file: stack[pos].file.clone(),
+                        line: stack[pos].line,
+                        self_value: 0,
+                        total_value: 0,
+                        samples: 0,
+                    })
+                    let _ = a.index.insert(key, idx)
+                    .Some(idx)
+                } else {
+                    .None
+                }
+            }
+        }
+        match slot {
+            .Some(idx) => {
+                if pos == 0 {
+                    a.functions[idx].self_value = a.functions[idx].self_value.saturating_add(weight)
+                }
+                let already = false
+                for s in seen { if s == idx { already = true; break } }
+                if !already {
+                    seen.push(idx)
+                    a.functions[idx].total_value = a.functions[idx].total_value.saturating_add(weight)
+                    a.functions[idx].samples += 1
+                }
+            }
+            .None => {
+                if pos == 0 {
+                    a.other_self = a.other_self.saturating_add(weight)
+                    a.other_count += 1
+                }
+            }
+        }
+    }
+}
+
+/// Produces the sorted, limited summary.
+pub fn ProfileAggregator.finish(move a: ProfileAggregator, sort: ProfileSort, limit: u64) -> ProfileSummary {
+    let keys: Vec<(u64, u64, str, u64)> = [
+        (
+            last_first(if sort is .SelfFirst { a.functions[i].self_value } else { a.functions[i].total_value }),
+            last_first(if sort is .SelfFirst { a.functions[i].total_value } else { a.functions[i].self_value }),
+            a.functions[i].name.clone(),
+            i,
+        )
+        for i in 0..a.functions.len()
+    ]
+    keys.sort()
+    let order = [k.3 for k in keys]
+    put_in_order(mut a.functions, order)
+    if a.functions.len() > limit {
+        a.functions.truncate(limit)
+    }
+    ProfileSummary {
+        sample_type: a.sample_type,
+        unit: a.unit,
+        profiles: a.profiles,
+        samples: a.samples,
+        total_value: a.total_value,
+        functions: a.functions,
+        other_self: a.other_self,
+        other_count: a.other_count,
+    }
+}
+
+/// Percentage of `part` over `whole` (0.0 when `whole == 0`).
+pub fn profile_percent(part: u64, whole: u64) -> f64 {
+    if whole == 0 { return 0.0 }
+    part.to_f64() * 100.0 / whole.to_f64()
+}
