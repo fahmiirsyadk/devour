@@ -70,11 +70,11 @@ test "K7 T25: many errors with equal words, minutes apart and more than are foll
         defer std.r#test.TempDir.close_quiet(move tmp)
         let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000
         let (all, want): (Vec<acore.Batch>, Vec<str>) = ([], [])
-        for n in 0u64..60 {
-            let at = now - 600_000 + (if n < 40 { n * 100 } else { n * 9_000 })
+        for n in 0u64..100 {
+            let at = now - 1_000_000 + (if n < 80 { n * 100 } else { n * 9_000 })
             all.push(calls(at, "pay$n", call(500 + n, PAY, SHOP, "charge card", "no answer")))
-            all.push(calls(at + (if n == 50 { 61_000 } else { 50 }), "shop$n", call(500 + n, SHOP, "", "POST /checkout", "no answer")))
-            if n == 50 { want.push("pay$n charge card 1 > []"); want.push("shop$n POST /checkout 1 > []") } else { want.push("pay$n charge card 1 > [shop$n]") }
+            all.push(calls(at + (if n == 90 { 61_000 } else { 50 }), "shop$n", call(500 + n, SHOP, "", "POST /checkout", "no answer")))
+            if n == 90 { want.push("pay$n charge card 1 > []"); want.push("shop$n POST /checkout 1 > []") } else { want.push("pay$n charge card 1 > [shop$n]") }
         }
         all.sort_by { a, b => a.received_at.ms.cmp(b.received_at.ms) }
         store_it(tmp.path(), all)?
@@ -104,13 +104,13 @@ test "T25: when there was no time to read a whole trace, it is read again and no
 }
 
 test "T25: after a slow moment fewer errors are followed at once, and then as many as before" {
-    let n: u64 = 16
+    let n: u64 = 64
     let seen: Vec<u64> = []
-    for _ in 0..6 { n = devour.how_many_next(n, n, false); seen.push(n) }
-    assert seen == [8, 4, 2, 1, 1, 1]
+    for _ in 0..8 { n = devour.how_many_next(n, n, false); seen.push(n) }
+    assert seen == [32, 16, 8, 4, 2, 1, 1, 1]
     seen = []
-    for _ in 0..6 { n = devour.how_many_next(n, n, true); seen.push(n) }
-    assert seen == [2, 4, 8, 16, 16, 16]
+    for _ in 0..8 { n = devour.how_many_next(n, n, true); seen.push(n) }
+    assert seen == [2, 4, 8, 16, 32, 64, 64, 64]
     assert devour.how_many_next(16, 3, false) == 1 && devour.how_many_next(16, 0, false) == 1
 }
 

@@ -31,6 +31,60 @@ priv fn error_groups(m: [u8], logs: bool, mut out: Vec<acore.ErrorSeen>) fails {
     }
 }
 
+pub struct Followed {
+    pub errors: Vec<acore.ErrorSeen> = [],
+    pub spans: Vec<(u64, str, str)> = [],
+}
+
+pub fn read_followed(signal: acore.Signal, encoding: acore.Encoding, body: [u8], traces: Vec<str>) -> Followed fails { Invalid } {
+    let out = Followed {}
+    if signal is .Metrics { return out }
+    let ids: Vec<(u64, [u8; 16])> = []
+    for k in 0..traces.len() {
+        let id: [u8; 16] = [0; 16]
+        if traces[k].len() == 32 && (std.enc.hex_decode(traces[k], mut id) ?? 0) == 16 { ids.push((k, id)) }
+    }
+    match to_protobuf_if_json(signal, encoding, body)? {
+        .Some(m) => try { follow_groups(m, signal is .Logs, ids, mut out)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } },
+        .None => try { follow_groups(body, signal is .Logs, ids, mut out)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } },
+    }
+    out
+}
+
+priv fn follow_groups(m: [u8], logs: bool, ids: Vec<(u64, [u8; 16])>, mut out: Followed) fails { Why } {
+    let at: u64 = 0
+    while next_part(m, mut at, m.len)? is .Some(group) {
+        if group.number != 1 || group.wire != LENGTH { continue }
+        let from: Option<Origin> = .None
+        let inner = group.from
+        while next_part(m, mut inner, group.to)? is .Some(scope) {
+            if scope.number != 2 || scope.wire != LENGTH { continue }
+            let record = scope.from
+            while next_part(m, mut record, scope.to)? is .Some(r) {
+                if r.number != 2 || r.wire != LENGTH { continue }
+                let (trace, span, parent): (Option<Part>, Option<Part>, Option<Part>) = (.None, .None, .None)
+                let field = r.from
+                while next_part(m, mut field, r.to)? is .Some(p) {
+                    if p.number == (if logs { 9u32 } else { 1 }) { trace = .Some(p) } else if !logs && p.number == 2 { span = .Some(p) } else if !logs && p.number == 4 { parent = .Some(p) }
+                }
+                let .Some(t) = trace else { continue }
+                if t.to - t.from != 16 { continue }
+                let found = false
+                for (k, id) in ids {
+                    if !std.bytes.eq(m[t.from..t.to], id) { continue }
+                    found = true
+                    if !logs { out.spans.push((k, hex_of(m, span), hex_of(m, parent))) }
+                }
+                if !found { continue }
+                if from.is_none() { from = .Some(group_origin(m, group)?) }
+                if from is .Some(o) { if logs { log_error(m, r, o, mut out.errors)? } else { span_error(m, r, o, mut out.errors)? } }
+            }
+        }
+    }
+}
+
+priv fn hex_of(m: [u8], p: Option<Part>) -> str { if p is .Some(x) { std.enc.hex_str(m[x.from..x.to]) } else { "" } }
+
 /// What the attributes of a span, a log or an exception say.
 priv struct Said { priv kind: str = "", priv message: str = "", priv given: str = "" }
 

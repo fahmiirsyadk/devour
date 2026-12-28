@@ -6,7 +6,7 @@ priv const ASK_AGAIN_NS: u64 = 10_000_000_000
 priv const TRY_AGAIN_NS: u64 = 2_000_000_000
 priv const TRACE_NEAR_MS: u64 = 60_000
 priv const HOURS_COLS: u64 = 120
-priv const AT_ONCE: u64 = 16
+priv const AT_ONCE: u64 = 64
 
 pub struct ErrorCounts {
     pub count: u64,
@@ -143,9 +143,9 @@ priv fn hear(signal: acore.Signal, b: astore.Stored, mut unpacker: acore.Unpacke
     let body = body_of(mut unpacker, b)?
     let held = [k for k in here if aingest.may_hold(encoding, body, leads[k].trace)]
     if held.is_empty() { return }
-    for e in aingest.read_errors(signal, encoding, body)? { for k in held { if e.trace_id == leads[k].trace { leads[k].seen.push(e.clone()) } } }
-    if signal is .Logs { return }
-    for k in held { for s in aingest.read_spans(encoding, body, aingest.Filter { trace_id: .Some(leads[k].trace.clone()) })? { leads[k].spans.push((s.span_id.clone(), s.parent_id.clone())) } }
+    let got = aingest.read_followed(signal, encoding, body, [leads[k].trace.clone() for k in held])?
+    for e in got.errors { for k in held { if e.trace_id == leads[k].trace { leads[k].seen.push(e.clone()) } } }
+    for (at, span, parent) in got.spans { leads[held[at]].spans.push((span.clone(), parent.clone())) }
 }
 
 fn load_errors(mut t: Tui, data_dir: str, since: acore.Millis) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
