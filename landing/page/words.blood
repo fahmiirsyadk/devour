@@ -14,7 +14,7 @@ pub const GAINS: [(str, str, str); 4] = [
     ("603k", "spans a second", "On a laptop, a million spans in a row, average of seven runs. The last one can be found at once."),
     ("16 MB", "of memory", "At a thousand spans a second, as top shows it. 22 MB at full speed."),
     ("2%", "of one core", "At a thousand spans a second. When nothing comes in, too little to measure."),
-    ("7.1 MB", "on disk", "The whole program, in one file. A million spans add 49 MB."),
+    ("7.4 MB", "on disk", "The whole program, in one file. A million spans add 49 MB."),
 ]
 
 pub const WEEK: [(str, f64); 7] = [("17", 0.55), ("18", 0.72), ("19", 0.34), ("20", 0.3), ("21", 0.81), ("22", 1.0), ("23", 0.46)]
@@ -26,7 +26,7 @@ pub const STEPS: [(str, f64, f64, bool); 4] = [("shop", 0.0, 629.0, false), ("pa
 
 pub const RACE_VIEWS: [(str, str, str); 4] = [("take in", "Taking in 1 million spans.", " s"), ("find", "Finding one trace.", " ms"), ("memory", "Memory at its peak.", " MiB"), ("size", "Program on disk.", " MB")]
 pub const RACE_WHO: [str; 5] = ["Devour", "VictoriaTraces", "Grafana Tempo", "OpenObserve", "Jaeger"]
-pub const RACE: [[f64; 5]; 4] = [[1.7, 7.4, 6.1, 9.5, 105.0], [2.4, 11.0, 230.0, 371.0, 3.2], [10.0, 534.0, 1956.0, 1224.0, 1323.0], [7.1, 25.0, 115.0, 523.0, 114.0]]
+pub const RACE: [[f64; 5]; 4] = [[1.7, 7.4, 6.1, 9.5, 105.0], [2.4, 11.0, 230.0, 371.0, 3.2], [10.0, 534.0, 1956.0, 1224.0, 1323.0], [7.4, 25.0, 115.0, 523.0, 114.0]]
 
 pub const LOGS: [(str, u64, str, str, str); 6] = [
     ("14:05:11.123", 9, "shop", "order 1042 paid", ""), ("14:05:11.301", 9, "auth", "session renewed", "user=88"), ("14:05:11.481", 13, "mail", "queue is slow", "waiting=212"),

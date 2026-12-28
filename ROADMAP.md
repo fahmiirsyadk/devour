@@ -3,6 +3,15 @@
 What comes next, in order. Nothing here is a promise. A feature enters [SPEC.md](SPEC.md) before its code is
 written.
 
+## Shipped in v0.1.3
+
+- **A new terminal view (`T12`–`T24`):** six views, charts with deploys, one menu of filters, and an entry with its trace and surroundings.
+- **Errors in the terminal (`T25`, `T26`):** 24 hours of each error, and resolve, ignore and undo with one key.
+- **One error through several services is one entry (`K7`):** in the terminal, `devour errors`, the JSON API and MCP.
+- **Quicker and lighter reading (`D17`):** opening a day reads only the ends of its tables, and keeps at most 2,000 KiB of it in memory.
+- **Settings that are unclear are refused (`C12`),** and the message says where.
+- **Website in Blood:** plain static files, with a recording of the real terminal.
+
 ## Shipped in v0.1.2
 
 - **Faster trace lookup (`~2.3 ms`):** raw 16-byte `trace_id` pre-filter, blob-free `newest_received_at`, and `ReaderActor` + bounded 16 MiB `TraceCache` in `devour web`.

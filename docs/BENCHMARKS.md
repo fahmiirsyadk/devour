@@ -15,7 +15,7 @@ averages of two runs in turns, and of seven for Devour, five of them just before
 | Peak memory, without file cache | 10 MiB | 1,956 MiB | 534 MiB | 1,224 MiB | 1,323 MiB |
 | CPU for each span | 4.5 µs | 76 µs | 52 µs | 61 µs | 245 µs |
 | Disk for each span | 49 bytes | 139–223 bytes | 61 bytes | 170–213 bytes | 360 bytes |
-| Size of the program | 8.9 MB | 115 MB | 25 MB | 523 MB | 114 MB |
+| Size of the program | 7.4 MB | 115 MB | 25 MB | 523 MB | 114 MB |
 
 How to read it:
 
@@ -68,6 +68,57 @@ A million spans of five services in 1,953 requests, on battery, median of 5 to 9
 | A text that no span has | 1.6 s | 2.9 s |
 
 Before, an entry was made of each span and then left out, and the notes were read again for each batch.
+
+## 0.1.3 beside 0.1.2
+
+Measured on 28 December 2026 on the same laptop, in turns, on mains power. Both were built the same way, against glibc.
+The data is 500,000 spans and 204,800 logs.
+
+| | 0.1.2 | 0.1.3 |
+|---|---|---|
+| Spans per second, Protobuf, four runs | 1,244,000 | 1,316,000 |
+| CPU for each span, Protobuf, 14 pairs | 1.73 µs | 1.82 µs (median of pairs +2%) |
+| CPU for each log, JSON, 14 pairs | 2.86 µs | 2.74 µs (median of pairs −6%) |
+| The same with one alert | 2.73 µs | 2.59 µs (median of pairs −6%) |
+| Peak memory at full speed | 19.2 MiB | 18.7 MiB |
+| Peak memory at 1,000 spans a second | 13.1 MiB | 13.3 MiB |
+| Peak memory of `devour tui` while data arrives | 13.1 MiB | 13.3 MiB |
+| Peak memory of `devour web` after every page | 26.8 MiB | 15.6 MiB |
+| One trace, `devour web` | 2.7 ms | 1.6 ms |
+| The last 50 spans, CLI | 9.6 ms | 7.8 ms |
+| The last 50 logs, CLI | 6.8 ms | 7.5 ms (median of pairs −2%) |
+| All services, CLI | 14.0 ms | 5.7 ms |
+| One service in detail, CLI | 14.5 ms | 4.9 ms |
+| Deploys, CLI | 13.1 ms | 6.7 ms |
+| A text that no span has, CLI | 106 ms | 95 ms |
+| `devour errors`, one error through two services | 3.2 ms, 8.9 MiB | 5.8 ms, 10.0 MiB |
+| `devour errors`, 45 groups with equal words | 3.3 ms, 9.0 MiB | 21 ms, 12.0 MiB |
+
+- Differences in CPU below 8% are within the variation between runs. The spans here are small, so do not compare them
+  with the first table.
+- `devour errors` takes longer because it now follows each error through its trace (K7).
+- Reading became faster and lighter because opening a day no longer reads whole tables (D17).
+
+The released programs on the machines of GitHub, while logs pour in as fast as they can, three runs each:
+
+| | 0.1.2 | 0.1.3 |
+|---|---|---|
+| Linux x86-64: logs per second | 508,000 | 499,000 |
+| CPU for each log | 4.5 µs | 4.4 µs |
+| CPU for each log, with an alert | 6.9 µs | 6.5 µs |
+| Peak memory | 22 to 26 MiB | 17 MiB |
+| Peak memory, with an alert | 25 to 30 MiB | 20 to 21 MiB |
+| Linux arm64: logs per second | 753,000 | 751,000 |
+| CPU for each log | 3.4 µs | 3.4 µs |
+| CPU for each log, with an alert | 5.1 µs | 5.1 µs |
+| Peak memory | 21 MiB | 12 MiB |
+| Peak memory, with an alert | 31 MiB | 15 MiB |
+
+| Size of the release | 0.1.2 | 0.1.3 |
+|---|---|---|
+| Linux x86-64 | 7,216,640 bytes | 7,391,456 bytes (+2.4%) |
+| Linux arm64 | 6,206,896 bytes | 6,322,960 bytes (+1.9%) |
+| macOS arm64 | 6,579,071 bytes | 6,647,327 bytes (+1.0%) |
 
 ## Size of the program
 

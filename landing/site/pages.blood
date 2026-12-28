@@ -6,8 +6,8 @@ pub const HOME: str = "https://fahmiirsyadk.github.io/devour/"
 priv const FONTS: str = "https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:ital,wght@0,400;0,600;1,400&family=IM+Fell+DW+Pica:ital@0;1&display=swap"
 priv const SAID: str = "Devour stores OpenTelemetry, Prometheus and Loki data in SQLite on your own machine, and shows it in the terminal, as JSON over HTTP, and to AI agents over MCP."
 
-pub const CHAPTERS: [(str, str); 13] = [("install", "Install"), ("first-steps", "First steps"), ("send", "Send data"), ("configuration", "Configuration"), ("search", "Search"), ("services", "Services"),
-    ("errors", "Errors"), ("uptime", "Uptime checks"), ("alerts", "Alerts"), ("terminal", "Terminal"), ("agents", "Agents"), ("storage", "Storage"), ("limits", "Limits")]
+pub const CHAPTERS: [(str, str); 14] = [("install", "Install"), ("first-steps", "First steps"), ("send", "Send data"), ("configuration", "Configuration"), ("search", "Search"), ("services", "Services"),
+    ("errors", "Errors"), ("uptime", "Uptime checks"), ("alerts", "Alerts"), ("terminal", "Terminal"), ("agents", "Agents"), ("storage", "Storage"), ("limits", "Limits"), ("new", "What is new")]
 
 pub const RIVALS: [(str, str); 4] = [("grafana", "Grafana"), ("jaeger", "Jaeger"), ("victoria", "VictoriaTraces"), ("openobserve", "OpenObserve")]
 
@@ -16,7 +16,7 @@ priv const MENU: [(str, [(str, str); 8]); 5] = [
     ("Docs", [("Install", "docs/#install"), ("First steps", "docs/#first-steps"), ("Send data", "docs/#send"), ("Search", "docs/#search"), ("Alerts", "docs/#alerts"), ("Uptime checks", "docs/#uptime"), ("Storage", "docs/#storage"), ("Limits", "docs/#limits")]),
     ("Compare", [("Devour vs Grafana", "compare/#grafana"), ("Devour vs Jaeger", "compare/#jaeger"), ("Devour vs VictoriaTraces", "compare/#victoria"), ("Devour vs OpenObserve", "compare/#openobserve"), ("All numbers", "#compare"), ("", ""), ("", ""), ("", "")]),
     ("Works with", [("OpenTelemetry", "docs/#send"), ("Prometheus remote write", "docs/#send-prometheus"), ("Loki push", "docs/#send-loki"), ("/metrics pages", "docs/#send-scrape"), ("Slack and Discord", "docs/#uptime-webhook"), ("Claude Code", "docs/#agents"), ("", ""), ("", "")]),
-    ("Project", [("GitHub", ""), ("Releases", "/releases"), ("llms.txt", "llms.txt"), ("Status API", "#status-page"), ("", ""), ("", ""), ("", ""), ("", "")]),
+    ("Project", [("GitHub", ""), ("What is new", "docs/#new"), ("Releases", "/releases"), ("llms.txt", "llms.txt"), ("Status API", "#status-page"), ("", ""), ("", ""), ("", "")]),
 ]
 
 fn address(root: str, to: str) -> str { if to == "" || to.starts_with("/") { "${page.REPO}$to" } else { "$root$to" } }

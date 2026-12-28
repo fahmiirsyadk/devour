@@ -1,6 +1,6 @@
 # Devour
 
-> Single-binary observability and uptime monitoring for Linux and macOS. Collects OpenTelemetry (OTLP HTTP + gRPC), Prometheus remote write, Loki push, `/metrics` scrapes, Linux `/proc` host metrics, and uptime checks (HTTP, TCP, DNS, TLS certificate, heartbeat) into local daily SQLite files. No Docker, no JVM, no external database. Runs in ~16 MB RAM as a ~7.1 MB binary written in Blood.
+> Single-binary observability and uptime monitoring for Linux and macOS. Collects OpenTelemetry (OTLP HTTP + gRPC), Prometheus remote write, Loki push, `/metrics` scrapes, Linux `/proc` host metrics, and uptime checks (HTTP, TCP, DNS, TLS certificate, heartbeat) into local daily SQLite files. No Docker, no JVM, no external database. Runs in ~16 MB RAM as a ~7.4 MB binary written in Blood.
 
 ## Links
 

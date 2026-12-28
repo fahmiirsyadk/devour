@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="assets/banner.gif" alt="Devour - Logs, traces, metrics & uptime in one 7.1 MB binary" width="100%" />
+  <img src="assets/banner.gif" alt="Devour - Logs, traces, metrics and uptime in one small program, in about 16 MB of RAM" width="100%" />
 </p>
 
 # Devour
 
 **Single-binary observability and uptime monitoring for Linux and macOS.**
 
-Drop Devour onto any server to collect OpenTelemetry, Prometheus, and Loki telemetry alongside HTTP/TCP/DNS/TLS/heartbeat uptime checks, stored in local SQLite files with **no Docker, no JVM, and no external database**. Runs in **~16 MB RAM** as a single **7.1 MB** static binary written in [Blood](https://github.com/anomalyco/blood).
+Drop Devour onto any server to collect OpenTelemetry, Prometheus, and Loki telemetry alongside HTTP/TCP/DNS/TLS/heartbeat uptime checks, stored in local SQLite files with **no Docker, no JVM, and no external database**. Runs in **~16 MB RAM** as a single **7.4 MB** binary written in [Blood](https://github.com/anomalyco/blood).
 
 [Website & Docs](https://fahmiirsyadk.github.io/devour/) · [Releases](https://github.com/fahmiirsyadk/devour/releases)
 

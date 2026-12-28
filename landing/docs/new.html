@@ -1,0 +1,29 @@
+<section id="new">
+<h2>What is new</h2>
+<h3 id="new-0-1-3">0.1.3</h3>
+<ul>
+<li><strong>A new terminal view.</strong> Six views, charts of the traffic and of p50, p95 and p99, and a red line where a new version began.</li>
+<li><strong>Errors in the terminal.</strong> Each has its last 24 hours. <code>r</code> resolves it, <code>i</code> ignores it, and <code>u</code> undoes that.</li>
+<li><strong>One error is one line.</strong> An error that went through several services counts once, where it began.</li>
+<li><strong>Everything about one entry.</strong> <code>Enter</code> shows what it says, its trace, and what came just before and after it.</li>
+<li><strong>The cause first.</strong> A trace begins with one line that says where it failed and where the time went.</li>
+<li><strong>All filters in one place.</strong> <code>f</code> opens them: service, environment, time, level and words.</li>
+<li><strong>Quicker and lighter reading.</strong> <code>devour web</code> needs less memory, and services and deploys show in half the time.</li>
+<li><strong>Unclear settings are refused.</strong> The message says where a setting is written twice or has no limit.</li>
+</ul>
+<p>Beside 0.1.2, on one laptop:</p>
+<table>
+<thead>
+<tr><th></th><th>0.1.2</th><th>0.1.3</th></tr>
+</thead>
+<tbody>
+<tr><td>Memory at 1,000 spans a second</td><td>13&nbsp;MiB</td><td>13&nbsp;MiB</td></tr>
+<tr><td>Memory of <code>devour web</code></td><td>27&nbsp;MiB</td><td>16&nbsp;MiB</td></tr>
+<tr><td>Finding one trace</td><td>2.7&nbsp;ms</td><td>1.6&nbsp;ms</td></tr>
+<tr><td>Listing the services</td><td>14&nbsp;ms</td><td>6&nbsp;ms</td></tr>
+<tr><td>Listing errors, which now follows them through services</td><td>3&nbsp;ms</td><td>6 to 21&nbsp;ms</td></tr>
+<tr><td>Size of the program, Linux x86-64</td><td>7.22&nbsp;MB</td><td>7.39&nbsp;MB (+2.4%)</td></tr>
+</tbody>
+</table>
+<p>Every release is on <a href="https://github.com/fahmiirsyadk/devour/releases" target="_blank" rel="noreferrer">GitHub</a>. To get the newest one, run <code>devour update</code>.</p>
+</section>
