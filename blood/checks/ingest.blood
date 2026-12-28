@@ -123,6 +123,9 @@ priv fn walk_ingest(program: str, root: str) needs { std.sys.Fs, std.sys.Process
         let prof = "{\"resourceProfiles\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"checkout\"}}]},\"scopeProfiles\":[{\"profiles\":[{\"sampleType\":{\"typeStrindex\":1,\"unitStrindex\":2},\"samples\":[{\"stackIndex\":1,\"linkIndex\":1,\"values\":[\"50000000\"]}]}]}]}],\"dictionary\":{\"stringTable\":[\"\",\"cpu\",\"nanoseconds\",\"sha256_block\",\"hash.go\",\"serve_http\",\"http.go\"],\"functionTable\":[{},{\"nameStrindex\":3,\"filenameStrindex\":4,\"startLine\":\"12\"},{\"nameStrindex\":5,\"filenameStrindex\":6,\"startLine\":\"80\"}],\"locationTable\":[{},{\"lines\":[{\"functionIndex\":1,\"line\":\"24\"}]},{\"lines\":[{\"functionIndex\":2,\"line\":\"95\"}]}],\"stackTable\":[{},{\"locationIndices\":[1,2]}],\"linkTable\":[{},{\"traceId\":\"0af7651916cd43dd8448eb211c80319c\",\"spanId\":\"0102030405060708\"}]}}"
         let prof_res = curl(["-w", "%{http_code}", "-H", "content-type: application/json", "-H", "authorization: Bearer $key", "--data-binary", prof, "${urls[0]}/v1development/profiles"])?
         must(prof_res.ends_with("200"), "H29: profiles: $prof_res")?
+        let s_prof = "{}\n{\"type\":\"profile\"}\n{\"release\":\"billing@1.2\",\"transaction\":{\"trace_id\":\"0af7651916cd43dd8448eb211c80319c\",\"span_id\":\"1122334455667788\"},\"profile\":{\"frames\":[{\"function\":\"charge_card\",\"filename\":\"bill.py\",\"lineno\":33}],\"stacks\":[[0]],\"samples\":[{\"stack_id\":0,\"thread_id\":\"1\",\"elapsed_since_start_ns\":\"1000000\"},{\"stack_id\":0,\"thread_id\":\"1\",\"elapsed_since_start_ns\":\"21000000\"}]}}\n"
+        let sp_res = curl(["-w", "%{http_code}", "-H", "x-sentry-auth: Sentry sentry_key=$key", "--data-binary", s_prof, "${urls[1]}/api/8/envelope/"])?
+        must(sp_res.ends_with("200"), "H30: sentry profile: $sp_res")?
         c.signal(15)
     }
     let r = c.end()?
@@ -149,10 +152,12 @@ priv fn walk_ingest(program: str, root: str) needs { std.sys.Fs, std.sys.Process
     let kinds: [u64; 3] = [0; 3]
     for l in lines { let v = parsed(l)?; match text_at(v, "signal") { "log" => kinds[0] += 1, "span" => kinds[1] += 1, "metric" => kinds[2] += 1, other => fail Failed { message: "D20: $other" } } }
     must(kinds[0] == texts.len() && kinds[1] == 0 && kinds[2] == 4, "D20: ${kinds[0]} logs of ${texts.len()}, ${kinds[1]} spans, ${kinds[2]} points")?
-    let p_json = parsed(run(program, ["profiles", "--json", "--service", "checkout", "--trace", "0af7651916cd43dd8448eb211c80319c", "--data-dir", folder.clone()], .None)?.out)?
+    let p_json = parsed(run(program, ["profiles", "--json", "--service", "checkout", "--trace", "0af7651916cd43dd8448eb211c80319c", "--span", "0102030405060708", "--data-dir", folder.clone()], .None)?.out)?
     must(text_at(p_json, "sample_type") == "cpu" && text_at(p_json, "unit") == "nanoseconds" && text_at(p_json, "total") == "50000000" && text_at(p_json, "functions.0.name") == "sha256_block" && text_at(p_json, "functions.0.self") == "50000000" && text_at(p_json, "functions.1.name") == "serve_http" && text_at(p_json, "functions.1.total") == "50000000", "H29 D24: ${cut(std.text.show(p_json))}")?
     let p_text = run(program, ["profiles", "--service", "checkout", "--data-dir", folder.clone()], .None)?.out
     must(p_text.contains("sha256_block") && p_text.contains("50.0ms") && p_text.contains("hash.go:24"), "D24 text: ${cut(p_text)}")?
+    let sp_json = parsed(run(program, ["profiles", "--json", "--service", "billing", "--span", "1122334455667788", "--data-dir", folder.clone()], .None)?.out)?
+    must(text_at(sp_json, "sample_type") == "cpu" && text_at(sp_json, "total") == "40000000" && text_at(sp_json, "functions.0.name") == "charge_card", "H30: ${cut(std.text.show(sp_json))}")?
 }
 
 priv fn pair_part(name: str, value: str) -> std.bytes.Bytes { part(1, together([part(1, words(name)), part(2, words(value))])) }

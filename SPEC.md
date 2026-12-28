@@ -393,7 +393,7 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   and any number as project. The key (H5) is `sentry_key` in `X-Sentry-Auth` or the query. The body may be `gzip`
   or `br`. H4, H6, H8, H15 and H18 hold.
   - An `event`, or an entry of a `log` item, is a log. A `transaction`, or an entry of a `span` item, is spans.
-  - Items of H22 to H26 over 1 MiB are 413. Others, such as profiles, replays and attachments, are not stored.
+  - Items of H22 to H26 over 1 MiB are 413. Replays and attachments are not stored.
 - **H25** `service.name` of Sentry data is the tag or attribute `service`, else the part of `release` before `@`, else
   `project-<project>`. The rest of `release` is the version. Old SDKs send one event to `/api/<project>/store/`.
 - **H22** Of an event, the newest exception is `exception.type` and `exception.message`. `exception.stacktrace` has
@@ -425,6 +425,11 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   validated against the `ExportProfilesServiceRequest` / `ProfilesDictionary` schema (H3), secret-masked in
   place (G1), indexed by `Link.trace_id` in `trace_filter` (S9) and by service, environment and version in
   `batch_note` (S11), and stored as signal 4 alongside traces, logs and metrics.
+- **H30** Sentry `profile` and `profile_chunk` envelope items (up to C7) are converted into OTLP v1.12
+  profiles with service, environment and version as in H25, and `Link(trace_id, span_id)` when attached to
+  a transaction. Sample weights use positive nanosecond deltas between consecutive samples on the same thread
+  (`cpu` / `nanoseconds`), or `1` per sample (`samples` / `count`) when timestamps are absent. At most
+  10,000 frames, 10,000 stacks and 50,000 samples are read from one item.
 
 C19 sets the most memory that ingest uses for telemetry, and `serve` prints it at the start. Three bodies (C7) for each
 server thread, two for the writer and 16 KiB for each connection are set aside. The queue (Q5) and arriving bodies (H18)
@@ -552,7 +557,8 @@ share the rest, the latter at most half of it.
   Both can be combined with any other filter.
 - **D24** `devour profiles` shows the functions using the most CPU (or another `sample_type` chosen with
   `--type`) in the time range (default: the last hour, or `--since`/`--until`/`--day`), filtered by
-  `--service`, `--env`, `--trace`, `--type`, and `--contains`.
+  `--service`, `--env`, `--trace`, `--span`, `--type`, and `--contains`.
+  - `--span <id>` (16 hexadecimal digits) keeps only samples whose `ProfileLink.span_id` matches.
   - For each sample, its weight is the sum of positive `values`, or the count of `timestamps_unix_nano` when
     `values` is empty.
   - The leaf function of the stack (first location, first inlined line) gets the weight in `self` (flat).
@@ -602,7 +608,7 @@ For people and agents who have only the program, without its website.
 
 - **T1** It reads from `--data-dir` while `serve` writes (D1), and writes only marks on errors (T26). Several
   may run.
-- **T2** Views: logs, spans, metrics, uptime, services (D12) and errors (K5). Logs and spans show the 500
+- **T2** Views: logs, spans, metrics, uptime, services (D12), errors (K5) and profiles (T27). Logs and spans show the 500
   matches received last, newest at the bottom, and say when there are older ones. An entry can be opened whole,
   and from there its trace. Where not all names fit, only the open view has its name, the others their number.
 - **T3** New data shows within 1 second of being stored (P6) while the bottom row is selected. When the user
@@ -683,6 +689,9 @@ For people and agents who have only the program, without its website.
   - `u` right after it undoes that, unless somebody else marked one since. When it cannot be written within 1
     second (D1), nothing changes and the foot says why.
   - `d` shows those that are done too, never in one line with others, and there `u` opens one again.
+- **T27** View `7` (`profiles`) shows the functions consuming the most CPU (D24) with `%self` and `%total`
+  bars, `s`/`v`/`t`/`/` filters, and `o` to toggle `self` vs `total` ordering. On a span in the trace view,
+  `p` switches to the profiles view filtered to that span's trace and span ID (Esc clears the span filter).
 
 ### HTTP JSON API (`devour web`)
 

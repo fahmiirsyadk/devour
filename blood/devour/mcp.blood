@@ -69,11 +69,12 @@ priv const SUM_ARG: (str, str, str, str) = ("sum_by", "--sum-by", "string", "Add
 priv const GROUP_ARG: (str, str, str, str) = ("id", "--id", "string", "The id of the group, or how it begins")
 priv const TYPE_ARG: (str, str, str, str) = ("type", "--type", "string", "Only this profile sample type, such as cpu")
 priv const SORT_ARG: (str, str, str, str) = ("sort", "--sort", "string", "Order by self (flat, default) or total (cumulative)")
+priv const SPAN_ARG: (str, str, str, str) = ("span_id", "--span", "string", "Only samples linked to this span, 16 hexadecimal digits")
 
 priv fn make_arg(spec: (str, str, str, str)) -> Arg { Arg { name: spec.0.clone(), option: spec.1.clone(), kind: spec.2.clone(), about: spec.3.clone() } }
 
 priv fn make_args(ids: [u8]) -> Vec<Arg> {
-    [if id == 15 { make_arg(NAME_ARG) } else if id == 16 { make_arg(GROUP_ARG) } else if id == 17 { make_arg(SUM_ARG) } else if id == 18 { make_arg(TYPE_ARG) } else if id == 19 { make_arg(SORT_ARG) } else { make_arg(ARGS[id.to_u64()]) } for id in ids]
+    [if id == 15 { make_arg(NAME_ARG) } else if id == 16 { make_arg(GROUP_ARG) } else if id == 17 { make_arg(SUM_ARG) } else if id == 18 { make_arg(TYPE_ARG) } else if id == 19 { make_arg(SORT_ARG) } else if id == 20 { make_arg(SPAN_ARG) } else { make_arg(ARGS[id.to_u64()]) } for id in ids]
 }
 
 priv fn make_tool(name: str, title: str, about: str, ids: [u8], required: str = "") -> Tool {
@@ -94,7 +95,7 @@ priv fn tools() -> Vec<Tool> {
         make_tool("get_trace", "One trace", "The spans and the logs of one trace, in order of time. A parent_id names the span that started another.", [7, 2, 4, 5, 6], "trace_id"),
         make_tool("list_metrics", "Metrics now", "The newest value of every metric series that reported in the last hour, by name. per_second is how fast a growing sum grows; p95_at_most and the like are upper bounds from a histogram, and exemplar names a trace.", [0, 1, 13, 17, 2, 4, 5, 14]),
         make_tool("get_metric", "One metric over time", "The newest points of one metric, in order of time, for all its series. Find its name with list_metrics.", [15, 0, 1, 2, 4, 5, 6], "name"),
-        make_tool("get_profiles", "CPU profiles", "Functions consuming the most CPU (or another sample type) in stored OTLP profiles, by default in the last hour. Returns self (flat) and total (cumulative) cost per function.", [0, 1, 7, 18, 10, 19, 2, 4, 5, 6]),
+        make_tool("get_profiles", "CPU profiles", "Functions consuming the most CPU (or another sample type) in stored OTLP profiles, by default in the last hour. Returns self (flat) and total (cumulative) cost per function.", [0, 1, 7, 20, 18, 10, 19, 2, 4, 5, 6]),
         make_tool("list_deploys", "New versions", "When a new version of a service began to send in an environment, newest first, by default in the last 24 hours, and whether it fails more or is slower than the one before. Useful when something broke and nobody knows why.", [0, 1, 4, 5, 6]),
         make_tool("uptime_status", "Uptime checks and alerts", "How each URL check stands now, with its counts of the last 24 hours and 30 days, and each alert on logs and metrics: firing, ok, pending, or unknown without data.", []),
         make_tool("list_incidents", "Outages and alerts", "The newest outages that the URL checks found, and the alerts that fired; until_ms is null while one lasts.", [6]),

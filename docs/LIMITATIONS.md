@@ -22,7 +22,7 @@ dependencies. IDs refer to [SPEC.md](../SPEC.md). Performance numbers live in
 ## Receiving and storing
 
 - Prometheus remote write 2.0 is not accepted, nor native histograms with their own buckets.
-- Profiles, replays and attachments of Sentry are not stored.
+- Replays and attachments of Sentry are not stored.
 - One stored batch is at most 64 MiB, a limit of `bsqlite`. `serve` refuses `--max-body` over
   67,107,840 bytes, and `--batch` × `--max-body` over 512 MiB.
 - Memory can exceed P1 (20 MiB) under floods of large bodies because `--memory` (C19) bounds queued

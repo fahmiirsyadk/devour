@@ -11,6 +11,7 @@ priv fn Tui.filters_here(t: Tui) -> Vec<Filter> {
         .Logs => [.Service, .Environment, .Time, .Level, .Search]
         .Spans => [.Service, .Environment, .Time, .Failed, .Search]
         .Metrics => [.Service, .Environment, .Time, .Search]
+        .Profiles => [.Service, .Environment, .Time, .Search]
         .Errors => [.Service, .Environment, .Time, .Done, .Search]
         .Services => [.Environment, .Time]
         .Uptime => []

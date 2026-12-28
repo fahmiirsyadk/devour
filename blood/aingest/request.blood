@@ -441,11 +441,12 @@ priv fn store(request: Accepted, move body: std.bytes.Bytes, config: ServerConfi
     if stopping { fail Refused { status: 503, message: "shutting down" } }
     let content = if request.gzip { gunzip(body, config)? } else if request.brotli { unbrotli(body, config)? } else if request.snappy { unsnap(body, config)? } else { body.into_vec() }
     if request.form is .Sentry {
-        let Sentry { logs, spans, metrics, beats, .. } = from_sentry(content, request.project, config.max_body, request.old)?
+        let Sentry { logs, spans, metrics, profiles, beats, .. } = from_sentry(content, request.project, config.max_body, request.old)?
         for b in beats { if !request.public && Intake.beat(b.id, b.failed, wall_now()) is .Full { fail Refused { status: 429, message: "too many reports" } } }
         if logs.records > 0 { let Pushed { body: written, .. } = move logs; keep(.Logs, .Protobuf, written.into_vec(), config)? }
         if spans.records > 0 { let Pushed { body: written, .. } = move spans; keep(.Traces, .Protobuf, written.into_vec(), config)? }
         if metrics.records > 0 { let Pushed { body: written, .. } = move metrics; keep(.Metrics, .Protobuf, written.into_vec(), config)? }
+        for p in move profiles { if p.records > 0 { let Pushed { body: written, .. } = move p; keep(.Profiles, .Protobuf, written.into_vec(), config)? } }
         return
     }
     let encoding = request.encoding

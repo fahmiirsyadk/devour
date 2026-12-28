@@ -242,7 +242,7 @@ priv fn web_profiles(query: str, data_dir: str) -> std.bytes.Bytes needs { std.s
     let pairs = try { http.parse_query_pairs(query)? } catch { _ => fail BadOption { message: "damaged parameters" } }
     let options: Vec<str> = []
     for (key, value) in pairs {
-        let fits = match key { "service" | "env" | "trace" | "type" | "contains" | "sort" | "day" | "since" | "until" | "limit" => true, _ => false }
+        let fits = match key { "service" | "env" | "trace" | "span" | "type" | "contains" | "sort" | "day" | "since" | "until" | "limit" => true, _ => false }
         if !fits { fail BadOption { message: "unknown parameter $key" } }
         let option = "--${key.replace("_", "-")}"
         for n in 0..options.len() { if n % 2 == 0 && options[n] == option { fail BadOption { message: "$key is given twice" } } }

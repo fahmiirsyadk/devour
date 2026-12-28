@@ -8,6 +8,8 @@ pub struct ProfileFilter {
     pub environment: Option<str> = .None,
     /// Lowercase 32-hex-digit trace ID matched against `ProfilesDictionary.link_table`.
     pub trace_id: Option<str> = .None,
+    /// Lowercase 16-hex-digit span ID matched against `ProfilesDictionary.link_table`.
+    pub span_id: Option<str> = .None,
     /// Exact `Profile.sample_type` name, e.g. `"cpu"`.
     pub sample_type: Option<str> = .None,
     /// Substring matched against function name or source file in the stack.
@@ -33,7 +35,7 @@ priv struct Dict {
     priv functions: Vec<DictFn> = [],
     priv locations: Vec<DictLoc> = [],
     priv stacks: Vec<Vec<u64>> = [],
-    priv links: Vec<str> = [],
+    priv links: Vec<(str, str)> = [],
     priv mappings: Vec<u64> = [],
 }
 
@@ -70,14 +72,19 @@ priv fn decode_profiles(m: [u8], filter: ProfileFilter, mut agg: acore.ProfileAg
 
     // Decode dictionary (merging if split across multiple field-2 occurrences, per protobuf).
     let dict = Dict {}
+    let want_links = filter.trace_id.is_some() || filter.span_id.is_some()
     for dp in dict_parts {
-        decode_dictionary(m, dp, filter.trace_id.is_some(), mut dict)?
+        decode_dictionary(m, dp, want_links, mut dict)?
     }
 
-    // Fast exit when filtering by trace_id and no link in the dictionary matches.
-    if filter.trace_id is .Some(want_trace) {
+    // Fast exit when filtering by trace_id/span_id and no link in the dictionary matches.
+    if want_links {
         let found = false
-        for tid in dict.links { if tid == want_trace { found = true; break } }
+        for (tid, sid) in dict.links {
+            let t_ok = match filter.trace_id { .Some(w) => tid == w, .None => true }
+            let s_ok = match filter.span_id { .Some(w) => sid == w, .None => true }
+            if t_ok && s_ok { found = true; break }
+        }
         if !found { return }
     }
 
@@ -104,7 +111,7 @@ priv fn decode_dictionary(m: [u8], part: Part, want_links: bool, mut d: Dict) fa
             1 => d.mappings.push(decode_mapping_filename(m, p)?),
             2 => d.locations.push(decode_location(m, p)?),
             3 => d.functions.push(decode_function(m, p)?),
-            4 => if want_links { d.links.push(decode_link_trace(m, p)?) },
+            4 => if want_links { d.links.push(decode_link(m, p)?) },
             5 => d.strings.push(utf8_str(m[p.from..p.to])?),
             7 => d.stacks.push(decode_stack(m, p)?),
             _ => (),
@@ -177,15 +184,15 @@ priv fn decode_stack(m: [u8], part: Part) -> Vec<u64> fails { Why } {
     out
 }
 
-priv fn decode_link_trace(m: [u8], part: Part) -> str fails { Why } {
-    let trace_id = ""
+priv fn decode_link(m: [u8], part: Part) -> (str, str) fails { Why } {
+    let (trace_id, span_id) = ("", "")
     let at = part.from
     while next_part(m, mut at, part.to)? is .Some(p) {
-        if p.number == 1 && p.wire == LENGTH && p.to > p.from {
-            trace_id = std.enc.hex_str(m[p.from..p.to])
-        }
+        if p.wire != LENGTH || p.to <= p.from { continue }
+        if p.number == 1 { trace_id = std.enc.hex_str(m[p.from..p.to]) }
+        else if p.number == 2 { span_id = std.enc.hex_str(m[p.from..p.to]) }
     }
-    trace_id
+    (trace_id, span_id)
 }
 
 priv fn decode_value_type(m: [u8], part: Part) -> (u64, u64) fails { Why } {
@@ -254,8 +261,11 @@ priv fn decode_sample(
             _ => (),
         }
     }
-    if filter.trace_id is .Some(want_trace) {
-        if link_idx == 0 || link_idx >= dict.links.len() || dict.links[link_idx] != want_trace { return }
+    if filter.trace_id.is_some() || filter.span_id.is_some() {
+        if link_idx == 0 || link_idx >= dict.links.len() { return }
+        let (tid, sid) = dict.links[link_idx]
+        if filter.trace_id is .Some(w) && tid != w { return }
+        if filter.span_id is .Some(w) && sid != w { return }
     }
     let raw_weight = if has_values { value_sum } else { ts_count }
     if raw_weight == 0 { return }

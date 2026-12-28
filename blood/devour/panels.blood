@@ -30,7 +30,7 @@ pub fn Tui.charts_open(t: Tui) -> bool {
 pub fn Tui.layout(t: Tui) -> Layout {
     let plain = Layout { rows: t.height.saturating_sub(3) }
     if t.cols < WIDE_COLS || t.height < WIDE_ROWS || !t.pages.is_empty() || t.help { return plain }
-    if t.view == .Uptime || t.view == .Services { return plain }
+    if t.view == .Uptime || t.view == .Services || t.view == .Profiles { return plain }
     let detail: u64 = if t.height < 34 || t.view == .Metrics { 0 } else { DETAIL_ROWS }
     let chart: u64 = if !t.charts_open() { 0 }
         else if t.view == .Metrics && t.height >= 34 { std.num.min(t.height * 2 / 5, 14) }
@@ -55,11 +55,15 @@ fn Tui.filters(t: Tui) -> Vec<str> {
     if t.view == .Uptime { return out }
     if t.environment is .Some(e) { out.push("env ${plain(e)}") }
     if t.view == .Services { return out }
-    if t.view != .Metrics && t.view != .Errors && t.errors { out.push("only errors") }
+    if t.view != .Metrics && t.view != .Errors && t.view != .Profiles && t.errors { out.push("only errors") }
     if t.view == .Logs && !t.errors { for (level, name) in LEVEL_STEPS { if level > 0 && level == t.level { out.push(name.clone()) } } }
     if t.service is .Some(s) { out.push("service ${service_label(s)}") }
+    if t.view == .Profiles {
+        if t.profile_span is .Some(sid) { out.push("span ${sid[0..std.num.min(8, sid.len())]}") }
+        else if t.profile_trace is .Some(tid) { out.push("trace ${tid[0..std.num.min(8, tid.len())]}") }
+    }
     if t.view == .Errors && t.done { out.push("with done ones") }
-    if t.view != .Metrics && t.view != .Errors && t.attribute is .Some((k, v)) { out.push("${plain(k)}=${plain(v)}") }
+    if t.view != .Metrics && t.view != .Errors && t.view != .Profiles && t.attribute is .Some((k, v)) { out.push("${plain(k)}=${plain(v)}") }
     out
 }
 
@@ -192,9 +196,9 @@ fn Tui.only_this(mut t: Tui) -> Act {
 }
 
 /// Where the names of the views are in the first line.
-pub const TABS: [(View, str); 6] = [(View.Logs, " 1 logs "), (View.Spans, " 2 spans "), (View.Metrics, " 3 metrics "), (View.Uptime, " 4 uptime "), (View.Services, " 5 services "), (View.Errors, " 6 errors ")]
+pub const TABS: [(View, str); 7] = [(View.Logs, " 1 logs "), (View.Spans, " 2 spans "), (View.Metrics, " 3 metrics "), (View.Uptime, " 4 uptime "), (View.Services, " 5 services "), (View.Errors, " 6 errors "), (View.Profiles, " 7 profiles ")]
 
-priv const ALL_NAMES_COLS: u64 = 68
+priv const ALL_NAMES_COLS: u64 = 84
 
 fn Tui.tab_word(t: Tui, i: u64) -> str {
     let word = TABS[i].1.trim()
@@ -202,7 +206,7 @@ fn Tui.tab_word(t: Tui, i: u64) -> str {
 }
 
 fn Tui.tab_place(t: Tui, i: u64) -> (u64, u64) {
-    let (x, between): (u64, u64) = if t.cols < WIDE_COLS { (9, 2) } else { (12, 5) }
+    let (x, between): (u64, u64) = if t.cols < WIDE_COLS { (9, 1) } else { (10, 3) }
     for k in 0..i { x += t.tab_word(k).str_width() + between }
     (x, x + t.tab_word(i).str_width() + between)
 }

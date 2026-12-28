@@ -25,16 +25,16 @@ priv fn press(mut t: devour.Tui, keys: str) { for k in keys.chars() { let _ = t.
 priv fn has(lines: Vec<str>, part: str) -> bool { lines.any { l => l.contains(part) } }
 
 test "T2: every view can be seen and clicked in the first line, however narrow" {
-    for cols in [40u64, 46, 67, 68, 80, 100, 120] {
-        for (i, name) in [(0u64, "logs"), (1, "spans"), (2, "metrics"), (3, "uptime"), (4, "services"), (5, "errors")] {
+    for cols in [40u64, 46, 80, 83, 84, 100, 120] {
+        for (i, name) in [(0u64, "logs"), (1, "spans"), (2, "metrics"), (3, "uptime"), (4, "services"), (5, "errors"), (6, "profiles")] {
             let t = devour.Tui.new(cols, 24)
             let _ = t.on_key(0x31u32 + i.to_u32(), false)
             let line = screen(mut t, cols, 24)[0]
-            for n in 1u64..=6 { assert line.contains(" $n") }
-            assert line.contains("${i + 1} $name") && line.contains("errors") == (cols >= 68 || i == 5)
-            let at = (line.find("6") ?? 0)
+            for n in 1u64..=7 { assert line.contains(" $n") }
+            assert line.contains("${i + 1} $name") && line.contains("profiles") == (cols >= 84 || i == 6)
+            let at = (line.find("7") ?? 0)
             let _ = t.on_mouse(terminal.MOUSE_PRESS, 0, at, 0)
-            assert t.view == .Errors
+            assert t.view == .Profiles
         }
     }
 }
@@ -150,4 +150,49 @@ test "T2: short times" {
     for (ns, want) in [(0u64, "0 us"), (870_999, "870 us"), (12_480_000, "12.4 ms"), (99_999_999, "99.9 ms"), (870_000_000, "870 ms"), (3_209_000_000, "3.20 s"), (75_000_000_000, "75.00 s")] {
         assert devour.took_text(ns) == want
     }
+}
+
+test "T27: profiles view renders CPU functions, toggles sort, and jumps from a trace span" {
+    let t = devour.Tui.new(120, 34)
+    assert t.on_key('7', false) is .Reload
+    assert t.view == .Profiles
+    t.profiles = .Some(acore.ProfileSummary {
+        sample_type: "cpu",
+        unit: "nanoseconds",
+        profiles: 2,
+        samples: 50,
+        total_value: 100_000_000,
+        functions: [
+            acore.FunctionCost { name: "sha256_block", file: "hash.go", line: 24, self_value: 80_000_000, total_value: 80_000_000, samples: 40 },
+            acore.FunctionCost { name: "serve_http", file: "http.go", line: 95, self_value: 20_000_000, total_value: 100_000_000, samples: 50 },
+        ],
+        other_self: 0,
+        other_count: 0,
+    })
+    for (cols, rows) in [(60u64, 20u64), (120, 34)] {
+        let s = screen(mut t, cols, rows)
+        assert s.len() == rows
+        for l in s { assert l.str_width() <= cols }
+        assert has(s, "sha256_block") && has(s, "80.0%")
+    }
+    assert t.profile_sort == .SelfFirst
+    assert t.on_key('o', false) is .Reload
+    assert t.profile_sort == .TotalFirst
+
+    // Jump from a span in a trace view via 'p'.
+    let trace = devour.whole_trace(
+        "0af7651916cd43dd8448eb211c80319c",
+        [aingest.SpanEntry { start_ns: 1_000_000, end_ns: 51_000_000, name: "GET /pay", service: "checkout", trace_id: "0af7651916cd43dd8448eb211c80319c", span_id: "0102030405060708" }],
+        [],
+        false,
+    )
+    assert t.on_key('2', false) is .Reload
+    t.show_trace(move trace)
+    assert t.on_key('p', false) is .Reload
+    assert t.view == .Profiles
+    assert t.profile_trace == .Some("0af7651916cd43dd8448eb211c80319c")
+    assert t.profile_span == .Some("0102030405060708")
+    // Esc clears the span/trace filter.
+    assert t.on_key(terminal.KEY_ESCAPE, false) is .Reload
+    assert t.profile_trace.is_none() && t.profile_span.is_none()
 }

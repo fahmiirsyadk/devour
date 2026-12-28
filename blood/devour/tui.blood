@@ -13,10 +13,12 @@ OPTIONS:
   --no-mouse             leave the mouse to the terminal
 
 KEYS:
-  1 to 6       logs, spans, metrics, uptime, services, errors in groups
+  1 to 7       logs, spans, metrics, uptime, services, errors in groups, CPU profiles
   f            the filters: service, environment, time, level, search
   c            show or hide the charts above the list
   a            add up all series of each metric, or show every one
+  o            in profiles: toggle ordering between self (flat) and total (cumulative)
+  p            in a trace: jump to the CPU profile of the selected span
   m            compare the services by p95, failures, requests or error logs
   up down      choose an entry (also j k, PageUp, PageDown, Home, End)
   Enter        everything about the entry; Enter again: its whole trace.
@@ -56,7 +58,7 @@ priv const LEAST_COLS: u64 = 40
 priv const LEAST_ROWS: u64 = 8
 
 @derive(Copy, std.Eq, std.Show)
-pub enum View { Logs, Spans, Metrics, Uptime, Services, Errors }
+pub enum View { Logs, Spans, Metrics, Uptime, Services, Errors, Profiles }
 
 /// How a line looks. Errors also have a word, for screens without colour (T8).
 @derive(Copy, std.Eq)
@@ -131,6 +133,11 @@ pub struct Tui {
     priv help: bool = false,
     /// By name, for the metrics view.
     pub metrics: Vec<Series> = [],
+    /// Aggregated CPU profile functions for the profiles view (T27).
+    pub profiles: Option<acore.ProfileSummary> = .None,
+    pub profile_sort: acore.ProfileSort = .SelfFirst,
+    pub profile_trace: Option<str> = .None,
+    pub profile_span: Option<str> = .None,
     /// How the services did in the last 15 minutes.
     pub services: Option<Services> = .None,
     /// Only this service, in the lists.
@@ -208,10 +215,10 @@ pub fn Tui.new(cols: u64, rows: u64) -> Tui { Tui { cols, height: rows } }
 pub fn Tui.resize(mut t: Tui, cols: u64, rows: u64) { t.cols = cols; t.height = rows }
 
 /// New data is shown as it comes only while the last entry is chosen (T3).
-pub fn Tui.follows(t: Tui) -> bool { !t.held && t.asking.is_none() && (t.view == .Metrics || t.view == .Services || (t.pages.is_empty() && t.cursor + 1 >= t.rows.len())) }
+pub fn Tui.follows(t: Tui) -> bool { !t.held && t.asking.is_none() && (t.view == .Metrics || t.view == .Services || t.view == .Profiles || (t.pages.is_empty() && t.cursor + 1 >= t.rows.len())) }
 
 /// How many lines the list has.
-fn Tui.len(t: Tui) -> u64 { if t.view == .Services { if t.services is .Some(s) { s.rows.len() } else { 0 } } else if t.view == .Metrics { t.metrics.len() } else { t.rows.len() } }
+fn Tui.len(t: Tui) -> u64 { if t.view == .Services { if t.services is .Some(s) { s.rows.len() } else { 0 } } else if t.view == .Metrics { t.metrics.len() } else if t.view == .Profiles { if t.profiles is .Some(p) { p.functions.len() } else { 0 } } else { t.rows.len() } }
 
 /// The chosen service stays chosen.
 pub fn Tui.show_services(mut t: Tui, move s: Services) {
@@ -263,6 +270,7 @@ pub fn Tui.on_key(mut t: Tui, code: u32, ctrl: bool) -> Act {
     if t.wide_key(code) is .Some(act) { return act }
     if code == terminal.KEY_ESCAPE || code == terminal.KEY_BACKSPACE || code == terminal.KEY_LEFT {
         if !t.pages.is_empty() { let _ = try t.pages.pop(); return .Nothing }
+        if code == terminal.KEY_ESCAPE && t.view == .Profiles && (t.profile_span.is_some() || t.profile_trace.is_some()) { t.profile_span = .None; t.profile_trace = .None; return .Reload }
         if code == terminal.KEY_ESCAPE && t.search != "" { t.search = ""; return .Reload }
         if code == terminal.KEY_ESCAPE && t.attribute.is_some() { t.attribute = .None; return .Reload }
         if code == terminal.KEY_ESCAPE && t.environment.is_some() { t.environment = .None; t.count_at = 0; return .Reload }
@@ -271,26 +279,43 @@ pub fn Tui.on_key(mut t: Tui, code: u32, ctrl: bool) -> Act {
     }
     if code == terminal.KEY_ENTER || code == terminal.KEY_RIGHT { return t.open() }
     if t.moved(code) { return .Nothing }
-    let view: Option<View> = if is_key(code, '1') { .Some(.Logs) } else if is_key(code, '2') { .Some(.Spans) } else if is_key(code, '3') { .Some(.Metrics) } else if is_key(code, '4') { .Some(.Uptime) } else if is_key(code, '5') { .Some(.Services) } else if is_key(code, '6') { .Some(.Errors) } else { .None }
+    let view: Option<View> = if is_key(code, '1') { .Some(.Logs) } else if is_key(code, '2') { .Some(.Spans) } else if is_key(code, '3') { .Some(.Metrics) } else if is_key(code, '4') { .Some(.Uptime) } else if is_key(code, '5') { .Some(.Services) } else if is_key(code, '6') { .Some(.Errors) } else if is_key(code, '7') { .Some(.Profiles) } else { .None }
     if view is .Some(v) {
         t.pages.clear()
         if v == t.view { return .Nothing }
         t.view = v
         t.rows = []
         t.metrics = []
+        t.profiles = .None
         t.cursor = 0
         t.top = 0
         return .Reload
     }
     if !t.pages.is_empty() {
+        let top_page = t.pages[t.pages.len() - 1].clone()
+        if is_key(code, 'p') && top_page.trace is .Some(trace) {
+            if top_page.cursor < trace.bars.len() {
+                let bar = trace.bars[top_page.cursor].clone()
+                t.profile_trace = .Some(trace.id.clone())
+                t.profile_span = if bar.span_id != "" { .Some(bar.span_id.clone()) } else { .None }
+                t.pages.clear()
+                t.view = .Profiles
+                t.profiles = .None
+                t.cursor = 0
+                t.top = 0
+                return .Reload
+            }
+            return .Nothing
+        }
         if is_key(code, 'n') || is_key(code, 'p') { t.step(is_key(code, 'n')); return .Nothing }
         if is_key(code, 'l') { t.turn_libraries(); return .Nothing }
         return if is_key(code, 'f') { t.only_this() } else { .Nothing }
     }
     if t.view == .Uptime || t.view == .Services { return .Nothing }
     if is_key(code, 'a') && t.view == .Metrics { t.added_up = !t.added_up; return .Reload }
+    if is_key(code, 'o') && t.view == .Profiles { t.profile_sort = if t.profile_sort is .SelfFirst { .TotalFirst } else { .SelfFirst }; return .Reload }
     if is_key(code, '/') { t.typing = .Some(t.search.clone()); return .Nothing }
-    if is_key(code, 'e') && t.view != .Metrics && t.view != .Errors { t.errors = !t.errors; t.level = if t.errors { 17 } else { 0 }; return .Reload }
+    if is_key(code, 'e') && t.view != .Metrics && t.view != .Errors && t.view != .Profiles { t.errors = !t.errors; t.level = if t.errors { 17 } else { 0 }; return .Reload }
     .Nothing
 }
 
@@ -352,6 +377,8 @@ fn Tui.open(mut t: Tui) -> Act {
         if t.cursor < t.metrics.len() { t.pages.push(Page { metric: .Some(series_key(t.metrics[t.cursor].newest)) }) }
         return .Nothing
     }
+    if n == 0 && t.view == .Profiles { return .Nothing }
+    if n == 0 && t.view == .Profiles { return .Nothing }
     if n == 0 {
         if t.view != .Uptime && t.cursor < t.rows.len() {
             t.pages.push(Page { row: .Some(t.rows[t.cursor].clone()) })
@@ -419,6 +446,7 @@ pub fn Tui.paint(mut t: Tui, mut g: terminal.Grid) {
     else if t.pages.len() > 0 { t.paint_top_page(mut g) }
     else if t.layout().wide { t.paint_panels(mut g) }
     else if t.view == .Metrics { t.paint_metrics(mut g) }
+    else if t.view == .Profiles { t.paint_profiles(mut g) }
     else if t.view == .Uptime { t.paint_uptime(mut g) }
     else if t.view == .Services { t.paint_services(mut g) }
     else { t.paint_list(mut g) }
@@ -474,11 +502,12 @@ priv fn Tui.paint_foot(t: Tui, mut g: terminal.Grid) {
             if t.pages.len() == 1 && t.pages[0].row is .Some(r) && r.trace_id != "" { "n p: next, previous   Enter: whole trace   f: only this   Esc: back   q: quit" }
             else if t.pages[t.pages.len() - 1].row.is_some() { "n p: next, previous   f: only this   Esc: back   q: quit" }
             else if t.pages[t.pages.len() - 1].service.is_some() { "Enter: its spans   t: time   v: environment   Esc: back   q: quit" }
-            else if t.pages[t.pages.len() - 1].trace.is_some() { "Enter: open   Esc: back   q: quit" }
+            else if t.pages[t.pages.len() - 1].trace.is_some() { "Enter: open   p: CPU profile   Esc: back   q: quit" }
             else { "Esc: back   q: quit" }
         } else if t.view == .Uptime { "?: keys   q: quit" }
         else if t.view == .Services { "Enter: in detail   ${if t.can_filter() { "f: filter   " } else { "" }}m: compare by   ?: keys   q: quit" }
         else if t.view == .Metrics { "Enter: chart   a: ${if t.added_up { "every series" } else { "add up" }}   ${if t.can_filter() { "f: filter   " } else { "" }}/: search   ?: keys   q: quit" }
+        else if t.view == .Profiles { "o: sort by ${if t.profile_sort is .SelfFirst { "total" } else { "self" }}   /: search   ${if t.profile_span.is_some() || t.profile_trace.is_some() { "Esc: all profiles   " } else { "" }}?: keys   q: quit" }
         else if t.layout().wide { "↑↓: choose   Enter: open   ${marks}f: filter   /: search   ?: all keys   q: quit" }
         else if t.view == .Errors { "Enter: open   $marks?: keys   q: quit" }
         else { "Enter: open   /: search   e: errors   ?: keys   q: quit" }
@@ -541,7 +570,7 @@ fn Tui.paint_list(mut t: Tui, mut g: terminal.Grid) {
 priv fn Tui.has_services(t: Tui) -> bool { if t.services is .Some(s) { !s.rows.is_empty() } else { false } }
 
 priv fn Tui.waits(t: Tui) -> bool {
-    t.filters().is_empty() && t.rows.is_empty() && t.pages.is_empty() && !t.help && t.view != .Uptime && t.view != .Metrics && !t.stopped && t.search == "" && !t.errors && !t.has_services()
+    t.filters().is_empty() && t.rows.is_empty() && t.pages.is_empty() && !t.help && t.view != .Uptime && t.view != .Metrics && t.view != .Profiles && !t.stopped && t.search == "" && !t.errors && !t.has_services()
 }
 
 /// The page on top.
@@ -953,7 +982,7 @@ priv fn read_options(data_dir: str, limit: u64) -> ReadOptions needs { std.sys.C
 }
 
 priv fn load_list(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
-    if stored_or_none(data_dir)?.is_empty() { t.show_rows([]); t.show_metrics([]); t.services = .None; t.more = false; t.stopped = false; return }
+    if stored_or_none(data_dir)?.is_empty() { t.show_rows([]); t.show_metrics([]); t.services = .None; t.profiles = .None; t.more = false; t.stopped = false; return }
     let o = read_options(data_dir, LIST_MAX)
     if t.turn_environment {
         let all: Vec<str> = []
@@ -968,6 +997,29 @@ priv fn load_list(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock }
     o.since = t.since_range()
     if t.view == .Errors {
         load_errors(mut t, data_dir, o.since ?? acore.Millis { ms: wall_now().ms.saturating_sub(86_400_000) })?
+        return
+    }
+    if t.view == .Profiles {
+        let po = ProfileOptions {
+            data_dir: data_dir.clone(),
+            since: .Some(o.since ?? acore.Millis { ms: wall_now().ms.saturating_sub(PROFILES_DEFAULT_WINDOW_MS) }),
+            filter: aingest.ProfileFilter {
+                service: t.service.clone(),
+                environment: t.environment.clone(),
+                trace_id: t.profile_trace.clone(),
+                span_id: t.profile_span.clone(),
+                contains: if t.search != "" { .Some(t.search.clone()) } else { .None },
+            },
+            sort: t.profile_sort,
+            limit: 200,
+            until: o.until,
+        }
+        let res = collect_profiles(po)?
+        t.more = false
+        t.stopped = res.stopped
+        t.cursor = std.num.min(t.cursor, res.summary.functions.len().saturating_sub(1))
+        t.profiles = .Some(res.summary)
+        t.waiting = false
         return
     }
     if t.view != .Metrics { o.filter.attribute = t.attribute.clone() }
@@ -1043,7 +1095,7 @@ pub fn refresh(mut t: Tui, data_dir: str, mut looked: Looked, force: bool) -> bo
     try {
         if t.view == .Uptime { load_uptime(mut t, data_dir)?; t.problem = ""; return true }
         // The time moves on also when nothing comes.
-        let came = t.view == .Services || t.view == .Errors || anything_new(data_dir, match t.view { .Logs => .Logs, .Metrics => .Metrics, _ => .Traces }, mut looked)?
+        let came = t.view == .Services || t.view == .Errors || anything_new(data_dir, match t.view { .Logs => .Logs, .Metrics => .Metrics, .Profiles => .Profiles, _ => .Traces }, mut looked)?
         t.problem = ""
         if !came && !force && !(t.waiting && t.follows()) { return had_problem }
         if !force && !t.follows() {

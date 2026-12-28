@@ -41,11 +41,11 @@ priv fn sentry_key(rx: [u8], head: http.RequestHead) -> [u8] from { rx } {
 
 priv fn not_sentry(why: str) -> Refused { Refused { status: 400, message: "not an envelope of Sentry: $why" } }
 
-struct Sentry { priv project: u64, priv limit: u64, priv logs: Pushed = nothing(), priv spans: Pushed = nothing(), priv metrics: Pushed = nothing(), priv beats: Vec<Report> = [], priv over: bool = false }
+struct Sentry { priv project: u64, priv limit: u64, priv logs: Pushed = nothing(), priv spans: Pushed = nothing(), priv metrics: Pushed = nothing(), priv profiles: Vec<Pushed> = [], priv beats: Vec<Report> = [], priv over: bool = false }
 
 priv fn nothing() -> Pushed { Pushed { body: std.bytes.Bytes.new(), records: 0 } }
 
-priv const KINDS: [str; 10] = ["event", "transaction", "log", "span", "trace_metric", "check_in", "feedback", "user_report", "session", "sessions"]
+priv const KINDS: [str; 12] = ["event", "transaction", "log", "span", "trace_metric", "check_in", "feedback", "user_report", "session", "sessions", "profile", "profile_chunk"]
 
 priv fn from_sentry(m: [u8], project: u64, limit: u64, old: bool = false) -> Sentry fails { Refused } {
     let s = Sentry { project, limit }
@@ -72,7 +72,8 @@ priv fn from_sentry(m: [u8], project: u64, limit: u64, old: bool = false) -> Sen
 }
 
 fn Sentry.take(mut s: Sentry, kind: str, m: [u8], at: Piece) fails { Refused } {
-    if at.to - at.from > MAX_ITEM { fail Refused { status: 413, message: "an item of Sentry is larger than $MAX_ITEM bytes" } }
+    let item_limit = if kind == "profile" || kind == "profile_chunk" { s.limit } else { MAX_ITEM }
+    if at.to - at.from > item_limit { fail Refused { status: 413, message: "an item of Sentry is larger than $item_limit bytes" } }
     let done: Result<(), std.json.Bad> = match kind {
         "event" => try s.event(m, at)
         "transaction" => try s.transaction(m, at)
@@ -82,11 +83,13 @@ fn Sentry.take(mut s: Sentry, kind: str, m: [u8], at: Piece) fails { Refused } {
         "check_in" => try s.check_in(m, at)
         "feedback" => try s.feedback(m, at)
         "user_report" => try s.report(m, at)
+        "profile" | "profile_chunk" => try s.profile(m, at)
         _ => try s.sessions(m, at)
     }
     if done.is_err() { fail not_sentry("the content of an item is not JSON") }
     if s.over { fail Refused { status: 413, message: "more than $MAX_SERIES series in one item of Sentry" } }
     if s.logs.body.len() > s.limit || s.spans.body.len() > s.limit || s.metrics.body.len() > s.limit { fail too_much(s.limit) }
+    for p in s.profiles { if p.body.len() > s.limit { fail too_much(s.limit) } }
 }
 
 priv fn pick(m: [u8], at: Piece, names: [str]) -> Vec<Piece> fails { std.json.Bad } {

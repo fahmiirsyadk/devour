@@ -107,12 +107,17 @@ test "H29 D2 D24: JSON and Protobuf profiles decode identically" {
 test "H29 D24: filtering by trace_id, service, type, and contains" {
     let json = std.bytes.of_str(SAMPLE_PROFILE_JSON)
     let agg_trace = acore.ProfileAggregator.new()
-    let f_trace = ProfileFilter { trace_id: .Some("abcdef0123456789abcdef0123456789") }
+    let f_trace = ProfileFilter { trace_id: .Some("abcdef0123456789abcdef0123456789"), span_id: .Some("0102030405060708") }
     assert (try read_profiles(.Json, json, f_trace, mut agg_trace)).is_ok()
     let s = agg_trace.finish(.SelfFirst, 10)
     assert s.samples == 1
     assert s.total_value == 30_000_000
     assert s.functions[0].name == "hash_password"
+
+    // Non-matching span_id yields empty summary.
+    let agg_span = acore.ProfileAggregator.new()
+    assert (try read_profiles(.Json, json, ProfileFilter { span_id: .Some("ffffffffffffffff") }, mut agg_span)).is_ok()
+    assert agg_span.finish(.SelfFirst, 10).samples == 0
 
     // Non-matching service yields empty summary.
     let agg_svc = acore.ProfileAggregator.new()
@@ -133,4 +138,43 @@ test "H29 D24: filtering by trace_id, service, type, and contains" {
 test "H29 H3: invalid profile body is refused" {
     assert (try check(.Profiles, .Json, b"{\"resourceProfiles\": \"not-an-array\"}")).is_err()
     assert (try check(.Profiles, .Protobuf, [0xffu8, 0xff, 0xff])).is_err()
+}
+
+test "H30: Sentry profile and profile_chunk convert to valid OTLP v1.12 profiles" {
+    let env_v1 = "{}\n{\"type\":\"profile\"}\n{\"release\":\"shop@3.2.0\",\"environment\":\"prod\",\"platform\":\"node\",\"transaction\":{\"trace_id\":\"abcdef0123456789abcdef0123456789\",\"span_id\":\"0102030405060708\"},\"profile\":{\"frames\":[{\"function\":\"compute_tax\",\"filename\":\"tax.js\",\"lineno\":18},{\"function\":\"checkout\",\"filename\":\"cart.js\",\"lineno\":90}],\"stacks\":[[0,1],[1]],\"samples\":[{\"stack_id\":0,\"thread_id\":\"1\",\"elapsed_since_start_ns\":\"10000000\"},{\"stack_id\":0,\"thread_id\":\"1\",\"elapsed_since_start_ns\":\"25000000\"},{\"stack_id\":1,\"thread_id\":\"1\",\"elapsed_since_start_ns\":\"30000000\"}]}}\n"
+    let s = try { from_sentry(std.bytes.of_str(env_v1), 1, 4_194_304)? } catch { _ => { assert false; return } }
+    assert s.profiles.len() == 1
+    let pb = s.profiles[0].body.clone().into_vec()
+    assert (try check(.Profiles, .Protobuf, pb)).is_ok()
+    let agg = acore.ProfileAggregator.new()
+    let f = ProfileFilter {
+        service: .Some("shop"),
+        environment: .Some("prod"),
+        trace_id: .Some("abcdef0123456789abcdef0123456789"),
+        span_id: .Some("0102030405060708"),
+    }
+    assert (try read_profiles(.Protobuf, pb, f, mut agg)).is_ok()
+    let summary = agg.finish(.SelfFirst, 10)
+    assert summary.sample_type == "cpu"
+    assert summary.unit == "nanoseconds"
+    // Sample 0 gets first_delta (15ms), Sample 1 gets 15ms, Sample 2 gets 5ms => total 35ms.
+    assert summary.total_value == 35_000_000
+    assert summary.functions.len() == 2
+    assert summary.functions[0].name == "compute_tax"
+    assert summary.functions[0].self_value == 30_000_000
+    assert summary.functions[1].name == "checkout"
+    assert summary.functions[1].self_value == 5_000_000
+    assert summary.functions[1].total_value == 35_000_000
+
+    // profile_chunk without timestamps falls back to sample count.
+    let env_chunk = "{}\n{\"type\":\"profile_chunk\"}\n{\"release\":\"worker@1.0\",\"profile\":{\"frames\":[{\"function\":\"run_job\",\"abs_path\":\"/app/job.py\",\"lineno\":12}],\"stacks\":[[0]],\"samples\":[{\"stack_id\":0},{\"stack_id\":0}]}}\n"
+    let s2 = try { from_sentry(std.bytes.of_str(env_chunk), 7, 4_194_304)? } catch { _ => { assert false; return } }
+    assert s2.profiles.len() == 1
+    let pb2 = s2.profiles[0].body.clone().into_vec()
+    assert (try check(.Profiles, .Protobuf, pb2)).is_ok()
+    let agg2 = acore.ProfileAggregator.new()
+    assert (try read_profiles(.Protobuf, pb2, ProfileFilter { service: .Some("worker") }, mut agg2)).is_ok()
+    let sum2 = agg2.finish(.SelfFirst, 10)
+    assert sum2.sample_type == "samples" && sum2.unit == "count" && sum2.total_value == 2
+    assert sum2.functions[0].name == "run_job" && sum2.functions[0].file == "/app/job.py"
 }

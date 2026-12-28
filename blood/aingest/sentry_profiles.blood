@@ -1,0 +1,219 @@
+/// Converts Sentry `profile` and `profile_chunk` envelope items into OTLP v1.12
+/// `ExportProfilesServiceRequest` Protobuf (SPEC H30).
+namespace aingest
+
+priv const MAX_PROF_FRAMES: u64 = 10_000
+priv const MAX_PROF_STACKS: u64 = 10_000
+priv const MAX_PROF_SAMPLES: u64 = 50_000
+priv const MAX_SAMPLE_DELTA_NS: u64 = 10_000_000_000
+
+priv struct StringPool {
+    priv list: Vec<Vec<u8>> = [[]],
+    priv map: std.Map<str, u64> = std.Map.new<str, u64>(),
+}
+
+priv fn StringPool.intern(mut p: StringPool, bytes: [u8]) -> u64 {
+    if bytes.len == 0 { return 0 }
+    let key = std.text.from_utf8_lossy(bytes)
+    match (try p.map.get(key)) {
+        .Ok(idx) => idx,
+        .Err(_) => {
+            let idx = p.list.len()
+            p.list.push(bytes.to_vec())
+            let _ = p.map.insert(key, idx)
+            idx
+        }
+    }
+}
+
+priv struct RawSample {
+    priv stack_id: u64,
+    priv thread_id: str,
+    priv time_ns: u64,
+    priv has_time: bool,
+}
+
+fn Sentry.profile(mut s: Sentry, m: [u8], at: Piece) fails { std.json.Bad } {
+    let top = pick(m, at, ["release", "environment", "platform", "tags", "transaction", "profile", "timestamp", "server_name", "contexts"])?
+    let (release, env, platform, tags, txn, prof_piece, ts_piece, host, ctx) = (
+        text_at(m, top[0])?,
+        text_at(m, top[1])?,
+        text_at(m, top[2])?,
+        top[3],
+        top[4],
+        top[5],
+        top[6],
+        text_at(m, top[7])?,
+        top[8],
+    )
+    let service = tag_named(m, tags, SERVICE_TAGS)?
+    let resource = s.resource(service, release, env, host, platform)
+
+    // Optional trace/span link from transaction or contexts.trace.
+    let (trace_hex, span_hex): (Vec<u8>, Vec<u8>) = ([], [])
+    if raw_at(m, txn).starts_with(b"{") {
+        let t = pick(m, txn, ["trace_id", "span_id", "id"])?
+        trace_hex = text_at(m, t[0])?
+        span_hex = text_at(m, t[1])?
+        if span_hex.len() != 16 { span_hex = text_at(m, t[2])? }
+    }
+    if trace_hex.len() != 32 && raw_at(m, ctx).starts_with(b"{") {
+        let tr = pick(m, ctx, ["trace"])?[0]
+        if raw_at(m, tr).starts_with(b"{") {
+            let t = pick(m, tr, ["trace_id", "span_id"])?
+            trace_hex = text_at(m, t[0])?
+            span_hex = text_at(m, t[1])?
+        }
+    }
+    let has_link = trace_hex.len() == 32 && id_of(trace_hex).is_some()
+
+    let body_piece = if raw_at(m, prof_piece).starts_with(b"{") { prof_piece } else { at }
+    let inner = pick(m, body_piece, ["frames", "stacks", "samples"])?
+    let frame_pieces = last_of(m, inner[0], MAX_PROF_FRAMES)?
+    let stack_pieces = last_of(m, inner[1], MAX_PROF_STACKS)?
+    let sample_pieces = last_of(m, inner[2], MAX_PROF_SAMPLES)?
+    if sample_pieces.is_empty() { return }
+
+    let pool = StringPool {}
+    // Parse samples first to determine whether we have nanosecond deltas or counts.
+    let raw_samples: Vec<RawSample> = []
+    for sp in sample_pieces {
+        let sf = pick(m, sp, ["stack_id", "thread_id", "elapsed_since_start_ns", "timestamp"])?
+        let sid_raw = text_at(m, sf[0])?
+        let .Some(stack_id) = integer_of(sid_raw) else { continue }
+        let tid = std.text.from_utf8_lossy(text_at(m, sf[1])?)
+        let elapsed_raw = text_at(m, sf[2])?
+        let (time_ns, has_time) = if elapsed_raw.len() > 0 && integer_of(elapsed_raw) is .Some(ns) {
+            (ns, true)
+        } else if raw_at(m, sf[3]).len() > 0 {
+            let tns = time_at(m, sf[3])?
+            (tns, tns > 0)
+        } else {
+            (0u64, false)
+        }
+        raw_samples.push(RawSample { stack_id, thread_id: tid, time_ns, has_time })
+    }
+    if raw_samples.is_empty() { return }
+
+    // Compute per-thread positive time deltas.
+    let last_ts = std.Map.new<str, u64>()
+    let deltas: Vec<u64> = []
+    let first_delta: u64 = 0
+    for rs in raw_samples {
+        if !rs.has_time {
+            deltas.push(0)
+            continue
+        }
+        match (try last_ts.get(rs.thread_id)) {
+            .Ok(prev) => {
+                let d = if rs.time_ns > prev { std.num.min(rs.time_ns - prev, MAX_SAMPLE_DELTA_NS) } else { 0 }
+                if d > 0 && first_delta == 0 { first_delta = d }
+                deltas.push(d)
+            }
+            .Err(_) => deltas.push(0),
+        }
+        let _ = last_ts.insert(rs.thread_id.clone(), rs.time_ns)
+    }
+
+    let use_ns = first_delta > 0
+    let type_idx = pool.intern(if use_ns { b"cpu"[0..] } else { b"samples"[0..] })
+    let unit_idx = pool.intern(if use_ns { b"nanoseconds"[0..] } else { b"count"[0..] })
+
+    // Aggregate weights by stack_id (1-based in OTLP stack_table).
+    let num_stacks = stack_pieces.len()
+    let weights = Vec.filled<u64>(num_stacks, 0u64)
+    let any_weight = false
+    for i in 0..raw_samples.len() {
+        let sid = raw_samples[i].stack_id
+        if sid >= num_stacks { continue }
+        let w = if use_ns { if deltas[i] > 0 { deltas[i] } else { first_delta } } else { 1 }
+        weights[sid] = weights[sid].saturating_add(w)
+        any_weight = true
+    }
+    if !any_weight { return }
+
+    // Build dictionary tables (index 0 is always the zero value per OTLP v1.12).
+    let dict = std.bytes.Bytes.new()
+    // location_table[0] = Location{}, function_table[0] = Function{}
+    put_bytes(mut dict, 2, b"")
+    put_bytes(mut dict, 3, b"")
+    let num_frames = frame_pieces.len()
+    for i in 0..num_frames {
+        let ff = pick(m, frame_pieces[i], ["function", "module", "filename", "abs_path", "lineno"])?
+        let name = text_at(m, ff[0])?
+        let module = text_at(m, ff[1])?
+        let file = text_at(m, ff[2])?
+        let abs = text_at(m, ff[3])?
+        let line = integer_of(text_at(m, ff[4])?) ?? 0
+        if name.len() == 0 { name = if module.len() > 0 { module } else { file.clone() } }
+        if file.len() == 0 { file = abs }
+        let name_i = pool.intern(name)
+        let file_i = pool.intern(file)
+        let func_msg = std.bytes.Bytes.new()
+        if name_i > 0 { put_number(mut func_msg, 1, name_i) }
+        if file_i > 0 { put_number(mut func_msg, 3, file_i) }
+        if line > 0 { put_number(mut func_msg, 4, line) }
+        put_bytes(mut dict, 3, func_msg)
+
+        let line_msg = std.bytes.Bytes.new()
+        put_number(mut line_msg, 1, i + 1)
+        if line > 0 { put_number(mut line_msg, 2, line) }
+        let loc_msg = std.bytes.Bytes.new()
+        put_bytes(mut loc_msg, 3, line_msg)
+        put_bytes(mut dict, 2, loc_msg)
+    }
+
+    // link_table[0] = Link{}, optional link_table[1] = Link{trace_id, span_id}
+    put_bytes(mut dict, 4, b"")
+    if has_link {
+        let link_msg = std.bytes.Bytes.new()
+        put_id(mut link_msg, 1, trace_hex, 32)
+        if span_hex.len() == 16 { put_id(mut link_msg, 2, span_hex, 16) }
+        put_bytes(mut dict, 4, link_msg)
+    }
+
+    // string_table (field 5)
+    for st in pool.list {
+        put_bytes(mut dict, 5, st)
+    }
+
+    // stack_table[0] = Stack{}, stack_table[1..=num_stacks]
+    put_bytes(mut dict, 7, b"")
+    for sp in stack_pieces {
+        let stack_msg = std.bytes.Bytes.new()
+        for idx_piece in last_of(m, sp, 512)? {
+            let .Some(fi) = integer_of(text_at(m, idx_piece)?) else { continue }
+            if fi < num_frames { put_number(mut stack_msg, 1, fi + 1) }
+        }
+        put_bytes(mut dict, 7, stack_msg)
+    }
+
+    // Profile message
+    let prof_msg = std.bytes.Bytes.new()
+    let vtype = std.bytes.Bytes.new()
+    put_number(mut vtype, 1, type_idx)
+    put_number(mut vtype, 2, unit_idx)
+    put_bytes(mut prof_msg, 1, vtype)
+    for sid in 0..num_stacks {
+        if weights[sid] == 0 { continue }
+        let samp = std.bytes.Bytes.new()
+        put_number(mut samp, 1, sid + 1)
+        if has_link { put_number(mut samp, 3, 1) }
+        put_number(mut samp, 4, weights[sid])
+        put_bytes(mut prof_msg, 2, samp)
+    }
+    let start_ns = time_at(m, ts_piece)?
+    if start_ns > 0 { put_fixed(mut prof_msg, 3, start_ns) }
+
+    // ScopeProfiles -> ResourceProfiles -> ExportProfilesServiceRequest
+    let scope_msg = std.bytes.Bytes.new()
+    put_bytes(mut scope_msg, 2, prof_msg)
+    let res_msg = std.bytes.Bytes.new()
+    put_bytes(mut res_msg, 1, resource)
+    put_bytes(mut res_msg, 2, scope_msg)
+
+    let out = std.bytes.Bytes.new()
+    put_bytes(mut out, 1, res_msg)
+    put_bytes(mut out, 2, dict)
+    s.profiles.push(Pushed { body: move out, records: 1 })
+}

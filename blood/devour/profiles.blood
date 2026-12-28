@@ -9,6 +9,7 @@ OPTIONS:
   --service <name>       only this service
   --env <name>           only this environment; an empty name is data without one
   --trace <id>           only samples linked to this trace (32 hex digits)
+  --span <id>            only samples linked to this span (16 hex digits)
   --type <name>          only this sample type, such as cpu
   --contains <text>      only samples whose stack has a function or file containing this text
   --sort <self|total>    order by self (flat, default) or total (cumulative)
@@ -63,6 +64,11 @@ priv fn parse_profiles(args: [str], now: acore.Millis) -> ProfileOptions fails {
                 let id = std.text.ascii_lower_str(value)
                 if id.len() != 32 || !is_hex_text(id) { fail BadOption { message: "--trace $value: a trace id has 32 hexadecimal digits" } }
                 o.filter.trace_id = .Some(id)
+            }
+            "--span" => {
+                let id = std.text.ascii_lower_str(value)
+                if id.len() != 16 || !is_hex_text(id) { fail BadOption { message: "--span $value: a span id has 16 hexadecimal digits" } }
+                o.filter.span_id = .Some(id)
             }
             "--day" => {
                 let .Some(day) = astore.parse_partition_file_name("telemetry-$value.db") else { fail BadOption { message: "--day $value: not a date such as 2026-12-23" } }
@@ -267,4 +273,61 @@ priv fn profiles_command(args: [str], json: bool) -> u8 needs { std.sys.Host } {
         say(render_profiles_text(res).trim_end())
     }
     if res.damaged > 0 { 1 } else { 0 }
+}
+
+/// Draws the TUI Profiles view (SPEC T27): summary header, horizontal `%self`/`%total`
+/// bar when space allows, and scrollable CPU-consuming functions list.
+fn Tui.paint_profiles(mut t: Tui, mut g: terminal.Grid) {
+    let .Some(s) = t.profiles else {
+        put(mut g, 1, 2, g.cols, "No profiles found.", style(.Soft, false))
+        return
+    }
+    if s.functions.is_empty() {
+        let msg = if t.profile_span.is_some() {
+            "No CPU profile samples linked to this span. Press Esc for all profiles."
+        } else if t.profile_trace.is_some() {
+            "No CPU profile samples linked to this trace. Press Esc for all profiles."
+        } else if t.stopped {
+            "Nothing found yet, and not all was searched."
+        } else {
+            "No profiles found."
+        }
+        put(mut g, 1, 2, g.cols, msg, style(.Soft, false))
+        return
+    }
+    let kind = if s.sample_type.is_empty() { "profile" } else { plain(s.sample_type) }
+    let unit_label = if s.unit.is_empty() { "" } else { " (${plain(s.unit)})" }
+    let sort_label = if t.profile_sort is .SelfFirst { "self" } else { "total" }
+    let summary_line = "$kind$unit_label: ${fmt_profile_value(s.total_value, s.unit)} across ${s.profiles} profiles, ${s.samples} samples · sort: $sort_label"
+    put(mut g, 1, 2, g.cols - 1, summary_line, style(.Soft, false))
+
+    let wide = g.cols >= 84
+    let bar_w: u64 = if wide { 12 } else { 0 }
+    let header = if wide { "  SELF  SELF TIME   TOTAL TOTAL TIME  SHARE         FUNCTION" } else { "  SELF  SELF TIME   TOTAL TOTAL TIME  FUNCTION" }
+    put(mut g, 1, 3, g.cols - 1, header, style(.Soft, false))
+
+    let room = g.rows.saturating_sub(5)
+    t.top = scrolled(t.top, t.cursor, room, s.functions.len())
+    for i in 0..std.num.min(room, s.functions.len() - t.top) {
+        let idx = t.top + i
+        let f = s.functions[idx]
+        let chosen = idx == t.cursor
+        let sp_pct = acore.profile_percent(f.self_value, s.total_value)
+        let tp_pct = acore.profile_percent(f.total_value, s.total_value)
+        let sp = fmt_pct_col(sp_pct)
+        let sv = pad_left(fmt_profile_value(f.self_value, s.unit), 10)
+        let tp = fmt_pct_col(tp_pct)
+        let tv = pad_left(fmt_profile_value(f.total_value, s.unit), 10)
+        let loc = if f.file.is_empty() { "" } else if f.line > 0 { "  (${plain(f.file)}:${f.line})" } else { "  (${plain(f.file)})" }
+        let bar = if bar_w > 0 {
+            let pct = if t.profile_sort is .SelfFirst { sp_pct } else { tp_pct }
+            let filled = std.num.min(((pct * bar_w.to_f64() / 100.0) + 0.5).to_u64(), bar_w)
+            let b = std.bytes.Bytes.new()
+            for k in 0..bar_w { b.push_str(if k < filled { "█" } else { "░" }) }
+            "  ${std.text.from_utf8_lossy(b)}"
+        } else { "" }
+        let line = "$sp $sv  $tp $tv$bar  ${plain(f.name)}$loc"
+        let st = if chosen { picked() } else if sp_pct >= 20.0 { style(.Bold, false) } else { style(.Usual, false) }
+        put(mut g, 1, 4 + i, g.cols - 1, line, st)
+    }
 }
