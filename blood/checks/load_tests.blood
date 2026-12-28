@@ -1,0 +1,54 @@
+namespace checks
+
+priv const LOCAL: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true, ..http.ClientFetchConfig.default() }
+
+priv fn sent_to(first: u16, then: u16, after_ms: i64, wait_ms: u64) -> (Result<(), Failed>, u64) needs { http.Client, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let hook = std.sync.Mutex.new(Hook { status: first })
+    let port = std.sync.Channel.new<u16>(1)
+    let result = scope {
+        let listening = fork { listen(hook, port) }
+        let url = "http://127.0.0.1:${port.recv() ?? 0}"
+        let turning = fork { pause(after_ms); hook.with { mut h => h.status = then } }
+        let result = try send_when_room(url, "/v1/logs", "{}", wait_ms)
+        turning.join_ok()
+        hook.with { mut h => h.over = true }
+        listening.join_ok()
+        result
+    }
+    let asked = hook_count(hook)
+    let _ = std.sync.Mutex.into_inner(move hook)
+    std.sync.Channel.release(move port)
+    (result, asked)
+}
+
+test "H8: a sender that meets a full queue sends again until there is room" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { http.DnsLookup, http.ClientFetch(LOCAL) } {
+            let (result, asked) = sent_to(429, 200, 150, 5_000)
+            assert result is .Ok(_)
+            assert asked > 1
+        }
+    }
+}
+
+test "H8: a sender gives up when the queue stays full" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { http.DnsLookup, http.ClientFetch(LOCAL) } {
+            let (result, asked) = sent_to(429, 429, 0, 200)
+            let .Err(e) = result else { assert false; return }
+            assert e.message == "/v1/logs still answered 429 after 200 ms"
+            assert asked > 1
+        }
+    }
+}
+
+test "H8: any other answer stops the sender at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { http.DnsLookup, http.ClientFetch(LOCAL) } {
+            let (result, asked) = sent_to(400, 400, 0, 5_000)
+            let .Err(e) = result else { assert false; return }
+            assert e.message == "/v1/logs answered 400"
+            assert asked == 1
+        }
+    }
+}
