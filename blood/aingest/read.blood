@@ -131,6 +131,8 @@ priv fn raw_batch_may_match(encoding: acore.Encoding, raw: [u8], f: Filter, logs
     true
 }
 
+pub fn may_hold(encoding: acore.Encoding, body: [u8], trace: str) -> bool { raw_batch_may_match(encoding, body, Filter { trace_id: .Some(trace.clone()) }, false) }
+
 /// The logs in one stored request, in the order in which they were sent.
 pub fn read_logs(encoding: acore.Encoding, body: [u8], filter: Filter) -> Vec<LogEntry> fails { Invalid } {
     let out: Vec<LogEntry> = []

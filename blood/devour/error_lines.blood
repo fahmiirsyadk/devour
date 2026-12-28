@@ -6,6 +6,7 @@ priv const ASK_AGAIN_NS: u64 = 10_000_000_000
 priv const TRY_AGAIN_NS: u64 = 2_000_000_000
 priv const TRACE_NEAR_MS: u64 = 60_000
 priv const HOURS_COLS: u64 = 120
+priv const AT_ONCE: u64 = 16
 
 pub struct ErrorCounts {
     pub count: u64,
@@ -21,6 +22,7 @@ pub struct Passed {
     pub on: acore.PassedOn = acore.PassedOn.new(),
     priv asked: Map<str, u64> = Map.new<str, u64>(),
     priv answers: Vec<(str, u64)> = [],
+    priv at_once: u64 = AT_ONCE,
 }
 
 pub fn Passed.new() -> Passed { Passed {} }
@@ -52,54 +54,98 @@ pub fn Passed.look(mut p: Passed, data_dir: str, groups: Vec<acore.ErrorGroup>, 
         if words != "" { same.push(("${groups[i].environment}\u{0}$words", i)) }
     }
     same.sort()
+    let wanted: Vec<u64> = []
     for k in 0..same.len() {
         if !((k > 0 && same[k - 1].0 == same[k].0) || (k + 1 < same.len() && same[k + 1].0 == same[k].0)) { continue }
         let g = groups[same[k].1].clone()
         if g.trace_id == "" || p.on.knows(g.id) { continue }
-        if std.sys.Clock.now() >= until { return }
         let at = p.asked.get_cloned(g.id) ?? p.answers.len()
         if at < p.answers.len() && (p.answers[at].0 == g.trace_id || now < p.answers[at].1) { continue }
-        let late = false
-        let from = passed_in(data_dir, g, until, mut late)?
-        if at == p.answers.len() { p.asked.insert(g.id.clone(), at); p.answers.push(("", 0)) }
-        p.answers[at] = if late { ("", now + TRY_AGAIN_NS) } else { (g.trace_id.clone(), now + ASK_AGAIN_NS) }
-        if from is .Some(id) && !late { p.on.learn(g.id, id) }
+        wanted.push(same[k].1)
+    }
+    acore.put_in_order(mut wanted, acore.order_of([acore.last_first(groups[i].last.ms) for i in wanted]))
+    let done: u64 = 0
+    while done < wanted.len() {
+        if std.sys.Clock.now() >= until { return }
+        let first = groups[wanted[done]].last.ms
+        let end = done
+        while end < wanted.len() && end - done < p.at_once && first - groups[wanted[end]].last.ms <= TRACE_NEAR_MS { end += 1 }
+        let leads: Vec<Lead> = []
+        for k in done..end { if lead_of(groups[wanted[k]]) is .Some(l) { leads.push(l) } }
+        let whole = follow(data_dir, mut leads, until)?
+        p.at_once = how_many_next(p.at_once, end - done, whole)
+        for k in done..end { p.answer(groups[wanted[k]], if whole { (groups[wanted[k]].trace_id.clone(), now + ASK_AGAIN_NS) } else { ("", now + TRY_AGAIN_NS) }) }
+        if whole { for l in leads { if acore.passed_on_from(l.id, l.seen, l.spans) is .Some(id) { p.on.learn(l.id, id) } } }
+        done = end
     }
 }
 
-priv fn passed_in(data_dir: str, g: acore.ErrorGroup, until: u64, mut late: bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+pub fn how_many_next(at_once: u64, followed: u64, whole: bool) -> u64 {
+    if whole { std.num.min(AT_ONCE, at_once * 2) } else { std.num.max(1, followed / 2) }
+}
+
+priv fn Passed.answer(mut p: Passed, g: acore.ErrorGroup, said: (str, u64)) {
+    let at = p.asked.get_cloned(g.id) ?? p.answers.len()
+    if at == p.answers.len() { p.asked.insert(g.id.clone(), at); p.answers.push(said.clone()) } else { p.answers[at] = said.clone() }
+}
+
+priv struct Lead {
+    priv id: str,
+    priv trace: str,
+    priv hash: u64,
+    priv from: acore.Millis,
+    priv to: acore.Millis,
+    priv seen: Vec<acore.ErrorSeen> = [],
+    priv spans: Vec<(str, str)> = [],
+}
+
+priv fn lead_of(g: acore.ErrorGroup) -> Option<Lead> {
     let .Some(hash) = trace_of(aingest.Filter { trace_id: .Some(g.trace_id.clone()) }) else { return .None }
-    let (from, to) = (acore.Millis { ms: g.last.ms.saturating_sub(TRACE_NEAR_MS) }, acore.Millis { ms: g.last.ms + TRACE_NEAR_MS })
-    let (seen, spans): (Vec<acore.ErrorSeen>, Vec<(str, str)>) = ([], [])
+    .Some(Lead { id: g.id.clone(), trace: g.trace_id.clone(), hash, from: acore.Millis { ms: g.last.ms.saturating_sub(TRACE_NEAR_MS) }, to: acore.Millis { ms: g.last.ms + TRACE_NEAR_MS } })
+}
+
+priv fn follow(data_dir: str, mut leads: Vec<Lead>, until: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    if leads.is_empty() { return true }
+    let (from, to) = (leads[0].from, leads[0].to)
+    for l in leads { from.ms = std.num.min(from.ms, l.from.ms); to.ms = std.num.max(to.ms, l.to.ms) }
     for day in astore.stored_days(data_dir)? {
         if day.n < acore.day_of(from).n || day.n > acore.day_of(to).n { continue }
-        match (try errors_near(data_dir, day, g.trace_id, hash, from, to, until, mut late, mut seen, mut spans)) {
-            .Ok(_) => ()
+        match (try follow_day(data_dir, day, mut leads, from, to, until)) {
+            .Ok(whole) => if !whole { return false }
             .Err(e) => if !disappeared(data_dir, day) { fail e }
         }
     }
-    acore.passed_on_from(g.id, seen, spans)
+    true
 }
 
-priv fn errors_near(data_dir: str, day: acore.Day, trace: str, hash: u64, from: acore.Millis, to: acore.Millis, until: u64, mut late: bool, mut seen: Vec<acore.ErrorSeen>, mut spans: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+priv fn follow_day(data_dir: str, day: acore.Day, mut leads: Vec<Lead>, from: acore.Millis, to: acore.Millis, until: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let reader = astore.Reader.open(data_dir, day)?
     defer reader.close()
     let floor = reader.before(from)?
     let top = reader.before(to)? + 1
+    let hashes = [l.hash for l in leads]
     let unpacker = acore.Unpacker.new()
     for signal in [acore.Signal.Traces, acore.Signal.Logs] {
         let at = top
-        while reader.previous(signal, at, .Some(hash), floor)? is .Some(b) {
+        while reader.previous_of_any(signal, at, hashes, floor)? is .Some((b, maybe)) {
             if b.id <= floor { break }
-            if std.sys.Clock.now() >= until { late = true; return }
+            if std.sys.Clock.now() >= until { return false }
             at = b.id
-            for e in errors_in(signal, b, mut unpacker) ?? [] { if e.trace_id == trace { seen.push(e.clone()) } }
-            if signal is .Traces {
-                let read = try { aingest.read_spans(encoding_of_batch(b)?, body_of(mut unpacker, b)?, aingest.Filter { trace_id: .Some(trace.clone()) })? } catch { acore.Unreadable { .. } => [], aingest.Invalid { .. } => [] }
-                for s in read { spans.push((s.span_id.clone(), s.parent_id.clone())) }
-            }
+            let here = [k for k in 0..leads.len() if (maybe >> (k % 64).to_u32()) & 1 == 1 && b.received_at.ms >= leads[k].from.ms && b.received_at.ms < leads[k].to.ms]
+            if !here.is_empty() { try { hear(signal, b, mut unpacker, mut leads, here)? } catch { _ => () } }
         }
     }
+    true
+}
+
+priv fn hear(signal: acore.Signal, b: astore.Stored, mut unpacker: acore.Unpacker, mut leads: Vec<Lead>, here: Vec<u64>) fails { acore.Unreadable, aingest.Invalid } {
+    let encoding = encoding_of_batch(b)?
+    let body = body_of(mut unpacker, b)?
+    let held = [k for k in here if aingest.may_hold(encoding, body, leads[k].trace)]
+    if held.is_empty() { return }
+    for e in aingest.read_errors(signal, encoding, body)? { for k in held { if e.trace_id == leads[k].trace { leads[k].seen.push(e.clone()) } } }
+    if signal is .Logs { return }
+    for k in held { for s in aingest.read_spans(encoding, body, aingest.Filter { trace_id: .Some(leads[k].trace.clone()) })? { leads[k].spans.push((s.span_id.clone(), s.parent_id.clone())) } }
 }
 
 fn load_errors(mut t: Tui, data_dir: str, since: acore.Millis) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {

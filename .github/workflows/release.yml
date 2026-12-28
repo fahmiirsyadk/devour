@@ -40,11 +40,13 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           cd blood && blood pkg fetch && blood build checks.main -o ./checks-bin
           for part in ingest errors alerts uptime server storage search mcp web tui; do ./checks-bin $part ../out/${{ matrix.name }}; done
-      - name: How fast it is, beside the usual build
+      - name: How fast it is, beside the usual build and the last release
         if: matrix.kind == 'linux'
         run: |
           cd blood && blood build devour.main --release --opt s --strip-blame -o ./devour-bin
-          for program in ./devour-bin ../out/${{ matrix.name }}; do echo "== $program"; ./checks-bin alert-load $program; done
+          curl -fsSL --proto '=https' --retry 3 --max-time 120 -o ../last "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/${{ matrix.name }}"
+          chmod +x ../last && ../last version
+          for program in ./devour-bin ../last ../out/${{ matrix.name }}; do echo "== $program"; ./checks-bin alert-load $program; done
       - name: Smoke test on macOS
         if: matrix.kind == 'macos'
         run: |

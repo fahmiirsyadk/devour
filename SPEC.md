@@ -470,7 +470,8 @@ share the rest, the latter at most half of it.
   - Batches are read from the newest back. When time runs out (T4, M6), the numbers are exact for what was read,
     and the result says from when.
 - **D17** Whoever goes through the batches of a day reads each note (S11) and each filter (S9) at most once,
-  however many batches fit.
+  however many batches fit. Opening a day reads only the ends of its tables, and keeps at most 2,000 KiB of its
+  pages in memory.
 - **D18** `devour patterns` (also `GET /api/patterns` and MCP `list_log_patterns`) groups similar logs of a
   service: numbers, durations, hex, UUIDs, IPv4 addresses and quoted text in the first line (at most 200 bytes)
   become `<*>`. At most 500 patterns are counted, the most frequent first, and the rest in `other_count`. Each

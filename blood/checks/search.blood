@@ -242,10 +242,38 @@ priv fn one_service(program: str, folder: str) needs { http.Client, std.sys.Proc
     must(run(program, ["service", "--data-dir", folder.clone()], .None)?.code == 2 && run(program, ["service", "none", "--data-dir", folder.clone()], .None)?.err.contains("no requests or calls"), "D16: without a name, and an unknown one")?
 }
 
+priv fn few_reads(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let r = std.rand.seeded(17)
+    let s = Server.start(program, folder)?
+    {
+        errdefer s.kill()
+        for n in 0u64..240 {
+            let text = ""
+            for _ in 0..600 { text.push("${r.next()} ") }
+            if n % 2 == 0 { s.send("/v1/logs", logs("shop", [log(wall_ns(), 9, text, "")]))? } else { s.send("/v1/traces", spans("shop", [span_of(wall_ns(), 1_000, text, n, false, 2, 0)]))? }
+        }
+    }
+    s.end()?
+    for words in ["logs --limit 1", "spans --limit 1", "services", "deploys"] {
+        let trace = "$folder-reads"
+        let args: Vec<str> = ["-f", "-o", trace.clone(), "-e", "trace=pread64", program.clone()]
+        for w in words.split(" ") { args.push(w.clone()) }
+        args.push("--data-dir")
+        args.push(folder.clone())
+        let done = run("strace", args, .None)?
+        must(done.code == 0, "strace or $words: ${done.code} ${cut(done.err)}")?
+        let text = std.sys.Fs.read_text(trace) ?? { fail Failed { message: "no trace" } }
+        let reads: u64 = 0
+        for line in text.split("\n") { if line.contains("pread64(") { reads += 1 } }
+        must(reads > 3 && reads < 40, "D17: $words reads $reads times from 240 batches")?
+    }
+}
+
 pub fn check_search(program: str, root: str) -> bool needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let a = told("searches and services, against going through everything", try alike(program, "$root/search"))
     let b = told("wrong times", try wrong_times(program, "$root/search"))
     let c = told("environments and deploys", try deployed(program, "$root/deploys"))
     let d = told("one service in detail", try one_service(program, "$root/detail"))
-    a && b && c && d
+    let e = told("no table is read whole", try few_reads(program, "$root/ends"))
+    a && b && c && d && e
 }

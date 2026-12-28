@@ -432,6 +432,22 @@ test "S9: a search with filters reads every batch that has the trace, and few ot
             }
         }
         assert extra < 200 // of more than 200,000 looks
+        for (first, many) in [(1u64, 1u64), (5, 3), (30, 64), (100, 100)] {
+            let traces = [hash_no(t) for t in first..first + many]
+            for signal in [acore.Signal.Traces, .Logs] { for floor in [0i64, 640] {
+                let (want, at): (Vec<(i64, u64)>, i64) = ([], std.i64.MAX)
+                for t in first..first + many { for id in ids_with(mut r, signal, .Some(hash_no(t)))? { if id > floor { want.push((id, (t - first) % 64)) } } }
+                while r.previous_of_any(signal, at, traces, floor)? is .Some((b, maybe)) {
+                    assert b.id < at
+                    at = b.id
+                    if at <= floor { break }
+                    assert maybe != 0
+                    for k in 0u64..std.num.min(many, 64) { if ((maybe >> k.to_u32()) & 1 == 1) != (want.contains((at, k)) || (at % 100 == 0)) { std.test.fail_msg("batch $at and trace $k of $many from $first") } }
+                    want.retain { w => w.0 != at }
+                }
+                assert want.is_empty()
+            } }
+        }
         assert ids_with(mut r, .Traces, .None)?.len() == 780
         assert ids_with(mut r, .Logs, .None)? == [1_300 - 5 * i for i in 0i64..260]
         assert ids_with(mut r, .Metrics, .None)?.len() == 260

@@ -8,8 +8,8 @@ dependencies. IDs refer to [SPEC.md](../SPEC.md). Performance numbers live in
 
 - **Blood toolchain maturity.** Blood is pre-alpha, can change without compatibility, has known gaps in its
   ownership checker, and its cryptography has not been audited.
-- **Tested only on Linux x86-64,** and never for days without a stop (only short live soak runs).
-  Power cuts are tested only in simulation.
+- **Tested most on Linux x86-64,** and never for days without a stop (only short live soak runs). On
+  arm64 only the checks from outside run, and on macOS only the core. Power cuts are only simulated.
 - **One machine.** No clustering, and no checks from several places.
 - **No TLS and no logins.** Devour binds to `127.0.0.1` by default; put a TLS reverse proxy or SSH
   tunnel in front for remote access.
@@ -48,8 +48,8 @@ dependencies. IDs refer to [SPEC.md](../SPEC.md). Performance numbers live in
 - If writing `uptime.db` hangs, notices wait until the write completes or fails, and the stall is
   reported (L2, U7).
 - A heartbeat sent while Devour is down is lost (`curl --retry 5 --retry-connrefused` helps).
-- Pauses are started manually (no quiet hours, schedules, or per-destination pauses) and follow the
-  wall clock, so a forward clock jump ends them early.
+- Quiet hours are the same each UTC day, and neither they nor pauses can be set for one destination.
+  Pauses follow the wall clock, so a forward clock jump ends them early.
 - Email supports only `AUTH PLAIN`. If a server refuses one recipient, the whole message is retried.
 - Alerts cannot compare two metrics or use histogram percentiles. Rules are loaded once at startup.
 

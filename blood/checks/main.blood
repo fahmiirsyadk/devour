@@ -10,7 +10,7 @@ WHAT:
   errors errors in groups, and alerts on requests and errors
   ingest gRPC, Prometheus remote write and Loki push, sent by curl
   mcp    `devour mcp`, as agents use it
-  search searches and services, against going through everything
+  search searches and services, against going through everything (needs strace)
   web    `devour web`, over sockets
   reach  ports, names, certificates and heartbeats, against real servers (needs openssl)
   server `devour serve`, over raw connections
