@@ -1,5 +1,3 @@
-/// `devour tui` on a large screen: the services as lanes and a chart, the list below them over
-/// the whole width, and the chosen entry (SPEC T12-T14). Also the mouse, and the filters.
 namespace devour
 
 /// From this size on there is more than the list.
@@ -8,23 +6,46 @@ priv const WIDE_ROWS: u64 = 20
 /// The last part of the time that is compared with all before it: one of so many.
 priv const LATELY: u64 = 5
 priv const DETAIL_ROWS: u64 = 9
+priv const FILTER_ROW: u64 = 2
+priv const ABOVE: u64 = 4
 
 /// How far back: the name for people, and the milliseconds; 0 is everything.
 pub const RANGES: [(str, u64); 5] = [("", 0), ("last 15 minutes", 900_000), ("last hour", 3_600_000), ("last 6 hours", 21_600_000), ("last day", 86_400_000)]
 priv const LEVEL_STEPS: [(u64, str); 4] = [(0, ""), (9, "info or worse"), (13, "warnings or worse"), (17, "only errors")]
 
-/// Where everything is. `lanes` is how wide the services are, 0 without panels; `top` are the
-/// lines of both charts, with a title and the names of the columns of the list.
-pub struct Layout { pub lanes: u64 = 0, pub top: u64 = 0, pub list: u64 = 2, pub rows: u64, pub detail: u64 = 0 }
+pub struct Layout {
+    pub wide: bool = false,
+    pub kpi: u64 = 0,
+    pub chart: u64 = 0,
+    pub list: u64 = 2,
+    pub rows: u64,
+    pub detail: u64 = 0,
+}
+
+pub fn Tui.charts_open(t: Tui) -> bool {
+    if t.charts_override is .Some(v) { return v }
+    t.height >= 34 || ((t.view == .Spans || t.view == .Metrics) && t.height >= 26)
+}
 
 pub fn Tui.layout(t: Tui) -> Layout {
     let plain = Layout { rows: t.height.saturating_sub(3) }
     if t.cols < WIDE_COLS || t.height < WIDE_ROWS || !t.pages.is_empty() || t.help { return plain }
     if t.view == .Uptime || t.view == .Services { return plain }
-    let top: u64 = if t.height >= 44 { 13 } else if t.height >= 34 { 11 } else if t.height >= 26 { 9 } else { 6 }
-    if t.view == .Metrics && t.height >= 34 { top = t.height * 2 / 5 }
     let detail: u64 = if t.height < 34 || t.view == .Metrics { 0 } else { DETAIL_ROWS }
-    Layout { lanes: std.num.max(44, std.num.min(t.cols * 2 / 5, 78)), top, list: 1 + top, rows: t.height - 2 - top - detail, detail }
+    let chart: u64 = if !t.charts_open() { 0 }
+        else if t.view == .Metrics && t.height >= 34 { std.num.min(t.height * 2 / 5, 14) }
+        else if t.height >= 44 { 10 }
+        else if t.height >= 34 { 9 }
+        else if t.height >= 26 { 8 }
+        else { 6 }
+    let list = if chart > 0 { ABOVE + chart + 1 } else { ABOVE + 3 }
+    let rows = t.height.saturating_sub(1 + list + detail)
+    if rows < 2 {
+        chart = 0
+        list = ABOVE + 3
+        rows = t.height.saturating_sub(1 + list + detail)
+    }
+    Layout { wide: true, kpi: if chart > 0 { 0 } else { ABOVE }, chart, list, rows, detail }
 }
 
 /// In words, what is left out of the lists.
@@ -36,7 +57,8 @@ fn Tui.filters(t: Tui) -> Vec<str> {
     if t.view == .Services { return out }
     if t.view != .Metrics && t.view != .Errors && t.errors { out.push("only errors") }
     if t.view == .Logs && !t.errors { for (level, name) in LEVEL_STEPS { if level > 0 && level == t.level { out.push(name.clone()) } } }
-    if t.service is .Some(s) { out.push("service ${if s == "" { "(no name)" } else { plain(s) }}") }
+    if t.service is .Some(s) { out.push("service ${service_label(s)}") }
+    if t.view == .Errors && t.done { out.push("with done ones") }
     if t.view != .Metrics && t.view != .Errors && t.attribute is .Some((k, v)) { out.push("${plain(k)}=${plain(v)}") }
     out
 }
@@ -48,9 +70,33 @@ fn Tui.since_range(t: Tui) -> Option<acore.Millis> needs { std.sys.Clock } {
 
 // ---- keys and the mouse -----------------------------------------------------
 
-/// Keys of the filters and the panels. `None` when it is none of them.
 fn Tui.wide_key(mut t: Tui, code: u32) -> Option<Act> {
     if t.view == .Uptime || (!t.pages.is_empty() && !(t.shown_service().is_some() && (code == 't' || code == 'v'))) { return .None }
+    if t.service_menu {
+        if code == terminal.KEY_ESCAPE || code == 's' || code == terminal.KEY_TAB {
+            t.service_menu = false
+            return .Some(Act.Nothing)
+        }
+        if code == terminal.KEY_ENTER {
+            t.service_menu = false
+            t.choose_side(t.service_cursor)
+            return .Some(Act.Reload)
+        }
+        let up = code == terminal.KEY_UP || code == 'k'
+        let down = code == terminal.KEY_DOWN || code == 'j'
+        if up || down {
+            let all = t.side_len()
+            t.service_cursor = if up { t.service_cursor.saturating_sub(1) } else { std.num.min(t.service_cursor + 1, all.saturating_sub(1)) }
+            return .Some(Act.Nothing)
+        }
+        return .Some(Act.Nothing)
+    }
+    if t.filter_menu { if t.filter_key(code) is .Some(act) { return .Some(act) } }
+    if code == 'f' && t.can_filter() {
+        t.filter_menu = true
+        t.filter_at = 0
+        return .Some(Act.Nothing)
+    }
     if code == ' ' {
         t.held = !t.held
         return .Some(if t.held { Act.Nothing } else { Act.Reload })
@@ -71,21 +117,24 @@ fn Tui.wide_key(mut t: Tui, code: u32) -> Option<Act> {
         t.errors = t.level >= 17
         return .Some(Act.Reload)
     }
-    if code == 'm' && (t.view == .Services || t.layout().lanes > 0) {
+    if code == 'd' && t.view == .Errors {
+        t.done = !t.done
+        return .Some(Act.Reload)
+    }
+    if code == 'm' && (t.view == .Services || t.layout().wide) {
         for i in 0..MEASURES.len { if MEASURES[i].0 == t.measure { t.measure = MEASURES[(i + 1) % MEASURES.len].0; break } }
         return .Some(Act.Nothing)
     }
-    if t.layout().lanes == 0 { t.beside = false; return .None }
-    if code == terminal.KEY_TAB || code == terminal.KEY_LEFT { t.beside = code == terminal.KEY_LEFT || !t.beside; return .Some(Act.Nothing) }
-    if !t.beside { return .None }
-    if code == terminal.KEY_ENTER || code == terminal.KEY_RIGHT { t.beside = false; return .Some(Act.Nothing) }
-    let up = code == terminal.KEY_UP || code == 'k'
-    if !up && code != terminal.KEY_DOWN && code != 'j' { return .None }
-    let (now, all) = (t.side_at(), t.side_len())
-    let next = if up { now.saturating_sub(1) } else { std.num.min(now + 1, all - 1) }
-    if next == now { return .Some(Act.Nothing) }
-    t.choose_side(next)
-    .Some(Act.Reload)
+    if code == 'c' && t.layout().wide {
+        t.charts_override = .Some(!t.charts_open())
+        return .Some(Act.Nothing)
+    }
+    if (code == 's' || code == terminal.KEY_TAB) && t.layout().wide {
+        t.service_menu = true
+        t.service_cursor = t.side_at()
+        return .Some(Act.Nothing)
+    }
+    .None
 }
 
 /// The environment after the chosen one, and all of them after the last (T17).
@@ -97,16 +146,15 @@ pub fn Tui.next_environment(mut t: Tui, move all: Vec<str>) {
     t.environment = if at < all.len() { .Some(all[at].clone()) } else { .None }
 }
 
-/// The first lane is all services.
-priv fn Tui.side_len(t: Tui) -> u64 { 1 + (if t.services is .Some(s) { s.rows.len() } else { 0 }) }
+fn Tui.side_len(t: Tui) -> u64 { 1 + (if t.services is .Some(s) { s.rows.len() } else { 0 }) }
 
-priv fn Tui.side_at(t: Tui) -> u64 {
+fn Tui.side_at(t: Tui) -> u64 {
     let .Some(name) = t.service else { return 0 }
     if t.services is .Some(s) { for i in 0..s.rows.len() { if s.rows[i].total.service == name { return i + 1 } } }
     0
 }
 
-priv fn Tui.choose_side(mut t: Tui, at: u64) {
+fn Tui.choose_side(mut t: Tui, at: u64) {
     t.service = if at == 0 { .None } else if t.services is .Some(s) && at <= s.rows.len() { .Some(s.rows[at - 1].total.service.clone()) } else { .None }
     t.count_at = 0
 }
@@ -115,7 +163,7 @@ priv fn Tui.choose_side(mut t: Tui, at: u64) {
 fn Tui.only_this(mut t: Tui) -> Act {
     let p = t.pages[t.pages.len() - 1].clone()
     let .Some(r) = p.row else { return .Nothing }
-    let at = field_at(r, p.cursor, t.cols)
+    let at = field_at(r, p.cursor, entry_width(t.cols, t.height))
     let first = r.fields.len() - r.attributes.len()
     if at >= first { t.attribute = .Some(r.attributes[at - first].clone()) }
     else {
@@ -134,46 +182,46 @@ fn Tui.only_this(mut t: Tui) -> Act {
     .Reload
 }
 
-/// Which field the line `line` of an entry belongs to.
-priv fn field_at(r: Row, line: u64, cols: u64) -> u64 {
-    let seen: u64 = 0
-    for i in 0..r.fields.len() {
-        seen += entry_lines(Row { fields: [r.fields[i].clone()], attributes: [], ..r.clone() }, cols).len()
-        if line < seen { return i }
-    }
-    r.fields.len() - 1
-}
-
 /// Where the names of the views are in the first line.
 pub const TABS: [(View, str); 6] = [(View.Logs, " 1 logs "), (View.Spans, " 2 spans "), (View.Metrics, " 3 metrics "), (View.Uptime, " 4 uptime "), (View.Services, " 5 services "), (View.Errors, " 6 errors ")]
 
 /// Where the word of tab `i` begins with its number, and where the next one could.
 fn tab_place(i: u64, cols: u64) -> (u64, u64) {
-    let x: u64 = 9
+    let x: u64 = if cols < WIDE_COLS { 9 } else { 12 }
     for k in 0..=i {
         // Closer together where there is little room.
-        let wide = TABS[k].1.trim().str_width() + (if cols < 100 { 2 } else { 3 })
+        let wide = TABS[k].1.trim().str_width() + (if cols < WIDE_COLS { 2 } else { 5 })
         if k == i { return (x, x + wide) }
         x += wide
     }
     (x, x)
 }
 
+priv fn Tui.menu_box(t: Tui) -> (u64, u64, u64, u64) {
+    let w = std.num.min(46, t.cols.saturating_sub(4))
+    let max_vis = std.num.min(t.side_len(), t.height.saturating_sub(8))
+    (1, FILTER_ROW + 1, w, std.num.max(max_vis, 1))
+}
+
 pub fn Tui.on_mouse(mut t: Tui, kind: u8, button: u8, col: u64, row: u64) -> Act {
     t.intro = false
     if t.cols < LEAST_COLS || t.height < LEAST_ROWS { return .Nothing }
+    if t.asking.is_some() { t.asking = .None; return .Nothing }
+    t.forget_marks()
     let wheel: Option<u32> = if kind == terminal.MOUSE_SCROLL_UP { .Some(terminal.KEY_UP) } else if kind == terminal.MOUSE_SCROLL_DOWN { .Some(terminal.KEY_DOWN) } else { .None }
     if wheel is .Some(key) {
-        // Over the list, wherever the keys go.
-        let beside = t.beside
-        t.beside = false
+        if t.service_menu || t.filter_menu {
+            let _ = t.wide_key(key)
+            return .Nothing
+        }
         for _ in 0..3 { let _ = t.moved(key) }
-        t.beside = beside
         return .Nothing
     }
     if kind != terminal.MOUSE_PRESS || button != 0 { return .Nothing }
     if t.help { t.help = false; return .Nothing }
     if row == 0 {
+        t.service_menu = false
+        t.filter_menu = false
         for i in 0..TABS.len {
             let (x, end) = tab_place(i, t.cols)
             if col >= x && col < end { return t.on_key(0x31u32 + i.to_u32(), false) }
@@ -181,27 +229,36 @@ pub fn Tui.on_mouse(mut t: Tui, kind: u8, button: u8, col: u64, row: u64) -> Act
         return .Nothing
     }
     let l = t.layout()
-    if !t.pages.is_empty() { return t.click_page(row) }
-    if t.view == .Uptime || row < 2 || row + 1 >= t.height { return .Nothing }
-    if l.lanes > 0 && row < l.list {
-        if row < 3 || row + 1 >= l.list || col >= l.lanes { return .Nothing }
-        let at = scrolled(0, t.side_at(), l.top - 3, t.side_len()) + row - 3
-        if at >= t.side_len() { return .Nothing }
-        t.beside = true
-        t.choose_side(at)
-        return .Reload
+    if !t.pages.is_empty() { return t.click_page(col, row) }
+    if t.service_menu {
+        let (mx, my, mw, vis) = t.menu_box()
+        if col >= mx && col < mx + mw && row >= my + 2 && row < my + 2 + vis {
+            let from = scrolled(0, t.service_cursor, vis, t.side_len())
+            let at = from + (row - (my + 2))
+            if at < t.side_len() {
+                t.service_menu = false
+                t.choose_side(at)
+                return .Reload
+            }
+        }
+        t.service_menu = false
+        return .Nothing
     }
+    if t.filter_menu { return t.filter_click(col, row) }
+    if t.view == .Uptime || row + 1 >= t.height { return .Nothing }
+    if l.wide && row == FILTER_ROW { return t.on_key('f', false) }
+    if l.wide && row == l.kpi { return t.on_key('c', false) }
+    if row < 2 { return .Nothing }
     let first = if t.view == .Services { l.list + 1 } else { l.list }
     if row < first || row >= l.list + l.rows { return .Nothing }
     let at = t.top + (row - first) / (if t.view == .Services { t.pitch() } else { 1 })
     if at >= t.len() { return .Nothing }
-    t.beside = false
     if t.cursor == at { return t.open() }
     t.cursor = at
     .Nothing
 }
 
-priv fn Tui.click_page(mut t: Tui, row: u64) -> Act {
+priv fn Tui.click_page(mut t: Tui, col: u64, row: u64) -> Act {
     let n = t.pages.len()
     let room = t.room()
     if t.shown_service().is_some() {
@@ -211,8 +268,12 @@ priv fn Tui.click_page(mut t: Tui, row: u64) -> Act {
         return .Nothing
     }
     let len = t.top_len()
-    if row < 2 || row >= 2 + room || len == 0 { return .Nothing }
-    let at = scrolled(0, t.pages[n - 1].cursor, room, len) + row - 2
+    let entry = t.pages[n - 1].row.is_some()
+    if entry && col > entry_width(t.cols, t.height) + 1 { return .Nothing }
+    let first = if t.pages[n - 1].trace.is_some() { 4u64 } else if entry { t.entry_top() } else { 2u64 }
+    let vis = if t.pages[n - 1].trace.is_some() { trace_list_rows(t.cols, t.height) } else if entry { t.entry_room() } else { room }
+    if row < first || row >= first + vis || len == 0 { return .Nothing }
+    let at = scrolled(0, t.pages[n - 1].cursor, vis, len) + row - first
     if at >= len { return .Nothing }
     if t.pages[n - 1].cursor == at { return t.open() }
     t.pages[n - 1].cursor = at
@@ -221,16 +282,15 @@ priv fn Tui.click_page(mut t: Tui, row: u64) -> Act {
 
 // ---- reading ----------------------------------------------------------------
 
-/// Counts the services beside the list, at most once a second, and less often when that
-/// takes long.
 priv fn load_beside(mut t: Tui, o: ReadOptions) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let start = std.sys.Clock.now()
     if start < t.count_at { return }
     let all = ReadOptions { data_dir: o.data_dir.clone(), since: t.since_range(), until: o.until }
     all.filter.environment = t.environment.clone()
-    t.services = .Some(find_services(all)?)
+    t.services = .Some(find_services_with_times(all)?)
+    t.know_environments()
     t.deploys = find_deploys(all, USUAL_MS)?.all
-    if t.view == .Spans && t.layout().top >= 9 {
+    if t.view == .Spans && t.layout().chart >= 7 {
         all.filter.service = t.service.clone()
         let (lens, lately) = find_lately(all, LATELY)?
         t.lens = .Some(lens)
@@ -255,48 +315,125 @@ priv fn copy_lines(mut g: terminal.Grid, from: terminal.Grid, first: u64, rows: 
 
 fn Tui.paint_panels(mut t: Tui, mut g: terminal.Grid) {
     let l = t.layout()
-    t.paint_lanes(mut g, l)
-    let x = l.lanes + 3
-    let (cols, rows) = (g.cols - x - 1, l.top - 3)
-    if t.view == .Metrics { t.paint_chosen_metric(mut g, x, cols, rows + 1) }
-    else if t.view == .Spans && l.top >= 9 { t.paint_lens(mut g, x, cols, rows) }
-    else { t.paint_volume(mut g, x, cols, rows) }
-    // The list draws as if it had the screen for itself.
+    t.paint_filter_line(mut g, FILTER_ROW)
+    if l.chart == 0 { t.paint_kpi_strip(mut g, l) }
+    if l.chart > 0 {
+        let cy = ABOVE
+        let crows = l.chart - 1
+        if t.view == .Metrics {
+            t.paint_chosen_metric(mut g, 1, g.cols - 2, crows)
+        } else {
+            let mid = g.cols / 2
+            if t.view != .Errors { t.paint_volume_at(mut g, 1, cy, mid - 2, crows) }
+            let rx = mid + 1
+            let rcols = g.cols - rx - 1
+            if t.view == .Errors {
+                t.paint_error_charts(mut g, cy, crows)
+            } else if t.view == .Spans && t.lens.is_some() && crows >= 6 {
+                t.paint_lens_at(mut g, rx, cy, rcols, crows)
+            } else {
+                t.paint_duration_at(mut g, rx, cy, rcols, crows)
+            }
+        }
+    }
     let inner = terminal.new_grid(g.cols, l.rows + 3)
     terminal.clear(mut inner)
     if t.view == .Metrics { t.paint_metrics(mut inner) } else {
         t.paint_list(mut inner)
         let (first, second, last) = match t.view { .Logs => ("TIME", "LEVEL", "MESSAGE"), .Errors => ("LAST SEEN", "COUNT", "ERROR"), _ => ("TIME", "TOOK", "NAME") }
-        if !t.rows.is_empty() { for (at, name) in [(1u64, first), (14, second), (24, "SERVICE"), (38, last)] { put(mut g, at, l.list - 1, g.cols, name, style(.Soft, false)) } }
+        if t.shows_hours(g.cols) { put_error_names(mut g, l.list - 1) }
+        else if !t.rows.is_empty() { for (at, name) in [(1u64, first), (14, second), (24, "SERVICE"), (38, last)] { put(mut g, at, l.list - 1, g.cols, name, style(.Soft, false)) } }
     }
     copy_lines(mut g, inner, 2, l.rows, 0, l.list)
     if l.detail > 0 { t.paint_detail(mut g, l) }
+    if t.service_menu { t.paint_service_menu(mut g) }
+    if t.filter_menu { t.paint_filter_menu(mut g) }
 }
 
-/// The services by one measure, the shortest lane with a star.
-priv fn Tui.paint_lanes(t: Tui, mut g: terminal.Grid, l: Layout) {
-    put_tabs(mut g, 1, 2, l.lanes, t.measure)
-    let .Some(s) = t.services else { return }
-    let all = [lane_of(s, r, t.measure) for r in s.rows]
-    let (longest, best) = race(all, t.measure)
-    let at = t.side_at()
-    let room = l.top - 3
-    let from = scrolled(0, at, room, t.side_len())
-    let (names, values): (u64, u64) = (std.num.min(l.lanes / 3, 20), 9)
-    for i in 0..std.num.min(room, t.side_len() - from) {
-        let n = from + i
-        let y = 3 + i
-        let bar = n == at && t.beside
-        if bar { terminal.clear_rect(mut g, terminal.rect(0, y, l.lanes, 1), style(.Usual, true)) }
-        put(mut g, 0, y, 1, if n == at { ">" } else { " " }, style(.Bold, bar))
-        if n == 0 { put(mut g, 1, y, l.lanes, "all services", style(if at == 0 { .Bold } else { .Soft }, bar)); continue }
-        let lane = all[n - 1].clone()
-        let won = lane.value.is_some() && lane.value == best
-        let look = style(if n == at || won { .Bold } else { .Soft }, bar)
-        put(mut g, 1, y, names, lane.name, look)
-        put_lane(mut g, names, y, l.lanes - values, lane.value, longest, best, n, bar)
-        right(mut g, l.lanes, y, lane.text, look)
+priv fn Tui.paint_kpi_strip(t: Tui, mut g: terminal.Grid, l: Layout) {
+    let y = l.kpi
+    let toggle = "c: charts"
+    let right_end = g.cols.saturating_sub(toggle.str_width() + 2)
+    right(mut g, g.cols - 1, y, toggle, style(.Soft, false))
+    if t.view == .Errors { t.paint_error_strip(mut g, y, right_end); return }
+    let .Some(s) = t.services else {
+        put(mut g, 1, y, right_end, "waiting for service metrics...", style(.Soft, false))
+        return
     }
+    let slots = t.volume(s)
+    let (all, bad) = (0u64, 0u64)
+    let counts: Vec<u64> = []
+    for k in 0..slots.len() {
+        all += slots[k].0
+        bad += slots[k].1
+        if k + 1 < slots.len() { counts.push(slots[k].0) }
+    }
+    let (what, wrong) = if t.view == .Logs { ("logs/s", "errors") } else { ("req/s", "failed") }
+    let x = put_to(mut g, 1, y, right_end, "$what ", style(.Soft, false))
+    x = put_to(mut g, x, y, right_end, "${short_number(s.per_second(all))}/s ", style(.Bold, false))
+    x = put_to(mut g, x, y, right_end, spark_u64(counts, 12), style(.Usual, false)) + 2
+    if all > 0 && bad > 0 {
+        let pct = (bad * 100 + all / 2) / all
+        x = put_to(mut g, x, y, right_end, "$wrong $pct% (${short_number(bad.to_f64())})", style(.Bad, false)) + 2
+    } else {
+        x = put_to(mut g, x, y, right_end, "$wrong 0", style(.Soft, false)) + 2
+    }
+    let took = t.combined_took(s)
+    if acore.took_at_most(took, 0.5) is .Some(p50) {
+        x = put_to(mut g, x, y, right_end, "p50 ", style(.Soft, false))
+        x = put_to(mut g, x, y, right_end, "${took_text(p50)}  ", style(.Usual, false))
+    }
+    if acore.took_at_most(took, 0.95) is .Some(p95) {
+        x = put_to(mut g, x, y, right_end, "p95 ", style(.Soft, false))
+        x = put_to(mut g, x, y, right_end, "${took_text(p95)}  ", style(.Bold, false))
+    }
+    if acore.took_at_most(took, 0.99) is .Some(p99) {
+        x = put_to(mut g, x, y, right_end, "p99 ", style(.Soft, false))
+        put(mut g, x, y, right_end, took_text(p99), style(.Usual, false))
+    }
+}
+
+priv fn Tui.combined_took(t: Tui, s: Services) -> Vec<u64> {
+    let out = Vec.filled<u64>(acore.BUCKETS, 0u64)
+    for r in s.rows {
+        if t.service is .Some(name) && name != r.total.service { continue }
+        for b in 0..std.num.min(acore.BUCKETS, r.total.took.len()) { out[b] += r.total.took[b] }
+    }
+    out
+}
+
+priv fn Tui.paint_service_menu(t: Tui, mut g: terminal.Grid) {
+    let (mx, my, mw, vis) = t.menu_box()
+    let h = vis + 4
+    if my + h >= g.rows || mw < 20 { return }
+    put_box(mut g, mx, my, mw, h)
+    put(mut g, mx + 2, my + 1, mx + mw - 2, "SERVICE", style(.Soft, false))
+    right(mut g, mx + mw - 11, my + 1, "LOGS", style(.Soft, false))
+    right(mut g, mx + mw - 2, my + 1, "SPANS", style(.Soft, false))
+    let from = scrolled(0, t.service_cursor, vis, t.side_len())
+    let active = t.side_at()
+    let (all_logs, all_spans) = (0u64, 0u64)
+    if t.services is .Some(s) {
+        for r in s.rows { all_logs += r.logs(); all_spans += r.total.spans }
+    }
+    for i in 0..std.num.min(vis, t.side_len() - from) {
+        let n = from + i
+        let y = my + 2 + i
+        let sel = n == t.service_cursor
+        if sel { terminal.clear_rect(mut g, terminal.rect(mx + 1, y, mw - 2, 1), style(.Usual, true)) }
+        let (name, logs, spans) = if n == 0 {
+            ("all", all_logs, all_spans)
+        } else if t.services is .Some(s) && n <= s.rows.len() {
+            let r = s.rows[n - 1].clone()
+            (service_label(r.total.service), r.logs(), r.total.spans)
+        } else { ("", 0u64, 0u64) }
+        let mark = if n == active { "* " } else { "  " }
+        let name_end = mx + mw - 19
+        put(mut g, mx + 1, y, name_end, "$mark$name", style(if n == active { .Bold } else { .Usual }, sel))
+        right(mut g, mx + mw - 11, y, short_number(logs.to_f64()), style(.Soft, sel))
+        right(mut g, mx + mw - 2, y, short_number(spans.to_f64()), style(.Soft, sel))
+    }
+    put(mut g, mx + 2, my + h - 2, mx + mw - 2, "↑↓ choose   Enter: use   Esc: close", style(.Soft, false))
 }
 
 /// What there was in each part of the time, and how much of it was bad.
@@ -312,43 +449,121 @@ priv fn Tui.volume(t: Tui, s: Services) -> Vec<(u64, u64)> {
     out
 }
 
-/// How many there were in each part of the time, from the ground; what was bad is red.
-fn Tui.paint_volume(t: Tui, mut g: terminal.Grid, x: u64, cols: u64, rows: u64) {
-    let .Some(s) = t.services else { return }
+priv fn first_shown(slots: Vec<(u64, u64)>) -> u64 {
+    let known = slots.len() - 1
+    let first = known
+    for k in 0..known { if slots[k].0 > 0 { first = std.num.min(first, k) } }
+    if first < known && first * 3 > known { std.num.min(first - 1, known - 6) } else { 0 }
+}
+
+priv const AXIS_COLS: u64 = 7
+priv const ENDS_COLS: u64 = 13
+
+fn Tui.paint_volume_at(t: Tui, mut g: terminal.Grid, x: u64, y: u64, cols: u64, rows: u64) {
+    if rows < 4 || cols < AXIS_COLS + ENDS_COLS + 8 { return }
+    let .Some(s) = t.services else { t.put_counting(mut g, x, y + 2, x + cols); return }
     let slots = t.volume(s)
     let (all, bad, most) = (0u64, 0u64, 0u64)
     for (n, b) in slots { all += n; bad += b }
     let (what, wrong) = if t.view == .Logs { ("logs", "errors") } else { ("requests", "failed") }
-    let at = put_to(mut g, x, 2, g.cols, "${short_number(all.to_f64())} $what", heading()) + 2
-    if bad > 0 { put(mut g, at, 2, g.cols, "${short_number(bad.to_f64())} $wrong", style(.Bad, false)) }
+    let at = put_to(mut g, x, y, x + cols, "$what per second", heading()) + 2
+    at = put_to(mut g, at, y, x + cols, "${short_number(all.to_f64())} in all", style(.Soft, false)) + 2
+    if bad > 0 { put(mut g, at, y, x + cols, if bad == 1 && t.view == .Logs { "1 error" } else { "${short_number(bad.to_f64())} $wrong" }, style(.Bad, false)) }
     // The last part is not over yet, so it would look like a fall.
     let known = slots.len() - 1
-    let first = known
-    for k in 0..known { if slots[k].0 > 0 { most = std.num.max(most, slots[k].0); first = std.num.min(first, k) } }
+    for k in 0..known { most = std.num.max(most, slots[k].0) }
     if most == 0 {
-        put(mut g, x, 4, g.cols, "The chart begins in a moment.", style(.Soft, false))
+        t.put_nothing(mut g, x, y + 2, x + cols, s, what, all)
         return
     }
-    // A long empty time before the first one says nothing. Some of it stays, so that a start looks like one.
-    first = if first * 3 > known { std.num.min(first - 1, known - 6) } else { 0 }
-    let shown = known - first
-    let (w, h) = (cols * 2, (rows - 1) * 4)
-    let heights: Vec<(u64, u64)> = []
-    for i in 0..w {
-        let (n, b) = slots[first + i * shown / w]
-        // Whatever is there can be seen.
-        let high = if n == 0 { 0 } else { std.num.max(n * h / most, 1) }
-        heights.push((high, if b == 0 { 0 } else { std.num.min(high, std.num.max(b * h / most, 2)) }))
+    let first = first_shown(slots)
+    let each = 1_000.0 / s.slot_ms().to_f64()
+    let top = round_up(most.to_f64() * each)
+    let lines = rows - 2
+    let (total, failed): (Vec<Option<f64>>, Vec<Option<f64>>) = ([], [])
+    for k in first..known {
+        total.push(.Some(slots[k].0.to_f64() * each / top))
+        failed.push(if slots[k].1 == 0 { .None } else { .Some(std.f64.max(slots[k].1.to_f64() * each / top, 0.04)) })
     }
-    put_ground(mut g, x, 3, cols, rows - 1, heights)
-    right(mut g, x + cols, 2, "most ${short_number(s.per_second(most) * SLOTS.to_f64())} a second", style(.Soft, false))
+    let (px, plot) = (x + AXIS_COLS, cols - AXIS_COLS - ENDS_COLS)
+    put_y_linear(mut g, x, y + 1, px, lines, top, true)
+    let last = known - first - 1
+    let ends: Vec<(u64, str, Ink)> = [(line_at(total[last] ?? 0.0, lines), "${short_number(slots[known - 1].0.to_f64() * each)}/s", Ink.Bold)]
+    if failed[last] is .Some(v) { ends.push((line_at(v, lines), "! ${short_number(slots[known - 1].1.to_f64() * each)}/s", Ink.Bad)) }
+    put_curves(mut g, px, y + 1, plot, lines, [Curve { points: total, ink: .Usual }, Curve { points: failed, ink: .Bad }])
+    put_ends(mut g, px + plot + 1, y + 1, x + cols, lines, ends)
     let from = acore.Millis { ms: s.since.ms + first * s.slot_ms() }
-    t.put_deploys(mut g, x, 3, cols, rows - 1, from, acore.Millis { ms: from.ms + shown * s.slot_ms() })
-    put_times(mut g, x, 2 + rows, cols, from, s.until)
+    let until = acore.Millis { ms: from.ms + (known - first) * s.slot_ms() }
+    t.put_deploys(mut g, px, y + 1, plot, lines, from, until)
+    put_times(mut g, px, y + 1 + lines, plot, from, until)
+}
+
+priv fn Tui.paint_duration_at(t: Tui, mut g: terminal.Grid, x: u64, y: u64, cols: u64, rows: u64) {
+    if rows < 4 || cols < AXIS_COLS + ENDS_COLS + 8 { return }
+    let .Some(s) = t.services else { return }
+    let at = put_to(mut g, x, y, x + cols, "duration", heading()) + 2
+    put(mut g, at, y, x + cols, "p50, p95, p99", style(.Soft, false))
+    let known = SLOTS - 1
+    let slot_took: Vec<Vec<u64>> = [Vec.filled<u64>(acore.BUCKETS, 0u64) for _ in 0..known]
+    let requests: u64 = 0
+    for r in s.rows {
+        if t.service is .Some(name) && name != r.total.service { continue }
+        for part in r.slots { requests += part.requests }
+        for k in 0..std.num.min(known, r.slots.len()) {
+            for b in 0..std.num.min(acore.BUCKETS, r.slots[k].took.len()) { slot_took[k][b] += r.slots[k].took[b] }
+        }
+    }
+    let first = first_shown(t.volume(s))
+    let logs: Vec<Vec<Option<f64>>> = []
+    let (low, high) = (99.0f64, 0.0f64)
+    let (names, inks): ([str; 3], [Ink; 3]) = (["p99", "p95", "p50"], [Ink.Soft, Ink.Bold, Ink.Soft])
+    let now: Vec<(str, f64)> = []
+    for i in 0u64..3 {
+        let line: Vec<Option<f64>> = []
+        let end: Option<u64> = .None
+        for k in first..known {
+            let took = acore.took_at_most(slot_took[k], [0.99f64, 0.95, 0.5][i])
+            if took is .Some(ns) {
+                let v = log10_of(ns.to_f64())
+                low = std.f64.min(low, v)
+                high = std.f64.max(high, v)
+                line.push(.Some(v))
+                end = took
+            } else { line.push(.None) }
+        }
+        if end is .Some(ns) { now.push(("${names[i]} ${took_text(ns)}", log10_of(ns.to_f64()))) }
+        logs.push(line)
+    }
+    if now.is_empty() {
+        put_empty(mut g, x, y + 2, x + cols, s, "requests", requests)
+        return
+    }
+    let (from_k, to_k) = (low.floor().to_u64(), high.ceil().to_u64())
+    if to_k <= from_k { to_k = from_k + 1 }
+    let lines = rows - 2
+    let (px, plot) = (x + AXIS_COLS, cols - AXIS_COLS - ENDS_COLS)
+    let (least, most) = (from_k.to_f64(), to_k.to_f64())
+    let taken: Vec<u64> = []
+    for i in 0..=to_k - from_k {
+        let k = if i == 0 { to_k } else { from_k + i - 1 }
+        let line = line_at(place(k.to_f64(), least, most), lines)
+        if taken.contains(line) { continue }
+        taken.push(line)
+        put(mut g, x, y + 1 + line, px, decade_text(k), style(.Soft, false))
+    }
+    let curves: Vec<Curve> = []
+    for i in [0u64, 2, 1] { curves.push(Curve { points: [if v is .Some(n) { .Some(place(n, least, most)) } else { .None } for v in logs[i]], ink: inks[i] }) }
+    put_curves(mut g, px, y + 1, plot, lines, curves)
+    put_ends(mut g, px + plot + 1, y + 1, x + cols, lines, [(line_at(place(now[i].1, least, most), lines), now[i].0.clone(), inks[i]) for i in 0..now.len()])
+    let from = acore.Millis { ms: s.since.ms + first * s.slot_ms() }
+    let until = acore.Millis { ms: from.ms + (known - first) * s.slot_ms() }
+    t.put_deploys(mut g, px, y + 1, plot, lines, from, until)
+    put_times(mut g, px, y + 1 + lines, plot, from, until)
 }
 
 /// A line where each new version began, with its name (T18). It never hides what is there.
 priv fn Tui.put_deploys(t: Tui, mut g: terminal.Grid, x: u64, y: u64, cols: u64, rows: u64, since: acore.Millis, until: acore.Millis) {
+    if until.ms <= since.ms { return }
     let free: u64 = 0
     for d in t.deploys {
         if d.at.ms < since.ms || d.at.ms >= until.ms || (t.service is .Some(name) && name != d.service) { continue }
@@ -363,88 +578,100 @@ priv fn Tui.put_deploys(t: Tui, mut g: terminal.Grid, x: u64, y: u64, cols: u64,
 }
 
 priv fn put_times(mut g: terminal.Grid, x: u64, y: u64, cols: u64, since: acore.Millis, until: acore.Millis) {
-    put(mut g, x, y, x + cols, clock_at(since), style(.Soft, false))
-    right(mut g, x + cols, y, clock_at(until), style(.Soft, false))
+    put_x_labels(mut g, x, y, cols, clock_at(since), clock_at(acore.Millis { ms: (since.ms + until.ms) / 2 }), clock_at(until))
 }
 
 priv fn clock_at(at: acore.Millis) -> str { let s = awatch.time_text(at); if s.len() >= 19 { s[11..19].clone() } else { s } }
 
-/// All requests by when they came and how long they took; red where one failed (T15).
-priv fn Tui.paint_lens(t: Tui, mut g: terminal.Grid, x: u64, cols: u64, rows: u64) {
+priv const SHADES: [str; 4] = ["░", "▒", "▓", "█"]
+
+priv fn Tui.paint_lens_at(t: Tui, mut g: terminal.Grid, x: u64, y: u64, cols: u64, rows: u64) {
+    if rows < 3 || cols < 20 { return }
     let .Some(l) = t.lens else { return }
     let all = Vec.filled<u64>(acore.BUCKETS, 0u64)
     let (requests, failed): (u64, u64) = (0, 0)
     for c in l.took { for b in 0..c.len() { all[b] += c[b]; requests += c[b] } }
     for n in l.failed { failed += n }
-    let at = put_to(mut g, x, 2, g.cols, "${short_number(requests.to_f64())} requests", heading()) + 2
-    if failed > 0 { at = put_to(mut g, at, 2, g.cols, "${short_number(failed.to_f64())} failed", style(.Bad, false)) + 2 }
-    put(mut g, at, 2, g.cols, "p95 ${most_text(acore.took_at_most(all, 0.95))}", style(.Soft, false))
-    right(mut g, x + cols, 2, "${clock_at(l.since)} to ${clock_at(l.until)}", style(.Soft, false))
+    let at = put_to(mut g, x, y, x + cols, "${short_number(requests.to_f64())} requests", heading()) + 2
+    if failed > 0 { at = put_to(mut g, at, y, x + cols, "${short_number(failed.to_f64())} failed", style(.Bad, false)) + 2 }
+    put(mut g, at, y, x + cols, "p95 ${most_text(acore.took_at_most(all, 0.95))}", style(.Soft, false))
     if requests == 0 { return }
     let (low, high) = (acore.BUCKETS, 0u64)
     for b in 0..acore.BUCKETS { if all[b] > 0 { low = std.num.min(low, b); high = b } }
-    let lines = rows - 1
-    // At least one bucket for each line, so that the names of the lines differ.
+    let lines = rows - 2
     high = std.num.min(std.num.max(high, low + lines - 1), acore.BUCKETS - 1)
     let names: u64 = 9
-    let (wide, w, h, range) = (cols - names, (cols - names) * 2, lines * 4, high - low + 1)
+    let wide = cols.saturating_sub(names)
+    if wide < 4 { return }
+    let range = high - low + 1
     let most: u64 = 1
     for c in l.took { for n in c { most = std.num.max(most, n) } }
     for line in 0..lines {
-        // The upper end of what is in the line.
-        put(mut g, x, 3 + line, x + names, took_text(acore.bucket_end(low + ((lines - line) * range - 1) / lines)), style(.Soft, false))
+        let from_b = low + (lines - 1 - line) * range / lines
+        let to_b = std.num.max(from_b + 1, low + (lines - line) * range / lines)
+        put(mut g, x, y + 1 + line, x + names, took_text(acore.bucket_end(to_b - 1)), style(.Soft, false))
         for col in 0..wide {
-            let (dots, red): (u32, bool) = (0, false)
-            for dx in 0u64..2 {
-                let c = (col * 2 + dx) * LENS_COLUMNS / w
+            let c0 = col * LENS_COLUMNS / wide
+            let c1 = std.num.max(c0 + 1, (col + 1) * LENS_COLUMNS / wide)
+            let (n, bad) = (0u64, false)
+            for c in c0..std.num.min(c1, LENS_COLUMNS) {
                 if l.took[c].is_empty() { continue }
-                for dy in 0u64..4 {
-                    let from_below = h - 1 - (line * 4 + dy)
-                    // One bucket can be several dots high, and one dot can stand for several.
-                    let from = low + from_below * range / h
-                    let to = std.num.max(from + 1, low + (from_below + 1) * range / h)
-                    let (n, bad) = (0u64, false)
-                    for b in from..to {
-                        n += l.took[c][b]
-                        if !l.failed_took[c].is_empty() && l.failed_took[c][b] > 0 { bad = true }
-                    }
-                    if n == 0 { continue }
-                    if bad { red = true }
-                    // Few are thin and many are dense, but none is left out.
-                    let first = from_below == 0 || low + (from_below - 1) * range / h != from
-                    if first || bad || lit(col * 2 + dx, line * 4 + dy, 0.25 + 0.75 * std.f64.sqrt(n.to_f64() / most.to_f64())) { dots = dots | dot(dx, dy) }
+                for b in from_b..std.num.min(to_b, acore.BUCKETS) {
+                    n += l.took[c][b]
+                    if !l.failed_took[c].is_empty() && l.failed_took[c][b] > 0 { bad = true }
                 }
             }
-            if dots != 0 { terminal.put_char(mut g, x + names + col, 3 + line, std.text.Char(0x2800 + dots), style(if red { .Bad } else { .Usual }, false)) }
+            if n == 0 { continue }
+            let lvl = std.num.min((std.f64.sqrt(n.to_f64() / most.to_f64()) * 3.0 + 0.5).to_u64(), 3)
+            put(mut g, x + names + col, y + 1 + line, x + names + col + 1, SHADES[lvl], style(if bad { .Bad } else { .Usual }, false))
         }
     }
-    t.put_deploys(mut g, x + names, 3, wide, lines, l.since, l.until)
+    t.put_deploys(mut g, x + names, y + 1, wide, lines, l.since, l.until)
     if t.lately is .Some(s) {
-        let to = put_to(mut g, x, 2 + rows, x + cols, "lately ", style(.Soft, false))
-        put(mut g, to, 2 + rows, x + cols, if s.bad { "! ${s.text}" } else { s.text }, style(if s.bad { .Bad } else { .Usual }, false))
+        let to = put_to(mut g, x, y + 1 + lines, x + cols, "lately ", style(.Soft, false))
+        put(mut g, to, y + 1 + lines, x + cols, if s.bad { "! ${s.text}" } else { s.text }, style(if s.bad { .Bad } else { .Usual }, false))
     }
 }
 
-/// The chart of the chosen metric, beside the lanes.
 priv fn Tui.paint_chosen_metric(t: Tui, mut g: terminal.Grid, x: u64, cols: u64, rows: u64) {
-    if t.cursor >= t.metrics.len() { return }
-    let inner = terminal.new_grid(cols + 1, rows + 1)
+    if t.cursor >= t.metrics.len() || rows < 3 { return }
+    let inner = terminal.new_grid(cols + 1, rows + 2)
     terminal.clear(mut inner)
     paint_chart_page(t.metrics[t.cursor], mut inner)
-    copy_lines(mut g, inner, 1, rows, x - 1, 2)
+    copy_lines(mut g, inner, 1, rows, x, ABOVE)
 }
 
-/// The chosen entry, name and value on one line, in as many columns as fit.
 priv fn Tui.paint_detail(t: Tui, mut g: terminal.Grid, l: Layout) {
     if t.cursor >= t.rows.len() { return }
     let y = g.rows - 1 - l.detail
     let r = t.rows[t.cursor].clone()
-    put(mut g, 1, y + 1, g.cols, match t.view { .Logs => "This log", .Errors => "This error", _ => "This span" }, heading())
-    let (row, from) = (2u64, 1u64)
-    let each = g.cols / (if g.cols >= 180 { 3 } else { 2 })
-    for (name, value) in r.fields {
-        if row >= l.detail { row = 2; from += each; if from + 20 >= g.cols { break } }
-        put_led(mut g, from, y + row, std.num.min(from + each - 3, g.cols - 1), 20, name, value, style(if r.bad && (name == "status" || name == "level") { .Bad } else { .Usual }, false), false)
+    put_rule(mut g, y)
+    let mid = g.cols / 2
+    let title = match t.view { .Logs => "This log", .Errors => "This error", _ => "This span" }
+    put(mut g, 1, y + 1, mid - 2, "$title: ${r.text}", style(if r.bad { .Bad } else { .Bold }, false))
+    right(mut g, mid - 2, y + 1, "${t.cursor + 1} of ${t.rows.len()}", style(.Soft, false))
+    let names = names_width(r.fields, 30)
+    let row: u64 = 2
+    let idx: u64 = 0
+    while idx < r.fields.len() && row < l.detail {
+        let (name, value) = r.fields[idx].clone()
+        put_led(mut g, 1, y + row, mid - 2, names, name, value, style(field_ink(r.bad, name), false), false)
         row += 1
+        idx += 1
+    }
+    let rx = mid + 1
+    let rrow: u64 = 1
+    if r.trace_id != "" {
+        put(mut g, rx, y + rrow, g.cols - 1, "Trace ${r.trace_id}  (Enter: full view)", heading())
+        rrow += 1
+    } else {
+        put(mut g, rx, y + rrow, g.cols - 1, "Attributes & details  (Enter: full view)", style(.Soft, false))
+        rrow += 1
+    }
+    while idx < r.fields.len() && rrow < l.detail {
+        let (name, value) = r.fields[idx].clone()
+        put_led(mut g, rx, y + rrow, g.cols - 1, names, name, value, style(field_ink(r.bad, name), false), false)
+        rrow += 1
+        idx += 1
     }
 }

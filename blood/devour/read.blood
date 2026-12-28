@@ -166,7 +166,7 @@ priv fn find_logs(o: ReadOptions) -> Found<aingest.LogEntry> needs { std.sys.Fs,
         }
         if found.more { break }
     }
-    found.entries.sort_by { a, b => a.at_ns().cmp(b.at_ns()) }
+    acore.put_in_order(mut found.entries, acore.order_of([e.at_ns() for e in found.entries]))
     found
 }
 
@@ -188,7 +188,8 @@ priv fn add_logs(mut found: Found<aingest.LogEntry>, o: ReadOptions, day: acore.
         if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
         before = batch.id
         let read = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { found.damaged += 1; continue } }
-        read.sort_by { a, b => b.at_ns().cmp(a.at_ns()) }
+        acore.put_in_order(mut read, acore.order_of([acore.last_first(e.at_ns()) for e in read]))
+        for i in 0..read.len() { read[i].stored = .Some((day, batch.id)) }
         for e in move read { if found.entries.len() < o.limit { found.entries.push(move e) } else { found.more = true } }
     }
 }
@@ -203,7 +204,7 @@ priv fn find_spans(o: ReadOptions) -> Found<aingest.SpanEntry> needs { std.sys.F
         }
         if found.more { break }
     }
-    found.entries.sort_by { a, b => a.start_ns.cmp(b.start_ns) }
+    acore.put_in_order(mut found.entries, acore.order_of([e.start_ns for e in found.entries]))
     if o.child_contains.is_some() || o.child_error {
         filter_by_descendant(mut found, o)?
     }
@@ -247,9 +248,10 @@ priv fn filter_by_descendant(mut found: Found<aingest.SpanEntry>, o: ReadOptions
     found.entries = move kept
 }
 
-priv fn decode_span_batch(mut unpacker: acore.Unpacker, batch: astore.Stored, o: ReadOptions, mut found: Found<aingest.SpanEntry>) {
+priv fn decode_span_batch(mut unpacker: acore.Unpacker, batch: astore.Stored, day: acore.Day, o: ReadOptions, mut found: Found<aingest.SpanEntry>) {
     let read = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { found.damaged += 1; return } }
-    read.sort_by { a, b => b.start_ns.cmp(a.start_ns) }
+    acore.put_in_order(mut read, acore.order_of([acore.last_first(e.start_ns) for e in read]))
+    for i in 0..read.len() { read[i].stored = .Some((day, batch.id)) }
     for e in move read { if found.entries.len() < o.limit { found.entries.push(move e) } else { found.more = true } }
 }
 
@@ -263,7 +265,7 @@ priv fn add_spans(mut found: Found<aingest.SpanEntry>, o: ReadOptions, day: acor
         if found.entries.len() >= o.limit { found.more = true; break }
         if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
         before = batch.id
-        decode_span_batch(mut unpacker, batch, o, mut found)
+        decode_span_batch(mut unpacker, batch, day, o, mut found)
     }
 }
 
@@ -416,6 +418,21 @@ priv fn put_field(mut out: std.bytes.Bytes, name: str, value: str) {
     out.push_byte(':')
     std.json.push_str(mut out, value)
     out.push_byte(',')
+}
+
+priv fn put_str_list(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn str_list_json(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    put_str_list(mut out, items)
+    out.into_str_lossy()
 }
 
 priv fn put_attribute_value(mut out: std.bytes.Bytes, v: aingest.AttributeValue) {

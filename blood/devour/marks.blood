@@ -1,0 +1,103 @@
+namespace devour
+
+pub struct Asked { pub ids: Vec<str>, pub mark: astore.Mark, priv name: str, priv places: str }
+
+fn Tui.group_here(t: Tui) -> Option<(Row, ErrorCounts)> {
+    if t.view != .Errors || t.help || t.filter_menu || t.service_menu { return .None }
+    let n = t.pages.len()
+    let row: Option<Row> = if n > 0 { t.pages[n - 1].row.clone() } else if t.cursor < t.rows.len() { .Some(t.rows[t.cursor].clone()) } else { .None }
+    if row is .Some(r) && r.group is .Some(of) { .Some((r.clone(), of.clone())) } else { .None }
+}
+
+fn Tui.mark_key(mut t: Tui, code: u32) -> Option<Act> {
+    if t.asking.is_some() {
+        if is_key(code, 'y') { return .Some(Act.Mark) }
+        t.asking = .None
+        return .Some(Act.Nothing)
+    }
+    if !t.undo.is_empty() && is_key(code, 'u') { return .Some(Act.Unmark) }
+    t.forget_marks()
+    let mark: astore.Mark = if is_key(code, 'r') { .Resolved } else if is_key(code, 'i') { .Ignored } else if is_key(code, 'u') { .Reopened } else { return .None }
+    let .Some((row, of)) = t.group_here() else { return .None }
+    if of.done == (mark == .Reopened) { t.asking = .Some(Asked { ids: of.ids.clone(), mark, name: row.text.clone(), places: of.places.clone() }) }
+    .Some(Act.Nothing)
+}
+
+fn Tui.forget_marks(mut t: Tui) {
+    t.told = .None
+    t.undo = []
+}
+
+pub fn Tui.mark(mut t: Tui, data_dir: str, now: acore.Millis) needs { std.sys.Fs } {
+    let .Some(a) = t.asking.clone() else { return }
+    t.asking = .None
+    match (try astore.mark_errors(data_dir, a.ids, a.mark, now)) {
+        .Ok(.Some(done)) => {
+            t.undo = done
+            t.told = .Some(Told { word: match a.mark { .Resolved => "Resolved", .Ignored => "Ignored", .Reopened => "Open again" }, name: a.name.clone(), places: a.places.clone(), bad: false })
+            t.pages.clear()
+            let next = if t.done { t.cursor } else if t.cursor + 1 < t.rows.len() { t.cursor + 1 } else { t.cursor.saturating_sub(1) }
+            t.choose = if next < t.rows.len() && t.rows[next].group is .Some(of) { of.ids[0].clone() } else { "" }
+        }
+        .Ok(.None) => t.told = .Some(Told { word: "Not marked, it is gone:", name: a.name.clone(), places: "", bad: true })
+        .Err(e) => t.told = .Some(Told { word: "Not marked:", name: plain(e.message()), places: "", bad: true })
+    }
+}
+
+pub fn Tui.unmark(mut t: Tui, data_dir: str) needs { std.sys.Fs } {
+    if t.undo.is_empty() { return }
+    let name = if t.told is .Some(was) { was.name.clone() } else { "" }
+    match (try astore.unmark_errors(data_dir, t.undo)) {
+        .Ok(true) => {
+            t.choose = t.undo[0].id.clone()
+            t.undo = []
+            t.told = .Some(Told { word: "As before:", name, places: "", bad: false })
+        }
+        .Ok(false) => {
+            t.undo = []
+            t.told = .Some(Told { word: "Not undone, somebody marked it since:", name, places: "", bad: true })
+        }
+        .Err(e) => t.told = .Some(Told { word: "Not undone:", name: plain(e.message()), places: "", bad: true })
+    }
+}
+
+fn Tui.choose_marked(mut t: Tui) {
+    if t.choose == "" { return }
+    for i in 0..t.rows.len() { if t.rows[i].group is .Some(of) && of.ids.contains(t.choose) { t.cursor = i; break } }
+    t.choose = ""
+}
+
+pub struct Told { priv word: str, priv name: str, priv places: str, priv bad: bool }
+
+priv fn fitted(text: str, cols: u64) -> str {
+    if text.str_width() <= cols { return text.clone() }
+    let out = ""
+    for c in text.chars() {
+        let next = out.clone()
+        std.text.push_char(mut next, c)
+        if next.str_width() + 1 > cols { break }
+        out = next
+    }
+    "$out…"
+}
+
+priv fn put_mark(mut g: terminal.Grid, word: str, name: str, places: str, keys: str, ink: Ink) {
+    let end = g.cols - 1
+    let of = if places == "" || g.cols < WIDE_COLS { "" } else { " in ${fitted(places, 40)}" }
+    let room = end.saturating_sub(1 + word.str_width() + 3 + of.str_width() + keys.str_width())
+    let x = put_to(mut g, 1, g.rows - 1, end, "$word ", style(ink, false))
+    x = put_to(mut g, x, g.rows - 1, end, "\"${fitted(name, room)}\"", style(.Usual, false))
+    x = put_to(mut g, x, g.rows - 1, end, of, style(.Usual, false))
+    put(mut g, x, g.rows - 1, end, keys, style(ink, false))
+}
+
+fn Tui.paint_marks(t: Tui, mut g: terminal.Grid) -> bool {
+    if t.asking is .Some(a) {
+        let word = match a.mark { .Resolved => "Resolve", .Ignored => "Ignore", .Reopened => "Open again" }
+        put_mark(mut g, word, a.name, a.places, if g.cols < WIDE_COLS { "?  y: yes  else: no" } else { "?   y: yes   any other key: no" }, .Bold)
+        return true
+    }
+    let .Some(told) = t.told else { return false }
+    put_mark(mut g, told.word, told.name, told.places, if t.undo.is_empty() { "" } else { "   u: undo" }, if told.bad { .Bad } else { .Bold })
+    true
+}

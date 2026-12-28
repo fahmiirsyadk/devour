@@ -1,0 +1,345 @@
+namespace devour
+
+priv const VALUE_LINES: u64 = 2_000
+priv const ENTRY_TOP: u64 = 3
+
+priv struct EntryLine { priv field: u64, priv name: str, priv text: str, priv ink: Ink = .Usual }
+
+priv struct EntryText { priv names: u64, priv lines: Vec<EntryLine> }
+
+priv fn has_halves(cols: u64, rows: u64) -> bool { cols >= WIDE_COLS && rows >= WIDE_ROWS }
+
+priv fn entry_width(cols: u64, rows: u64) -> u64 { (if has_halves(cols, rows) { cols / 2 } else { std.num.max(cols, LEAST_COLS) }) - 2 }
+
+fn names_width(fields: Vec<(str, str)>, most: u64) -> u64 {
+    let wide: u64 = 6
+    for (name, _) in fields { wide = std.num.max(wide, name.str_width()) }
+    std.num.min(wide + 3, most)
+}
+
+priv fn whole_value(r: Row, i: u64) -> str {
+    let first = r.fields.len() - r.attributes.len()
+    if i >= first && r.attributes[i - first].1.contains("\n") { return r.attributes[i - first].1.clone() }
+    if i == 0 && r.whole != "" { return r.whole.clone() }
+    r.fields[i].1.clone()
+}
+
+priv fn value_lines(text: str, room: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let many = text.contains("\n")
+    let at: u64 = 0
+    while at <= text.len() {
+        let end = at
+        while end < text.len() && text.byte(end) != 0x0a { end += 1 }
+        let line = text[at..end].clone()
+        if many { line = plain(line.trim_end().replace("\t", "    ")) } else { line = plain(line) }
+        let part = ""
+        let used: u64 = 0
+        for c in line.chars() {
+            let piece = ""
+            std.text.push_char(mut piece, c)
+            let w = piece.str_width()
+            if used + w > room {
+                out.push(part)
+                part = ""
+                used = 0
+                if out.len() >= VALUE_LINES { return out }
+            }
+            part.push(piece)
+            used += w
+        }
+        out.push(part)
+        if out.len() >= VALUE_LINES { return out }
+        at = end + 1
+    }
+    out
+}
+
+priv fn rank_of(r: Row, i: u64) -> u64 {
+    if i == 0 { return 0 }
+    let name = r.fields[i].0.clone()
+    let first = r.fields.len() - r.attributes.len()
+    if i < first {
+        return match name { "status" => 1, "trace" | "span" | "parent" | "id" => 5, _ => 2 }
+    }
+    if r.attributes[i - first].1.contains("\n") || name == "exception.stacktrace" { 4 } else if name.starts_with("exception.") || name.starts_with("error.") { 1 } else { 3 }
+}
+
+priv fn entry_text(r: Row, width: u64) -> EntryText {
+    let names = names_width(r.fields, std.num.max(width / 3, 12))
+    let lines: Vec<EntryLine> = []
+    let order = [(rank_of(r, i), i) for i in 0..r.fields.len()]
+    order.sort()
+    for (_, i) in order {
+        let name = r.fields[i].0.clone()
+        let ink = field_ink(r.bad, name)
+        let all = value_lines(whole_value(r, i), width - names)
+        for k in 0..all.len() { lines.push(EntryLine { field: i, name: if k == 0 { name.clone() } else { "" }, text: all[k].clone(), ink }) }
+        if all.len() >= VALUE_LINES { lines.push(EntryLine { field: i, name: "", text: "(the rest is left out)", ink: .Soft }) }
+    }
+    EntryText { names, lines }
+}
+
+priv fn trace_row(trace: Trace, at: u64) -> Option<Row> {
+    if at < trace.bars.len() { return .Some(trace.bars[at].row.clone()) }
+    if at - trace.bars.len() < trace.logs.len() { return .Some(trace.logs[at - trace.bars.len()].row.clone()) }
+    .None
+}
+
+priv fn Tui.entry_place(t: Tui) -> (u64, u64) {
+    let n = t.pages.len()
+    if n > 1 && t.pages[n - 2].trace is .Some(trace) { return (t.pages[n - 2].cursor, trace.bars.len() + trace.logs.len()) }
+    (t.cursor, t.rows.len())
+}
+
+fn Tui.step(mut t: Tui, forth: bool) {
+    let n = t.pages.len()
+    let .Some(old) = t.pages[n - 1].row.clone() else { return }
+    let (at, len) = t.entry_place()
+    if if forth { at + 1 >= len } else { at == 0 } { return }
+    let to = if forth { at + 1 } else { at - 1 }
+    let next: Option<Row> = if n > 1 { if t.pages[n - 2].trace is .Some(trace) { trace_row(trace, to) } else { .None } } else { .Some(t.rows[to].clone()) }
+    let .Some(row) = next else { return }
+    let width = entry_width(t.cols, t.height)
+    let field = old.fields[field_at(old, t.pages[n - 1].cursor, width)].0.clone()
+    let cursor: u64 = 0
+    let lines = entry_text(row, width).lines
+    for i in 0..lines.len() { if lines[i].name == field { cursor = i; break } }
+    if n > 1 { t.pages[n - 2].cursor = to } else { t.cursor = to }
+    t.pages[n - 1] = Page { row: .Some(row), cursor }
+}
+
+priv fn field_at(r: Row, line: u64, width: u64) -> u64 {
+    let lines = entry_text(r, width).lines
+    if line < lines.len() { lines[line].field } else { r.fields.len() - 1 }
+}
+
+priv fn Tui.open_row(t: Tui) -> Option<Row> {
+    let n = t.pages.len()
+    if n == 0 || t.height < WIDE_ROWS { .None } else { t.pages[n - 1].row.clone() }
+}
+
+pub fn Tui.wanted_trace(t: Tui) -> Option<str> {
+    if t.pages.len() != 1 { return .None }
+    let .Some(r) = t.open_row() else { return .None }
+    if r.trace_id == "" || r.trace_id == t.beside_for { .None } else { .Some(r.trace_id.clone()) }
+}
+
+priv fn near_key(r: Row, of: Origin) -> str { "${of.day.n}/${of.batch}/${of.at_ns}/${r.trace_id}/${r.text}" }
+priv fn often_key(of: Origin) -> str { "${of.severity}/${of.service.len()}/${of.service}/${of.environment.len()}/${of.environment}/${of.pattern}" }
+
+pub fn Tui.wanted_near(t: Tui) -> Option<(Row, Origin)> {
+    if t.pages.len() != 1 || !has_halves(t.cols, t.height) { return .None }
+    let .Some(r) = t.open_row() else { return .None }
+    let .Some(of) = r.origin.clone() else { return .None }
+    if near_key(r, of) == t.near_for { .None } else { .Some((r, of)) }
+}
+
+pub fn Tui.wanted_often(t: Tui) -> Option<Origin> {
+    let .Some(r) = t.open_row() else { return .None }
+    let .Some(of) = r.origin.clone() else { return .None }
+    if of.pattern == "" || (often_key(of) == t.often_for && !(t.often is .Some(o) && o.goes_on())) { .None } else { .Some(of) }
+}
+
+fn Tui.wants(t: Tui) -> bool { t.wanted_trace().is_some() || t.wanted_near().is_some() || t.wanted_often().is_some() }
+
+fn load_one(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    if t.wanted_trace() is .Some(id) {
+        try { t.show_beside(id, .Some(load_trace(data_dir, id, BESIDE_NS)?), "") } catch { e => t.show_beside(id, .None, plain(e.message())) }
+    } else if t.wanted_near() is .Some((r, of)) {
+        try { t.show_near(r, of, load_near(data_dir, r, of, BESIDE_NS)?, "") } catch { e => t.show_near(r, of, Near {}, plain(e.message())) }
+    } else if t.wanted_often() is .Some(of) {
+        let so_far: Option<Often> = if often_key(of) == t.often_for { t.often } else { .None }
+        try { t.show_often(of, .Some(count_alike(data_dir, of, wall_now(), BESIDE_NS, so_far)?), "") } catch { e => t.show_often(of, .None, plain(e.message())) }
+    }
+}
+
+pub fn Tui.show_near(mut t: Tui, r: Row, of: Origin, move near: Near, problem: str) {
+    t.near_for = near_key(r, of)
+    t.near = move near
+    t.near_problem = problem.clone()
+}
+
+pub fn Tui.show_often(mut t: Tui, of: Origin, often: Option<Often>, problem: str) {
+    t.often_for = often_key(of)
+    t.often = often
+    t.often_problem = problem.clone()
+}
+
+pub fn Tui.tell_time(mut t: Tui, now: acore.Millis) -> bool {
+    let before = t.now
+    t.now = now
+    t.open_row() is .Some(r) && ago_text(r.at_ns, before) != ago_text(r.at_ns, now)
+}
+
+pub fn Tui.show_beside(mut t: Tui, id: str, move trace: Option<Trace>, problem: str) {
+    t.beside_for = id.clone()
+    t.beside = move trace
+    t.beside_problem = problem.clone()
+}
+
+pub fn ago_text(at_ns: u64, now: acore.Millis) -> str {
+    let at = at_ns / 1_000_000
+    let gap = if at > now.ms { at - now.ms } else { now.ms - at }
+    if gap < 60_000 { return "just now" }
+    let (n, unit) = if gap < 3_600_000 { (gap / 60_000, "minute") } else if gap < 86_400_000 { (gap / 3_600_000, "hour") } else { (gap / 86_400_000, "day") }
+    "$n $unit${if n == 1 { "" } else { "s" }} ${if at > now.ms { "ahead of this clock" } else { "ago" }}"
+}
+
+priv fn wrong_of(attributes: Vec<aingest.Attribute>, text: str, or: str) -> str {
+    let (kind, message) = ("", "")
+    for a in attributes { if a.key == "error.type" { kind = a.value.text.clone() } else if a.key == "error.message" { message = a.value.text.clone() } }
+    for a in attributes { if a.key == "exception.type" { kind = a.value.text.clone() } else if a.key == "exception.message" { message = a.value.text.clone() } }
+    if message == "" { message = or.clone() }
+    if message == text { message = "" }
+    plain(if kind == "" { message } else if message == "" || message.starts_with(kind) { if message == "" { kind } else { message } } else { "$kind: $message" })
+}
+
+priv fn often_text(of: Origin, o: Often) -> str {
+    let who = if of.pattern.contains("<*>") { "Messages like this one" } else { "This message" }
+    let times = match o.count { 0 => "did not come", 1 => "came once", _ => "came ${o.count} times" }
+    let but = if o.damaged > 0 { ", not counting stored data that is damaged" } else { "" }
+    if !o.stopped { return "$who $times in the last hour$but" }
+    let s = o.within_ms / 1_000
+    if s == 0 { return if o.goes_on() { "Counting how often this message came" } else { "There was no time to count how often this message came" } }
+    let but = if o.goes_on() { ", and older ones are being counted$but" } else { ", and older ones were not counted$but" }
+    "$who $times in the last ${if s < 120 { "$s seconds" } else { "${s / 60} minutes" }}$but"
+}
+
+priv fn began_text(r: Row, trace: Trace) -> (str, Ink) {
+    if trace.bars.is_empty() && trace.logs.is_empty() { return ("Nothing of its trace is stored any more", .Soft) }
+    let part = if trace.more { " in the part of its trace that was read" } else { " in its trace" }
+    let .Some(at) = trace.summary.root_cause else { return ("No request failed$part", .Soft) }
+    if at >= trace.bars.len() { return ("", .Soft) }
+    let b = trace.bars[at].clone()
+    if b.row.fields == r.fields { return ("It began here: nothing that it called failed$part", .Usual) }
+    let why = if b.status_message == "" { "" } else { ": ${plain(b.status_message)}" }
+    ("It began in ${b.row.text} (${b.row.service})$why", .Usual)
+}
+
+priv fn Tui.head_lines(t: Tui) -> Vec<(str, Ink)> {
+    let .Some(r) = t.open_row() else { return [] }
+    if r.what == "" { return [] }
+    let ago = if r.at_ns == 0 || t.now.ms == 0 { "" } else { ago_text(r.at_ns, t.now) }
+    let out: Vec<(str, Ink)> = [("${r.what}${if ago == "" { "" } else if r.what.ends_with("last seen") { " $ago" } else { ", $ago" }}", if r.bad { .Bad } else { .Bold })]
+    if r.wrong != "" { out.push((r.wrong.clone(), .Bold)) }
+    if r.group is .Some(of) { out.push((came_text(of.hours), .Usual)) }
+    if r.trace_id != "" {
+        let n = t.pages.len()
+        if n > 1 { out.push(if t.pages[n - 2].trace is .Some(trace) { began_text(r, trace) } else { ("", .Soft) }) }
+        else if t.beside_for != r.trace_id { out.push(("", .Soft)) }
+        else if t.beside is .Some(trace) { out.push(began_text(r, trace)) }
+        else { out.push(("Its trace cannot be read: ${t.beside_problem}", .Bad)) }
+    }
+    if r.group is .Some(of) && of.went != "" { out.push((of.went.clone(), .Usual)) }
+    if r.origin is .Some(of) && of.pattern != "" {
+        if t.often_for != often_key(of) { out.push(("", .Soft)) }
+        else if t.often is .Some(o) { out.push((often_text(of, o), .Usual)) }
+        else { out.push(("Logs like it cannot be counted: ${t.often_problem}", .Bad)) }
+    }
+    out
+}
+
+fn Tui.entry_top(t: Tui) -> u64 { let n = t.head_lines().len(); if n == 0 { ENTRY_TOP } else { ENTRY_TOP + n + 1 } }
+
+fn Tui.entry_room(t: Tui) -> u64 { t.height.saturating_sub(t.entry_top() + 1) }
+
+priv fn put_here(mut g: terminal.Grid, y: u64) { put(mut g, 0, y, 1, "▸", style(.Bold, false)) }
+
+fn Tui.paint_entry(t: Tui, mut g: terminal.Grid) {
+    let n = t.pages.len()
+    let .Some(r) = t.pages[n - 1].row else { return }
+    let (at, len) = t.entry_place()
+    let place = "${at + 1} of $len"
+    let from = if n > 1 { "trace" } else { match t.view { .Logs => "logs", .Errors => "errors", _ => "spans" } }
+    let end = g.cols.saturating_sub(place.str_width() + 3)
+    let x = put_to(mut g, 1, 1, end, "$from › ", style(.Soft, false))
+    put(mut g, x, 1, end, r.text, style(if r.bad { .Bad } else { .Bold }, false))
+    right(mut g, g.cols - 1, 1, place, style(.Soft, false))
+    let head = t.head_lines()
+    for i in 0..head.len() { put(mut g, 1, ENTRY_TOP + i, g.cols, head[i].0, style(head[i].1, false)) }
+    let width = entry_width(g.cols, g.rows)
+    let text = entry_text(r, width)
+    let first = t.entry_top()
+    let room = t.entry_room()
+    let cursor = t.pages[n - 1].cursor
+    let top = scrolled(0, cursor, room, text.lines.len())
+    for i in 0..std.num.min(room, text.lines.len() - top) {
+        let line = text.lines[top + i].clone()
+        let y = first + i
+        let chosen = top + i == cursor
+        if chosen { put_chosen(mut g, y, width + 1) }
+        if line.name == "" { put(mut g, 1 + text.names, y, 1 + width, line.text, style(line.ink, chosen)) }
+        else { put_led(mut g, 1, y, 1 + width, text.names, line.name, line.text, style(line.ink, chosen), chosen) }
+    }
+    if !has_halves(g.cols, g.rows) { return }
+    for y in first..g.rows - 1 { put(mut g, width + 2, y, g.cols, "│", style(.Soft, false)) }
+    let left = width + 4
+    let y = first
+    if n > 1 {
+        if t.pages[n - 2].trace is .Some(trace) { let _ = paint_beside(mut g, left, y, g.rows - 1 - y, trace, r) }
+        return
+    }
+    if r.trace_id != "" {
+        if t.beside_for != r.trace_id { put(mut g, left, y, g.cols, "Its trace", heading()); y += 3 }
+        else if t.beside is .Some(trace) { y = paint_beside(mut g, left, y, (g.rows - 1 - y) / 2, trace, r) + 1 }
+        else {
+            put(mut g, left, y, g.cols, "Its trace", heading())
+            put(mut g, left, y + 1, g.cols, "cannot read: ${t.beside_problem}", style(.Bad, false))
+            y += 3
+        }
+    }
+    t.paint_around(mut g, left, y)
+}
+
+priv fn paint_beside(mut g: terminal.Grid, x: u64, y: u64, rows: u64, trace: Trace, r: Row) -> u64 {
+    let to = put_to(mut g, x, y, g.cols, "Its trace", heading()) + 2
+    let len = trace.bars.len() + trace.logs.len()
+    if len == 0 { put(mut g, x, y + 1, g.cols, "Nothing of this trace is stored any more.", style(.Soft, false)); return y + 2 }
+    let (begin, end) = span_of(trace.bars)
+    let took = if end > begin { ", ${took_text(end - begin)}" } else { "" }
+    put(mut g, to, y, g.cols, "${trace.bars.len()} spans, ${trace.logs.len()} logs$took${if trace.more { ", not all shown" } else { "" }}", style(.Soft, false))
+    let here: Option<u64> = .None
+    for i in 0..len { if trace_row(trace, i) is .Some(other) && other.fields == r.fields { here = .Some(i); break } }
+    let room = std.num.min(rows.saturating_sub(1), len)
+    let top = scrolled(0, here ?? 0, room, len)
+    let inner = terminal.new_grid(g.cols - x + 1, std.num.max(room, 1))
+    terminal.clear(mut inner)
+    for i in 0..room {
+        let at = top + i
+        if at < trace.bars.len() { paint_bar(mut inner, i, trace.bars[at], begin, end, false) }
+        else { paint_trace_log(mut inner, i, trace.logs[at - trace.bars.len()], begin, end, false) }
+        if here == .Some(at) { put_here(mut inner, i) }
+    }
+    copy_lines(mut g, inner, 0, room, x - 1, y + 1)
+    y + 1 + room
+}
+
+priv fn Tui.paint_around(t: Tui, mut g: terminal.Grid, x: u64, y: u64) {
+    let room = (g.rows - 1).saturating_sub(y + 1)
+    if room < 2 { return }
+    let .Some(r) = t.pages[0].row else { return }
+    if r.group is .Some(line) { paint_hours(mut g, x, y, g.cols - x - 1, std.num.min(room + 1, 11), "Every hour", line.hours); return }
+    let .Some(of) = r.origin else { return }
+    let known = near_key(r, of) == t.near_for
+    let to = put_to(mut g, x, y, g.cols, if r.service == "" { "Before and after" } else { "Before and after in ${r.service}" }, heading()) + 2
+    if known && t.near_problem != "" { put(mut g, x, y + 1, g.cols, "cannot read: ${t.near_problem}", style(.Bad, false)); return }
+    let but = if t.near.stopped { "not everything was searched" } else if t.near.damaged > 0 { "some stored data is damaged" } else { "" }
+    if known { put(mut g, to, y, g.cols, but, style(.Soft, false)) }
+    let here = t.near.here
+    if !known { here = .None; for i in 0..t.near.rows.len() { if t.near.rows[i].fields == r.fields { here = .Some(i); break } } }
+    if here is .Some(at) { paint_rows_around(mut g, x, y + 1, room, t.near.rows, at) }
+    else if known { put(mut g, x, y + 1, g.cols, "It is not stored any more.", style(.Soft, false)) }
+}
+
+priv fn paint_rows_around(mut g: terminal.Grid, x: u64, y: u64, room: u64, rows: Vec<Row>, at: u64) {
+    let from = std.num.min(at.saturating_sub(room / 2), rows.len().saturating_sub(room))
+    let lines = std.num.min(room, rows.len() - from)
+    let inner = terminal.new_grid(g.cols - x + 1, lines)
+    terminal.clear(mut inner)
+    for i in 0..lines {
+        paint_row(mut inner, i, rows[from + i], false)
+        if from + i == at { put_here(mut inner, i) }
+    }
+    copy_lines(mut g, inner, 0, lines, x - 1, y)
+}

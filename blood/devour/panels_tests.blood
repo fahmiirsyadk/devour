@@ -17,35 +17,41 @@ priv fn wide() -> devour.Tui {
     t
 }
 
-test "T12: the services, a chart, the list and the chosen entry are there at once" {
+test "T12: the filters, two charts, the list over the full width, and the chosen entry" {
     let t = wide()
     let s = screen(mut t, 140, 40)
-    assert s[2].contains("p95") && s[2].contains("error logs") && s[3].contains(">all services") && s[4].contains("shop") && s[7].contains("(no name)")
-    assert s[2].contains("logs  ") && s[2].contains("errors") && s[10].contains("00:00:00") && s[10].contains("00:15:00")
-    assert s[11].contains("TIME") && s[11].contains("MESSAGE") && has(s, "entry 99") && has(s, "entry 85")
-    assert s[31].contains("This log") && s[32].contains("message ····") && s[32].contains("entry 99")
+    assert s[1] == "" && s[2] == "  f  Filter  none" && s[3] == "" && !has(s, "logs/s")
+    assert s[4].contains("logs per second") && s[4].contains("errors") && s[4].contains("duration")
+    assert has(s, "TIME") && has(s, "MESSAGE") && has(s, "entry 99")
+    assert has(s, "This log: entry 99") && has(s, "message")
+    let list_before = t.layout().rows
+    assert t.on_key('c', false) is .Nothing && !t.charts_open() && t.layout().rows > list_before
+    let without = screen(mut t, 140, 40)
+    assert without[4].contains("logs/s") && without[4].ends_with("c: charts") && without[3] == "" && without[5] == ""
+    assert t.on_key('c', false) is .Nothing && t.charts_open()
     press(mut t, "k")
     let after = screen(mut t, 140, 40)
-    assert after[32].contains("entry 98") && t.cursor == 98
+    assert has(after, "This log: entry 98") && t.cursor == 98
     // Smaller screens have only the list, as before.
-    for (cols, rows) in [(99u64, 40u64), (140, 19)] { let small = screen(mut t, cols, rows); assert !has(small, "all services") && has(small, "entry 9") }
+    for (cols, rows) in [(99u64, 40u64), (140, 19)] { let small = screen(mut t, cols, rows); assert !has(small, "Filter") && has(small, "entry 9") }
 }
 
-test "T12 T13: the keys go beside the list and back, and choose a service" {
+test "T12 T13: service dropdown opens with s or Tab, navigates, and filters by service" {
     let t = wide()
     let _ = screen(mut t, 140, 40)
-    assert t.on_key(terminal.KEY_TAB, false) is .Nothing && t.beside
-    assert t.on_key(terminal.KEY_DOWN, false) is .Reload && t.service == .Some("shop")
+    assert t.on_key(terminal.KEY_TAB, false) is .Nothing && t.service_menu
+    let menu = screen(mut t, 140, 40)
+    assert has(menu, "SERVICE") && has(menu, "LOGS") && has(menu, "SPANS") && has(menu, "shop")
+    assert t.on_key(terminal.KEY_DOWN, false) is .Nothing && t.service_cursor == 1
+    assert t.on_key(terminal.KEY_ENTER, false) is .Reload && !t.service_menu && t.service == .Some("shop")
     t.show_rows(some_rows(4))
-    assert screen(mut t, 140, 40)[0].contains("service shop")
+    assert screen(mut t, 140, 40)[2].contains("Filter  service shop")
+    assert t.on_key('s', false) is .Nothing && t.service_menu
     press(mut t, "jj")
-    assert t.service == .Some("漢字漢字漢字漢字漢字漢字漢字漢字漢字") && t.cursor == 3
-    press(mut t, "jjjj")
-    assert t.service == .Some("")
+    assert t.on_key(terminal.KEY_ENTER, false) is .Reload && t.service == .Some("漢字漢字漢字漢字漢字漢字漢字漢字漢字")
+    assert t.on_key('s', false) is .Nothing && t.service_menu
     press(mut t, "kkkkkk")
-    assert t.service.is_none()
-    let _ = t.on_key(terminal.KEY_ENTER, false)
-    assert !t.beside
+    assert t.on_key(terminal.KEY_ENTER, false) is .Reload && t.service.is_none()
     press(mut t, "k")
     assert t.cursor == 2 && t.service.is_none()
 }
@@ -56,12 +62,12 @@ test "T13: level, time, stopping, and only what is like this" {
     let seen: Vec<u64> = []
     for _ in 0..5 { assert t.on_key(0x6cu32, false) is .Reload; seen.push(t.level) }
     assert seen == [9, 13, 17, 0, 9]
-    assert screen(mut t, 140, 40)[0].contains("info or worse")
+    assert screen(mut t, 140, 40)[2].contains("info or worse")
     press(mut t, "e")
-    assert t.errors && t.level == 17 && screen(mut t, 140, 40)[0].contains("only errors")
+    assert t.errors && t.level == 17 && screen(mut t, 140, 40)[2].contains("only errors")
     press(mut t, "e")
     assert !t.errors && t.level == 0
-    assert t.on_key(0x74u32, false) is .Reload && screen(mut t, 140, 40)[0].contains("last 15 minutes")
+    assert t.on_key(0x74u32, false) is .Reload && screen(mut t, 140, 40)[2].contains("last 15 minutes")
     press(mut t, " ")
     assert t.held && !t.follows() && screen(mut t, 140, 40)[0].contains("stopped")
     assert t.on_key(0x20u32, false) is .Reload && t.follows()
@@ -75,6 +81,7 @@ test "T13: level, time, stopping, and only what is like this" {
     t.show_rows([r])
     let _ = t.on_key(terminal.KEY_ENTER, false)
     let _ = t.on_key(terminal.KEY_END, false)
+    press(mut t, "k")
     assert t.on_key(0x66u32, false) is .Reload && t.attribute == .Some(("k\u{1b}", "v"))
     for l in screen(mut t, 140, 40) { assert !l.contains("\u{1b}") }
     for _ in 0..3 { let _ = t.on_key(terminal.KEY_ESCAPE, false) }
@@ -94,11 +101,13 @@ test "T14: the mouse chooses what is under it, in every size" {
     t.cursor = at - 1
     let now = screen(mut t, 140, 40)
     for y in 12..30 { if now[y].contains("entry ${at - 1} ") || now[y].ends_with("entry ${at - 1}") { let _ = t.on_mouse(terminal.MOUSE_PRESS, 0, 60, y) } }
-    assert has(screen(mut t, 140, 40), "message") && !has(screen(mut t, 140, 40), "all services")
+    assert has(screen(mut t, 140, 40), "message") && !has(screen(mut t, 140, 40), "Filter")
     let _ = t.on_key(terminal.KEY_ESCAPE, false)
-    assert t.on_mouse(terminal.MOUSE_PRESS, 0, 5, 4) is .Reload && t.service == .Some("shop") && t.beside
+    assert t.on_mouse(terminal.MOUSE_PRESS, 0, 12, 2) is .Nothing && t.filter_menu
+    assert t.on_mouse(terminal.MOUSE_PRESS, 0, 12, 4) is .Nothing && t.service_menu && !t.filter_menu
+    assert t.on_mouse(terminal.MOUSE_PRESS, 0, 12, 6) is .Reload && t.service == .Some("shop") && !t.service_menu
     let before = t.cursor
-    let _ = t.on_mouse(terminal.MOUSE_SCROLL_UP, 0, 60, 14)
+    let _ = t.on_mouse(terminal.MOUSE_SCROLL_UP, 0, 60, 16)
     assert t.cursor == before - 3 && t.service == .Some("shop")
     let head = screen(mut t, 140, 40)[0]
     for (word, view) in [("metrics", devour.View.Metrics), ("uptime", .Uptime), ("services", .Services), ("spans", .Spans), ("logs", .Logs)] {
@@ -108,31 +117,27 @@ test "T14: the mouse chooses what is under it, in every size" {
     }
 }
 
-/// Cells with dots right of the lanes.
-priv fn dotted(line: str) -> u64 {
+priv fn shaded(line: str) -> u64 {
     let (n, at) = (0u64, 0u64)
-    for c in line.chars() { if at > 59 && c > 0x2800 && c < 0x2900 { n += 1 }; at += 1 }
+    for c in line.chars() { if at > 70 && (c == 0x2591 || c == 0x2592 || c == 0x2593 || c == 0x2588) { n += 1 }; at += 1 }
     n
 }
 
-test "T16: the best service has the star, and the others a trail as long as their number" {
+test "T16: services view shows P95 trend sparkline and NOW vs BEFORE change" {
     let t = wide()
-    t.measure = .Errors
-    let s = screen(mut t, 140, 40)
-    // shop and the one without a name have none, pay has the most.
-    assert s[4].contains("✦") && s[7].contains("✦") && !s[5].contains("✦") && s[5].contains(" 7 ")
-    press(mut t, "m")
-    assert t.measure == .P95
-    press(mut t, "mm")
-    // All had as many requests, and all of them won.
-    let same = screen(mut t, 140, 40)
-    for y in 4..8 { assert same[y].contains("✦") }
-    // Without any number there is nothing to win.
-    t.measure = .P95
-    for y in 4..8 { let l = screen(mut t, 140, 40)[y]; assert !l.contains("✦") && l.contains(" - ") }
+    let _ = t.on_key('5', false)
+    let s = some_services()
+    for k in 0..devour.SLOTS {
+        s.rows[1].slots[k].took = Vec.filled<u64>(acore.BUCKETS, 0u64)
+        s.rows[1].slots[k].took[acore.bucket_of(if k < 45 { 20_000_000 } else { 400_000_000 })] = 10
+    }
+    t.services = .Some(s)
+    let lines = screen(mut t, 140, 40)
+    assert lines[2].contains("SERVICE") && lines[2].contains("P95 OVER TIME") && lines[2].contains("CHANGE")
+    assert has(lines, "slower")
 }
 
-test "T15: requests by time and length, with what failed, and what is different lately" {
+test "T15: requests by time and length heatmap, with what failed, and what is different lately" {
     let t = wide()
     t.view = .Spans
     t.show_rows(some_rows(60))
@@ -144,11 +149,9 @@ test "T15: requests by time and length, with what failed, and what is different 
     t.lens = .Some(l)
     t.lately = .Some(devour.Story { text: "pay: 5 of 9 requests failed", bad: true, service: "pay" })
     let s = screen(mut t, 140, 40)
-    assert s[2].contains("p95") && s[2].contains("1710 requests") && s[2].contains("1 failed") && s[10].contains("lately ! pay: 5 of 9")
-    // Long ones above, and only in the later half; short ones all the time.
-    let (long, short) = (dotted(s[3]), dotted(s[9]))
-    assert long >= 34 && long <= 37 && short == 71 && dotted(s[6]) == 0
-    // Too low for it: only how many.
+    assert s[4].contains("p95") && s[4].contains("1710 requests") && s[4].contains("1 failed") && has(s, "lately ! pay: 5 of 9")
+    let (long, short) = (shaded(s[5]), shaded(s[10]))
+    assert long > 20 && short > long
     t.services = .Some(some_services())
     assert !has(screen(mut t, 140, 25), "lately")
 }
@@ -168,7 +171,7 @@ test "T5 T9 T12 T14: any size, any keys and any clicks stay within the screen" {
             }
             // What is chosen can be seen.
             t.resize(cols, rows)
-            if t.layout().lanes > 0 && t.view == .Logs && t.cursor < t.rows.len() { assert has(screen(mut t, cols, rows), t.rows[t.cursor].text) }
+            if t.layout().wide && !t.service_menu && !t.filter_menu && t.view == .Logs && t.cursor < t.rows.len() { assert has(screen(mut t, cols, rows), t.rows[t.cursor].text) }
         }
     }
 }
@@ -182,7 +185,7 @@ test "T17: the key goes through the environments and back to all of them" {
         seen.push(t.environment.clone() ?? "all")
     }
     assert seen == ["live", "stage", "test", "all", "live"] && !t.turn_environment
-    assert screen(mut t, 140, 40)[0].contains("env live")
+    assert screen(mut t, 140, 40)[2].contains("env live")
     // One that is gone, and none at all.
     t.environment = .Some("old")
     t.next_environment(["live", "test"])
@@ -198,7 +201,7 @@ test "T18: a deploy is a line with its version, only for the service that is sho
     let tally = acore.Tally { service: "shop", requests: 5 }
     t.deploys = [acore.Deploy { service: "shop", environment: "live", version: "2.4.1", before: "2.4.0", at: acore.Millis { ms: 450_000 }, last: acore.Millis { ms: 500_000 }, total: tally.clone(), previous: tally }]
     let s = screen(mut t, 140, 40)
-    assert s[3].contains("│2.4.1") && !has(screen(mut wide(), 140, 40), "2.4.1")
+    assert s[5].contains("│2.4.1") && !has(screen(mut wide(), 140, 40), "2.4.1")
     t.service = .Some("pay")
     assert !has(screen(mut t, 140, 40), "2.4.1")
     t.service = .Some("shop")
@@ -244,7 +247,7 @@ test "T19: a service in detail, and from there its spans" {
         let a = after(keys)
         assert a.view == .Spans && a.service == .Some("shop") && a.search == search
         assert a.attribute == (if attribute == "" { .None } else { .Some(("peer.service", attribute.clone())) })
-        assert a.layout().lanes > 0
+        assert a.layout().wide
     }
     // A click chooses, and the second one opens.
     assert t.on_mouse(terminal.MOUSE_PRESS, 0, 5, 12) is .Nothing

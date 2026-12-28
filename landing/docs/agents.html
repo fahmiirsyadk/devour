@@ -21,7 +21,7 @@
 <tr><td><code>list_services</code></td><td>How each service did in a time, by default the last 15 minutes: requests per second, failed requests, percentiles and its logs. A good place to start.</td></tr>
 <tr><td><code>get_service</code></td><td>One service in detail: its operations, and the databases, queues and services it calls, those that took the most time first, by default the last 15 minutes.</td></tr>
 <tr><td><code>list_errors</code></td><td>The newest failed spans and the newest logs of level error or higher.</td></tr>
-<tr><td><code>list_error_groups</code></td><td>Errors counted in groups, the last seen first, by default the last 24 hours. Each group has a state.</td></tr>
+<tr><td><code>list_error_groups</code></td><td>Errors counted in groups, the last seen first, by default the last 24 hours. Each group has a state, and <code>passed_on</code> lists where it went on to.</td></tr>
 <tr><td><code>search_logs</code></td><td>The newest stored logs that match the filters, in time order.</td></tr>
 <tr><td><code>list_log_patterns</code></td><td>Clusters similar logs into normalized <code>&lt;*&gt;</code> patterns, sorted by frequency.</td></tr>
 <tr><td><code>search_traces</code></td><td>The newest spans of all traces that match the filters, in time order.</td></tr>

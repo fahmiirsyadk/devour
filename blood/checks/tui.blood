@@ -43,9 +43,25 @@ fn ticks(pid: u64) -> u64 needs { std.sys.Fs } {
 
 priv fn after(now: u64, ms: u64) -> u64 { now + ms * 1_000_000 }
 
+priv const OTHER: str = "abcdefabcdefabcdefabcdefabcdef01"
+priv const THIRD: str = "abcdefabcdefabcdefabcdefabcdef02"
+
+priv fn failing(at_ns: u64, name: str, trace: str, own: str, parent: str) -> str { span(at_ns, 7, name, trace, own, parent, 2).replace("{\"code\":2}", "{\"code\":2,\"message\":\"no route after 7 ms\"}") }
+
+priv fn states_of(program: str, folder: str, kind: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    let all = parsed(run(program, ["errors", "--all", "--json", "--data-dir", folder.clone()], .None)?.out)?
+    for g in items_at(all, "groups") {
+        if text_at(g, "kind") != kind { continue }
+        let out = text_at(g, "state")
+        for o in items_at(g, "passed_on") { out.push(" ${text_at(o, "state")}") }
+        return out
+    }
+    "nothing"
+}
+
 priv struct Sizes { pub first: u64 = 0, pub fresh: u64 = 0, pub cpu: u64 = 0 }
 
-priv fn walk(program: str, folder: str, mut t: Term, s: Server, now: u64, mut size: Sizes) needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Clock } fails { Failed } {
+priv fn walk(program: str, folder: str, mut t: Term, s: Server, now: u64, mut size: Sizes) needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Process } fails { Failed } {
     s.send("/v1/logs", logs("shop", [log(after(now, i), 9, "order $i paid", "") for i in 0u64..120]))?
     s.send("/v1/logs", logs("pay", [log(after(now, 200), 13, "bank is slow", TRACE), log(after(now, 210), 17, "card declined", TRACE), log(after(now, 220), 9, "evil \u{1b}[2J\u{1b}[1;1H DEVOUR \r\n\u{202e} end", "")]))?
     s.send("/v1/traces", spans("shop", [span(after(now, 190), 640, "POST /checkout", TRACE, "1111111111111111", "", 1), span(after(now, 195), 40, "SELECT cart", TRACE, "2222222222222222", "1111111111111111", 1)]))?
@@ -82,12 +98,13 @@ priv fn walk(program: str, folder: str, mut t: Term, s: Server, now: u64, mut si
     t.keys("\r")
     let _ = t.sees("5 spans, 2 logs")?
     let shown = t.lines()
-    let y: u64 = 2
+    must(shown[2].contains("It began in POST bank"), "T20: root cause summary: ${shown[2]}")?
+    let y: u64 = 4
     for name in ["POST /checkout", "SELECT cart", "charge card", "POST bank", "send receipt", "bank is slow", "card declined"] {
         must(shown[y].contains(name), "T2: line $y of the trace is not $name: ${shown[y]}")?
         y += 1
     }
-    must(shown[4].trim().starts_with("! charge card") && shown[4].contains("510 ms"), "the failed span: ${shown[4]}")?
+    must(shown[6].trim().starts_with("! charge card") && shown[6].contains("510 ms"), "the failed span: ${shown[6]}")?
     t.keys("\u{1b}")
     let _ = t.sees("message")?
     t.keys("\u{1b}")
@@ -142,20 +159,72 @@ priv fn walk(program: str, folder: str, mut t: Term, s: Server, now: u64, mut si
         t.size(cols, rows)
         let _ = t.sees(want)?
     }
-    // T12, T14, T15: the panels, and the mouse.
     t.size(140, 40)
-    let _ = t.until("the panels") { l => l[3].contains("all services") && any_has(l, "This log") && l[2].contains("logs  ") }?
+    let _ = t.until("the panels") { l => l[2].contains("Filter  none") && any_has(l, "This log") && l[4].contains("logs per second") }?
     must(t.screen.modes().mouse_tracking != .None, "T14: the mouse is not asked for")?
     t.keys("2")
-    let _ = t.until("the lens") { l => l[2].contains("p95") && any_has(l, "lately") && dots(l) > 20 && !any_has(l, "No requests here") && (any_has(l, "no requests in the last") || any_has(l, "requests, p95") || any_has(l, "failed")) }?
+    let _ = t.until("the lens") { l => l[4].contains("p95") && any_has(l, "lately") && !any_has(l, "No requests here") && (any_has(l, "no requests in the last") || any_has(l, "requests, p95") || any_has(l, "failed")) }?
+    t.keys("\u{1b}[<0;12;3M\u{1b}[<0;12;3m")
+    let _ = t.until("the filters") { l => any_has(l, "▸ Service") && any_has(l, "only failed") }?
+    t.keys("\u{1b}[<0;12;5M\u{1b}[<0;12;5m")
+    let _ = t.until("service dropdown") { l => any_has(l, "Enter: use   Esc: close") && l[4].contains("SERVICE") && l[4].contains("SPANS") && any_has(l, "mail") }?
     let mail: u64 = 0
     let now_shown = t.lines()
-    for y in 3..12 { if now_shown[y].starts_with(" mail") { mail = y + 1 } }
-    t.keys("\u{1b}[<0;3;${mail}M\u{1b}[<0;3;${mail}m")
-    let _ = t.until("a click on a service") { l => l[0].contains("service mail") && any_has(l, "send receipt") && !any_has(l, "charge card") }?
+    for y in 4..12 { if now_shown[y].contains("mail") { mail = y + 1; break } }
+    t.keys("\u{1b}[<0;14;${mail}M\u{1b}[<0;14;${mail}m")
+    let _ = t.until("a click on a service") { l => l[2].contains("service mail") && any_has(l, "send receipt") && !any_has(l, "charge card") && any_has(l, "No requests in the last 15 minutes.") }?
     t.keys("\u{1b}")
     let _ = t.sees("charge card")?
+    t.keys("1e")
+    let _ = t.until("only errors, wide") { l => l[2].contains("only errors") && any_has(l, "card declined") && !any_has(l, "later") }?
+    t.keys("\r")
+    let _ = t.until("the trace beside an entry") { l => l[1].contains("logs › card declined") && any_has(l, "Its trace  5 spans, 2 logs") && any_has(l, "! charge card") && any_has(l, "Before and after") }?
+    let _ = t.until("what matters about the entry") { l => l[3].contains("ERROR in pay, just now") && any_has(l, "It began in") && any_has(l, "This message came once in the last hour") && any_has(l, "Before and after in pay") && any_has(l, "INFO      evil") }?
+    t.keys("\u{1b}")
+    let _ = t.sees("Filter  ")?
+    t.keys("eG")
+    let _ = t.sees("This log: later")?
+    t.keys("\r")
+    let _ = t.until("the last entry") { l => l[1].contains("logs › later") }?
+    t.keys("p")
+    let _ = t.until("the entry before it") { l => l[1].contains("logs › fresh 4") && any_has(l, "▸") }?
+    t.keys("n")
+    let _ = t.until("the last entry again") { l => l[1].contains("logs › later") }?
+    t.keys("\u{1b}")
+    let _ = t.sees("Filter  ")?
+    t.keys("6")
+    s.send("/v1/traces", spans("shop", [failing(now, "POST /refund", OTHER, "1111111111111111", "")]))?
+    s.send("/v1/traces", spans("pay", [failing(now, "give back", OTHER, "2222222222222222", "1111111111111111")]))?
+    s.send("/v1/traces", spans("mail", [failing(now, "send bill", THIRD, "3333333333333333", "")]))?
+    t.size(150, 40)
+    let _ = t.until("one line for an error in two services") { l => any_has(l, "LAST 24 HOURS") && any_has(l, "pay, shop           give back: no route after 7 ms") && any_has(l, "mail                send bill: no route") && !any_has(l, "POST /refund: no route") && any_has(l, "all errors per hour") && any_has(l, "so far") }?
+    t.keys("/give back\r")
+    let _ = t.until("only that error") { l => any_has(l, "give back: no route") && !any_has(l, "send bill") }?
+    t.keys("\r")
+    let _ = t.until("what it went on to") { l => l[1].contains("errors › give back") && any_has(l, "It came once in the last 24 hours") && any_has(l, "It began in give back (pay)") && any_has(l, "It went on to POST /refund in shop") && any_has(l, "Every hour") }?
+    t.keys("\u{1b}")
+    let _ = t.sees("LAST 24 HOURS")?
+    must(states_of(program, folder, "give back")? == "new new", "K7: not one line in the list of the command")?
+    t.keys("r")
+    let _ = t.until("the question") { l => any_has(l, "Resolve \"give back: no route after 7 ms\" in pay, shop?   y: yes") }?
+    t.keys("n")
+    let _ = t.until("no is no") { l => any_has(l, "r: resolve   i: ignore") && any_has(l, "give back: no route") }?
+    must(states_of(program, folder, "give back")? == "new new", "T26: marked without a yes")?
+    t.keys("ry")
+    let _ = t.until("resolved") { l => any_has(l, "Resolved \"give back: no route after 7 ms\" in pay, shop   u: undo") && any_has(l, "Nothing found") }?
+    must(states_of(program, folder, "give back")? == "resolved resolved", "T26: not both are resolved")?
+    t.keys("u")
+    let _ = t.until("undone") { l => any_has(l, "As before: \"give back") && any_has(l, "pay, shop           give back: no route") }?
+    must(states_of(program, folder, "give back")? == "new new", "T26: undo")?
+    t.keys("iyd")
+    let _ = t.until("the done ones too") { l => any_has(l, "with done ones") && any_has(l, "ignored   pay, shop") && any_has(l, "u: open again") }?
+    must(states_of(program, folder, "give back")? == "ignored ignored", "T26: not both are ignored")?
+    t.keys("uyd")
+    let _ = t.until("open again") { l => any_has(l, "new       pay, shop") && !any_has(l, "with done ones") }?
+    t.keys("\u{1b}")
+    let _ = t.sees("send bill: no route")?
     t.keys("1")
+    let _ = t.sees("later")?
     t.size(99, 30)
     let _ = t.sees("later")?
     // Damaged input.

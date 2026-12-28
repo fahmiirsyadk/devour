@@ -423,6 +423,11 @@ test "S9: a search with filters reads every batch that has the trace, and few ot
                     let fits = if kind == 0 { n % 5 == 0 } else { n % 5 >= 2 }
                     if n <= 1_300 && fits && !got.contains(n.to_i64()) { std.test.fail_msg("trace $t: batch $n was left out") }
                 }
+                for floor in [0i64, 640, 1_299] {
+                    let (above, at): (Vec<i64>, i64) = ([], std.i64.MAX)
+                    while r.previous(signal, at, .Some(hash_no(t)), floor)? is .Some(b) { at = b.id; if at > floor { above.push(at) } }
+                    if above != [id for id in got if id > floor] { std.test.fail_msg("trace $t above $floor: $above of $got") }
+                }
                 for id in got { if id % 100 != 0 && id != (7 * t).to_i64() && id != (11 * t).to_i64() { extra += 1 } }
             }
         }

@@ -32,7 +32,8 @@ test "T2 T3: the newest is at the bottom, and an older choice stays where it is"
     assert t.follows()
     press(mut t, "kkk")
     assert !t.follows() && t.cursor == 96
-    assert screen(mut t, 80, 24) != s && screen(mut t, 80, 24)[2..23] == s[2..23]
+    let after = screen(mut t, 80, 24)
+    assert after != s && after[2].contains("entry 79") && after[19].contains("▎") && after[19].contains("entry 96") && after[22].contains("entry 99")
     let _ = t.on_key(terminal.KEY_HOME, false)
     assert screen(mut t, 80, 24)[2].contains("entry 0")
     let _ = t.on_key(terminal.KEY_PAGE_DOWN, false)
@@ -56,7 +57,7 @@ test "T2: an entry, its trace, and back" {
     let t = devour.Tui.new(80, 24)
     t.show_rows(some_rows(9))
     assert t.on_key(terminal.KEY_ENTER, false) is .Nothing
-    assert has(screen(mut t, 80, 24), "message") && has(screen(mut t, 80, 24), "  entry 8")
+    assert has(screen(mut t, 80, 24), "message") && has(screen(mut t, 80, 24), "· entry 8")
     assert t.on_key(terminal.KEY_ENTER, false) is .OpenTrace { id: "aa" }
     let _ = t.on_key(terminal.KEY_ESCAPE, false)
     assert t.follows()

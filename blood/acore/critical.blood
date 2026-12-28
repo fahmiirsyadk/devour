@@ -98,6 +98,6 @@ pub fn critical_path(spans: [TraceSpan]) -> (u64, Vec<CriticalStep>) {
     let visited = Vec.filled<bool>(spans.len, false)
     let out: Vec<CriticalStep> = []
     walk_critical(spans, root, start, end, mut visited, mut out)
-    out.sort_by { a, b => b.self_ns.cmp(a.self_ns) }
+    put_in_order(mut out, order_of([last_first(s.self_ns) for s in out]))
     (end - start, out)
 }

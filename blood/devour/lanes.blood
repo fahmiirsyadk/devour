@@ -1,147 +1,82 @@
-/// The charts of `devour tui`, in the manner of the comparison on the landing page: a dotted
-/// red trail for each service, a star for the best one, and fields of ordered dots
-/// (SPEC T12, T15, T16). Everything is drawn with braille, eight dots in each cell.
 namespace devour
 
-/// What the services are compared by.
 @derive(Copy, std.Eq, std.Show)
 pub enum Measure { P95, Failed, Requests, Errors }
 
 pub const MEASURES: [(Measure, str); 4] = [(Measure.P95, "p95"), (Measure.Failed, "failed"), (Measure.Requests, "requests"), (Measure.Errors, "error logs")]
 
-/// `None` when there is nothing to compare.
-struct Lane { name: str, value: Option<f64>, text: str }
-
-/// How a service does by one measure.
-fn lane_of(s: Services, r: ServiceRow, by: Measure) -> Lane {
-    let t = r.total.clone()
-    let texts = s.cells(r)
-    let (value, text): (Option<f64>, str) = match by {
-        .P95 => if acore.took_at_most(t.took, 0.95) is .Some(ns) { (.Some(ns.to_f64()), texts[3].clone()) } else { (.None, "-") }
-        .Failed => if t.requests == 0 { (.None, "-") } else { (.Some(t.failed.to_f64() / t.requests.to_f64()), texts[1].clone()) }
-        .Requests => if t.requests == 0 { (.None, "-") } else { (.Some(t.requests.to_f64()), texts[0].clone()) }
-        .Errors => if r.logs() == 0 { (.None, "-") } else { (.Some(r.error_logs().to_f64()), short_number(r.error_logs().to_f64())) }
-    }
-    Lane { name: if t.service == "" { "(no name)" } else { plain(t.service) }, value, text }
-}
-
-/// The longest lane, and the best one: the most requests, but the least of all else.
-fn race(all: Vec<Lane>, by: Measure) -> (f64, Option<f64>) {
-    let (longest, best): (f64, Option<f64>) = (0.0, .None)
-    for l in all {
-        let .Some(v) = l.value else { continue }
-        if v > longest { longest = v }
-        let better = if best is .Some(b) { if by == .Requests { v > b } else { v < b } } else { true }
-        if better { best = .Some(v) }
-    }
-    (longest, best)
-}
-
-/// A number from 0 to 1 that is always the same for the same place.
-@overflow(wrap)
-priv fn grain(x: u64, y: u64, n: u64) -> f64 { (std.rand.splitmix_mix(x * 7_919 + y * 104_729 + n * 1_299_709 + 1) >> 44).to_f64() / 1_048_576.0 }
-
-priv fn smooth(x: f64) -> f64 { let k = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }; k * k * (3.0 - 2.0 * k) }
-
-/// How thick a trail is there: it swells and thins.
-priv fn swell(x: u64, n: u64) -> f64 {
-    let (cell, part) = (x / 14, (x % 14).to_f64() / 14.0)
-    let (a, b) = (grain(cell, 77, n), grain(cell + 1, 77, n))
-    a + (b - a) * smooth(part)
-}
-
-/// The dots of one cell of a trail that ends at dot `head`. It crumbles past its end.
-priv fn trail_dots(col: u64, head: u64, n: u64) -> u32 {
-    let dots: u32 = 0
-    for dx in 0u64..2 {
-        let x = col * 2 + dx
-        let much = swell(x, n)
-        let past = if x > head { (x - head).to_f64() } else { 0.0 }
-        if past > 9.0 { continue }
-        let fade = (1.0 - past / 9.0) * (if past > 0.0 { 0.5 } else { 1.0 })
-        for dy in 0u64..4 {
-            let inner = dy == 1 || dy == 2
-            let tone = (if inner { 0.55 + 0.45 * much } else { smooth((much - 0.35) * 1.6) * 0.62 }) * fade
-            if grain(x, dy, n) < tone { dots = dots | dot(dx, dy) }
-        }
-    }
-    dots
-}
-
-/// A trail `head` dots long in `x..end`.
-fn put_trail(mut g: terminal.Grid, x: u64, y: u64, end: u64, head: u64, n: u64, look: terminal.Style) {
-    for col in 0..std.num.min(end.saturating_sub(x), head / 2 + 6) {
-        let dots = trail_dots(col, head, n)
-        if dots != 0 { terminal.put_char(mut g, x + col, y, std.text.Char(0x2800 + dots), look) }
-    }
-}
-
-/// One lane between `x` and `end`: the trail in red, or the star of the best one, and the
-/// dotted line where the best one ends.
-fn put_lane(mut g: terminal.Grid, x: u64, y: u64, end: u64, value: Option<f64>, longest: f64, best: Option<f64>, n: u64, chosen: bool) {
-    if end < x + 8 { return }
-    // Room for the rays before, and for what crumbles after.
-    let from = x + 2
-    let long = (end - from - 4) * 2
-    let length = longest
-    let goal: Option<u64> = if best is .Some(b) { .Some(if length > 0.0 { (b / length * long.to_f64() + 0.5).to_u64() } else { 0 }) } else { .None }
-    if goal is .Some(d) { terminal.put_char(mut g, from + d / 2, y, std.text.Char(0x2800 + (if (y & 1) == 0 { dot(0, 0) | dot(0, 2) } else { dot(0, 1) | dot(0, 3) })), style(.Bad, chosen)) }
-    let .Some(v) = value else { return }
-    let head = std.num.max(if length > 0.0 { (v / length * long.to_f64() + 0.5).to_u64() } else { 0 }, 1)
-    if best == .Some(v) {
-        // The best one is bone white, as on the page.
-        put_trail(mut g, from, y, from + head / 2, head, n, style(.Usual, chosen))
-        let star = from + head / 2
-        put(mut g, star - 1, y, end, "⠒✦⠒", style(.Bold, chosen))
-    } else {
-        put_trail(mut g, from, y, end, head, n, style(.Bad, chosen))
-    }
-}
-
-/// The words over a chart, like the tabs of the page: the chosen one is underlined.
-fn put_tabs(mut g: terminal.Grid, x: u64, y: u64, end: u64, chosen: Measure) {
-    let at = x
-    for (m, name) in MEASURES { at = put_to(mut g, at, y, end, name, if m == chosen { picked() } else { style(.Soft, false) }) + 3 }
-}
-
-/// The chosen one of some words.
 fn picked() -> terminal.Style { terminal.style_full(terminal.Color.Default, terminal.Color.Default, terminal.attr_with(terminal.attr_with(terminal.ATTR_BOLD, terminal.ATTR_ITALIC), terminal.ATTR_UNDERLINE)) }
 
 fn heading() -> terminal.Style { terminal.style_full(terminal.Color.Default, terminal.Color.Default, terminal.attr_with(terminal.ATTR_BOLD, terminal.ATTR_ITALIC)) }
 
-/// `name ....... value`, with the values below each other.
 fn put_led(mut g: terminal.Grid, x: u64, y: u64, end: u64, names: u64, name: str, value: str, look: terminal.Style, chosen: bool) {
     let at = put_to(mut g, x, y, std.num.min(end, x + names - 1), name, style(.Soft, chosen)) + 1
     for c in at..std.num.min(end, x + names - 1) { put(mut g, c, y, end, "·", style(.Soft, chosen)) }
     put(mut g, x + names, y, end, value, look)
 }
 
-/// Ordered dither: which dots of a field are lit first (Bayer, 4 by 4).
-priv const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+fn put_rule(mut g: terminal.Grid, y: u64) { put(mut g, 0, y, g.cols, "─".repeat(g.cols), style(.Soft, false)) }
 
-fn lit(x: u64, y: u64, tone: f64) -> bool { tone * 16.0 > BAYER[(y % 4) * 4 + x % 4].to_f64() + 0.5 }
+fn field_ink(bad: bool, name: str) -> Ink { if bad && (name == "status" || name == "level") { .Bad } else { .Usual } }
 
-/// A field of dots under a curve: `high(x)` is how many dots high it is at dot `x`, and how
-/// many of them, from below, are red.
-fn put_ground(mut g: terminal.Grid, x: u64, y: u64, cols: u64, rows: u64, heights: Vec<(u64, u64)>) {
-    for row in 0..rows {
-        for col in 0..cols {
-            let (dots, red, all): (u32, u64, u64) = (0, 0, 0)
-            for dx in 0u64..2 {
-                if col * 2 + dx >= heights.len() { continue }
-                let (high, bad) = heights[col * 2 + dx]
-                for dy in 0u64..4 {
-                    let from_below = (rows - 1 - row) * 4 + 3 - dy
-                    if from_below >= high { continue }
-                    // Dense at its edge, and thinner towards the ground.
-                    let tone = if from_below < bad { 0.9 } else { 0.22 + 0.78 * smooth((from_below + 1).to_f64() / high.to_f64()) }
-                    if from_below + 1 != high && !lit(col * 2 + dx, row * 4 + dy, tone) { continue }
-                    dots = dots | dot(dx, dy)
-                    all += 1
-                    if from_below < bad { red += 1 }
-                }
-            }
-            if dots != 0 { terminal.put_char(mut g, x + col, y + row, std.text.Char(0x2800 + dots), style(if red * 2 >= all && red > 0 { .Bad } else { .Usual }, false)) }
+fn service_label(s: str) -> str { if s == "" { "(no name)" } else { plain(s) } }
+
+const BLOCKS: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+
+fn spark_u64(vals: Vec<u64>, width: u64) -> str {
+    if width == 0 { return "" }
+    let most: u64 = 0
+    for v in vals { if v > most { most = v } }
+    let out = ""
+    if vals.is_empty() || most == 0 {
+        for _ in 0..width { out.push("▁") }
+        return out
+    }
+    for i in 0..width {
+        let idx = i * vals.len() / width
+        let v = vals[idx]
+        if v == 0 { out.push("▁") } else { out.push(BLOCKS[std.num.min((v * 7 + most - 1) / most, 7)]) }
+    }
+    out
+}
+
+fn put_hbar(mut g: terminal.Grid, x: u64, y: u64, end: u64, width: u64, look: terminal.Style) {
+    let w = std.num.min(width, end.saturating_sub(x))
+    for i in 0..w { put(mut g, x + i, y, end, "━", look) }
+}
+
+fn service_trend(r: ServiceRow, width: u64) -> (str, str, bool) {
+    let known = r.slots.len().saturating_sub(1)
+    let p95s: Vec<u64> = []
+    for k in 0..known {
+        if r.slots[k].took.is_empty() { p95s.push(0) }
+        else { p95s.push(acore.took_at_most(r.slots[k].took, 0.95) ?? 0) }
+    }
+    let spark = spark_u64(p95s, width)
+    let split = known * 4 / 5
+    let before = Vec.filled<u64>(acore.BUCKETS, 0u64)
+    let recent = Vec.filled<u64>(acore.BUCKETS, 0u64)
+    let (has_b, has_r) = (false, false)
+    for k in 0..known {
+        if r.slots[k].took.is_empty() { continue }
+        for b in 0..std.num.min(acore.BUCKETS, r.slots[k].took.len()) {
+            let n = r.slots[k].took[b]
+            if n == 0 { continue }
+            if k < split { before[b] += n; has_b = true } else { recent[b] += n; has_r = true }
         }
+    }
+    if !has_b || !has_r { return (spark, "-", false) }
+    let .Some(b_ns) = acore.took_at_most(before, 0.95) else { return (spark, "-", false) }
+    let .Some(r_ns) = acore.took_at_most(recent, 0.95) else { return (spark, "-", false) }
+    if b_ns == 0 { return (spark, "-", false) }
+    let ratio = r_ns.to_f64() / b_ns.to_f64()
+    if ratio >= 1.5 {
+        let tenths = (ratio * 10.0 + 0.5).to_u64()
+        (spark, "▲ ${tenths / 10}.${tenths % 10}x slower", true)
+    } else if ratio <= 0.67 {
+        let tenths = (b_ns.to_f64() / std.num.max(r_ns, 1).to_f64() * 10.0 + 0.5).to_u64()
+        (spark, "▼ ${tenths / 10}.${tenths % 10}x faster", false)
+    } else {
+        (spark, "= same", false)
     }
 }

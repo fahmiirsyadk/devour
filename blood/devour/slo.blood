@@ -36,18 +36,12 @@ priv fn fmt_pct(v: f64) -> str {
     "${if neg { "-" } else { "" }}${hundredths / 100}.${if hundredths % 100 < 10 { "0" } else { "" }}${hundredths % 100}%"
 }
 
-priv fn slo_pad(text: str, width: u64) -> str {
-    let out = text.clone()
-    while out.len() < width { out.push(" ") }
-    out
-}
-
 priv fn fmt_burn(v: f64) -> str {
     let hundredths = (v * 100.0 + 0.5).to_u64()
     "${hundredths / 100}.${if hundredths % 100 < 10 { "0" } else { "" }}${hundredths % 100}x"
 }
 
-priv fn slo_command(args: [str], json: bool) -> u8 needs { std.sys.Host } {
+priv fn slo_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let data_dir = "devour-data"
     let uptime_file: Option<str> = .None
     let i: u64 = 0
@@ -104,7 +98,7 @@ priv fn slo_command(args: [str], json: bool) -> u8 needs { std.sys.Host } {
     } else {
         say("SLO                     SERVICE     TARGET   SLI      BUDGET    BURN    REQUESTS")
         for (s, r, _) in results {
-            say("${slo_pad(plain(s.name), 22)}  ${slo_pad(plain(s.service), 10)}  ${slo_pad(fmt_pct(s.target_percent), 7)}  ${slo_pad(fmt_pct(r.sli_percent), 7)}  ${slo_pad(fmt_pct(r.budget_remaining_percent), 8)}  ${slo_pad(fmt_burn(r.burn_rate), 6)}  ${r.good}/${r.total}")
+            say("${padded(plain(s.name), 22)}  ${padded(plain(s.service), 10)}  ${padded(fmt_pct(s.target_percent), 7)}  ${padded(fmt_pct(r.sli_percent), 7)}  ${padded(fmt_pct(r.budget_remaining_percent), 8)}  ${padded(fmt_burn(r.burn_rate), 6)}  ${r.good}/${r.total}")
         }
     }
     if exhausted { 3 } else { 0 }

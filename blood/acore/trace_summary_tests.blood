@@ -1,0 +1,67 @@
+namespace acore.tests
+
+priv fn check_trace_summary(spans: Vec<acore.SummarySpan>, s: acore.TraceSummary) -> bool {
+    if spans.is_empty() { return s.total_ns == 0 && s.failed_count == 0 && s.root_cause.is_none() && s.own_times.is_empty() }
+    if s.own_times.len() != spans.len() { return false }
+    let seen = Vec.filled<bool>(spans.len(), false)
+    for k in 0..s.own_times.len() {
+        let o = s.own_times[k]
+        if o.index >= spans.len() || seen[o.index] { return false }
+        seen[o.index] = true
+        if o.own_ns > spans[o.index].took_ns || o.permille > 1000 { return false }
+        if k > 0 && s.own_times[k - 1].own_ns < o.own_ns { return false }
+    }
+    let failed: u64 = 0
+    for sp in spans { if sp.failed { failed += 1 } }
+    if s.failed_count != failed { return false }
+    if failed == 0 { return s.root_cause.is_none() }
+    let .Some(rc) = s.root_cause else { return false }
+    rc < spans.len() && spans[rc].failed
+}
+
+test "T20: trace summary computes exact own time with parallel children and deepest root cause" {
+    let spans: Vec<acore.SummarySpan> = [
+        acore.SummarySpan { span_id: "1", parent_id: "", service: "shop", name: "POST /checkout", start_ns: 0, took_ns: 640_000_000, failed: false },
+        acore.SummarySpan { span_id: "2", parent_id: "1", service: "shop", name: "SELECT cart", start_ns: 12_000_000, took_ns: 38_000_000, failed: false },
+        acore.SummarySpan { span_id: "3", parent_id: "1", service: "pay", name: "charge card", start_ns: 52_000_000, took_ns: 512_000_000, failed: true },
+        acore.SummarySpan { span_id: "4", parent_id: "3", service: "pay", name: "POST bank.example", start_ns: 61_000_000, took_ns: 487_000_000, failed: true, message: "connection refused" },
+        acore.SummarySpan { span_id: "5", parent_id: "1", service: "mail", name: "send notice", start_ns: 583_000_000, took_ns: 47_000_000, failed: false },
+    ]
+    let s = acore.summarize_trace(spans.clone())
+    assert check_trace_summary(spans, s.clone())
+    assert s.total_ns == 640_000_000 && s.failed_count == 2 && s.service_count == 3
+    assert s.root_cause == .Some(3)
+    assert s.own_times[0].index == 3 && s.own_times[0].own_ns == 487_000_000 && s.own_times[0].permille == 761
+    let p_own: u64 = 0
+    for o in s.own_times { if o.index == 0 { p_own = o.own_ns } }
+    assert p_own == 43_000_000
+}
+
+test "T20 R5 R6: deterministic simulation of random span trees" {
+    for seed in 0u64..100 {
+        let r = std.rand.seeded(seed)
+        let n = 1 + r.below(25)
+        let spans: Vec<acore.SummarySpan> = []
+        for i in 0..n {
+            let parent = if i == 0 || r.below(5) == 0 { "" } else { "s${r.below(i)}" }
+            let start = r.below(500) * 1_000_000
+            let took = r.below(400) * 1_000_000
+            spans.push(acore.SummarySpan { span_id: "s$i", parent_id: parent, service: "svc${r.below(4)}", name: "op$i", start_ns: start, took_ns: took, failed: r.below(4) == 0 })
+        }
+        let s = acore.summarize_trace(spans.clone())
+        assert check_trace_summary(spans, s)
+    }
+}
+
+test "T20 R7: planted bug is caught by trace summary checker" {
+    let spans: Vec<acore.SummarySpan> = [
+        acore.SummarySpan { span_id: "1", parent_id: "", service: "a", name: "root", start_ns: 0, took_ns: 100, failed: false },
+        acore.SummarySpan { span_id: "2", parent_id: "1", service: "b", name: "leaf", start_ns: 10, took_ns: 50, failed: true },
+    ]
+    let broken = acore.summarize_trace(spans.clone())
+    broken.root_cause = .Some(0) // planted bug: non-failed span as root cause
+    assert !check_trace_summary(spans.clone(), broken)
+    let broken2 = acore.summarize_trace(spans.clone())
+    broken2.own_times[0].own_ns = 999 // planted bug: own_ns > took_ns
+    assert !check_trace_summary(spans, broken2)
+}

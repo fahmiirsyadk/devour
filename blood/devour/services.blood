@@ -48,18 +48,25 @@ pub struct Services {
 
 pub fn Services.slot_ms(s: Services) -> u64 { std.num.max((s.until.ms - s.since.ms + SLOTS - 1) / SLOTS, 1) }
 
-/// Only the notes are read. With a service, its times are kept for each part too.
 priv fn find_services(o: ReadOptions) -> Services needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    find_services_opts(o, o.filter.service.is_some())?
+}
+
+priv fn find_services_with_times(o: ReadOptions) -> Services needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    find_services_opts(o, true)?
+}
+
+priv fn find_services_opts(o: ReadOptions, with_times: bool) -> Services needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let until = o.until_at ?? wall_now()
     let since = o.since ?? acore.Millis { ms: until.ms.saturating_sub(USUAL_MS) }
     if since.ms > until.ms { since = until }
     let s = Services { since, until, logs: [Vec.filled<u64>(acore.LEVEL_KINDS, 0u64) for _ in 0..SLOTS] }
     let places: Map<str, u64> = Map.new<str, u64>()
     let slot_ms = s.slot_ms()
-    let how = each_tally(o, since, until, false) { at, t => s.add(mut places, t, at, std.num.min((at.ms - since.ms) / slot_ms, SLOTS - 1), o.filter.service.is_some()) }?
+    let how = each_tally(o, since, until, false) { at, t => s.add(mut places, t, at, std.num.min((at.ms - since.ms) / slot_ms, SLOTS - 1), with_times) }?
     s.partly = how.partly
     s.stopped = how.stopped
-    s.rows.sort_by { a, b => a.total.service.cmp(b.total.service) }
+    acore.put_in_order(mut s.rows, acore.order_of_words([r.total.service.clone() for r in s.rows]))
     s
 }
 
@@ -148,7 +155,9 @@ priv fn services_document(o: ReadOptions, charts: bool) -> std.bytes.Bytes needs
         out.push_byte('{')
         put_field(mut out, "service", t.service)
         put_field(mut out, "version", r.version)
-        out.push_str("\"environments\":${std.json.encode<Vec<str>>(r.environments)},")
+        out.push_str("\"environments\":")
+        put_str_list(mut out, r.environments)
+        out.push_byte(',')
         out.push_str("\"requests\":${t.requests},\"failed\":${t.failed},")
         put_number(mut out, "requests_per_second", .Some(s.per_second(t.requests)))
         for (name, part) in PARTS_TOOK { put_number(mut out, "${name}_ms_at_most", ms_of(acore.took_at_most(t.took, part))) }

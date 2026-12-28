@@ -42,9 +42,8 @@ pub fn spark(plot: Vec<(u64, Option<f64>)>, cells: u64) -> str {
     let out = ""
     for _ in shown.len()..cells { out.push(" ") }
     let .Some((low, high)) = extent(shown) else { for _ in shown { out.push(" ") }; return out }
-    let bars: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
     for (_, v) in shown {
-        if v is .Some(x) { out.push(bars[std.num.min((place(x, low, high) * 7.0 + 0.5).to_u64(), 7)]) } else { out.push(" ") }
+        if v is .Some(x) { out.push(BLOCKS[std.num.min((place(x, low, high) * 7.0 + 0.5).to_u64(), 7)]) } else { out.push(" ") }
     }
     out
 }
@@ -114,41 +113,20 @@ priv fn paint_chart_page(s: Series, mut g: terminal.Grid) {
 /// `14:05:12`
 priv fn seconds_text(ns: u64) -> str { let all = time_text(ns); if all.len() < 20 { all } else { all[11..19].clone() } }
 
-/// The points as an edge with a field of dots under it (T11). Where nothing is known there is
-/// nothing.
 priv fn paint_line(mut g: terminal.Grid, plot: Vec<(u64, Option<f64>)>, low: f64, high: f64, x: u64, y: u64, cols: u64, rows: u64) {
-    let (w, h) = (cols * 2, rows * 4)
-    let cells = Vec.filled<u32>(cols * rows, 0u32)
+    let p = Paper.new(cols, rows)
     let (from, _) = plot[0]
     let (until, _) = plot[plot.len() - 1]
     let all = std.num.max(until.saturating_sub(from), 1).to_f64()
     let last: Option<(f64, f64)> = .None
-    let heights: Vec<(u64, u64)> = [(0, 0) for _ in 0..w]
     for (at, v) in plot {
         let .Some(value) = v else { last = .None; continue }
-        let px = if until == from { (w / 2).to_f64() } else { at.saturating_sub(from).to_f64() / all * (w - 1).to_f64() }
-        let py = (1.0 - place(value, low, high)) * (h - 1).to_f64()
-        let (bx, by) = last ?? (px, py)
-        let far = std.num.max(distance(px, bx), distance(py, by))
-        for i in 0..=far {
-            let k = if far == 0 { 1.0 } else { i.to_f64() / far.to_f64() }
-            let dx = std.num.min((bx + (px - bx) * k + 0.5).to_u64(), w - 1)
-            let dy = std.num.min((by + (py - by) * k + 0.5).to_u64(), h - 1)
-            heights[dx] = (std.num.max(heights[dx].0, h - dy), 0)
-            let cell = dy / 4 * cols + dx / 2
-            cells[cell] = cells[cell] | dot(dx % 2, dy % 4)
-        }
+        let px = if until == from { (p.w / 2).to_f64() } else { at.saturating_sub(from).to_f64() / all * (p.w - 1).to_f64() }
+        let py = (1.0 - place(value, low, high)) * (p.h - 1).to_f64()
+        p.stroke(last ?? (px, py), (px, py), .Usual)
         last = .Some((px, py))
     }
-    // The field, and the edge over it where it is steep.
-    for i in 0..cells.len() {
-        for dx in 0u64..2 { for dy in 0u64..4 {
-            let (px, py) = (i % cols * 2 + dx, i / cols * 4 + dy)
-            let high = heights[px].0
-            if h - py < high && lit(px, py, 0.12 + 0.55 * (h - py).to_f64() / high.to_f64()) { cells[i] = cells[i] | dot(dx, dy) }
-        } }
-        if cells[i] != 0 { terminal.put_char(mut g, x + i % cols, y + i / cols, std.text.Char(0x2800 + cells[i]), style(.Usual, false)) }
-    }
+    p.paint(mut g, x, y)
 }
 
 priv fn distance(a: f64, b: f64) -> u64 { (if a > b { a - b } else { b - a }).to_u64() + 1 }

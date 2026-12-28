@@ -125,22 +125,31 @@ pub fn find_errors(data_dir: str, since: acore.Millis, service: Option<str>, env
     out
 }
 
+priv fn put_error_line(mut out: std.bytes.Bytes, l: acore.ErrorLine, since: acore.Millis) {
+    put_group(mut out, l.group, since)
+    out.push_str(",\"passed_on\":[")
+    for i in 0..l.on.len() { if i > 0 { out.push_byte(',') }; put_group(mut out, l.on[i], since); out.push_byte('}') }
+    out.push_byte(']')
+}
+
 priv fn put_group(mut out: std.bytes.Bytes, of: acore.ErrorGroup, since: acore.Millis) {
     let g = of.clone()
     let state = g.state(since)
     out.push_byte('{')
     for (name, value) in [("id", g.id), ("state", state), ("service", g.service), ("environment", g.environment), ("source", g.source), ("kind", g.kind), ("message", g.message), ("last_trace_id", g.trace_id)] { put_field(mut out, name, value) }
-    out.push_str("\"count\":${g.count},\"total\":${g.total},\"first_ms\":${g.first.ms},\"last_ms\":${g.last.ms}}")
+    out.push_str("\"count\":${g.count},\"total\":${g.total},\"first_ms\":${g.first.ms},\"last_ms\":${g.last.ms}")
 }
 
 fn errors_document(data_dir: str, since: acore.Millis, service: Option<str>, environment: Option<str>, all: bool, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
-    let found = find_errors(data_dir, since, service, environment, all)?
+    let found = find_lines(data_dir, since, service, environment, all)?
     let out = std.bytes.Bytes.new()
     out.push_str("{\"since_ms\":${since.ms},\"groups\":[")
-    for i in 0..std.num.min(limit, found.len()) { if i > 0 { out.push_byte(',') }; put_group(mut out, found[i], since) }
+    for i in 0..std.num.min(limit, found.len()) { if i > 0 { out.push_byte(',') }; put_error_line(mut out, found[i], since); out.push_byte('}') }
     out.push_str("],\"more\":${found.len() > limit}}")
     out
 }
+
+priv fn joined_ids(all: Vec<acore.ErrorGroup>) -> str { let out = ""; for g in all { if out != "" { out.push(",") }; out.push("\"${g.id}\"") }; out }
 
 priv struct ErrorOptions { priv data_dir: str = "devour-data", priv since: Option<acore.Millis> = .None, priv service: Option<str> = .None, priv environment: Option<str> = .None, priv all: bool = false, priv limit: u64 = 50, priv id: str = "", priv mark: Option<astore.Mark> = .None }
 
@@ -188,31 +197,39 @@ priv fn written(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } { if (try st
 
 priv fn show_errors(o: ErrorOptions, since: acore.Millis, json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { astore.StoreError } {
     if json { let out = errors_document(o.data_dir, since, o.service, o.environment, o.all, o.limit)?; out.push_byte(0x0a); return written(out) }
-    let found = find_errors(o.data_dir, since, o.service, o.environment, o.all)?
+    let found = find_lines(o.data_dir, since, o.service, o.environment, o.all)?
     if found.is_empty() { std.sys.Stdio.eprintln("no errors since ${awatch.time_text(since)}"); return 0 }
     let widest: u64 = 7
-    for g in found { widest = std.num.max(widest, std.num.min(plain(g.service).str_width(), 30)) }
+    for l in found { widest = std.num.max(widest, std.num.min(services_of(l, 30).str_width(), 30)) }
     let out = std.bytes.Bytes.new()
     out.push_str("ID        STATE     COUNT    LAST SEEN             ${padded("SERVICE", widest)}  ERROR\n")
     for i in 0..std.num.min(o.limit, found.len()) {
-        let g = found[i].clone()
-        out.push_str("${g.id[0..8]}  ${padded(g.state(since), 8)}  ${padded("${g.count}", 7)}  ${awatch.time_text(g.last)}  ${padded(plain(g.service), widest)}  ${plain(g.title())}\n")
+        let g = found[i].group.clone()
+        out.push_str("${g.id[0..8]}  ${padded(g.state(since), 8)}  ${padded("${g.count}", 7)}  ${awatch.time_text(found[i].last())}  ${padded(services_of(found[i], 30), widest)}  ${plain(g.title())}\n")
     }
     if found.len() > o.limit { std.sys.Stdio.eprintln("${found.len() - o.limit} more (--limit)") }
     written(out)
 }
 
+priv fn error_msg(msg: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("devour errors: $msg"); 1 }
+
 /// Shows or marks one group.
 priv fn one_error(o: ErrorOptions, since: acore.Millis, now: acore.Millis, json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { astore.StoreError } {
-    let reader = match move astore.ErrorReader.open(o.data_dir)? { .Some(r) => move r, .None => { std.sys.Stdio.eprintln("devour errors: no errors were counted yet"); return 1 } }
+    let reader = match move astore.ErrorReader.open(o.data_dir)? { .Some(r) => move r, .None => return error_msg("no errors were counted yet") }
     defer reader.close()
     let found = reader.named(o.id)?
-    if found.len() != 1 { std.sys.Stdio.eprintln("devour errors: ${if found.is_empty() { "no group" } else { "more than one group" }} begins with ${o.id}"); return 1 }
+    if found.len() != 1 { return error_msg("${if found.is_empty() { "no group" } else { "more than one group" }} begins with ${o.id}") }
     let g = found[0].clone()
+    let line = whole_line(o.data_dir, g)?
     if o.mark is .Some(mark) {
-        if !astore.mark_error(o.data_dir, g.id, mark, now)? { std.sys.Stdio.eprintln("devour errors: the group is gone"); return 1 }
+        let ids: Vec<str> = [g.id.clone()]
+        for l in line.on { ids.push(l.id.clone()) }
+        if astore.mark_errors(o.data_dir, ids, mark, now)?.is_none() { return error_msg("the group is gone") }
         let word = match mark { .Resolved => "resolved", .Ignored => "ignored", .Reopened => "open again" }
-        if json { say("{\"id\":\"${g.id}\",\"marked\":\"$word\"}") } else { say("${g.id[0..8]} is $word: ${plain(g.title())}") }
+        if json { say("{\"id\":\"${g.id}\",\"marked\":\"$word\",\"passed_on\":[${joined_ids(line.on)}]}") } else {
+            say("${g.id[0..8]} is $word: ${plain(g.title())}")
+            for l in line.on { say("${l.id[0..8]} too, it went on to ${place_text(l)}") }
+        }
         return 0
     }
     let hours = reader.hours(g.id, since.ms / 3_600_000)?
@@ -220,9 +237,9 @@ priv fn one_error(o: ErrorOptions, since: acore.Millis, now: acore.Millis, json:
     for (_, n) in hours { g.count += n }
     let out = std.bytes.Bytes.new()
     if json {
-        put_group(mut out, g, since)
-        let whole = out.into_str_lossy()
-        say("${whole[0..whole.len() - 1]},\"hours\":[${hours_json(hours)}]}")
+        line.group = g.clone()
+        put_error_line(mut out, line, since)
+        say("${out.into_str_lossy()},\"hours\":[${hours_json(hours)}]}")
         return 0
     }
     out.push_str("${plain(g.title())}\n\n")
@@ -230,6 +247,7 @@ priv fn one_error(o: ErrorOptions, since: acore.Millis, now: acore.Millis, json:
         ("id", g.id.clone()), ("state", g.state(since)), ("service", plain(g.service)), ("from", if g.source == "log" { "logs" } else { "spans" }), ("count", "${g.count}, ${g.total} in all"),
         ("first", awatch.time_text(g.first)), ("last", awatch.time_text(g.last)), ("last trace", g.trace_id.clone()),
     ] { if value != "" { out.push_str("${padded(name, 11)} $value\n") } }
+    for l in line.on { out.push_str("${padded("went on to", 11)} ${place_text(l)}, ${l.id[0..8]}, ${l.state(since)}\n") }
     if g.trace_id != "" { out.push_str("\nSee it with: devour spans --trace ${g.trace_id}\n") }
     let most: u64 = 1
     for (_, n) in hours { most = std.num.max(most, n) }

@@ -1,0 +1,201 @@
+namespace devour.tests
+
+priv fn foot(mut t: devour.Tui, cols: u64) -> str { let s = screen(mut t, cols, 40); s[39].trim().clone() }
+
+test "T26: one key asks and writes nothing, only y says yes, and any other key or the mouse does nothing but take it back" {
+    let t = errors_view()
+    assert foot(mut t, 160).contains("r: resolve   i: ignore")
+    for (key, word, mark) in [("r", "Resolve", astore.Mark.Resolved), ("i", "Ignore", astore.Mark.Ignored)] {
+        press(mut t, key)
+        assert foot(mut t, 160) == "$word \"charge card: no answer\" in pay, shop?   y: yes   any other key: no"
+        assert t.asking is .Some(a) && a.mark == mark && a.ids == ["aaaa1111bbbb2222", "cccc3333dddd4444"] && !t.follows()
+        assert t.on_key('y', false) is .Mark
+        assert !has(screen(mut t, 160, 40), "paused")
+        for other in "rijkun1q? f/".chars() {
+            t.asking = .None
+            press(mut t, key)
+            let (view, cursor) = (t.view, t.cursor)
+            assert t.on_key(other, false) is .Nothing && t.asking.is_none() && t.view == view && t.cursor == cursor && t.typing.is_none() && !t.filter_menu
+            assert foot(mut t, 160).contains("r: resolve   i: ignore")
+        }
+        press(mut t, key)
+        assert t.on_mouse(terminal.MOUSE_PRESS, 0, 5, 14) is .Nothing && t.asking.is_none() && t.view == .Errors
+        press(mut t, key)
+        assert t.on_mouse(terminal.MOUSE_SCROLL_UP, 0, 5, 14) is .Nothing && t.asking.is_none() && t.cursor == 1
+        press(mut t, key)
+        assert t.on_key('c', true) is .Quit
+        t.asking = .None
+    }
+    press(mut t, "u")
+    assert t.asking.is_none()
+    enter(mut t)
+    assert foot(mut t, 160).starts_with("r: resolve   i: ignore   n p: next, previous")
+    press(mut t, "r")
+    assert foot(mut t, 160).starts_with("Resolve \"charge card") && t.asking.is_some()
+    for cols in [40u64, 60, 80, 99, 100, 160] { let f = foot(mut t, cols); assert f.str_width() < cols && f.contains("y: yes") }
+}
+
+test "T26: only a group of errors can be marked" {
+    let t = devour.Tui.new(160, 40)
+    t.show_rows(some_rows(20))
+    for view in "12345".chars() {
+        let _ = t.on_key(view, false)
+        for key in "riu".chars() { let _ = t.on_key(key, false); assert t.asking.is_none() }
+    }
+    let e = errors_view()
+    press(mut e, "?r")
+    assert e.asking.is_none()
+    press(mut e, "/riuy")
+    assert e.asking.is_none() && e.typing == .Some("riuy")
+}
+
+priv fn say_error(dir: str, at_ms: u64, n: u64, what: str, both: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { astore.StoreError } {
+    let all: Vec<acore.Batch> = [calls(at_ms, "shop", call(n, SHOP, "", "POST /$what", "no $what"))]
+    if both { all.push(calls(at_ms, "pay", call(n, PAY, SHOP, "get $what", "no $what"))) }
+    store_it(dir, all)?
+    let _ = devour.group_round(dir)?
+}
+
+priv fn all_states(dir: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let out: Vec<(str, str)> = [("${g.service} ${g.message}", g.state(acore.Millis { ms: 0 })) for g in devour.find_errors(dir, acore.Millis { ms: 0 }, .None, .None, true)?]
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn with_state(all: Vec<(str, str)>, names: Vec<str>, state: str) -> Vec<(str, str)> { [if names.contains(a.0) { (a.0.clone(), state.clone()) } else { a.clone() } for a in all] }
+
+priv fn named_in(line: str) -> Vec<str> {
+    let (from, to) = (line.find("no ") ?? 0, line.find("\" in ") ?? 0)
+    if to <= from { return [] }
+    let services = line[to + 5..line.len()].clone()
+    [ "$s ${line[from..to]}" for s in ["pay", "shop"] if services.starts_with(s) || services.contains(", $s") ]
+}
+
+priv fn do_key(mut t: devour.Tui, dir: str, key: u32, now: acore.Millis) needs { std.sys.Fs, std.sys.Clock } {
+    match t.on_key(key, false) {
+        .Mark => t.mark(dir, now)
+        .Unmark => t.unmark(dir)
+        _ => ()
+    }
+    let _ = devour.refresh(mut t, dir, mut devour.Looked {}, true)
+}
+
+test "K5 K7 T26: whatever keys come, only what the foot named is marked, and undo gives it back, unless somebody else marked it" {
+    provide { std.sys.Host } {
+        let (marks, undone, refused, back) = (0u64, 0u64, 0u64, 0u64)
+        for seed in 0u64..4 {
+            let r = std.rand.seeded(seed)
+            let tmp = std.r#test.TempDir.with_prefix("devour-marks")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let base = std.sys.Clock.wall().ns.to_u64() / 1_000_000 - 60_000
+            let words = ["money", "stock", "ticket", "route", "answer"]
+            for i in 0..words.len { say_error(dir, base + i, i + 1, words[i], i != 4)? }
+            let t = devour.Tui.new(160, 40)
+            press(mut t, "6")
+            let _ = devour.refresh(mut t, dir, mut devour.Looked {}, true)
+            let before: Vec<(str, str)> = []
+            let touched = false
+            for step in 0u64..120 {
+                let now = base + 100 + step * 20
+                if r.below(12) == 0 {
+                    let i = r.below(words.len)
+                    say_error(dir, now, 1_000 + step, words[i], i != 4)?
+                    touched = true
+                }
+                let was = all_states(dir)?
+                for s in was { if s.1 == "back" { back += 1 } }
+                let asked = foot(mut t, 160)
+                if r.below(5) == 0 && asked.contains("u: undo") {
+                    let name = named_in(asked)[0].clone()
+                    for g in devour.find_errors(dir, acore.Millis { ms: 0 }, .None, .None, true)? { if "${g.service} ${g.message}" == name { let _ = astore.mark_errors(dir, [g.id.clone()], .Resolved, acore.Millis { ms: now + 1 })? } }
+                    let there = all_states(dir)?
+                    do_key(mut t, dir, 'u', acore.Millis { ms: now + 2 })
+                    if all_states(dir)? != there || !foot(mut t, 160).starts_with("Not undone, somebody marked it since") { std.test.fail_msg("seed $seed step $step: undone over somebody else: ${foot(mut t, 160)}") }
+                    refused += 1
+                    continue
+                }
+                let all: Vec<u32> = [terminal.KEY_ENTER, terminal.KEY_ESCAPE]
+                for k in std.bytes.of_str("rrriiuuuyjkdnp") { all.push(k.to_u32()) }
+                let key: u32 = if asked.contains("y: yes") && r.below(3) > 0 { 'y' } else if asked.contains("u: undo") && r.below(3) == 0 { 'u' } else { all[r.below(all.len())] }
+                do_key(mut t, dir, key, acore.Millis { ms: now + 5 })
+                let named = named_in(asked)
+                let want = was.clone()
+                if key == 'y' && asked.contains("y: yes") {
+                    want = with_state(was, named, if asked.starts_with("Resolve") { "resolved" } else if asked.starts_with("Ignore") { "ignored" } else { "new" })
+                    before = was.clone()
+                    marks += 1
+                    touched = false
+                } else if key == 'u' && asked.contains("u: undo") {
+                    for (name, state) in before { if named.contains(name) { want = with_state(want, [name.clone()], state) } }
+                    undone += 1
+                }
+                let got = all_states(dir)?
+                if got != want { std.test.fail_msg("seed $seed step $step key $key after `$asked`, came again $touched: $got, not $want") }
+            }
+        }
+        if marks < 40 || undone < 10 || refused < 5 || back < 10 { std.test.fail_msg("too little happened: $marks $undone $refused $back") }
+    }
+}
+
+test "T25 T26: a marked line goes, the one after it is chosen, and with the filter Done it can be opened again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-marks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let base = std.sys.Clock.wall().ns.to_u64() / 1_000_000 - 60_000
+        for i in 0u64..4 { say_error(dir, base + i, i + 1, ["money", "stock", "ticket", "route"][i], true)? }
+        let t = devour.Tui.new(160, 40)
+        press(mut t, "6")
+        let _ = devour.refresh(mut t, dir, mut devour.Looked {}, true)
+        assert [w.text.clone() for w in t.rows] == ["get money: no money", "get stock: no stock", "get ticket: no ticket", "get route: no route"]
+        press(mut t, "kk")
+        enter(mut t)
+        press(mut t, "r")
+        do_key(mut t, dir, 'y', acore.Millis { ms: base + 100 })
+        assert foot(mut t, 160) == "Resolved \"get stock: no stock\" in pay, shop   u: undo"
+        assert t.rows.len() == 3 && t.rows[t.cursor].text == "get ticket: no ticket"
+        do_key(mut t, dir, 'd', acore.Millis { ms: base + 101 })
+        let s = screen(mut t, 160, 40)
+        assert has(s, "with done ones") && t.rows.len() == 4 && line_of_any(s, "resolved") > 0
+        while t.rows[t.cursor].text != "get stock: no stock" { press(mut t, "k") }
+        assert foot(mut t, 160).contains("u: open again") && !foot(mut t, 160).contains("r: resolve")
+        press(mut t, "r")
+        assert t.asking.is_none()
+        press(mut t, "u")
+        assert foot(mut t, 160).starts_with("Open again \"get stock: no stock\" in pay, shop?")
+        do_key(mut t, dir, 'y', acore.Millis { ms: base + 102 })
+        do_key(mut t, dir, 'd', acore.Millis { ms: base + 103 })
+        assert t.rows.len() == 4
+        press(mut t, "G")
+        press(mut t, "i")
+        do_key(mut t, dir, 'y', acore.Millis { ms: base + 104 })
+        assert t.rows.len() == 3 && t.rows[t.cursor].text == "get ticket: no ticket"
+        press(mut t, "u")
+    }
+}
+
+test "R15 T26: a store that cannot be written is said, nothing changes, and undo can be tried again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-marks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        say_error(dir, std.sys.Clock.wall().ns.to_u64() / 1_000_000 - 60_000, 1, "money", true)?
+        let t = devour.Tui.new(160, 40)
+        press(mut t, "6")
+        let _ = devour.refresh(mut t, dir, mut devour.Looked {}, true)
+        press(mut t, "r")
+        t.mark("$dir/nothing", acore.Millis { ms: 1 })
+        assert foot(mut t, 160).starts_with("Not marked, it is gone") && !foot(mut t, 160).contains("undo") && t.rows.len() == 1
+        press(mut t, "r")
+        t.mark(dir, acore.Millis { ms: std.sys.Clock.wall().ns.to_u64() / 1_000_000 })
+        let file = std.path.join(dir, astore.ERRORS_FILE)
+        let whole = std.sys.Fs.read(file)?
+        std.sys.Fs.write(file, std.bytes.of_str("this is no database, and it is longer than a header of one: ".repeat(20)))?
+        t.unmark(dir)
+        assert foot(mut t, 160).starts_with("Not undone:") && foot(mut t, 160).ends_with("u: undo")
+        std.sys.Fs.write(file, whole)?
+        t.unmark(dir)
+        assert foot(mut t, 160).starts_with("As before:")
+    }
+}

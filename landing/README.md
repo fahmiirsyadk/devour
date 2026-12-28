@@ -24,7 +24,7 @@ npm run build     # static export to landing/dist/
 
 ## Updating WASM art or TUI demo
 
-After a change to `blood/grin/` (needs Blood 0.0.23 and `wasm-ld`):
+After a change to `blood/grin/` (needs Blood 0.0.25 and `wasm-ld`):
 
 ```bash
 cd blood

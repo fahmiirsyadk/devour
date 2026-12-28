@@ -12,20 +12,24 @@
 </thead>
 <tbody>
 <tr><td><code>1</code> to <code>6</code></td><td>Logs, spans, metrics, uptime, services, errors in groups</td></tr>
-<tr><td><code>Tab</code></td><td>Switch between the list and the services</td></tr>
+<tr><td><code>f</code></td><td>Open the filters. <code>up</code> and <code>down</code> choose one, <code>left</code> and <code>right</code> change it.</td></tr>
+<tr><td><code>c</code></td><td>Show or hide the charts above the list</td></tr>
 <tr><td><code>m</code></td><td>Compare the services by p95, failures, requests or error logs</td></tr>
 <tr><td><code>up</code>, <code>down</code></td><td>Choose an entry. Also <code>j</code>, <code>k</code>, <code>PageUp</code>, <code>PageDown</code>, <code>Home</code>, <code>End</code></td></tr>
-<tr><td><code>Enter</code></td><td>Show everything about the entry. Press it again to see the whole trace. For a metric, a chart of the last hour. For a service, its operations and calls, and from there their spans.</td></tr>
+<tr><td><code>Enter</code></td><td>Show everything about the entry, with its trace and what came around it. Press it again to see the whole trace. For a metric, a chart of the last hour. For a service, its operations and calls, and from there their spans.</td></tr>
 <tr><td><code>/</code></td><td>Search in messages, span names, and attributes</td></tr>
-<tr><td><code>e</code></td><td>Show only errors</td></tr>
 <tr><td><code>Esc</code></td><td>Go back</td></tr>
-<tr><td><code>l</code>, <code>t</code></td><td>Change the least level, and how far back to look</td></tr>
+<tr><td><code>s</code>, <code>v</code>, <code>t</code>, <code>l</code>, <code>e</code></td><td>Change one filter: service, environment, time, least level, only errors</td></tr>
+<tr><td><code>n</code>, <code>p</code></td><td>In an entry, go to the next or the previous one</td></tr>
 <tr><td><code>f</code></td><td>In an entry, show only the entries that have this field</td></tr>
+<tr><td><code>r</code>, <code>i</code></td><td>Mark the chosen error as resolved or ignored, then <code>y</code> for yes. <code>u</code> undoes it.</td></tr>
+<tr><td><code>d</code></td><td>Show resolved and ignored errors too. There <code>u</code> opens one again.</td></tr>
 <tr><td><code>Space</code></td><td>Stop the updates, and go on again</td></tr>
 <tr><td><code>?</code></td><td>Show all keys</td></tr>
 <tr><td><code>q</code></td><td>Quit</td></tr>
 </tbody>
 </table>
+<p>An error that went through several services is one line, where it began.</p>
 <p>The mouse works too: click once to select, click again to open, and scroll. Hold Shift to select text in the terminal. Use <code>devour tui --no-mouse</code> to leave the mouse to the terminal.</p>
 
 <h3 id="terminal-web">HTTP JSON API: <code>devour web</code></h3>

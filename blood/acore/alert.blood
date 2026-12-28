@@ -29,7 +29,7 @@ pub fn LogWindow.add(mut w: LogWindow, at: Millis, logs: u64) {
         if w.seconds[i].0 < second { break }
     }
     w.seconds.push((second, logs))
-    w.seconds.sort_by { a, b => a.0.cmp(b.0) }
+    put_in_order(mut w.seconds, order_of([s.0 for s in w.seconds]))
 }
 
 /// Counts what is not too old, and forgets the rest. What came later than `now` counts,

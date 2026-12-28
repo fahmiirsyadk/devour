@@ -186,7 +186,9 @@ priv fn detail_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sy
     out.push_byte('{')
     put_field(mut out, "service", d.service)
     put_field(mut out, "version", d.version)
-    out.push_str("\"environments\":${std.json.encode<Vec<str>>(d.environments)},\"since_ms\":${d.since.ms},\"until_ms\":${d.until.ms},")
+    out.push_str("\"environments\":")
+    put_str_list(mut out, d.environments)
+    out.push_str(",\"since_ms\":${d.since.ms},\"until_ms\":${d.until.ms},")
     for (list, book, kind) in [("operations", d.operations.clone(), "kind"), ("calls", d.calls.clone(), "to")] {
         let all = book.groups()
         out.push_str("\"$list\":[")

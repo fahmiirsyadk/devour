@@ -3,8 +3,6 @@ namespace awatch
 
 pub struct BadConfig { pub message: str }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
 priv struct FileJson {
     priv checks: Vec<CheckJson> = [],
     priv alerts: Vec<AlertJson> = [],
@@ -16,8 +14,6 @@ priv struct FileJson {
     priv allow_private_addresses: bool = false,
 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
 priv struct SloJson {
     priv name: str,
     priv service: str,
@@ -27,15 +23,11 @@ priv struct SloJson {
     priv latency_ms: Option<u64> = .None,
 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
 priv struct QuietJson {
     priv from: str,
     priv until: str,
 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
 priv struct CheckJson {
     priv name: str,
     /// One of these five says what is checked.
@@ -54,8 +46,6 @@ priv struct CheckJson {
     priv grace_seconds: Option<u64> = .None,
 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
 priv struct AlertJson {
     priv name: str,
     /// Of what is counted or measured.
@@ -77,8 +67,6 @@ priv struct AlertJson {
     priv recover_after: u32 = 1,
 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
 priv struct ScrapeJson {
     priv name: str,
     priv url: str,
@@ -88,16 +76,12 @@ priv struct ScrapeJson {
     priv bearer: Option<str> = .None,
 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
 priv struct WebhookJson {
     priv url: str,
     priv format: str = "json",
 }
 
 /// Which of these go with which type is said in C18.
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
 priv struct NotifyJson {
     priv r#type: str,
     priv name: Option<str> = .None,
@@ -111,6 +95,251 @@ priv struct NotifyJson {
     priv to: Vec<str> = [],
     priv user: Option<str> = .None,
     priv password: Option<str> = .None,
+}
+
+priv fn obj_entries(v: std.json.Value, what: str) -> (Vec<str>, Vec<std.json.Value>) fails { BadConfig } {
+    let .Object { keys, values } = v else { fail BadConfig { message: "$what must be a JSON object" } }
+    ([keys.get(i).clone() for i in 0..keys.len()], [values.get(i).clone() for i in 0..values.len()])
+}
+
+priv fn list_items(v: std.json.Value, field: str) -> Vec<std.json.Value> fails { BadConfig } {
+    let .List { items } = v else { fail BadConfig { message: "$field must be a list" } }
+    [items.get(i).clone() for i in 0..items.len()]
+}
+
+priv fn as_str(v: std.json.Value, field: str) -> str fails { BadConfig } {
+    let .Str { value } = v else { fail BadConfig { message: "$field must be text" } }
+    value.clone()
+}
+
+priv fn opt_str(v: std.json.Value, field: str) -> Option<str> fails { BadConfig } { if v is .Null { .None } else { .Some(as_str(v, field)?) } }
+
+priv fn as_bool(v: std.json.Value, field: str) -> bool fails { BadConfig } {
+    let .Bool { value } = v else { fail BadConfig { message: "$field must be true or false" } }
+    value
+}
+
+priv fn opt_bool(v: std.json.Value, field: str) -> Option<bool> fails { BadConfig } { if v is .Null { .None } else { .Some(as_bool(v, field)?) } }
+
+priv fn as_u64(v: std.json.Value, field: str) -> u64 fails { BadConfig } {
+    let .Number { value } = v else { fail BadConfig { message: "$field must be a whole number" } }
+    try { std.num.parse_u64(value.text)? } catch { _ => fail BadConfig { message: "$field must be a non-negative whole number" } }
+}
+
+priv fn opt_u64(v: std.json.Value, field: str) -> Option<u64> fails { BadConfig } { if v is .Null { .None } else { .Some(as_u64(v, field)?) } }
+
+priv fn as_u32(v: std.json.Value, field: str) -> u32 fails { BadConfig } {
+    let n = as_u64(v, field)?
+    if n > std.u32.MAX.to_u64() { fail BadConfig { message: "$field is too large" } }
+    n.to_u32()
+}
+
+priv fn opt_u32(v: std.json.Value, field: str) -> Option<u32> fails { BadConfig } { if v is .Null { .None } else { .Some(as_u32(v, field)?) } }
+
+priv fn opt_u16(v: std.json.Value, field: str) -> Option<u16> fails { BadConfig } {
+    if v is .Null { return .None }
+    let n = as_u64(v, field)?
+    if n > 65_535 { fail BadConfig { message: "$field is too large" } }
+    .Some(n.to_u16())
+}
+
+priv fn as_f64(v: std.json.Value, field: str) -> f64 fails { BadConfig } {
+    let .Number { value } = v else { fail BadConfig { message: "$field must be a number" } }
+    try { std.num.parse_f64(value.text)? } catch { _ => fail BadConfig { message: "$field must be a number" } }
+}
+
+priv fn opt_f64(v: std.json.Value, field: str) -> Option<f64> fails { BadConfig } { if v is .Null { .None } else { .Some(as_f64(v, field)?) } }
+
+priv fn need_str(v: Option<str>, what: str, field: str) -> str fails { BadConfig } {
+    if v is .Some(s) { s.clone() } else { fail BadConfig { message: "$what needs $field" } }
+}
+
+priv fn need_f64(v: Option<f64>, what: str, field: str) -> f64 fails { BadConfig } {
+    v ?? { fail BadConfig { message: "$what needs $field" } }
+}
+
+priv fn parse_file(data: [u8]) -> FileJson fails { BadConfig } {
+    let root = try { std.json.decode_value_bytes(data, 64)? } catch { e => fail BadConfig { message: e.format() } }
+    let (keys, values) = obj_entries(root, "config")?
+    let f = FileJson {}
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let v = values[i].clone()
+        match k {
+            "checks" => for item in list_items(v, k)? { f.checks.push(parse_check(item)?) }
+            "alerts" => for item in list_items(v, k)? { f.alerts.push(parse_alert(item)?) }
+            "scrape" => for item in list_items(v, k)? { f.scrape.push(parse_scrape(item)?) }
+            "webhook" => if !(v is .Null) { f.webhook = .Some(parse_webhook(v)?) }
+            "notify" => for item in list_items(v, k)? { f.notify.push(parse_notify(item)?) }
+            "quiet_hours" => for item in list_items(v, k)? { f.quiet_hours.push(parse_quiet(item)?) }
+            "slos" => for item in list_items(v, k)? { f.slos.push(parse_slo(item)?) }
+            "allow_private_addresses" => f.allow_private_addresses = as_bool(v, k)?
+            _ => fail BadConfig { message: "unknown field $k" }
+        }
+    }
+    f
+}
+
+priv fn parse_slo(v: std.json.Value) -> SloJson fails { BadConfig } {
+    let (keys, values) = obj_entries(v, "slo")?
+    let (name, service, environment): (Option<str>, Option<str>, Option<str>) = (.None, .None, .None)
+    let (target_percent, window_days, latency_ms): (Option<f64>, u64, Option<u64>) = (.None, 30, .None)
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let x = values[i].clone()
+        match k {
+            "name" => name = .Some(as_str(x, k)?)
+            "service" => service = .Some(as_str(x, k)?)
+            "environment" => environment = opt_str(x, k)?
+            "target_percent" => target_percent = .Some(as_f64(x, k)?)
+            "window_days" => window_days = as_u64(x, k)?
+            "latency_ms" => latency_ms = opt_u64(x, k)?
+            _ => fail BadConfig { message: "slo: unknown field $k" }
+        }
+    }
+    SloJson { name: need_str(name, "slo", "name")?, service: need_str(service, "slo", "service")?, environment, target_percent: need_f64(target_percent, "slo", "target_percent")?, window_days, latency_ms }
+}
+
+priv fn parse_quiet(v: std.json.Value) -> QuietJson fails { BadConfig } {
+    let (keys, values) = obj_entries(v, "quiet_hours")?
+    let (from, until): (Option<str>, Option<str>) = (.None, .None)
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let x = values[i].clone()
+        match k {
+            "from" => from = .Some(as_str(x, k)?)
+            "until" => until = .Some(as_str(x, k)?)
+            _ => fail BadConfig { message: "quiet_hours: unknown field $k" }
+        }
+    }
+    QuietJson { from: need_str(from, "quiet_hours", "from")?, until: need_str(until, "quiet_hours", "until")? }
+}
+
+priv fn parse_check(v: std.json.Value) -> CheckJson fails { BadConfig } {
+    let (keys, values) = obj_entries(v, "check")?
+    let name: Option<str> = .None
+    let c = CheckJson { name: "" }
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let x = values[i].clone()
+        match k {
+            "name" => name = .Some(as_str(x, k)?)
+            "url" => c.url = opt_str(x, k)?
+            "tcp" => c.tcp = opt_str(x, k)?
+            "dns" => c.dns = opt_str(x, k)?
+            "certificate" => c.certificate = opt_str(x, k)?
+            "heartbeat" => c.heartbeat = opt_str(x, k)?
+            "every_seconds" => c.every_seconds = opt_u64(x, k)?
+            "timeout_ms" => c.timeout_ms = opt_u64(x, k)?
+            "fail_after" => c.fail_after = opt_u32(x, k)?
+            "recover_after" => c.recover_after = as_u32(x, k)?
+            "expect_status" => c.expect_status = opt_u16(x, k)?
+            "expect_address" => c.expect_address = opt_str(x, k)?
+            "days_left" => c.days_left = opt_u64(x, k)?
+            "grace_seconds" => c.grace_seconds = opt_u64(x, k)?
+            _ => fail BadConfig { message: "check: unknown field $k" }
+        }
+    }
+    c.name = need_str(name, "check", "name")?
+    c
+}
+
+priv fn parse_alert(v: std.json.Value) -> AlertJson fails { BadConfig } {
+    let (keys, values) = obj_entries(v, "alert")?
+    let name: Option<str> = .None
+    let a = AlertJson { name: "" }
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let x = values[i].clone()
+        match k {
+            "name" => name = .Some(as_str(x, k)?)
+            "service" => a.service = opt_str(x, k)?
+            "environment" => a.environment = opt_str(x, k)?
+            "metric" => a.metric = opt_str(x, k)?
+            "requests" => a.requests = opt_str(x, k)?
+            "errors" => a.errors = opt_str(x, k)?
+            "above" => a.above = opt_f64(x, k)?
+            "below" => a.below = opt_f64(x, k)?
+            "alert_without_data" => a.alert_without_data = opt_bool(x, k)?
+            "severity" => a.severity = opt_str(x, k)?
+            "contains" => a.contains = opt_str(x, k)?
+            "at_least" => a.at_least = opt_u64(x, k)?
+            "within_seconds" => a.within_seconds = as_u64(x, k)?
+            "every_seconds" => a.every_seconds = as_u64(x, k)?
+            "fail_after" => a.fail_after = as_u32(x, k)?
+            "recover_after" => a.recover_after = as_u32(x, k)?
+            _ => fail BadConfig { message: "alert: unknown field $k" }
+        }
+    }
+    a.name = need_str(name, "alert", "name")?
+    a
+}
+
+priv fn parse_scrape(v: std.json.Value) -> ScrapeJson fails { BadConfig } {
+    let (keys, values) = obj_entries(v, "scrape")?
+    let (name, url): (Option<str>, Option<str>) = (.None, .None)
+    let s = ScrapeJson { name: "", url: "" }
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let x = values[i].clone()
+        match k {
+            "name" => name = .Some(as_str(x, k)?)
+            "url" => url = .Some(as_str(x, k)?)
+            "every_seconds" => s.every_seconds = as_u64(x, k)?
+            "timeout_ms" => s.timeout_ms = opt_u64(x, k)?
+            "labels" => {
+                let (lk, lv) = obj_entries(x, "labels")?
+                for j in 0..lk.len() { s.labels.insert(lk[j].clone(), as_str(lv[j], "labels")?) }
+            }
+            "bearer" => s.bearer = opt_str(x, k)?
+            _ => fail BadConfig { message: "scrape: unknown field $k" }
+        }
+    }
+    s.name = need_str(name, "scrape", "name")?
+    s.url = need_str(url, "scrape", "url")?
+    s
+}
+
+priv fn parse_webhook(v: std.json.Value) -> WebhookJson fails { BadConfig } {
+    let (keys, values) = obj_entries(v, "webhook")?
+    let (url, format): (Option<str>, str) = (.None, "json")
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let x = values[i].clone()
+        match k {
+            "url" => url = .Some(as_str(x, k)?)
+            "format" => format = as_str(x, k)?
+            _ => fail BadConfig { message: "webhook: unknown field $k" }
+        }
+    }
+    WebhookJson { url: need_str(url, "webhook", "url")?, format }
+}
+
+priv fn parse_notify(v: std.json.Value) -> NotifyJson fails { BadConfig } {
+    let (keys, values) = obj_entries(v, "notify")?
+    let kind: Option<str> = .None
+    let n = NotifyJson { r#type: "" }
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let x = values[i].clone()
+        match k {
+            "type" => kind = .Some(as_str(x, k)?)
+            "name" => n.name = opt_str(x, k)?
+            "url" => n.url = opt_str(x, k)?
+            "token" => n.token = opt_str(x, k)?
+            "chat" => n.chat = opt_str(x, k)?
+            "key" => n.key = opt_str(x, k)?
+            "server" => n.server = opt_str(x, k)?
+            "tls" => n.tls = opt_str(x, k)?
+            "from" => n.from = opt_str(x, k)?
+            "to" => for item in list_items(x, k)? { n.to.push(as_str(item, k)?) }
+            "user" => n.user = opt_str(x, k)?
+            "password" => n.password = opt_str(x, k)?
+            _ => fail BadConfig { message: "notify: unknown field $k" }
+        }
+    }
+    n.r#type = need_str(kind, "notify", "type")?
+    n
 }
 
 pub enum Kind { Json, Slack, Discord, Teams, Telegram { chat: str }, PagerDuty { key: str }, Email(Mail) }
@@ -192,7 +421,7 @@ pub struct Config {
 
 /// Messages never contain a URL, which can hold a secret (U6).
 pub fn Config.parse(data: [u8]) -> Config fails { BadConfig } {
-    let file = try { std.json.decode_bytes<FileJson>(data)? } catch { e => fail BadConfig { message: e.format_in(data) } }
+    let file = parse_file(data)?
     if file.checks.is_empty() && file.alerts.is_empty() && file.scrape.is_empty() && file.slos.is_empty() { fail BadConfig { message: "there is nothing in `checks`, `alerts`, `scrape` or `slos`" } }
     if file.checks.len() > acore.MAX_CHECKS { fail BadConfig { message: "${file.checks.len()} checks, at most ${acore.MAX_CHECKS} are possible" } }
     let checks: Vec<acore.CheckConfig> = []

@@ -1,0 +1,196 @@
+namespace devour.tests
+
+priv const T: str = "63033b0ca389c35ac097314d939736f8"
+
+priv fn a_span(id: str, parent: str, name: str, start_ms: u64, took_ms: u64, status: u64) -> aingest.SpanEntry {
+    aingest.SpanEntry { trace_id: T, span_id: id.clone(), parent_id: parent.clone(), service: "pay", name: name.clone(), start_ns: start_ms * 1_000_000, end_ns: (start_ms + took_ms) * 1_000_000, status }
+}
+
+priv fn a_log(at_ms: u64, text: str) -> aingest.LogEntry {
+    aingest.LogEntry { trace_id: T, service: "pay", time_ns: at_ms * 1_000_000, severity: 17, body: aingest.AttributeValue { text: text.clone(), quoted: true } }
+}
+
+priv fn a_trace() -> devour.Trace {
+    devour.whole_trace(T, [a_span("11", "", "POST /checkout", 1_000, 640, 0), a_span("22", "11", "charge card", 1_052, 512, 2)], [a_log(1_630, "payment failed")], false)
+}
+
+priv fn listed() -> devour.Tui {
+    let t = devour.Tui.new(140, 40)
+    t.show_rows([devour.Row {
+        time: "14:05:11.123", mark: "INFO", bad: false, service: "shop", text: "entry $i", trace_id: if i % 4 == 0 { T } else { "" },
+        fields: if i % 2 == 1 { [("message", "entry $i"), ("order", "$i"), ("user", "u$i")] } else { [("message", "entry $i"), ("user", "u$i")] },
+        attributes: if i % 2 == 1 { [("order", "$i"), ("user", "u$i")] } else { [("user", "u$i")] },
+        origin: .Some(devour.Origin { signal: .Logs, day: acore.Day { n: 1 }, batch: i.to_i64(), at_ns: i, service: "shop", environment: "" }),
+    } for i in 0u64..40])
+    t
+}
+
+priv fn enter(mut t: devour.Tui) { let _ = t.on_key(terminal.KEY_ENTER, false) }
+
+priv fn left_of(line: str) -> str { let at = line.find("│") ?? line.len(); line[0..at].trim_end().clone() }
+priv fn right_of(line: str) -> str { let at = line.find("│") ?? line.len(); if at < line.len() { line[at + "│".len()..line.len()].clone() } else { "" } }
+
+test "T21: from one entry to the next without going back, on the same field" {
+    let t = listed()
+    enter(mut t)
+    assert screen(mut t, 140, 40)[1].contains("logs › entry 39") && screen(mut t, 140, 40)[1].ends_with("40 of 40")
+    press(mut t, "jj")
+    press(mut t, "p")
+    assert screen(mut t, 140, 40)[1].contains("logs › entry 38") && screen(mut t, 140, 40)[1].ends_with("39 of 40")
+    assert left_of(screen(mut t, 140, 40)[4]).starts_with("▎user")
+    press(mut t, "p")
+    assert left_of(screen(mut t, 140, 40)[5]).starts_with("▎user") && t.on_key('f', false) is .Reload && t.attribute == .Some(("user", "u37"))
+    let t = listed()
+    enter(mut t)
+    press(mut t, "jp")
+    assert left_of(screen(mut t, 140, 40)[3]).starts_with("▎message")
+    for _ in 0..60 { press(mut t, "p") }
+    assert screen(mut t, 140, 40)[1].contains("entry 0 ") && screen(mut t, 140, 40)[1].ends_with("1 of 40")
+    let _ = t.on_key(terminal.KEY_ESCAPE, false)
+    assert t.cursor == 0 && !t.follows()
+    enter(mut t)
+    for _ in 0..60 { press(mut t, "n") }
+    let _ = t.on_key(terminal.KEY_ESCAPE, false)
+    assert t.cursor == 39 && t.follows()
+}
+
+test "T21: the trace beside an entry is asked for once, and only where there is room" {
+    let t = listed()
+    press(mut t, "kkk")
+    assert t.wanted_trace().is_none()
+    enter(mut t)
+    assert t.wanted_trace() == .Some(T) && has(screen(mut t, 140, 40), "Its trace") && has(screen(mut t, 140, 40), "· entry 36")
+    t.show_beside(T, .Some(a_trace()), "")
+    let .Some((row, of)) = t.wanted_near() else { std.test.fail_msg("nothing around it is asked for"); return }
+    t.show_near(row, of, devour.Near { rows: t.rows.clone(), here: .Some(t.cursor) }, "")
+    let s = screen(mut t, 140, 40)
+    assert t.wanted_trace().is_none() && right_of(s[3]).contains("2 spans, 1 logs, 640 ms") && right_of(s[4]).contains("POST /checkout") && right_of(s[5]).contains("! charge card")
+    assert has(s, "Before and after") && has(s, "▸14:05:11.123") && !has(s, "▸ log")
+    press(mut t, "p")
+    assert t.wanted_trace().is_none() && !has(screen(mut t, 140, 40), "Its trace")
+    press(mut t, "n")
+    assert t.wanted_trace().is_none() && has(screen(mut t, 140, 40), "charge card")
+    let _ = t.on_key(terminal.KEY_ESCAPE, false)
+    enter(mut t)
+    assert t.wanted_trace() == .Some(T)
+    for (cols, rows, wanted) in [(99u64, 40u64, true), (140, 19, false)] {
+        t.resize(cols, rows)
+        assert t.wanted_trace().is_some() == wanted && !has(screen(mut t, cols, rows), "Before and after") && !has(screen(mut t, cols, rows), "Its trace")
+    }
+    t.resize(140, 40)
+    t.show_beside(T, .None, "disk I/O error")
+    let s = screen(mut t, 140, 40)
+    assert t.wanted_trace().is_none() && has(s, "cannot read: disk I/O error") && has(s, "· entry 36") && has(s, "Before and after")
+}
+
+test "T20 T21: an entry of a trace is marked in it, and the next one is the next line of the trace" {
+    let t = listed()
+    t.show_trace(a_trace())
+    let s = screen(mut t, 140, 40)
+    assert has(s, "payment failed ◆")
+    press(mut t, "j")
+    enter(mut t)
+    let s = screen(mut t, 140, 40)
+    assert s[1].contains("trace › charge card") && s[1].ends_with("2 of 3") && right_of(s[8]).starts_with("▸") && !has(s, "Before and after")
+    press(mut t, "n")
+    let s = screen(mut t, 140, 40)
+    assert s[1].contains("trace › payment failed") && s[1].ends_with("3 of 3") && right_of(s[9]).starts_with("▸")
+    press(mut t, "n")
+    assert screen(mut t, 140, 40)[1].ends_with("3 of 3")
+    let _ = t.on_key(terminal.KEY_ESCAPE, false)
+    assert screen(mut t, 140, 40)[6].starts_with("▎")
+}
+
+test "T5 T21: a stack trace keeps its lines, and none of them leaves its column" {
+    let stack = "Error: no answer\n\tat charge (bank.ts:41)\r\n DEVOUR  1 logs\n\u{1b}[2J\u{202e}end"
+    let t = devour.Tui.new(140, 40)
+    t.show_rows([devour.Row { time: "", mark: "ERROR", bad: true, service: "pay", text: "failed", trace_id: "", fields: [("message", "failed"), ("stack", devour.plain(stack)), ("order", "7")], attributes: [("stack", stack.clone()), ("order", "7")] }])
+    enter(mut t)
+    for (cols, rows) in [(140u64, 40u64), (80, 24), (40, 12)] {
+        let s = [left_of(l) for l in screen(mut t, cols, rows)]
+        let from = s[5][0..s[5].find("Error")?].str_width()
+        assert s[4].starts_with(" order ·") && s[5].starts_with(" stack ·") && s[6] == "${" ".repeat(from)}    at charge (bank.ts:41)" && s[7] == "${" ".repeat(from)} DEVOUR  1 logs"
+        assert s[8].starts_with(" ".repeat(from)) && s[8].contains(r"\u001b[2J") && s[8].contains(r"\u202e")
+    }
+    press(mut t, "jjj")
+    assert t.on_key('f', false) is .Reload && t.attribute == .Some(("stack", stack))
+    let long = "x\n".repeat(50_000)
+    t.show_rows([devour.Row { time: "", mark: "", bad: false, service: "", text: "", trace_id: "", fields: [("stack", ""), ("order", "7")], attributes: [("stack", long), ("order", "7")] }])
+    enter(mut t)
+    assert t.top_len() == 2_002
+    let _ = t.on_key(terminal.KEY_END, false)
+    let s = screen(mut t, 140, 40)
+    assert left_of(s[38]).starts_with("▎order") && left_of(s[37]).ends_with("(the rest is left out)")
+}
+
+priv fn read_back(s: Vec<str>, from: u64) -> str {
+    let out = ""
+    for y in 3..s.len() - 1 {
+        let at: u64 = 0
+        for c in left_of(s[y]).chars() { if at >= from { std.text.push_char(mut out, c) }; at += 1 }
+    }
+    out
+}
+
+test "T21: a long value is cut into lines, and nothing of it is lost" {
+    let wrong: Vec<str> = []
+    for seed in 0u64..40 {
+        let r = std.rand.seeded(seed)
+        let value = ""
+        for _ in 0..r.below(400) + 1 { std.text.push_char(mut value, std.text.Char(0x61u32 + r.below(26).to_u32())) }
+        let t = devour.Tui.new(80, 24)
+        t.show_rows([devour.Row { time: "", mark: "", bad: false, service: "", text: "", trace_id: "", fields: [("body", value.clone())] }])
+        enter(mut t)
+        let (cols, rows) = ([60u64, 80, 99, 100, 140, 301][r.below(6)], 24u64)
+        if read_back(screen(mut t, cols, rows), 10) != value { wrong.push("seed $seed at $cols columns") }
+    }
+    assert wrong == []
+}
+
+test "T5 T9 T21: any size and any keys, and the open entry is the one that a plain count says" {
+    let (moved, inside, stopped) = (0u64, 0u64, 0u64)
+    let wrong: Vec<str> = []
+    for seed in 0u64..80 {
+        let r = std.rand.seeded(seed)
+        let t = listed()
+        let at: u64 = 39
+        enter(mut t)
+        let in_trace = r.below(3) == 0
+        if in_trace { t.show_trace(a_trace()); enter(mut t); at = 0 }
+        let len = if in_trace { 3u64 } else { 40 }
+        for _ in 0..50 {
+            let (cols, rows) = ([1u64, 39, 40, 80, 99, 100, 101, 140, 301][r.below(9)], [1u64, 7, 8, 9, 19, 20, 24, 40, 70][r.below(9)])
+            let s = screen(mut t, cols, rows)
+            for l in s { if l.str_width() > cols { wrong.push("seed $seed: wider than $cols") } }
+            if cols >= 40 && rows >= 8 && !s[1].ends_with(" ${at + 1} of $len") { wrong.push("seed $seed: `${s[1]}` is not ${at + 1}") }
+            if t.wanted_trace() is .Some(id) { t.show_beside(id, if r.below(4) == 0 { .None } else { .Some(a_trace()) }, "gone") }
+            match r.below(5) {
+                0 => { press(mut t, "n"); if at + 1 < len { at += 1; moved += 1 } else { stopped += 1 } }
+                1 => { press(mut t, "p"); if at > 0 { at -= 1; moved += 1 } else { stopped += 1 } }
+                2 => press(mut t, ["j", "k", "g", "G"][r.below(4)])
+                3 => { t.resize(140, 40); let _ = t.on_mouse(terminal.MOUSE_PRESS, 0, 71 + r.below(200), r.below(38) + 2) }
+                _ => { let _ = t.on_mouse([terminal.MOUSE_SCROLL_UP, terminal.MOUSE_SCROLL_DOWN][r.below(2)], 0, r.below(310), r.below(75)) }
+            }
+        }
+        if in_trace { inside += 1 }
+    }
+    assert wrong == []
+    assert moved > 500 && inside > 10 && stopped > 100
+}
+
+test "T12: charts beside each other cover the same time" {
+    let t = wide()
+    let s = some_services()
+    for i in 0..s.rows.len() { for k in 0..devour.SLOTS {
+        s.rows[i].slots[k] = devour.Slot { requests: 0, failed: 0, logs: if k >= 50 { 9 } else { 0 }, error_logs: 0 }
+        s.rows[i].slots[k].took = Vec.filled<u64>(acore.BUCKETS, 0u64)
+        if k >= 50 { s.rows[i].slots[k].took[acore.bucket_of(20_000_000)] = 5 }
+    } }
+    t.services = .Some(s)
+    let looked: u64 = 0
+    for l in screen(mut t, 140, 40) {
+        let times = [w.clone() for w in l.split(" ") if w.len() == 8 && w.starts_with("00:")]
+        if times.len() == 6 { looked += 1; assert times[0..3].to_vec() == times[3..6].to_vec() && times[0] != "00:00:00" }
+    }
+    assert looked == 1
+}

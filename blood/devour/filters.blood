@@ -1,0 +1,207 @@
+namespace devour
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Filter { Service, Environment, Time, Level, Failed, Done, Search, Same }
+
+priv const MENU_COLS: u64 = 82
+priv const VALUES_AT: u64 = 17
+
+priv fn Tui.filters_here(t: Tui) -> Vec<Filter> {
+    let out: Vec<Filter> = match t.view {
+        .Logs => [.Service, .Environment, .Time, .Level, .Search]
+        .Spans => [.Service, .Environment, .Time, .Failed, .Search]
+        .Metrics => [.Service, .Environment, .Time, .Search]
+        .Errors => [.Service, .Environment, .Time, .Done, .Search]
+        .Services => [.Environment, .Time]
+        .Uptime => []
+    }
+    if (t.view == .Logs || t.view == .Spans) && t.attribute.is_some() { out.push(.Same) }
+    out
+}
+
+fn Tui.can_filter(t: Tui) -> bool {
+    t.pages.is_empty() && (t.layout().wide || (t.view == .Services && t.cols >= WIDE_COLS && t.height >= WIDE_ROWS))
+}
+
+fn Tui.know_environments(mut t: Tui) {
+    if t.environment.is_some() { return }
+    let .Some(s) = t.services else { return }
+    let all: Vec<str> = []
+    for r in s.rows { for e in r.environments { if !all.contains(e) { all.push(e.clone()) } } }
+    all.sort()
+    t.environments = all
+}
+
+priv fn Filter.title(f: Filter) -> (str, str) {
+    match f {
+        .Service => ("Service", "s")
+        .Environment => ("Environment", "v")
+        .Time => ("Time", "t")
+        .Level => ("Level", "l")
+        .Failed => ("Show", "e")
+        .Done => ("Done", "d")
+        .Search => ("Search", "/")
+        .Same => ("Only with", "")
+    }
+}
+
+priv fn Tui.environments_here(t: Tui) -> Vec<str> {
+    let all = t.environments.clone()
+    if t.environment is .Some(e) && !all.contains(e) { all.push(e.clone()) }
+    all
+}
+
+priv fn Tui.values_of(t: Tui, f: Filter) -> (Vec<str>, u64) {
+    match f {
+        .Service => ([if t.service is .Some(s) { service_label(s) } else { "all" }], 0)
+        .Environment => {
+            let all = t.environments_here()
+            let at: u64 = 0
+            if t.environment is .Some(e) { for i in 0..all.len() { if all[i] == e { at = i + 1 } } }
+            let names: Vec<str> = ["all"]
+            for e in all { names.push(plain(e)) }
+            (names, at)
+        }
+        .Time => ([if t.view == .Errors { "usual" } else { "all" }, "15 min", "1 hour", "6 hours", "1 day"], t.range)
+        .Level => {
+            let at: u64 = 0
+            for i in 0..LEVEL_STEPS.len { if LEVEL_STEPS[i].0 == t.level { at = i } }
+            (["all", "info and worse", "warnings and worse", "errors"], at)
+        }
+        .Failed => (["all", "only failed"], if t.errors { 1 } else { 0 })
+        .Done => (["hidden", "shown"], if t.done { 1 } else { 0 })
+        .Search => ([if t.search == "" { "none" } else { plain(t.search) }], 0)
+        .Same => (["anything", if t.attribute is .Some((k, v)) { "${plain(k)}=${plain(v)}" } else { "" }], 1)
+    }
+}
+
+priv fn Tui.choose_value(mut t: Tui, f: Filter, at: u64) -> Act {
+    match f {
+        .Environment => {
+            let all = t.environments_here()
+            t.environment = if at == 0 || at > all.len() { .None } else { .Some(all[at - 1].clone()) }
+            t.count_at = 0
+        }
+        .Time => t.range = std.num.min(at, RANGES.len - 1)
+        .Level => {
+            t.level = LEVEL_STEPS[std.num.min(at, LEVEL_STEPS.len - 1)].0
+            t.errors = t.level >= 17
+        }
+        .Failed => { t.errors = at == 1; t.level = if t.errors { 17 } else { 0 } }
+        .Done => t.done = at == 1
+        .Same => {
+            if at > 0 { return .Nothing }
+            t.attribute = .None
+            t.filter_at = 0
+        }
+        .Service | .Search => return .Nothing
+    }
+    .Reload
+}
+
+priv fn Tui.turn_value(mut t: Tui, f: Filter, forth: bool) -> Act {
+    let (at, len) = if f == .Service { (t.side_at(), t.side_len()) } else { let (names, at) = t.values_of(f); (at, names.len()) }
+    if if forth { at + 1 >= len } else { at == 0 } { return .Nothing }
+    let to = if forth { at + 1 } else { at - 1 }
+    if f == .Service { t.choose_side(to); return .Reload }
+    t.choose_value(f, to)
+}
+
+priv fn Tui.enter_filter(mut t: Tui, f: Filter) {
+    t.filter_menu = false
+    if f == .Service { t.service_menu = true; t.service_cursor = t.side_at() }
+    if f == .Search { t.typing = .Some(t.search.clone()) }
+}
+
+fn Tui.filter_key(mut t: Tui, code: u32) -> Option<Act> {
+    let here = t.filters_here()
+    t.filter_at = std.num.min(t.filter_at, here.len().saturating_sub(1))
+    if here.is_empty() { t.filter_menu = false; return .None }
+    let f = here[t.filter_at]
+    if code == terminal.KEY_ESCAPE || code == 'f' || code == ' ' { t.filter_menu = false; return .Some(Act.Nothing) }
+    if code == terminal.KEY_ENTER { t.enter_filter(f); return .Some(Act.Nothing) }
+    if code == terminal.KEY_UP || code == 'k' { t.filter_at = t.filter_at.saturating_sub(1); return .Some(Act.Nothing) }
+    if code == terminal.KEY_DOWN || code == 'j' { t.filter_at = std.num.min(t.filter_at + 1, here.len() - 1); return .Some(Act.Nothing) }
+    if code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT { return .Some(t.turn_value(f, code == terminal.KEY_RIGHT)) }
+    if code != 't' && code != 'v' && code != 'l' && code != 'e' && code != 'd' { t.filter_menu = false }
+    .None
+}
+
+priv fn Tui.filter_box(t: Tui) -> (u64, u64, u64) { (1, if t.view == .Services { 2 } else { 3 }, std.num.min(MENU_COLS, t.cols - 2)) }
+
+priv fn places_of(names: Vec<str>, chosen: u64, x: u64, end: u64) -> Vec<(u64, u64, u64)> {
+    let first: u64 = 0
+    while first < chosen {
+        let wide: u64 = 0
+        for i in first..=chosen { wide += names[i].str_width() + 3 }
+        if x + wide <= end { break }
+        first += 1
+    }
+    let out: Vec<(u64, u64, u64)> = []
+    let at = x
+    for i in first..names.len() {
+        let to = std.num.min(at + names[i].str_width() + 2, end)
+        if at + 2 >= end || (i > chosen && at + names[i].str_width() + 2 > end) { break }
+        out.push((at, to, i))
+        at = to + 1
+    }
+    out
+}
+
+fn Tui.filter_click(mut t: Tui, col: u64, row: u64) -> Act {
+    let here = t.filters_here()
+    let (x, y, w) = t.filter_box()
+    if col < x || col >= x + w || row < y || row >= y + here.len() + 4 { t.filter_menu = false; return .Nothing }
+    if row <= y || row > y + here.len() { return .Nothing }
+    t.filter_at = row - y - 1
+    let f = here[t.filter_at]
+    if f == .Service || f == .Search { t.enter_filter(f); return .Nothing }
+    let (names, chosen) = t.values_of(f)
+    for (from, end, i) in places_of(names, chosen, x + VALUES_AT, x + w - 5) { if col >= from && col < end && i != chosen { return t.choose_value(f, i) } }
+    .Nothing
+}
+
+fn Tui.paint_filter_line(t: Tui, mut g: terminal.Grid, y: u64) {
+    let x = put_to(mut g, 1, y, g.cols, " f ", style(.Bold, true)) + 1
+    x = put_to(mut g, x, y, g.cols, "Filter", style(.Usual, false)) + 2
+    let words = t.filters()
+    if t.view == .Errors && t.range == 0 { words.push("last day") }
+    if t.search != "" { words.push("\"${plain(t.search)}\"") }
+    if words.is_empty() { put(mut g, x, y, g.cols, "none", style(.Soft, false)); return }
+    for i in 0..words.len() {
+        if i > 0 { x = put_to(mut g, x, y, g.cols - 1, "  ·  ", style(.Soft, false)) }
+        x = put_to(mut g, x, y, g.cols - 1, words[i], style(.Bold, false))
+    }
+}
+
+fn put_box(mut g: terminal.Grid, x: u64, y: u64, w: u64, h: u64) {
+    terminal.clear_rect(mut g, terminal.rect(x, y, w, h), style(.Usual, false))
+    let edge = "─".repeat(w - 2)
+    put(mut g, x, y, x + w, "┌$edge┐", style(.Soft, false))
+    put(mut g, x, y + h - 1, x + w, "└$edge┘", style(.Soft, false))
+    for r in 1..h - 1 { for c in [x, x + w - 1] { put(mut g, c, y + r, c + 1, "│", style(.Soft, false)) } }
+}
+
+fn Tui.paint_filter_menu(t: Tui, mut g: terminal.Grid) {
+    let here = t.filters_here()
+    let (x, y, w) = t.filter_box()
+    if here.is_empty() || y + here.len() + 4 >= g.rows { return }
+    put_box(mut g, x, y, w, here.len() + 4)
+    for i in 0..here.len() {
+        let f = here[i]
+        let line = y + 1 + i
+        let now = i == std.num.min(t.filter_at, here.len() - 1)
+        let (title, key) = f.title()
+        put(mut g, x + 2, line, x + VALUES_AT, "${if now { "▸" } else { " " }} $title", style(if now { .Bold } else { .Usual }, false))
+        put(mut g, x + w - 3, line, x + w - 1, key, style(.Soft, false))
+        let (names, chosen) = t.values_of(f)
+        let to: u64 = 0
+        for (from, end, k) in places_of(names, chosen, x + VALUES_AT, x + w - 5) {
+            let _ = put_to(mut g, from, line, end, " ${names[k]} ", style(if k == chosen { .Bold } else { .Soft }, k == chosen))
+            to = end
+        }
+        let more = if f == .Service { "Enter: list of ${t.side_len() - 1}" } else if f == .Search { "Enter: type" } else { "" }
+        if now && more != "" { put(mut g, to + 2, line, x + w - 5, more, style(.Soft, false)) }
+    }
+    put(mut g, x + 4, y + here.len() + 2, x + w - 1, "↑↓ choose   ←→ change   Enter: done", style(.Soft, false))
+}

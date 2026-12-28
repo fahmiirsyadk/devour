@@ -1,0 +1,163 @@
+namespace devour.tests
+
+priv fn with_environments(view: devour.View) -> devour.Tui {
+    let t = wide()
+    let s = some_services()
+    s.rows[0].environments = ["live"]
+    s.rows[1].environments = ["live", "test\u{1b}[2J"]
+    t.view = view
+    t.show_services(s)
+    t.show_rows(some_rows(100))
+    t
+}
+
+priv fn changes(mut t: devour.Tui, code: u32) -> bool { t.on_key(code, false) is .Reload }
+
+priv fn chosen_in(mut t: devour.Tui, title: str) -> str {
+    let g = terminal.new_grid(140, 40)
+    t.resize(140, 40)
+    t.paint(mut g)
+    for y in 3u64..14 {
+        let (line, out) = ("", "")
+        for x in 1u64..74 {
+            let c = terminal.cell_text(g, x, y)
+            line.push(if c == "" { " " } else { c })
+            if terminal.cell_style(g, x, y) == terminal.cell_style(g, 2, 2) { out.push(if c == "" { " " } else { c }) }
+        }
+        if line.contains(title) { return out.trim().clone() }
+    }
+    "not there"
+}
+
+test "T13: one key opens the filters, and each shows its values and the chosen one" {
+    let t = with_environments(.Logs)
+    assert t.on_key('f', false) is .Nothing && t.filter_menu
+    let s = screen(mut t, 140, 40)
+    for (y, title) in [(4u64, "▸ Service"), (5, "  Environment   all   live   test"), (6, "  Time          all   15 min   1 hour   6 hours   1 day"), (7, "  Level         all   info and worse   warnings and worse   errors"), (8, "  Search        none")] { assert s[y].contains(title) }
+    assert !has(s, "\u{1b}") && chosen_in(mut t, "Time") == "all"
+    press(mut t, "jj")
+    assert changes(mut t, terminal.KEY_RIGHT) && changes(mut t, terminal.KEY_RIGHT) && changes(mut t, terminal.KEY_RIGHT)
+    assert t.range == 3 && t.filter_menu && chosen_in(mut t, "Time") == "6 hours" && screen(mut t, 140, 40)[2].ends_with("Filter  last 6 hours")
+    assert changes(mut t, terminal.KEY_LEFT) && t.range == 2
+    for _ in 0..9 { let _ = changes(mut t, terminal.KEY_LEFT) }
+    assert t.range == 0 && !changes(mut t, terminal.KEY_LEFT)
+    press(mut t, "j")
+    for _ in 0..9 { let _ = changes(mut t, terminal.KEY_RIGHT) }
+    assert t.level == 17 && t.errors && !changes(mut t, terminal.KEY_RIGHT) && chosen_in(mut t, "Level") == "errors"
+    press(mut t, "kk")
+    assert changes(mut t, terminal.KEY_RIGHT) && changes(mut t, terminal.KEY_RIGHT) && t.environment == .Some("test\u{1b}[2J")
+    t.show_services(some_services())
+    assert screen(mut t, 140, 40)[5].contains("live") && changes(mut t, terminal.KEY_LEFT) && t.environment == .Some("live")
+    press(mut t, "k")
+    assert changes(mut t, terminal.KEY_RIGHT) && t.service == .Some("shop") && changes(mut t, terminal.KEY_LEFT) && t.service.is_none()
+    assert t.on_key(terminal.KEY_ENTER, false) is .Nothing && t.service_menu && !t.filter_menu
+    let _ = t.on_key(terminal.KEY_ESCAPE, false)
+    press(mut t, "fjjjj")
+    assert t.on_key(terminal.KEY_ENTER, false) is .Nothing && t.typing == .Some("") && !t.filter_menu
+    let _ = t.on_key(terminal.KEY_ESCAPE, false)
+    press(mut t, "f")
+    assert t.on_key(terminal.KEY_ESCAPE, false) is .Nothing && !t.filter_menu && t.environment == .Some("live")
+}
+
+test "T13: each view has its own filters, and the direct keys show what they change" {
+    for (view, titles) in [(devour.View.Logs, "Service Environment Time Level Search"), (.Spans, "Service Environment Time Show Search"), (.Metrics, "Service Environment Time Search"), (.Errors, "Service Environment Time Search"), (.Services, "Environment Time")] {
+        let t = with_environments(view)
+        press(mut t, "f")
+        let s = screen(mut t, 140, 40)
+        let all: Vec<str> = []
+        for l in s { for name in ["Service  ", "Environment  ", "Time  ", "Level  ", "Show  ", "Search  "] { if l.starts_with(" │ ▸ $name") || l.starts_with(" │   $name") { all.push(name.trim().clone()) } } }
+        assert std.text.join(all, " ") == titles
+    }
+    let t = with_environments(.Uptime)
+    press(mut t, "f")
+    assert !t.filter_menu
+    let t = with_environments(.Spans)
+    press(mut t, "f")
+    assert changes(mut t, 'e') && t.errors && t.filter_menu && chosen_in(mut t, "Show") == "only failed"
+    assert changes(mut t, 't') && t.filter_menu && chosen_in(mut t, "Time") == "15 min"
+    assert changes(mut t, '1') && t.view == .Logs && !t.filter_menu
+    t.attribute = .Some(("order", "7"))
+    press(mut t, "fjjjjj")
+    assert has(screen(mut t, 140, 40), "order=7") && changes(mut t, terminal.KEY_LEFT) && t.attribute.is_none() && t.filter_menu
+    let t = with_environments(.Logs)
+    t.resize(99, 40)
+    press(mut t, "f")
+    assert !t.filter_menu
+}
+
+test "T14: a click on a value chooses it, and one beside the filters closes them" {
+    let t = with_environments(.Logs)
+    press(mut t, "f")
+    let line = screen(mut t, 140, 40)[6]
+    let at = line[0..line.find("6 hours")?].str_width()
+    assert t.on_mouse(terminal.MOUSE_PRESS, 0, at, 6) is .Reload && t.range == 3 && t.filter_menu
+    assert t.on_mouse(terminal.MOUSE_PRESS, 0, at, 6) is .Nothing && t.range == 3
+    assert t.on_mouse(terminal.MOUSE_PRESS, 0, 100, 20) is .Nothing && !t.filter_menu && t.cursor == 99
+}
+
+test "T12: the foot names at most six keys, and nothing at the top is said twice" {
+    for view in [devour.View.Logs, .Spans, .Metrics, .Uptime, .Services, .Errors] {
+        let t = with_environments(view)
+        let s = screen(mut t, 140, 40)
+        let foot = s[39].split(": ").len() - 1
+        assert foot >= 2 && foot <= 6
+        if view != .Uptime && view != .Services { assert s[1] == "" && s[3] == "" && s[2].starts_with("  f  Filter") }
+        let n: u64 = 0
+        for l in s[0..13] { if l.contains("p95") { n += 1 } }
+        assert n <= 2
+    }
+}
+
+priv fn dots_in(c: std.text.Char) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let bits: u32 = 0
+    for b in 0u32..256 { if c == std.text.Char(0x2800 + b) { bits = b } }
+    for (bit, x, y) in [(1u32, 0u64, 0u64), (2, 0, 1), (4, 0, 2), (8, 1, 0), (16, 1, 1), (32, 1, 2), (64, 0, 3), (128, 1, 3)] { if (bits & bit) != 0 { out.push((x, y)) } }
+    out
+}
+
+test "T12: a line goes through every value, and is empty where nothing is known" {
+    let wrong: Vec<str> = []
+    let gaps: u64 = 0
+    for seed in 0u64..60 {
+        let r = std.rand.seeded(seed)
+        let n = r.below(40) + 1
+        let points: Vec<Option<f64>> = [if r.below(4) == 0 { .None } else { .Some(r.below(101).to_f64() / 100.0) } for _ in 0..n]
+        let (cols, rows) = (r.below(80) + 40, r.below(8) + 2)
+        let g = terminal.new_grid(cols, rows)
+        terminal.clear(mut g)
+        devour.put_curves(mut g, 0, 0, cols, rows, [devour.Curve { points: points.clone(), ink: .Usual }])
+        let lit = Vec.filled<bool>(cols * 2 * rows * 4, false)
+        for y in 0..rows { for x in 0..cols { for c in terminal.cell_text(g, x, y).chars() { for (dx, dy) in dots_in(c) { lit[(y * 4 + dy) * cols * 2 + x * 2 + dx] = true } } } }
+        for i in 0..n {
+            let x = std.num.min((((i.to_f64() + 0.5) * (cols * 2).to_f64() / n.to_f64()) + 0.5).to_u64(), cols * 2 - 1)
+            let rows_lit: Vec<u64> = [y for y in 0..rows * 4 if lit[y * cols * 2 + x]]
+            if points[i] is .Some(v) {
+                let y = ((1.0 - v) * (rows * 4 - 1).to_f64() + 0.5).to_u64()
+                if !rows_lit.contains(y) { wrong.push("seed $seed: no dot for point $i") }
+            } else if (cols * 2) / n >= 4 {
+                gaps += 1
+                if !rows_lit.is_empty() { wrong.push("seed $seed: something where point $i is not known") }
+            }
+        }
+    }
+    assert wrong == []
+    assert gaps > 50
+}
+
+priv fn line_of(lines: Vec<str>, word: str) -> u64 { let at: u64 = 99; for y in 5..14 { if lines[y].contains(word) { at = y } }; at }
+
+test "T12: round values at the axis" {
+    for (v, want) in [(0.0f64, 1.0f64), (0.07, 0.08), (0.9, 1.0), (1.0, 1.0), (1.2, 2.0), (7.0, 8.0), (9.0, 10.0), (81.0, 100.0), (5003.0, 6000.0)] {
+        let got = devour.round_up(v)
+        assert got > want * 0.999 && got < want * 1.001 && got * 1.0001 >= v
+    }
+    for (v, want) in [(1.0f64, 0.0f64), (10.0, 1.0), (1_000_000_000.0, 9.0), (2.0, 0.30103), (500.0, 2.69897)] { let got = devour.log10_of(v); assert got > want - 0.001 && got < want + 0.001 }
+    for (k, want) in [(3u64, "1 us"), (7, "10 ms"), (8, "100 ms"), (9, "1 s"), (10, "10 s"), (12, "1000 s")] { assert devour.decade_text(k) == want }
+    let t = wide()
+    let s = some_services()
+    for k in 0..devour.SLOTS { s.rows[0].slots[k].took = Vec.filled<u64>(acore.BUCKETS, 0u64); s.rows[0].slots[k].took[acore.bucket_of(20_000_000)] = 90; s.rows[0].slots[k].took[acore.bucket_of(900_000_000)] = 10 }
+    t.services = .Some(s)
+    let lines = screen(mut t, 140, 40)
+    assert line_of(lines, " 1 s ") == 5 && line_of(lines, "10 ms") == 10 && line_of(lines, "p99 ") < line_of(lines, "p95 ") && line_of(lines, "p95 ") <= 7 && line_of(lines, "p50 ") >= 8
+}

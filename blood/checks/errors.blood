@@ -93,7 +93,7 @@ priv fn life(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) nee
         errdefer t.kill()
         let _ = t.sees("DEVOUR")?
         t.keys("6")
-        let _ = t.until("the errors") { l => line_with(l, "BankTimeout: no answer").contains("${sent + 1} new") && any_has(l, "This error") }?
+        let _ = t.until("the errors") { l => line_with(l, "BankTimeout: no answer").contains(" ${sent + 1}   new ") && any_has(l, "This error") }?
         t.keys("/bank\r")
         let _ = t.until("nothing with a small letter") { l => !any_has(l, "BankTimeout: no") }?
         t.keys("\u{1b}")

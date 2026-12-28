@@ -1,0 +1,253 @@
+namespace devour
+
+pub const HOURS: u64 = 24
+priv const PASSED_NS: u64 = 100_000_000
+priv const ASK_AGAIN_NS: u64 = 10_000_000_000
+priv const TRY_AGAIN_NS: u64 = 2_000_000_000
+priv const TRACE_NEAR_MS: u64 = 60_000
+priv const HOURS_COLS: u64 = 120
+
+pub struct ErrorCounts {
+    pub count: u64,
+    pub state: str,
+    pub hours: Vec<u64>,
+    pub went: str = "",
+    pub ids: Vec<str> = [],
+    pub places: str = "",
+    pub done: bool = false,
+}
+
+pub struct Passed {
+    pub on: acore.PassedOn = acore.PassedOn.new(),
+    priv asked: Map<str, u64> = Map.new<str, u64>(),
+    priv answers: Vec<(str, u64)> = [],
+}
+
+pub fn Passed.new() -> Passed { Passed {} }
+
+pub struct Hours { priv places: Map<str, u64> = Map.new<str, u64>(), priv all: Vec<Vec<u64>> = [] }
+
+pub fn Hours.of(h: Hours, id: str) -> Vec<u64> { if h.places.get_cloned(id) is .Some(at) { h.all[at].clone() } else { Vec.filled<u64>(HOURS, 0u64) } }
+
+pub fn errors_by_hour(data_dir: str, since: acore.Millis, service: Option<str>, environment: Option<str>, now: acore.Millis, all: bool = false) -> (Vec<acore.ErrorGroup>, Hours) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let hours = Hours {}
+    let groups = find_errors(data_dir, since, service, environment, all)?
+    if groups.is_empty() { return (groups, hours) }
+    let reader = match move astore.ErrorReader.open(data_dir)? { .Some(r) => move r, .None => return (groups, hours) }
+    defer reader.close()
+    let first = (now.ms / 3_600_000).saturating_sub(HOURS - 1)
+    for (id, hour, n) in reader.by_hour(since, first)? {
+        if hour < first || hour >= first + HOURS { continue }
+        let at = hours.places.get_cloned(id) ?? hours.all.len()
+        if at == hours.all.len() { hours.places.insert(id.clone(), at); hours.all.push(Vec.filled<u64>(HOURS, 0u64)) }
+        hours.all[at][hour - first] += n
+    }
+    (groups, hours)
+}
+
+pub fn Passed.look(mut p: Passed, data_dir: str, groups: Vec<acore.ErrorGroup>, now: u64, until: u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let same: Vec<(str, u64)> = []
+    for i in 0..std.num.min(groups.len(), LIST_MAX) {
+        let words = acore.same_words(groups[i].message)
+        if words != "" { same.push(("${groups[i].environment}\u{0}$words", i)) }
+    }
+    same.sort()
+    for k in 0..same.len() {
+        if !((k > 0 && same[k - 1].0 == same[k].0) || (k + 1 < same.len() && same[k + 1].0 == same[k].0)) { continue }
+        let g = groups[same[k].1].clone()
+        if g.trace_id == "" || p.on.knows(g.id) { continue }
+        if std.sys.Clock.now() >= until { return }
+        let at = p.asked.get_cloned(g.id) ?? p.answers.len()
+        if at < p.answers.len() && (p.answers[at].0 == g.trace_id || now < p.answers[at].1) { continue }
+        let late = false
+        let from = passed_in(data_dir, g, until, mut late)?
+        if at == p.answers.len() { p.asked.insert(g.id.clone(), at); p.answers.push(("", 0)) }
+        p.answers[at] = if late { ("", now + TRY_AGAIN_NS) } else { (g.trace_id.clone(), now + ASK_AGAIN_NS) }
+        if from is .Some(id) && !late { p.on.learn(g.id, id) }
+    }
+}
+
+priv fn passed_in(data_dir: str, g: acore.ErrorGroup, until: u64, mut late: bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let .Some(hash) = trace_of(aingest.Filter { trace_id: .Some(g.trace_id.clone()) }) else { return .None }
+    let (from, to) = (acore.Millis { ms: g.last.ms.saturating_sub(TRACE_NEAR_MS) }, acore.Millis { ms: g.last.ms + TRACE_NEAR_MS })
+    let (seen, spans): (Vec<acore.ErrorSeen>, Vec<(str, str)>) = ([], [])
+    for day in astore.stored_days(data_dir)? {
+        if day.n < acore.day_of(from).n || day.n > acore.day_of(to).n { continue }
+        match (try errors_near(data_dir, day, g.trace_id, hash, from, to, until, mut late, mut seen, mut spans)) {
+            .Ok(_) => ()
+            .Err(e) => if !disappeared(data_dir, day) { fail e }
+        }
+    }
+    acore.passed_on_from(g.id, seen, spans)
+}
+
+priv fn errors_near(data_dir: str, day: acore.Day, trace: str, hash: u64, from: acore.Millis, to: acore.Millis, until: u64, mut late: bool, mut seen: Vec<acore.ErrorSeen>, mut spans: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(data_dir, day)?
+    defer reader.close()
+    let floor = reader.before(from)?
+    let top = reader.before(to)? + 1
+    let unpacker = acore.Unpacker.new()
+    for signal in [acore.Signal.Traces, acore.Signal.Logs] {
+        let at = top
+        while reader.previous(signal, at, .Some(hash), floor)? is .Some(b) {
+            if b.id <= floor { break }
+            if std.sys.Clock.now() >= until { late = true; return }
+            at = b.id
+            for e in errors_in(signal, b, mut unpacker) ?? [] { if e.trace_id == trace { seen.push(e.clone()) } }
+            if signal is .Traces {
+                let read = try { aingest.read_spans(encoding_of_batch(b)?, body_of(mut unpacker, b)?, aingest.Filter { trace_id: .Some(trace.clone()) })? } catch { acore.Unreadable { .. } => [], aingest.Invalid { .. } => [] }
+                for s in read { spans.push((s.span_id.clone(), s.parent_id.clone())) }
+            }
+        }
+    }
+}
+
+fn load_errors(mut t: Tui, data_dir: str, since: acore.Millis) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let (groups, hours) = errors_by_hour(data_dir, since, t.service, t.environment, wall_now(), t.done)?
+    let start = std.sys.Clock.now()
+    let looked = try t.passed.look(data_dir, groups, start, start + PASSED_NS)
+    let (rows, all): (Vec<Row>, Vec<u64>) = ([], Vec.filled<u64>(HOURS, 0u64))
+    for l in lines_apart(t.passed.on, groups, since) {
+        let found = t.search == "" || l.group.title().contains(t.search)
+        for g in l.on { if g.title().contains(t.search) { found = true } }
+        if !found { continue }
+        let mine = hours.of(l.group.id)
+        for k in 0..HOURS { all[k] += mine[k] }
+        rows.push(error_row(l, since, mine))
+    }
+    t.error_hours = all
+    t.more = false
+    t.stopped = false
+    t.show_rows([rows[rows.len() - 1 - i].clone() for i in 0..rows.len()])
+    t.choose_marked()
+    if looked is .Err(e) { fail e }
+}
+
+pub fn find_lines(data_dir: str, since: acore.Millis, service: Option<str>, environment: Option<str>, all: bool) -> Vec<acore.ErrorLine> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    lines_of(data_dir, find_errors(data_dir, since, service, environment, all)?, since)?
+}
+
+pub fn whole_line(data_dir: str, g: acore.ErrorGroup) -> acore.ErrorLine needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let words = acore.same_words(g.message)
+    let alike = [o.clone() for o in find_errors(data_dir, acore.Millis { ms: 0 }, .None, .Some(g.environment.clone()), true)? if acore.same_words(o.message) == words]
+    for l in lines_of(data_dir, alike, acore.Millis { ms: 0 })? { if l.group.id == g.id { return l.clone() } }
+    acore.ErrorLine { group: g.clone(), on: [] }
+}
+
+priv fn lines_of(data_dir: str, groups: Vec<acore.ErrorGroup>, since: acore.Millis) -> Vec<acore.ErrorLine> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let (p, start) = (Passed.new(), std.sys.Clock.now())
+    p.look(data_dir, groups, start, start + SEARCH_NS)?
+    lines_apart(p.on, groups, since)
+}
+
+priv fn others_of(l: acore.ErrorLine) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in l.on { if o.service != l.group.service && !out.contains(o.service) { out.push(o.service.clone()) } }
+    out
+}
+
+priv fn services_of(l: acore.ErrorLine, cols: u64) -> str {
+    let (service, others) = (plain(l.group.service), others_of(l))
+    if others.is_empty() { return service }
+    if others.len() == 1 && service.str_width() + plain(others[0]).str_width() + 2 <= cols { "$service, ${plain(others[0])}" } else { "$service +${others.len()}" }
+}
+
+pub fn is_done(g: acore.ErrorGroup, since: acore.Millis) -> bool { let state = g.state(since); state == "resolved" || state == "ignored" }
+
+pub fn lines_apart(on: acore.PassedOn, groups: Vec<acore.ErrorGroup>, since: acore.Millis) -> Vec<acore.ErrorLine> {
+    let out = on.lines([g.clone() for g in groups if !is_done(g, since)])
+    for l in on.lines([g.clone() for g in groups if is_done(g, since)]) { out.push(l.clone()) }
+    acore.sort_lines(mut out)
+    out
+}
+
+priv fn times_text(n: u64) -> str { if n == 1 { "once" } else { "$n times" } }
+
+priv fn came_text(hours: Vec<u64>) -> str {
+    let sum: u64 = 0
+    for n in hours { sum += n }
+    if sum == 0 { "It did not come in the last $HOURS hours" } else { "It came ${times_text(sum)} in the last $HOURS hours" }
+}
+
+priv fn place_text(g: acore.ErrorGroup) -> str { "${if g.kind == "" { "a log" } else { plain(g.kind) }} in ${if g.service == "" { "a service without a name" } else { plain(g.service) }}" }
+
+pub fn error_row(l: acore.ErrorLine, since: acore.Millis, hours: Vec<u64>) -> Row {
+    let g = l.group.clone()
+    let state = g.state(since)
+    let done = is_done(g, since)
+    let last = l.last()
+    let others = others_of(l)
+    let service = services_of(l, SERVICE_COLS)
+    let names: Vec<str> = [if g.service == "" { "a service without a name" } else { plain(g.service) }]
+    for o in others { names.push(if o == "" { "a service without a name" } else { plain(o) }) }
+    let places = names[0].clone()
+    if names.len() > 3 { places.push(" and ${names.len() - 1} more") } else { for i in 1..names.len() { places.push(", ${names[i]}") } }
+    let ids: Vec<str> = [g.id.clone()]
+    for o in l.on { ids.push(o.id.clone()) }
+    let went = if l.on.is_empty() { "" } else { "It went on to ${place_text(l.on[0])}${if l.on.len() > 1 { ", and ${l.on.len() - 1} more" } else { "" }}" }
+    let more: Vec<(str, str)> = [("went on to", "${place_text(o)}, ${times_text(o.count)}, ${o.state(since)}, id ${o.id}") for o in l.on]
+    let fields = filled([
+        ("message", plain(g.message)), ("kind", plain(g.kind)), ("state", state.clone()), ("count", "${g.count}, ${g.total} in all"), ("service", plain(g.service)), ("environment", plain(g.environment)),
+    ], more)
+    for f in filled([("from", if g.source == "log" { "logs" } else { "spans" }), ("first", awatch.time_text(g.first)), ("last", awatch.time_text(last)), ("trace", g.trace_id.clone()), ("id", g.id.clone())], []) { fields.push(f.clone()) }
+    Row {
+        time: awatch.time_text(last)[11..19].clone(), mark: "${short_number(g.count.to_f64())} $state", bad: !done, service, text: plain(g.title()), trace_id: g.trace_id.clone(), fields,
+        what: "$state in ${plain(g.service)}, last seen", at_ns: last.ms * 1_000_000, group: .Some(ErrorCounts { count: g.count, state, hours: hours.clone(), went, ids, places, done }),
+    }
+}
+
+priv const HOURS_AT: u64 = 12
+priv const COUNT_END: u64 = 45
+priv const STATE_AT: u64 = 48
+priv const SERVICE_AT: u64 = 58
+priv const SERVICE_COLS: u64 = 18
+priv const ERROR_AT: u64 = 78
+
+fn put_error_names(mut g: terminal.Grid, y: u64) {
+    for (x, name) in [(1u64, "LAST SEEN"), (HOURS_AT, "LAST $HOURS HOURS"), (COUNT_END - 5, "COUNT"), (STATE_AT, "STATE"), (SERVICE_AT, "SERVICE"), (ERROR_AT, "ERROR")] { put(mut g, x, y, g.cols, name, style(.Soft, false)) }
+}
+
+fn Tui.shows_hours(t: Tui, cols: u64) -> bool { t.view == .Errors && cols >= HOURS_COLS && !t.rows.is_empty() && t.rows[0].group.is_some() }
+
+fn paint_error_row(mut g: terminal.Grid, y: u64, r: Row, of: ErrorCounts, chosen: bool) {
+    if chosen { put_chosen(mut g, y, g.cols) }
+    let fresh = of.state == "new" || of.state == "back"
+    put(mut g, 1, y, HOURS_AT - 1, r.time, style(if chosen { .Usual } else { .Soft }, chosen))
+    put(mut g, HOURS_AT, y, HOURS_AT + HOURS, spark_u64(of.hours, HOURS).replace("█", "▇"), style(.Usual, chosen))
+    right(mut g, COUNT_END, y, short_number(of.count.to_f64()), style(.Bold, chosen))
+    put(mut g, STATE_AT, y, SERVICE_AT - 1, of.state, style(if chosen { .Bold } else if fresh { .Bad } else { .Soft }, chosen))
+    put(mut g, SERVICE_AT, y, SERVICE_AT + SERVICE_COLS, r.service, style(if chosen { .Usual } else { .Soft }, chosen))
+    put(mut g, ERROR_AT, y, g.cols, r.text, style(.Usual, chosen))
+}
+
+fn paint_hours(mut g: terminal.Grid, x: u64, y: u64, cols: u64, rows: u64, title: str, hours: Vec<u64>) {
+    if rows < 4 || cols < AXIS_COLS + ENDS_COLS + 8 || hours.is_empty() { return }
+    let (sum, most) = (0u64, 0u64)
+    for n in hours { sum += n; most = std.num.max(most, n) }
+    let at = put_to(mut g, x, y, x + cols, title, heading()) + 2
+    put(mut g, at, y, x + cols, "${short_number(sum.to_f64())} in the last ${hours.len()} hours", style(.Soft, false))
+    if most == 0 { put(mut g, x, y + 2, x + cols, "None in this time.", style(.Soft, false)); return }
+    let top = round_up(most.to_f64())
+    let (lines, px, plot) = (rows - 2, x + AXIS_COLS, cols - AXIS_COLS - ENDS_COLS)
+    put_y_linear(mut g, x, y + 1, px, lines, top, top.to_u64() % 2 == 0)
+    let points: Vec<Option<f64>> = [.Some(n.to_f64() / top) for n in hours]
+    let now = hours[hours.len() - 1]
+    put_curves(mut g, px, y + 1, plot, lines, [Curve { points, ink: .Usual }])
+    put_ends(mut g, px + plot + 1, y + 1, x + cols, lines, [(line_at(now.to_f64() / top, lines), "${short_number(now.to_f64())} so far", Ink.Bold)])
+    put_x_labels(mut g, px, y + 1 + lines, plot, "${hours.len()} h ago", "${hours.len() / 2} h ago", "now")
+}
+
+fn Tui.paint_error_charts(t: Tui, mut g: terminal.Grid, y: u64, rows: u64) {
+    let mid = g.cols / 2
+    paint_hours(mut g, 1, y, mid - 2, rows, "all errors per hour", t.error_hours)
+    if t.cursor < t.rows.len() && t.rows[t.cursor].group is .Some(of) { paint_hours(mut g, mid + 1, y, g.cols - mid - 2, rows, "the chosen one per hour", of.hours) }
+}
+
+fn Tui.paint_error_strip(t: Tui, mut g: terminal.Grid, y: u64, end: u64) {
+    let sum: u64 = 0
+    for n in t.error_hours { sum += n }
+    let x = put_to(mut g, 1, y, end, "errors in $HOURS hours ", style(.Soft, false))
+    x = put_to(mut g, x, y, end, "${short_number(sum.to_f64())} ", style(.Bold, false))
+    x = put_to(mut g, x, y, end, spark_u64(t.error_hours, HOURS), style(.Usual, false)) + 2
+    if !t.error_hours.is_empty() { put(mut g, x, y, end, "${short_number(t.error_hours[t.error_hours.len() - 1].to_f64())} so far in this hour", style(.Soft, false)) }
+}

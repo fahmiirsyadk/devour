@@ -186,9 +186,7 @@ pub fn PatternBook.add(mut b: PatternBook, service: str, body: str, severity: u6
 /// Patterns ordered by count descending, then newest first.
 pub fn PatternBook.patterns(b: PatternBook) -> Vec<LogPattern> {
     let out = b.all.clone()
-    out.sort_by { x, y =>
-        let c = y.count.cmp(x.count)
-        if c is .Equal { y.last_ns.cmp(x.last_ns) } else { c }
-    }
+    put_in_order(mut out, order_of([last_first(p.last_ns) for p in out]))
+    put_in_order(mut out, order_of([last_first(p.count) for p in out]))
     out
 }

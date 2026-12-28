@@ -17,7 +17,7 @@ pub fn partitions_to_delete(existing: [Day], today: Day, retention_days: u32) ->
     for d in existing {
         if d.n < today.n { out.push(d) }
     }
-    out.sort_by { a, b => a.n.cmp(b.n) }
+    put_in_order(mut out, order_of([d.n.to_u64() for d in out]))
     out.dedup()
     let keep = std.num.max(retention_days, 1).to_u64() - 1
     out.truncate(out.len().saturating_sub(keep))

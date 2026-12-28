@@ -34,7 +34,7 @@ pub fn stored_days(dir: str) -> Vec<acore.Day> needs { std.sys.Fs } fails { Stor
     for e in entries {
         if parse_partition_file_name(e.name) is .Some(day) { days.push(day) }
     }
-    days.sort_by { a, b => b.n.cmp(a.n) }
+    acore.put_in_order(mut days, acore.order_of([acore.last_first(d.n.to_u64()) for d in days]))
     days
 }
 
@@ -85,10 +85,9 @@ priv const NOTES_AT_ONCE: u64 = 512
 priv const NOTES_BEFORE: str = "SELECT id, signal, level, longest_ns, tallies FROM batch_note WHERE id < ?1 ORDER BY id DESC LIMIT ?2"
 priv const NOTES_AFTER: str = "SELECT id, signal, received_ms, tallies FROM batch_note WHERE id > ?1 ORDER BY id LIMIT ?2"
 
-/// Like `previous`, and leaves out batches that surely have nothing of `want` (S11).
-pub fn Reader.previous_with(mut r: Reader, signal: acore.Signal, before: i64, trace: Option<u64>, want: acore.Want) -> Option<Stored> needs { std.sys.Fs } fails { StoreError } {
+pub fn Reader.previous_with(mut r: Reader, signal: acore.Signal, before: i64, trace: Option<u64>, want: acore.Want, floor: i64 = 0) -> Option<Stored> needs { std.sys.Fs } fails { StoreError } {
     // The filter of a trace leaves out more than any of these.
-    if trace.is_some() || want.is_any() { return r.previous(signal, before, trace)? }
+    if trace.is_some() || want.is_any() { return r.previous(signal, before, trace, floor)? }
     if r.empty { return .None }
     // Usually the next question after the last one, and then the answer is known already.
     let known = r.ahead.fits(signal, before, .None, want)
@@ -96,6 +95,7 @@ pub fn Reader.previous_with(mut r: Reader, signal: acore.Signal, before: i64, tr
     let at = if known { r.ahead.looked_to } else { before }
     r.ahead = Ahead { signal: .Some(signal), trace: .None, want: want.clone(), before, looked_to: at }
     while at > r.noted_from {
+        if at <= floor { return .None }
         let key: [bsqlite.OwnedVal; 2] = [.Int(at), .Int(NOTES_AT_ONCE.to_i64())]
         let rows = try { r.db.query_params(NOTES_BEFORE, key)? } catch { e => fail StoreError.Sqlite { path: r.path.clone(), error: e } }
         r.looked_at += rows.len()
@@ -207,10 +207,7 @@ priv const FILTERS_AT_ONCE: u64 = 2_048
 priv const FILTERS: str = "SELECT id, bits FROM trace_filter WHERE id < ?1 AND signal = ?2 ORDER BY id DESC LIMIT ?3"
 priv const FILTERS_AFTER: str = "SELECT id, bits FROM trace_filter WHERE id > ?1 AND signal = ?2 ORDER BY id ASC LIMIT ?3"
 
-/// The newest batch of `signal` that was stored before the one with id `before`.
-/// Start with `std.i64.MAX`. One batch at a time, because they can be large (D5).
-/// With the hash of a trace, batches are left out that surely do not contain it (S9).
-pub fn Reader.previous(mut r: Reader, signal: acore.Signal, before: i64, trace: Option<u64>) -> Option<Stored> needs { std.sys.Fs } fails { StoreError } {
+pub fn Reader.previous(mut r: Reader, signal: acore.Signal, before: i64, trace: Option<u64>, floor: i64 = 0) -> Option<Stored> needs { std.sys.Fs } fails { StoreError } {
     if r.empty { return .None }
     let .Some(hash) = trace else { return r.previous_of(signal, before)? }
     let known = r.ahead.fits(signal, before, trace, acore.Want {})
@@ -218,6 +215,7 @@ pub fn Reader.previous(mut r: Reader, signal: acore.Signal, before: i64, trace: 
     let at = if known { r.ahead.looked_to } else { before }
     r.ahead = Ahead { signal: .Some(signal), trace, before, looked_to: at }
     while at > r.filtered_from {
+        if at <= floor { return .None }
         let key: [bsqlite.OwnedVal; 3] = [.Int(at), .Int(signal_code(signal)), .Int(FILTERS_AT_ONCE.to_i64())]
         let rows = try { r.db.query_params(FILTERS, key)? } catch { e => fail StoreError.Sqlite { path: r.path.clone(), error: e } }
         r.looked_at += rows.len()

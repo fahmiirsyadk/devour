@@ -54,7 +54,7 @@ priv fn log_error(m: [u8], record: Part, from: Origin, mut out: Vec<acore.ErrorS
     let said = Said {}
     for a in e.attributes { said.hear(a) }
     let message = if said.message != "" { said.message.clone() } else if e.body.text != "" { e.body.text.clone() } else { e.event.clone() }
-    out.push(acore.ErrorSeen { service: from.service.clone(), environment: from.environment.clone(), source: "log", kind: said.kind.clone(), message, trace_id: e.trace_id.clone(), given: said.given.clone() })
+    out.push(acore.ErrorSeen { service: from.service.clone(), environment: from.environment.clone(), source: "log", kind: said.kind.clone(), message, trace_id: e.trace_id.clone(), span_id: e.span_id.clone(), given: said.given.clone() })
 }
 
 priv fn span_error(m: [u8], record: Part, from: Origin, mut out: Vec<acore.ErrorSeen>) fails { Why } {
@@ -69,21 +69,7 @@ priv fn span_error(m: [u8], record: Part, from: Origin, mut out: Vec<acore.Error
     let e = span_entry(m, record, from, [])?
     let own = Said {}
     for a in e.attributes { own.hear(a) }
-    let thrown: Option<Said> = .None
-    at = record.from
-    while next_part(m, mut at, record.to)? is .Some(p) {
-        if p.number != 11 || p.wire != LENGTH || thrown.is_some() { continue }
-        let name = ""
-        let said = Said {}
-        let inner = p.from
-        while next_part(m, mut inner, p.to)? is .Some(f) {
-            if f.number == 2 { name = text_of(m, f)? }
-            if f.number == 3 && f.wire == LENGTH { said.hear(attribute(m, f)?) }
-        }
-        if name == "exception" { thrown = .Some(said) }
-    }
-    let first = thrown ?? Said {}
-    let kind = if first.kind != "" { first.kind.clone() } else if own.kind != "" { own.kind.clone() } else { e.name.clone() }
-    let message = if first.message != "" { first.message.clone() } else if own.message != "" { own.message.clone() } else { e.status_message.clone() }
-    out.push(acore.ErrorSeen { service: from.service.clone(), environment: from.environment.clone(), source: "span", kind, message, trace_id: e.trace_id.clone(), given: if first.given != "" { first.given.clone() } else { own.given.clone() } })
+    let kind = if own.kind != "" { own.kind.clone() } else { e.name.clone() }
+    let message = if own.message != "" { own.message.clone() } else { e.status_message.clone() }
+    out.push(acore.ErrorSeen { service: from.service.clone(), environment: from.environment.clone(), source: "span", kind, message, trace_id: e.trace_id.clone(), span_id: e.span_id.clone(), given: own.given.clone() })
 }

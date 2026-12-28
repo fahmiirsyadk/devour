@@ -1,0 +1,27 @@
+namespace acore
+
+pub fn order_of(keys: Vec<u64>) -> Vec<u64> {
+    let all: Vec<(u64, u64)> = [(keys[i], i) for i in 0..keys.len()]
+    all.sort()
+    [i for (_, i) in all]
+}
+
+pub fn order_of_words(keys: Vec<str>) -> Vec<u64> {
+    let all: Vec<(str, u64)> = [(keys[i].clone(), i) for i in 0..keys.len()]
+    all.sort()
+    [i for (_, i) in all]
+}
+
+pub fn put_in_order<T>(mut all: Vec<T>, order: Vec<u64>) {
+    let to = Vec.filled<u64>(order.len(), 0u64)
+    for i in 0..order.len() { to[order[i]] = i }
+    for i in 0..to.len() {
+        while to[i] != i {
+            let j = to[i]
+            all.swap(i, j)
+            to.swap(i, j)
+        }
+    }
+}
+
+pub fn last_first(key: u64) -> u64 { std.u64.MAX - key }

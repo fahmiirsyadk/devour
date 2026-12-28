@@ -124,10 +124,9 @@ pub fn why(e: http.ClientError) -> str {
         .Request { kind, .. } => match kind {
             .Timeout { phase } => match phase { .Connect => "timeout while connecting", _ => "timeout" },
             .Dns { .. } => "name not found",
+            .PrivateAddress { .. } => "private address, not allowed in the settings",
             // Only the beginning is looked at, and it is from the client itself.
-            .Connect { detail } => if detail.starts_with("private address") { "private address, not allowed in the settings" }
-                else if detail.starts_with("address family") { "has only an IPv6 address, which is not supported" }
-                else { "no connection" },
+            .Connect { detail } => if detail.starts_with("address family") { "has only an IPv6 address, which is not supported" } else { "no connection" },
             .Tls { kind: tls, .. } => match tls {
                 .Expired => "certificate expired",
                 .HostnameMismatch => "certificate is for another name",

@@ -82,6 +82,12 @@ priv fn number(name: str, text: str) -> u64 fails { BadOption } {
     std.num.parse_u64(text) ?? { fail BadOption { message: "$name $text: not a whole number" } }
 }
 
+priv fn number_in(name: str, text: str, low: u64, high: u64, unit: str = "") -> u64 fails { BadOption } {
+    let n = number(name, text)?
+    if n < low || n > high { fail BadOption { message: "$name $n is outside $low..=$high$unit" } }
+    n
+}
+
 priv fn address_of(text: str) -> std.sys.SocketAddr fails { BadOption } {
     try { std.sys.SocketAddr.parse(text)? } catch { _ => fail BadOption { message: "--listen $text: not an address and port" } }
 }
@@ -119,11 +125,7 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
             // Without the value: it may be a key given by mistake.
             "--ingest-key-hash" => key = .Some(try { aingest.KeyHash.parse(value)? } catch { e => fail BadOption { message: "$name: ${e.message}" } }),
             "--uptime" => uptime = .Some(value),
-            "--retention-days" => {
-                let days = number(name, value)?
-                if days < 1 || days > acore.MAX_RETENTION_DAYS.to_u64() { fail BadOption { message: "$name $days is outside 1..=${acore.MAX_RETENTION_DAYS}" } }
-                retention = .Some(days.to_u32())
-            }
+            "--retention-days" => retention = .Some(number_in(name, value, 1, acore.MAX_RETENTION_DAYS.to_u64())?.to_u32()),
             "--secrets" => match value {
                 "mask" => keep = false,
                 "keep" => keep = true,
@@ -136,53 +138,31 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
             }
             "--sample-traces" => sample_traces = number(name, value)?,
             "--overflow" => overflow = try { acore.OverflowPolicy.parse(value)? } catch { e => fail BadOption { message: "$name: ${e.message()}" } },
-            "--memory" => {
-                let mib = number(name, value)?
-                if mib < 16 || mib > 65_536 { fail BadOption { message: "--memory $mib is outside 16..=65536 MiB" } }
-                wanted = .Some(mib * MIB)
-            }
+            "--memory" => wanted = .Some(number_in(name, value, 16, 65_536, " MiB")? * MIB),
             "--queue" => queue = number(name, value)?,
             "--batch" => batch = number(name, value)?,
             "--max-body" => max_body = number(name, value)?,
             "--max-connections" => connections = number(name, value)?,
             "--client-timeout-ms" => client_ms = number(name, value)?,
             "--threads" => threads = number(name, value)?,
-            "--host-metrics" => {
-                let s = number(name, value)?
-                if s < 5 || s > 300 { fail BadOption { message: "--host-metrics $s is outside 5..=300 seconds" } }
-                host_metrics_s = s
-            }
+            "--host-metrics" => host_metrics_s = number_in(name, value, 5, 300, " seconds")?,
             "--write-timeout-ms" => write_ms = number(name, value)?,
             _ => fail BadOption { message: "unknown option $name" },
         }
     }
     // C15: where clients of OTLP look for HTTP and for gRPC.
     if listen.len() == 0 { listen = ["127.0.0.1:4318", "127.0.0.1:4317"] }
-    let server = try { aingest.ServerConfig.new(address_of(listen[0])?, key, max_body, connections, client_ms)?.with_threads(threads)? } catch {
+    let server = try {
+        let s = aingest.ServerConfig.new(address_of(listen[0])?, key, max_body, connections, client_ms)?.with_threads(threads)?
+        for i in 1..listen.len() { s = s.also_on(address_of(listen[i])?)? }
+        if keep { s = s.keeping_secrets() }
+        for name in secret_names { s = s.with_secret_name(name)? }
+        if min_log_severity > 0 { s = s.with_min_log_severity(min_log_severity)? }
+        if sample_traces != 100 { s = s.with_trace_sample_pct(sample_traces)? }
+        s
+    } catch {
         aingest.BadSetting { message } => fail BadOption { message }
         BadOption { message } => fail BadOption { message }
-    }
-    for i in 1..listen.len() {
-        server = try { server.also_on(address_of(listen[i])?)? } catch {
-            aingest.BadSetting { message } => fail BadOption { message }
-            BadOption { message } => fail BadOption { message }
-        }
-    }
-    if keep { server = server.keeping_secrets() }
-    for name in secret_names {
-        server = try { server.with_secret_name(name)? } catch {
-            aingest.BadSetting { message } => fail BadOption { message }
-        }
-    }
-    if min_log_severity > 0 {
-        server = try { server.with_min_log_severity(min_log_severity)? } catch {
-            aingest.BadSetting { message } => fail BadOption { message }
-        }
-    }
-    if sample_traces != 100 {
-        server = try { server.with_trace_sample_pct(sample_traces)? } catch {
-            aingest.BadSetting { message } => fail BadOption { message }
-        }
     }
     if queue < 1 || queue > acore.MAX_QUEUE_CAPACITY { fail BadOption { message: acore.CapacityOutOfRange { capacity: queue }.message() } }
     if batch < 1 || batch > acore.MAX_BATCH { fail BadOption { message: acore.BatchSizeOutOfRange { batch_max: batch }.message() } }

@@ -1,4 +1,3 @@
-/// Which errors are the same one (SPEC K1, K2, K5). Pure.
 namespace acore
 
 /// A failed span, or a log of level error or higher.
@@ -12,6 +11,7 @@ pub struct ErrorSeen {
     pub kind: str,
     pub message: str,
     pub trace_id: str = "",
+    pub span_id: str = "",
     /// What the application says that it belongs to, or empty.
     pub given: str = "",
 }
@@ -132,7 +132,7 @@ priv fn said_again(ids: Vec<str>, seen: Vec<ErrorSeen>) -> Vec<bool> {
     let out = Vec.filled<bool>(seen.len(), false)
     let keys: Vec<(str, u64)> = []
     for n in 0..seen.len() { if seen[n].trace_id != "" { keys.push(("${ids[n]}${seen[n].trace_id}", n)) } }
-    keys.sort_by { a, b => { let c = a.0.cmp(b.0); if c is .Equal { a.1.cmp(b.1) } else { c } } }
+    keys.sort()
     for i in 1..keys.len() { if keys[i].0 == keys[i - 1].0 { out[keys[i].1] = true } }
     out
 }
@@ -160,4 +160,101 @@ pub fn ErrorTally.add(mut t: ErrorTally, seen: Vec<ErrorSeen>, at: Millis) {
         let n = t.all[i].hours.len()
         if n > 0 && t.all[i].hours[n - 1].0 == hour { t.all[i].hours[n - 1].1 += 1 } else { t.all[i].hours.push((hour, 1)) }
     }
+}
+
+priv const MOST_DEEP: u64 = 256
+priv const MOST_ERRORS: u64 = 500
+priv const MOST_SPANS: u64 = 50
+
+priv fn parent_of(spans: Vec<(str, str)>, id: str) -> Option<str> {
+    let (from, to) = (0u64, spans.len())
+    while from < to {
+        let mid = (from + to) / 2
+        match spans[mid].0.cmp(id) { .Equal => return .Some(spans[mid].1.clone()), .Less => from = mid + 1, .Greater => to = mid }
+    }
+    .None
+}
+
+pub fn passed_on_from(id: str, seen: Vec<ErrorSeen>, spans: Vec<(str, str)>) -> Option<str> {
+    let known = spans.clone()
+    put_in_order(mut known, order_of_words([k.0.clone() for k in known]))
+    let len = std.num.min(seen.len(), MOST_ERRORS)
+    let groups = [seen[i].group() for i in 0..len]
+    let mine: Vec<(str, bool, str)> = []
+    let environment = ""
+    for i in 0..len {
+        if groups[i] != id { continue }
+        let e = seen[i].clone()
+        environment = e.environment.clone()
+        let words = same_words(e.message)
+        if e.span_id != "" && words != "" && mine.len() < MOST_SPANS { mine.push((e.span_id, e.source == "log", words)) }
+    }
+    if mine.is_empty() { return .None }
+    let best: Option<(u64, bool, str)> = .None
+    for i in 0..len {
+        let e = seen[i].clone()
+        if groups[i] == id || e.span_id == "" || e.environment != environment { continue }
+        let words = same_words(e.message)
+        let is_span = e.source != "log"
+        let (under, deep, at) = (false, 0u64, e.span_id.clone())
+        while deep < MOST_DEEP {
+            for m in mine { if m.0 == at && m.2 == words && (deep > 0 || (m.1 && is_span)) { under = true } }
+            let .Some(up) = parent_of(known, at) else { break }
+            if up == "" || up == at { break }
+            deep += 1
+            at = up
+        }
+        if !under || deep == MOST_DEEP { continue }
+        let better = if best is .Some((d, s, g)) { deep > d || (deep == d && ((is_span && !s) || (is_span == s && groups[i].cmp(g) is .Less))) } else { true }
+        if better { best = .Some((deep, is_span, groups[i].clone())) }
+    }
+    if best is .Some((_, _, g)) { .Some(g) } else { .None }
+}
+
+pub struct PassedOn { priv from: Map<str, str> = Map.new<str, str>() }
+
+pub fn PassedOn.new() -> PassedOn { PassedOn {} }
+
+pub fn PassedOn.knows(p: PassedOn, id: str) -> bool { p.from.get_cloned(id).is_some() }
+
+priv fn PassedOn.way(p: PassedOn, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = id.clone()
+    while p.from.get_cloned(at) is .Some(up) { out.push(up.clone()); at = up }
+    out
+}
+
+pub fn PassedOn.learn(mut p: PassedOn, id: str, from: str) {
+    if id == from || p.knows(id) || p.from.len() >= 5_000 || p.way(from).contains(id) { return }
+    p.from.insert(id.clone(), from.clone())
+}
+
+pub struct ErrorLine { pub group: ErrorGroup, pub on: Vec<ErrorGroup> = [] }
+
+pub fn PassedOn.lines(p: PassedOn, groups: Vec<ErrorGroup>) -> Vec<ErrorLine> {
+    let places: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..groups.len() { places.insert(groups[i].id.clone(), i) }
+    let of: Vec<u64> = []
+    for i in 0..groups.len() {
+        let to = i
+        for up in p.way(groups[i].id) { if places.get_cloned(up) is .Some(k) { to = k } }
+        of.push(to)
+    }
+    let on: Vec<Vec<ErrorGroup>> = [[] for _ in 0..groups.len()]
+    for i in 0..groups.len() { if of[i] != i { on[of[i]].push(groups[i].clone()) } }
+    let out: Vec<ErrorLine> = []
+    for i in 0..groups.len() { if of[i] == i { out.push(ErrorLine { group: groups[i].clone(), on: on[i].clone() }) } }
+    sort_lines(mut out)
+    out
+}
+
+pub fn sort_lines(mut all: Vec<ErrorLine>) {
+    put_in_order(mut all, order_of_words([l.group.id.clone() for l in all]))
+    put_in_order(mut all, order_of([last_first(l.last().ms) for l in all]))
+}
+
+pub fn ErrorLine.last(l: ErrorLine) -> Millis {
+    let out = l.group.last
+    for g in l.on { if g.last.ms > out.ms { out = g.last } }
+    out
 }

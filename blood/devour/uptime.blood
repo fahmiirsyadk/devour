@@ -157,6 +157,14 @@ priv fn apart(rows: Vec<CheckRow>) -> (Vec<CheckRow>, Vec<CheckRow>) { ([r.clone
 /// Whether people should look.
 pub fn is_trouble(state: str) -> bool { state == "down" || state == "firing" }
 
+priv fn bad_uptime(msg: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("devour uptime: $msg"); 2 }
+
+priv fn widest_check(rows: Vec<CheckRow>, start: u64) -> u64 {
+    let widest = start
+    for r in rows { let n: u64 = 0; for _ in plain(r.last.check).chars() { n += 1 }; widest = std.num.max(widest, n) }
+    widest
+}
+
 priv fn uptime_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let data_dir = "devour-data"
     let limit: u64 = 10
@@ -173,27 +181,23 @@ priv fn uptime_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sy
         if name == "--pause-all" { pause = .Some(""); continue }
         if name == "--resume-all" { resume = .Some(""); continue }
         let known = name == "--data-dir" || name == "--incidents" || name == "--pause" || name == "--resume" || name == "--for"
-        if !known || i == args.len {
-            std.sys.Stdio.eprintln("devour uptime: ${if known { "$name needs a value" } else { "unknown option $name" }}\nRun `devour uptime --help`.")
-            return 2
-        }
+        if !known || i == args.len { return bad_uptime("${if known { "$name needs a value" } else { "unknown option $name" }}\nRun `devour uptime --help`.") }
         let value = args[i].clone()
         i += 1
         if name == "--data-dir" { data_dir = value; continue }
-        if (name == "--pause" || name == "--resume") && value == "" { std.sys.Stdio.eprintln("devour uptime: $name needs the name of a check or an alert"); return 2 }
+        if (name == "--pause" || name == "--resume") && value == "" { return bad_uptime("$name needs the name of a check or an alert") }
         if name == "--pause" { pause = .Some(value); continue }
         if name == "--resume" { resume = .Some(value); continue }
         if name == "--for" {
             long = length_ms(value)
             if long is .Some(ms) && ms >= SHORTEST_PAUSE_MS && ms <= LONGEST_PAUSE_FOR_MS { continue }
-            std.sys.Stdio.eprintln("devour uptime: --for $value is not a time from 1m to 30d, such as 30m, 2h or 7d")
-            return 2
+            return bad_uptime("--for $value is not a time from 1m to 30d, such as 30m, 2h or 7d")
         }
         limit = std.num.parse_u64(value) ?? 1_001
-        if limit > 1_000 { std.sys.Stdio.eprintln("devour uptime: --incidents $value is outside 0..=1000"); return 2 }
+        if limit > 1_000 { return bad_uptime("--incidents $value is outside 0..=1000") }
     }
-    if pause.is_some() && resume.is_some() { std.sys.Stdio.eprintln("devour uptime: pause and resume do not go together"); return 2 }
-    if pause.is_some() != long.is_some() { std.sys.Stdio.eprintln("devour uptime: ${if long.is_some() { "--for needs --pause or --pause-all" } else { "a pause needs --for, such as --for 2h" }}"); return 2 }
+    if pause.is_some() && resume.is_some() { return bad_uptime("pause and resume do not go together") }
+    if pause.is_some() != long.is_some() { return bad_uptime(if long.is_some() { "--for needs --pause or --pause-all" } else { "a pause needs --for, such as --for 2h" }) }
     if pause.is_some() || resume.is_some() { return try { change_pauses(data_dir, pause, resume, long ?? 0)? } catch { e => { std.sys.Stdio.eprintln("devour uptime: ${e.message()}"); 1 } } }
     try { show_uptime(data_dir, limit, json)? } catch { e => { std.sys.Stdio.eprintln("devour uptime: ${e.message()}"); 1 } }
 }
@@ -256,8 +260,7 @@ priv fn show_uptime(data_dir: str, limit: u64, json: bool) -> u8 needs { std.sys
     let waiting = reader.waiting()?
     let out = std.bytes.Bytes.new()
     let any_down = false
-    let widest: u64 = 5
-    for r in rows { let n: u64 = 0; for _ in plain(r.last.check).chars() { n += 1 }; widest = std.num.max(widest, n) }
+    let widest = widest_check(rows, 5)
     if !rows.is_empty() { out.push_str("${padded("CHECK", widest)}  STATE    24 HOURS  30 DAYS   ANSWER    LAST CHECK\n") }
     for r in rows {
         let l = r.last.clone()
@@ -270,7 +273,7 @@ priv fn show_uptime(data_dir: str, limit: u64, json: bool) -> u8 needs { std.sys
     }
     if !alerts.is_empty() {
         if !rows.is_empty() { out.push_byte(0x0a) }
-        for r in alerts { let n: u64 = 0; for _ in plain(r.last.check).chars() { n += 1 }; widest = std.num.max(widest, n) }
+        widest = widest_check(alerts, widest)
         out.push_str("${padded("ALERT", widest)}  STATE    LAST LOOK\n")
         for r in alerts {
             if is_trouble(r.state) { any_down = true }

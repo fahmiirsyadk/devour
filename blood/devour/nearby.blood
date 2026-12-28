@@ -1,0 +1,221 @@
+namespace devour
+
+priv const BESIDE_NS: u64 = 300_000_000
+pub const AROUND: u64 = 30
+priv const OVERLAP: u64 = 4
+priv const OFTEN_MS: u64 = 3_600_000
+priv const STEP: i64 = 4_096
+priv const OFTEN_PIECES: u64 = 40
+
+pub struct Origin {
+    pub signal: acore.Signal,
+    pub day: acore.Day,
+    pub batch: i64,
+    pub at_ns: u64,
+    pub service: str,
+    pub environment: str,
+    pub severity: u64 = 0,
+    pub pattern: str = "",
+    pub words: bool = false,
+}
+
+pub struct Near {
+    pub rows: Vec<Row> = [],
+    pub here: Option<u64> = .None,
+    pub stopped: bool = false,
+    pub damaged: u64 = 0,
+}
+
+@derive(Copy, std.Eq)
+pub struct Often { pub count: u64, pub within_ms: u64, pub stopped: bool = false, pub damaged: u64 = 0, pub pieces: u64 = 0, pub began: acore.Millis = acore.Millis { ms: 0 }, pub reached: acore.Millis = acore.Millis { ms: 0 }, pub at: Option<(acore.Day, i64)> = .None }
+
+priv fn log_origin(e: aingest.LogEntry) -> Option<Origin> {
+    let .Some((day, batch)) = e.stored else { return .None }
+    .Some(Origin {
+        signal: .Logs, day, batch, at_ns: e.at_ns(), service: e.service.clone(), environment: e.environment.clone(), severity: e.severity, pattern: acore.log_pattern(e.body.text),
+        words: e.body.quoted && e.body.text.contains(" "),
+    })
+}
+
+priv fn span_origin(e: aingest.SpanEntry) -> Option<Origin> {
+    let .Some((day, batch)) = e.stored else { return .None }
+    .Some(Origin { signal: .Traces, day, batch, at_ns: e.start_ns, service: e.service.clone(), environment: e.environment.clone() })
+}
+
+pub fn word_of(pattern: str) -> Option<str> {
+    let sure = acore.MAX_PATTERN_BYTES - "\"<*>\"".len()
+    let best = ""
+    let at: u64 = 0
+    for part in pattern.split("<*>") {
+        for word in part.split(" ") {
+            at += word.len()
+            if word.len() > best.len() && at <= sure && !word.contains("\u{fffd}") { best = word.clone() }
+            at += 1
+        }
+        at += 2
+    }
+    if best == "" { .None } else { .Some(best) }
+}
+
+priv struct Back { priv signal: acore.Signal, priv want: acore.Want, priv until: u64, priv before: i64, priv oldest: i64 = 0, priv late: bool = false, priv sure: bool = false }
+
+priv fn Back.next(mut b: Back, mut reader: astore.Reader) -> Option<astore.Stored> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    if b.before == std.i64.MAX { b.before = reader.newest_id()? + 1 }
+    while b.before > b.oldest + 1 {
+        if !b.sure && std.sys.Clock.now() >= b.until { b.late = true; return .None }
+        b.sure = false
+        let floor = std.num.max(b.oldest, b.before - 1 - STEP)
+        match move reader.previous_with(b.signal, b.before, .None, b.want, floor)? {
+            .Some(batch) => {
+                b.before = batch.id
+                return if batch.id > b.oldest { .Some(move batch) } else { .None }
+            }
+            .None => b.before = floor + 1,
+        }
+    }
+    .None
+}
+
+pub fn count_alike(data_dir: str, of: Origin, now: acore.Millis, within_ns: u64, so_far: Option<Often> = .None) -> Often needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let out = so_far ?? Often { count: 0, within_ms: OFTEN_MS, began: now, reached: now }
+    out.stopped = false
+    out.pieces += 1
+    let since = acore.Millis { ms: out.began.ms.saturating_sub(OFTEN_MS) }
+    let o = ReadOptions { data_dir: data_dir.clone(), since: .Some(since), until: .Some(std.sys.Clock.now() + within_ns) }
+    o.filter = aingest.Filter { service: .Some(of.service.clone()), environment: .Some(of.environment.clone()), severity: of.severity, contains: if of.words { word_of(of.pattern) } else { .None } }
+    for day in days_of(o)? {
+        if out.at is .Some((d, _)) && day.n > d.n { continue }
+        match (try add_alike(mut out, o, of.pattern, day)) {
+            .Ok(_) => ()
+            .Err(e) => if !disappeared(data_dir, day) { fail e }
+        }
+        if out.stopped { break }
+    }
+    out.within_ms = if out.stopped { out.began.ms.saturating_sub(out.reached.ms) } else { OFTEN_MS }
+    out
+}
+
+pub fn Often.goes_on(o: Often) -> bool { o.stopped && o.pieces < OFTEN_PIECES }
+
+priv fn add_alike(mut out: Often, o: ReadOptions, pattern: str, day: acore.Day) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(o.data_dir, day)?
+    defer reader.close()
+    let oldest = if o.since is .Some(t) { reader.before(t)? } else { 0 }
+    let back = Back { signal: .Logs, want: want_of(o.filter), until: o.until ?? 0, before: if out.at is .Some((d, id)) && d == day { id } else { std.i64.MAX }, oldest, sure: out.pieces > 1 }
+    let unpacker = acore.Unpacker.new()
+    while back.next(mut reader)? is .Some(batch) {
+        if is_too_old(batch, o) { break }
+        out.reached.ms = std.num.min(out.reached.ms, batch.received_at.ms)
+        let read = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { out.damaged += 1; continue } }
+        for e in read { if acore.log_pattern(e.body.text) == pattern { out.count += 1 } }
+    }
+    out.stopped = back.late
+    out.at = .Some((day, back.before))
+}
+
+priv enum Entry { Log(aingest.LogEntry), Span(aingest.SpanEntry) }
+
+priv fn Entry.at_ns(e: Entry) -> u64 { match e { .Log(l) => l.at_ns(), .Span(s) => s.start_ns } }
+priv fn Entry.row(e: Entry) -> Row { match e { .Log(l) => log_row(l), .Span(s) => span_row(s) } }
+
+priv struct Pool { priv all: Vec<Entry> = [], priv unpacker: acore.Unpacker, priv damaged: u64 = 0 }
+
+priv fn Pool.take(mut p: Pool, batch: astore.Stored, day: acore.Day, of: Origin, filter: aingest.Filter) -> (u64, u64) {
+    let (later, rest) = (0u64, 0u64)
+    if of.signal is .Logs {
+        let read = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut p.unpacker, batch)?, filter)? } catch { _ => { p.damaged += 1; return (0, 0) } }
+        for i in 0..read.len() { read[i].stored = .Some((day, batch.id)); if read[i].at_ns() > of.at_ns { later += 1 } else { rest += 1 } }
+        for e in move read { p.all.push(.Log(move e)) }
+    } else {
+        let read = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut p.unpacker, batch)?, filter)? } catch { _ => { p.damaged += 1; return (0, 0) } }
+        for i in 0..read.len() { read[i].stored = .Some((day, batch.id)); if read[i].start_ns > of.at_ns { later += 1 } else { rest += 1 } }
+        for e in move read { p.all.push(.Span(move e)) }
+    }
+    (later, rest)
+}
+
+pub fn load_near(data_dir: str, r: Row, of: Origin, within_ns: u64) -> Near needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    match move (try near_in(data_dir, r, of, std.sys.Clock.now() + within_ns)) {
+        .Ok(n) => move n,
+        .Err(e) => { if !disappeared(data_dir, of.day) { fail e }; Near {} }
+    }
+}
+
+priv fn near_in(data_dir: str, r: Row, of: Origin, until: u64) -> Near needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let filter = aingest.Filter { service: .Some(of.service.clone()), environment: .Some(of.environment.clone()) }
+    let pool = Pool { unpacker: acore.Unpacker.new() }
+    let (after, before) = (Side {}, Side {})
+    {
+        let reader = astore.Reader.open(data_dir, of.day)?
+        defer reader.close()
+        if reader.batch_by_id(of.batch)? is .Some(b) { let (later, rest) = pool.take(b, of.day, of, filter); after.found = later; before.found = rest }
+        pool.take_after(mut after, mut reader, of.day, of.batch, of, filter, until)?
+        pool.take_before(mut before, mut reader, of.day, of.batch, of, filter, until)?
+    }
+    for day in astore.stored_days(data_dir)? {
+        let next = day.n == of.day.n + 1
+        if !next && day.n + 1 != of.day.n { continue }
+        let taken = if next { try pool.take_day(mut after, data_dir, day, true, of, filter, until) } else { try pool.take_day(mut before, data_dir, day, false, of, filter, until) }
+        match taken {
+            .Ok(_) => ()
+            .Err(e) => if !disappeared(data_dir, day) { fail e }
+        }
+    }
+    acore.put_in_order(mut pool.all, acore.order_of([e.at_ns() for e in pool.all]))
+    let near = cut_out(pool.all, r, of)
+    near.stopped = (after.late && after.found < AROUND) || (before.late && before.found <= AROUND)
+    near.damaged = pool.damaged
+    near
+}
+
+@derive(Copy)
+priv struct Side { priv found: u64 = 0, priv extra: u64 = 0, priv late: bool = false }
+
+priv fn Pool.take_day(mut p: Pool, mut s: Side, data_dir: str, day: acore.Day, next: bool, of: Origin, filter: aingest.Filter, until: u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(data_dir, day)?
+    defer reader.close()
+    if next { p.take_after(mut s, mut reader, day, 0, of, filter, until)? } else { p.take_before(mut s, mut reader, day, std.i64.MAX, of, filter, until)? }
+}
+
+priv fn Pool.take_after(mut p: Pool, mut s: Side, mut reader: astore.Reader, day: acore.Day, from: i64, of: Origin, filter: aingest.Filter, until: u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let at = from
+    while (s.found < AROUND || s.extra < OVERLAP) && !s.late {
+        if std.sys.Clock.now() >= until { s.late = true; break }
+        if reader.some_unnoted(at)? {
+            let .Some(b) = reader.next(of.signal, at)? else { break }
+            at = b.id
+            if s.found >= AROUND { s.extra += 1 }
+            s.found += p.take(b, day, of, filter).0
+            continue
+        }
+        let notes = reader.notes_after(at)?
+        if notes.is_empty() { break }
+        for n in notes {
+            at = n.id
+            if n.signal != .Some(of.signal) || !acore.may_have(n.tallies, filter.service, filter.environment) { continue }
+            if std.sys.Clock.now() >= until { s.late = true; break }
+            if s.found >= AROUND { s.extra += 1 }
+            if reader.batch_by_id(at)? is .Some(b) { s.found += p.take(b, day, of, filter).0 }
+            if s.found >= AROUND && s.extra >= OVERLAP { break }
+        }
+    }
+}
+
+priv fn Pool.take_before(mut p: Pool, mut s: Side, mut reader: astore.Reader, day: acore.Day, from: i64, of: Origin, filter: aingest.Filter, until: u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let back = Back { signal: of.signal, want: want_of(filter), until, before: from }
+    while s.found <= AROUND || s.extra < OVERLAP {
+        let .Some(b) = back.next(mut reader)? else { break }
+        if s.found > AROUND { s.extra += 1 }
+        s.found += p.take(b, day, of, filter).1
+    }
+    s.late = back.late
+}
+
+priv fn cut_out(all: Vec<Entry>, r: Row, of: Origin) -> Near {
+    let here: Option<u64> = .None
+    for i in 0..all.len() { if all[i].at_ns() == of.at_ns && all[i].row().fields == r.fields { here = .Some(i); break } }
+    let .Some(at) = here else { return Near {} }
+    let from = at.saturating_sub(AROUND)
+    let to = std.num.min(at + 1 + AROUND, all.len())
+    Near { rows: [all[i].row() for i in from..to], here: .Some(at - from) }
+}

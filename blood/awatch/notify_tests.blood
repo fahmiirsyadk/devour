@@ -58,7 +58,7 @@ test "U1 N1: which answers count as up, and as sent" {
 test "U1 U6: every failure has a short reason without the URL" {
     let kinds: Vec<(http.RequestError, str)> = [
         (.Timeout { phase: .Connect }, "timeout while connecting"), (.Timeout { phase: .Header }, "timeout"), (.Dns { host: "s3cret", detail: "s3cret" }, "name not found"),
-        (.Connect { detail: "s3cret" }, "no connection"), (.Connect { detail: "private address 10.0.0.1 for s3cret is not allowed" }, "private address, not allowed in the settings"),
+        (.Connect { detail: "s3cret" }, "no connection"), (.PrivateAddress { host: "s3cret", addr: "10.0.0.1" }, "private address, not allowed in the settings"),
         (.Connect { detail: "address family not supported: s3cret" }, "has only an IPv6 address, which is not supported"), (.Tls { kind: .Handshake, detail: "s3cret" }, "TLS failed (only TLS 1.3 is supported)"), (.Tls { kind: .Expired, detail: "s3cret" }, "certificate expired"), (.Tls { kind: .HostnameMismatch, detail: "" }, "certificate is for another name"),
         (.Tls { kind: .UnknownCa, detail: "" }, "certificate not trusted"), (.Transport { detail: "s3cret" }, "connection broke off"), (.InvalidUrl { detail: "s3cret" }, "bad answer or address"),
     ]

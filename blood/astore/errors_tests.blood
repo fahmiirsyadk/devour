@@ -1,5 +1,7 @@
 namespace astore
 
+priv fn mark_error(dir: str, id: str, mark: Mark, now: acore.Millis) -> bool needs { std.sys.Fs } fails { StoreError } { mark_errors(dir, [id.clone()], mark, now)?.is_some() }
+
 priv fn errors_of(texts: [str], at: u64) -> Vec<acore.ErrorDelta> {
     let t = acore.ErrorTally.new()
     for x in texts { t.add([acore.ErrorSeen { service: "pay", source: "span", kind: "T", message: x.clone(), trace_id: "t$at" }], ms(at)) }
@@ -68,4 +70,125 @@ test "K4: only the last seen groups stay" {
         assert all.len() == MAX_GROUPS && all[MAX_GROUPS - 1].last.ms == 2_000
         assert as_int(read(mut s.db, s.path, "SELECT count(*) FROM error_hour")?) == MAX_GROUPS.to_i64()
     }
+}
+
+test "T25: how many by hour are those of each group, and only of groups that were seen since" {
+    provide { std.sys.Host } {
+        for seed in 0u64..4 {
+            let tmp = std.r#test.TempDir.with_prefix("devour-errors")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let r = std.rand.seeded(seed)
+            let hour: u64 = 3_600_000
+            let s = ErrorStore.open(tmp.path())?
+            defer s.close()
+            let at: u64 = 1_000 * hour
+            for _ in 0u64..60 {
+                at += r.below(2 * hour)
+                s.add(errors_of([["a", "b", "c", "d"][r.below(4)].clone()], at), [], ms(at))?
+            }
+            let .Some(reader) = move ErrorReader.open(tmp.path())? else { std.test.fail_msg("no file"); return }
+            defer reader.close()
+            for back in [3u64, 24, 40] {
+                let (since, from) = (ms(at - back * hour), at / hour - 23)
+                let want: Vec<(str, u64, u64)> = []
+                let ids = [g.id.clone() for g in reader.groups(since, .None)?]
+                ids.sort()
+                for id in ids { for (h, n) in reader.hours(id, from)? { want.push((id.clone(), h, n)) } }
+                let got = reader.by_hour(since, from)?
+                if got != want || got.is_empty() { std.test.fail_msg("seed $seed: $got, and not $want"); return }
+            }
+        }
+    }
+}
+
+priv fn states(dir: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let r = match move ErrorReader.open(dir)? { .Some(r) => move r, .None => return "no file" }
+    defer r.close()
+    let all = ["${g.message} ${g.state(ms(0))}" for g in r.groups(ms(0), .None)?]
+    all.sort()
+    let out = ""
+    for x in all { out.push("$x, ") }
+    out
+}
+
+priv fn ids_of(texts: [str]) -> Vec<str> { [d.id.clone() for d in errors_of(texts, 1)] }
+
+test "K5 T26: a line is marked whole or not at all, and undo gives each group back what it had, but never over somebody else's mark" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-marks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        assert mark_errors(dir, ids_of(["a"]), .Resolved, ms(1))? is .None && !std.sys.Fs.exists(std.path.join(dir, ERRORS_FILE))?
+        let s = ErrorStore.open(dir)?
+        defer s.close()
+        s.add(errors_of(["a", "b", "c"], 100), [], ms(100))?
+        assert mark_error(dir, ids_of(["b"])[0], .Ignored, ms(150))?
+        assert mark_error(dir, ids_of(["c"])[0], .Resolved, ms(150))?
+        s.add(errors_of(["c"], 160), [], ms(160))?
+        assert states(dir)? == "a new, b ignored, c back, "
+        assert mark_errors(dir, ids_of(["a", "gone", "c"]), .Resolved, ms(200))? is .None && states(dir)? == "a new, b ignored, c back, "
+        let .Some(done) = mark_errors(dir, ids_of(["a", "b", "c"]), .Resolved, ms(200))? else { std.test.fail_msg("nothing was marked"); return }
+        assert states(dir)? == "a resolved, b resolved, c resolved, "
+        s.add(errors_of(["a"], 210), [], ms(210))?
+        assert states(dir)? == "a back, b resolved, c resolved, "
+        assert unmark_errors(dir, done)? && states(dir)? == "a new, b ignored, c back, "
+        let .Some(again) = mark_errors(dir, ids_of(["a", "c"]), .Ignored, ms(300))? else { std.test.fail_msg("nothing was marked"); return }
+        assert mark_error(dir, ids_of(["c"])[0], .Resolved, ms(310))?
+        assert !unmark_errors(dir, again)? && states(dir)? == "a ignored, b ignored, c resolved, "
+    }
+}
+
+test "D1 T26: a mark gives up after a second while somebody else writes, and nothing is marked" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-marks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = ErrorStore.open(tmp.path())?
+        defer s.close()
+        s.add(errors_of(["a", "b"], 100), [], ms(100))?
+        run_sql(mut s.db, s.path, "BEGIN IMMEDIATE")?
+        let start = std.sys.Clock.now()
+        assert (try mark_errors(tmp.path(), ids_of(["a", "b"]), .Resolved, ms(200))) is .Err(_)
+        let waited = (std.sys.Clock.now() - start).to_i64()
+        assert waited >= BUSY_TIMEOUT_NS / 2 && waited < BUSY_TIMEOUT_NS * 5
+        run_sql(mut s.db, s.path, "ROLLBACK")?
+        assert states(tmp.path())? == "a new, b new, " && mark_errors(tmp.path(), ids_of(["a", "b"]), .Resolved, ms(200))?.is_some()
+    }
+}
+
+priv fn two_groups(dir: str) needs { std.sys.Fs } fails { StoreError } {
+    let s = ErrorStore.open(dir)?
+    defer s.close()
+    s.add(errors_of(["a", "b"], 100), [], ms(100))?
+}
+
+test "S2 T26: power loss at every step of a mark leaves all groups marked or none, and all once it was said" {
+    let steps: u64 = 0
+    let cut: u64 = 1
+    let (kept, lost) = (0u64, 0u64)
+    loop {
+        let hit = true
+        for before in [true, false] {
+            for seed in 0u64..CRASH_SEEDS {
+                provide { std.sim.SimDisk() } {
+                    provide { std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live } {
+                        std.sys.Fs.create_dir("/data")?
+                        two_groups("/data")?
+                        let _ = std.sim.Disk.run(.Cut { at: cut, before })?
+                        let told = (try mark_errors("/data", ids_of(["a", "b"]), .Resolved, ms(200))) is .Ok(.Some(_))
+                        if std.sim.Disk.run(.CutState)? is .Cut { hit: h, .. } { hit = h }
+                        let _ = std.sim.Disk.run(.CutCrash { seed })?
+                        let now = states("/data")?
+                        if now == "a resolved, b resolved, " { kept += 1 } else {
+                            lost += 1
+                            if told || (now != "a new, b new, " && now != "" && now != "no file") { std.test.fail_msg("cut $cut before $before seed $seed told $told: $now") }
+                        }
+                    }
+                }
+            }
+        }
+        if !hit { break }
+        steps += 1
+        cut += 1
+    }
+    assert steps > 3 && kept > 0 && lost > 0
 }

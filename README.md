@@ -29,7 +29,7 @@ devour tui
 ```
 
 <details>
-<summary>Or build from source (Linux x86-64, Blood 0.0.23)</summary>
+<summary>Or build from source (Linux x86-64, Blood 0.0.25)</summary>
 
 ```bash
 cd blood

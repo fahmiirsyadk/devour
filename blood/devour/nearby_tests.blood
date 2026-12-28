@@ -1,0 +1,264 @@
+namespace devour.tests
+
+priv struct Sent { priv batch: u64, priv got_ms: u64, priv at_ns: u64, priv service: str, priv severity: u64, priv text: str, priv log: bool }
+
+priv const NOON: u64 = 100 * DAY + DAY / 2
+
+priv fn sent_batch(service: str, log: bool, got_ms: u64, all: Vec<Sent>, noted: bool) -> acore.Batch {
+    let items = ""
+    for x in all {
+        if items != "" { items.push(",") }
+        if log { items.push("{\"timeUnixNano\":\"${x.at_ns}\",\"severityNumber\":${x.severity},\"body\":{\"stringValue\":\"${x.text}\"}}") }
+        else { items.push("{\"traceId\":\"$T\",\"spanId\":\"00000000000000aa\",\"name\":\"${x.text}\",\"startTimeUnixNano\":\"${x.at_ns}\",\"endTimeUnixNano\":\"${x.at_ns + 5}\"}") }
+    }
+    let b = stored(got_ms, if log { .Logs } else { .Traces }, if log { group(service, "Logs", "logRecords", items) } else { group(service, "Spans", "spans", items) })
+    if noted { b.note = aingest.note_of(b.signal, .Json, b.body) }
+    b
+}
+
+priv fn some_sent(mut r: std.rand.Rng, batches: u64, old: u64, middle: u64 = NOON) -> (Vec<acore.Batch>, Vec<Sent>) {
+    let (out, all): (Vec<acore.Batch>, Vec<Sent>) = ([], [])
+    let now = middle - 5_400_000
+    for b in 0..batches {
+        now += r.below(2 * 5_400_000 / batches)
+        let service = ["pay", "shop", "mail"][if r.below(6) == 0 { 0 } else { 1 + r.below(2) }].clone()
+        let log = r.below(4) != 0
+        let mine: Vec<Sent> = []
+        for i in 0..1 + r.below(12) {
+            let text = match r.below(4) { 0 => "order ${r.below(900)} paid", 1 => "bank is slow", 2 => "payment failed", _ => "payment of ${r.below(9)} EUR failed" }
+            mine.push(Sent { batch: b, got_ms: now, at_ns: (now - r.below(20_000)) * 1_000_000 + b * 100 + i, service: service.clone(), severity: [9u64, 13, 17][r.below(3)], text, log })
+        }
+        out.push(sent_batch(service, log, now, mine, b >= old))
+        for x in move mine { all.push(move x) }
+    }
+    (out, all)
+}
+
+priv fn read_list(dir: str, spans: bool) -> devour.Tui needs { std.sys.Fs, std.sys.Clock } {
+    let t = devour.Tui.new(140, 40)
+    if spans { press(mut t, "2") }
+    let looked = devour.Looked {}
+    let _ = devour.refresh(mut t, dir, mut looked, true)
+    t
+}
+
+test "T22 T23: what is around an entry, and how often it came, is what a look at everything that was sent says" {
+    provide { std.sys.Host } {
+        let (full, edge, some, none, spans, plain, noted, crossed, resumed) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        for seed in 0u64..10 {
+            let tmp = std.r#test.TempDir.with_prefix("devour-near")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let r = std.rand.seeded(seed)
+            let len = 40 + seed * 12
+            let old = match seed % 3 { 0 => 0, 1 => len, _ => len / 2 }
+            let middle = if seed % 2 == 0 { NOON } else { 101 * DAY + r.below(3_600_000) }
+            let (batches, all) = some_sent(mut r, len, old, middle)
+            for day in [100u64, 101] { store_it(tmp.path(), [b.clone() for b in batches if b.received_at.ms / DAY == day])? }
+            for of_spans in [false, true] {
+                let t = read_list(tmp.path(), of_spans)
+                for _ in 0u64..12 {
+                    let row = t.rows[r.below(t.rows.len())].clone()
+                    let .Some(of) = row.origin.clone() else { std.test.fail_msg("seed $seed: a row does not know where it is stored"); return }
+                    let same: Vec<Sent> = [x.clone() for x in all if x.log != of_spans && x.service == row.service]
+                    same.sort_by { a, b => a.at_ns.cmp(b.at_ns) }
+                    let at: u64 = 0
+                    for i in 0..same.len() { if same[i].at_ns == row.at_ns { at = i } }
+                    let want = [x.at_ns for x in same[at.saturating_sub(devour.AROUND)..std.num.min(same.len(), at + devour.AROUND + 1)]]
+                    let near = devour.load_near(tmp.path(), row, of, 60_000_000_000)?
+                    let got = [x.at_ns for x in near.rows]
+                    if got != want || near.here != .Some(std.num.min(at, devour.AROUND)) || near.stopped { std.test.fail_msg("seed $seed: around ${row.text} of ${row.service} are $got, and not $want"); return }
+                    if same[at.saturating_sub(devour.AROUND)].got_ms / DAY != same[std.num.min(same.len() - 1, at + devour.AROUND)].got_ms / DAY { crossed += 1 }
+                    if want.len() == 2 * devour.AROUND + 1 { full += 1 } else { edge += 1 }
+                    if of.batch <= old.to_i64() { plain += 1 } else { noted += 1 }
+                    if of_spans { spans += 1; assert of.pattern == ""; continue }
+                    let now = middle + r.below(3_600_000)
+                    let kind = kind_of(row.text)
+                    let n: u64 = 0
+                    for x in all { if x.log && x.service == row.service && x.severity >= of.severity && kind_of(x.text) == kind && x.got_ms + 3_600_000 >= now { n += 1 } }
+                    let often = devour.count_alike(tmp.path(), of, acore.Millis { ms: now }, 60_000_000_000)?
+                    let so_far: Option<devour.Often> = .None
+                    let idle = r.below(2) == 0
+                    for _ in 0u64..1_000 {
+                        let o = devour.count_alike(tmp.path(), of, acore.Millis { ms: now }, if idle { 0 } else { r.below(400_000) }, so_far)?
+                        so_far = .Some(o)
+                        if !o.stopped { break }
+                    }
+                    let .Some(whole) = so_far else { return }
+                    if whole.count != n || whole.stopped || whole.within_ms != 3_600_000 { std.test.fail_msg("seed $seed: ${row.text} came ${whole.count} times in ${whole.pieces} pieces, and not $n"); return }
+                    if whole.pieces > 1 { resumed += 1 }
+                    if said(often) != (n, 3_600_000u64, false) { std.test.fail_msg("seed $seed: ${row.text} of ${row.service} came ${often.count} times, and not $n"); return }
+                    if n > 0 { some += 1 } else { none += 1 }
+                }
+            }
+        }
+        assert full > 10 && edge > 10 && some > 10 && none > 3 && spans > 50 && plain > 20 && noted > 50 && crossed > 20 && resumed > 5
+    }
+}
+
+priv fn said(o: devour.Often) -> (u64, u64, bool) { (o.count, o.within_ms, o.stopped) }
+
+priv fn kind_of(text: str) -> u64 { if text.starts_with("order") { 0 } else if text.starts_with("bank") { 1 } else if text == "payment failed" { 2 } else { 3 } }
+
+test "T24: without time left the readings end at once, and do not give a part as the whole" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-near")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = std.rand.seeded(3)
+        store_it(tmp.path(), some_sent(mut r, 60, 0).0)?
+        let row = read_list(tmp.path(), false).rows[5].clone()
+        let of = row.origin.clone() ?? { std.test.fail_msg("no origin"); return }
+        assert said(devour.count_alike(tmp.path(), of, acore.Millis { ms: NOON }, 0)?) == (0u64, 0u64, true)
+        assert devour.load_near(tmp.path(), row, of, 0)?.stopped
+        for i in 0u64..3 { store_it(tmp.path(), [stored(NOON - 1_000 - i, .Logs, "{\"resourceLogs\":[{\"resource\":{},\"scopeLogs\":7}]}")])? }
+        let often = devour.count_alike(tmp.path(), of, acore.Millis { ms: NOON }, 1_000_000_000)?
+        assert often.damaged == 3 && !often.stopped && often.count > 0
+        for f in std.sys.Fs.list(tmp.path())? { std.sys.Fs.remove(std.path.join(tmp.path(), f.name))? }
+        assert devour.load_near(tmp.path(), row, of, 1_000_000_000)?.rows.is_empty()
+    }
+}
+
+priv fn one_error(at: u64, service: str) -> acore.Batch {
+    sent_batch(service, true, at, [Sent { batch: 0, got_ms: at, at_ns: at * 1_000_000, service: service.clone(), severity: 17, text: "payment failed", log: true }], true)
+}
+
+test "T24: many batches of which none fits do not hide what comes after them, and the time is looked at between them" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-near")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let all: Vec<acore.Batch> = [one_error(NOON, "pay")]
+        for i in 1u64..9_000 { all.push(one_error(NOON + i, "shop")) }
+        all.push(one_error(NOON + 9_000, "pay"))
+        store_it(tmp.path(), all)?
+        let t = read_list(tmp.path(), false)
+        let row = t.rows[t.rows.len() - 1].clone()
+        let of = row.origin.clone() ?? { std.test.fail_msg("no origin"); return }
+        let near = devour.load_near(tmp.path(), row, of, 60_000_000_000)?
+        assert [x.at_ns / 1_000_000 for x in near.rows] == [NOON, NOON + 9_000] && near.here == .Some(1)
+        let first = near.rows[0].clone()
+        let from = first.origin.clone() ?? { std.test.fail_msg("no origin"); return }
+        assert devour.load_near(tmp.path(), first, from, 60_000_000_000)?.rows.len() == 2
+        assert said(devour.count_alike(tmp.path(), of, acore.Millis { ms: NOON + 9_000 }, 60_000_000_000)?) == (2u64, 3_600_000u64, false)
+        assert devour.count_alike(tmp.path(), of, acore.Millis { ms: NOON + 3_600_000 + 5_000 }, 60_000_000_000)?.count == 1
+    }
+}
+
+test "T22: the word that is looked for is in every text with the pattern" {
+    let r = std.rand.seeded(7)
+    let parts = ["payment", "42", "\"a b\"", "'x'", "é", "€uro", "user=7", "10.0.0.1", "a/b/c", "<*>", "\t", "  ", "failed", "deadbeef01", "\"open", "\n", "x".repeat(190), "é".repeat(120)]
+    let with_word: u64 = 0
+    for _ in 0u64..4_000 {
+        let text = ""
+        for _ in 0..1 + r.below(6) { text.push(parts[r.below(parts.len())]); if r.below(3) != 0 { text.push(" ") } }
+        if devour.word_of(acore.log_pattern(text)) is .Some(word) {
+            with_word += 1
+            if !text.contains(word) { std.test.fail_msg("seed 7: `$word` is not in `$text`"); return }
+        }
+    }
+    assert with_word > 2_000
+    assert devour.word_of("order <*> paid") == .Some("order") && devour.word_of("<*>") is .None && devour.word_of("") is .None
+}
+
+test "T22: how long ago" {
+    let now = acore.Millis { ms: 10 * DAY }
+    for (ago_ms, text) in [(0u64, "just now"), (59_999, "just now"), (60_000, "1 minute ago"), (3_599_999, "59 minutes ago"), (3_600_000, "1 hour ago"), (DAY - 1, "23 hours ago"), (DAY, "1 day ago"), (3 * DAY, "3 days ago")] {
+        assert devour.ago_text((now.ms - ago_ms) * 1_000_000, now) == text
+    }
+    assert devour.ago_text((now.ms + 30_000) * 1_000_000, now) == "just now" && devour.ago_text((now.ms + 120_000) * 1_000_000, now) == "2 minutes ahead of this clock"
+}
+
+priv fn a_stored(batch: i64, at_ms: u64, severity: u64, text: str, trace: str, attributes: Vec<(str, str)>) -> aingest.LogEntry {
+    aingest.LogEntry {
+        time_ns: at_ms * 1_000_000, severity, service: "pay", trace_id: trace.clone(), body: aingest.AttributeValue { text: text.clone(), quoted: true }, stored: .Some((acore.day_of(acore.Millis { ms: at_ms }), batch)),
+        attributes: [aingest.Attribute { key: k.clone(), value: aingest.AttributeValue { text: v.clone(), quoted: true } } for (k, v) in attributes],
+    }
+}
+
+priv fn head_of(s: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for y in 3..s.len() { if s[y].trim() == "" { break }; out.push(s[y].trim().clone()) }
+    out
+}
+
+test "T22 T24: the lines about an entry come one by one, and nothing moves meanwhile" {
+    let e = a_stored(7, NOON, 17, "payment failed", T, [("order", "7"), ("exception.type", "BankTimeout"), ("exception.message", "no answer"), ("stack", "a\nb")])
+    let t = devour.Tui.new(140, 40)
+    t.show_rows([devour.log_row(e)])
+    assert !t.tell_time(acore.Millis { ms: NOON + 185_000 })
+    enter(mut t)
+    let s = screen(mut t, 140, 40)
+    assert s[3].trim() == "ERROR in pay, 3 minutes ago" && s[4].trim() == "BankTimeout: no answer" && s[5].trim() == "" && s[6].trim() == "" && s[7].trim() == ""
+    let fields = [left_of(l) for l in s[8..38]]
+    let names: Vec<str> = []
+    for l in fields { let name = l.replace("▎", " ").trim().clone(); if name != "" { names.push(name[0..name.find(" ") ?? name.len()].clone()) } }
+    assert names == ["message", "exception.type", "exception.message", "time", "level", "service", "order", "stack", "b", "trace"]
+    assert t.wanted_trace() == .Some(T)
+    t.show_beside(T, .Some(a_trace()), "")
+    assert t.wanted_trace().is_none() && screen(mut t, 140, 40)[5].trim() == "It began in charge card (pay)"
+    let .Some((row, of)) = t.wanted_near() else { std.test.fail_msg("nothing around it is asked for"); return }
+    assert of.batch == 7 && of.pattern == "payment failed" && of.words
+    let slow = devour.log_row(a_stored(6, NOON - 20, 13, "bank is slow", "", []))
+    t.show_near(row, of, devour.Near { rows: [slow, row.clone()], here: .Some(1), stopped: false }, "")
+    assert t.wanted_near().is_none() && has(screen(mut t, 140, 40), "Before and after in pay") && has(screen(mut t, 140, 40), "bank is slow")
+    let .Some(like) = t.wanted_often() else { std.test.fail_msg("no count is asked for"); return }
+    t.show_often(like, .Some(devour.Often { count: 12, within_ms: 3_600_000, stopped: false }), "")
+    let s = screen(mut t, 140, 40)
+    assert t.wanted_often().is_none() && head_of(s) == ["ERROR in pay, 3 minutes ago", "BankTimeout: no answer", "It began in charge card (pay)", "This message came 12 times in the last hour"]
+    assert [left_of(l) for l in s[8..38]] == fields
+    assert !t.tell_time(acore.Millis { ms: NOON + 239_999 }) && t.tell_time(acore.Millis { ms: NOON + 240_000 }) && screen(mut t, 140, 40)[3].trim() == "ERROR in pay, 4 minutes ago"
+    let _ = t.on_key(terminal.KEY_ESCAPE, false)
+    enter(mut t)
+    assert t.wanted_trace().is_some() && t.wanted_near().is_some() && t.wanted_often().is_some()
+    t.show_beside(T, .None, "disk I/O error")
+    t.show_near(row, of, devour.Near {}, "disk I/O error")
+    t.show_often(like, .None, "disk I/O error")
+    let s = screen(mut t, 140, 40)
+    assert s[5].contains("Its trace cannot be read: disk I/O error") && s[6].contains("Logs like it cannot be counted: disk I/O error") && right_of(s[12]).contains("cannot read: disk I/O error") && [left_of(l) for l in s[8..38]] == fields
+    assert t.wanted_trace().is_none() && t.wanted_near().is_none() && t.wanted_often().is_none()
+    t.resize(140, 19)
+    assert t.wanted_trace().is_none() && t.wanted_near().is_none() && t.wanted_often().is_none() && screen(mut t, 140, 19)[3].contains("message")
+    t.resize(80, 24)
+    enter(mut t)
+    assert head_of(screen(mut t, 80, 24)).len() == 4 && t.wanted_near().is_none()
+}
+
+test "T22: a part of the hour is never given as all of it, and like and equal are not the same" {
+    let t = devour.Tui.new(140, 40)
+    let e = a_stored(7, NOON, 9, "order 41 paid", "", [])
+    t.show_rows([devour.log_row(e)])
+    enter(mut t)
+    let .Some(of) = t.wanted_often() else { std.test.fail_msg("no count is asked for"); return }
+    for (count, within_ms, stopped, text) in [
+        (80u64, 240_500u64, true, "Messages like this one came 80 times in the last 4 minutes, and older ones are being counted"), (0, 0, true, "Counting how often this message came"),
+        (0u64, 3_600_000u64, false, "Messages like this one did not come in the last hour"), (1, 3_600_000, false, "Messages like this one came once in the last hour"),
+        (80, 240_500, true, "Messages like this one came 80 times in the last 4 minutes, and older ones were not counted"), (80, 90_000, true, "Messages like this one came 80 times in the last 90 seconds, and older ones were not counted"),
+        (0, 0, true, "There was no time to count how often this message came"),
+    ] {
+        t.show_often(of, .Some(devour.Often { count, within_ms, stopped, pieces: if text.contains("ounting") || text.contains("being") { 1 } else { 1_000 } }), "")
+        assert t.wanted_often().is_some() == (stopped && (text.contains("ounting") || text.contains("being")))
+        assert head_of(screen(mut t, 140, 40)) == ["INFO in pay", text.clone()]
+    }
+    t.show_often(of, .Some(devour.Often { count: 1, within_ms: 3_600_000, damaged: 2 }), "")
+    assert screen(mut t, 140, 40)[4].trim() == "Messages like this one came once in the last hour, not counting stored data that is damaged"
+}
+
+test "T22 T23: spans, groups of errors, and an entry that is the beginning of it" {
+    let t = devour.Tui.new(140, 40)
+    t.show_rows([devour.span_row(a_span("22", "11", "charge card", 1_052, 512, 2))])
+    enter(mut t)
+    t.show_beside(T, .Some(a_trace()), "")
+    assert head_of(screen(mut t, 140, 40)) == ["FAILED in pay after 512 ms", "It began here: nothing that it called failed in its trace"] && t.wanted_often().is_none()
+    let healthy = devour.whole_trace(T, [a_span("11", "", "GET /", 1_000, 640, 0)], [], false)
+    t.show_beside(T, .Some(healthy), "")
+    assert screen(mut t, 140, 40)[4].trim() == "No request failed in its trace"
+    t.show_beside(T, .Some(devour.whole_trace(T, [a_span("11", "", "GET /", 1_000, 640, 0)], [], true)), "")
+    assert screen(mut t, 140, 40)[4].trim() == "No request failed in the part of its trace that was read"
+    t.show_beside(T, .Some(devour.whole_trace(T, [], [], false)), "")
+    assert screen(mut t, 140, 40)[4].trim() == "Nothing of its trace is stored any more"
+    let g = acore.ErrorGroup { id: "ab12", service: "pay", kind: "BankTimeout", message: "no answer", source: "log", count: 3, total: 9, first: acore.Millis { ms: NOON - 9_000 }, last: acore.Millis { ms: NOON } }
+    press(mut t, "6")
+    t.show_rows([devour.error_row(acore.ErrorLine { group: g }, acore.Millis { ms: NOON - 60_000 }, Vec.filled<u64>(devour.HOURS, 2u64))])
+    let _ = t.tell_time(acore.Millis { ms: NOON + 7_200_000 })
+    enter(mut t)
+    let s = screen(mut t, 140, 40)
+    assert head_of(s) == ["new in pay, last seen 2 hours ago", "It came 48 times in the last 24 hours"] && has(s, "Every hour") && !has(s, "Before and after")
+}

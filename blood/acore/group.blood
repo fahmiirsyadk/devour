@@ -62,6 +62,6 @@ pub fn GroupBook.add_all(mut b: GroupBook, kind: str, name: str, took: Vec<u64>,
 /// Those that took the most time in all first.
 pub fn GroupBook.groups(b: GroupBook) -> Vec<Group> {
     let out = b.all.clone()
-    out.sort_by { x, y => y.took_ns.cmp(x.took_ns) }
+    put_in_order(mut out, order_of([last_first(g.took_ns) for g in out]))
     out
 }

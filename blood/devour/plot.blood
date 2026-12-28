@@ -1,0 +1,96 @@
+namespace devour
+
+struct Curve { points: Vec<Option<f64>>, ink: Ink }
+
+struct Paper { w: u64, h: u64, priv dots: Vec<u32>, priv inks: Vec<Ink> }
+
+fn Paper.new(cols: u64, rows: u64) -> Paper {
+    Paper { w: cols * 2, h: rows * 4, dots: Vec.filled<u32>(cols * rows, 0u32), inks: [Ink.Soft for _ in 0..cols * rows] }
+}
+
+fn Paper.stroke(mut p: Paper, from: (f64, f64), to: (f64, f64), ink: Ink) {
+    let far = std.num.max(distance(from.0, to.0), distance(from.1, to.1))
+    for i in 0..=far {
+        let k = i.to_f64() / far.to_f64()
+        let x = std.num.min((from.0 + (to.0 - from.0) * k + 0.5).to_u64(), p.w - 1)
+        let y = std.num.min((from.1 + (to.1 - from.1) * k + 0.5).to_u64(), p.h - 1)
+        let cell = y / 4 * (p.w / 2) + x / 2
+        p.dots[cell] = p.dots[cell] | dot(x % 2, y % 4)
+        p.inks[cell] = ink
+    }
+}
+
+fn Paper.paint(p: Paper, mut g: terminal.Grid, x: u64, y: u64) {
+    let cols = p.w / 2
+    for i in 0..p.dots.len() { if p.dots[i] != 0 { terminal.put_char(mut g, x + i % cols, y + i / cols, std.text.Char(0x2800 + p.dots[i]), style(p.inks[i], false)) } }
+}
+
+fn put_curves(mut g: terminal.Grid, x: u64, y: u64, cols: u64, rows: u64, curves: Vec<Curve>) {
+    if cols == 0 || rows == 0 { return }
+    let p = Paper.new(cols, rows)
+    for c in curves {
+        let part = p.w.to_f64() / std.num.max(c.points.len(), 1).to_f64()
+        let last: Option<(f64, f64)> = .None
+        for i in 0..c.points.len() {
+            let .Some(v) = c.points[i] else { last = .None; continue }
+            let at = ((i.to_f64() + 0.5) * part, (1.0 - v) * (p.h - 1).to_f64())
+            p.stroke(last ?? ((i.to_f64() * part), at.1), at, c.ink)
+            if i + 1 == c.points.len() || c.points[i + 1].is_none() { p.stroke(at, ((i + 1).to_f64() * part, at.1), c.ink) }
+            last = .Some(at)
+        }
+    }
+    p.paint(mut g, x, y)
+}
+
+fn put_y_linear(mut g: terminal.Grid, x: u64, y: u64, end: u64, lines: u64, top: f64, half: bool) {
+    put(mut g, x, y, end, short_number(top), style(.Soft, false))
+    if half && lines % 2 == 1 && lines >= 5 { put(mut g, x, y + lines / 2, end, short_number(top / 2.0), style(.Soft, false)) }
+    put(mut g, x, y + lines - 1, end, "0", style(.Soft, false))
+}
+
+fn put_x_labels(mut g: terminal.Grid, x: u64, y: u64, cols: u64, left_text: str, mid_text: str, right_text: str) {
+    put(mut g, x, y, x + cols, left_text, style(.Soft, false))
+    if cols >= 36 { put(mut g, x + cols / 2 - 4, y, x + cols, mid_text, style(.Soft, false)) }
+    right(mut g, x + cols, y, right_text, style(.Soft, false))
+}
+
+fn line_at(v: f64, rows: u64) -> u64 { std.num.min(((1.0 - v) * (rows * 4 - 1).to_f64() + 0.5).to_u64() / 4, rows - 1) }
+
+fn put_ends(mut g: terminal.Grid, x: u64, y: u64, end: u64, rows: u64, ends: Vec<(u64, str, Ink)>) {
+    let n = std.num.min(ends.len(), rows)
+    let lines = [ends[i].0 for i in 0..n]
+    for i in 1..std.num.max(n, 1) { lines[i] = std.num.max(lines[i], lines[i - 1] + 1) }
+    for i in 0..n {
+        let line = std.num.min(lines[n - 1 - i], rows - 1 - i)
+        if i > 0 { line = std.num.min(line, lines[n - i] - 1) }
+        lines[n - 1 - i] = line
+    }
+    for i in 0..n { put(mut g, x, y + lines[i], end, ends[i].1, style(ends[i].2, false)) }
+}
+
+pub fn round_up(v: f64) -> f64 {
+    if !(v > 0.0) { return 1.0 }
+    let unit: f64 = 1.0
+    while unit * 10.0 <= v { unit = unit * 10.0 }
+    while unit > v { unit = unit / 10.0 }
+    for k in [1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0] { if unit * k >= v { return unit * k } }
+    unit * 10.0
+}
+
+pub fn log10_of(v: f64) -> f64 {
+    if !(v > 0.0) { return 0.0 }
+    let (x, out, part) = (v, 0.0f64, 0.5f64)
+    while x >= 10.0 { x = x / 10.0; out += 1.0 }
+    while x < 1.0 { x = x * 10.0; out -= 1.0 }
+    for _ in 0..12 {
+        x = x * x
+        if x >= 10.0 { x = x / 10.0; out += part }
+        part = part / 2.0
+    }
+    out
+}
+
+pub fn decade_text(k: u64) -> str {
+    let n = ["1", "10", "100"][k % 3]
+    if k < 3 { "$n ns" } else if k < 6 { "$n us" } else if k < 9 { "$n ms" } else { "$n${"000".repeat((k - 9) / 3)} s" }
+}

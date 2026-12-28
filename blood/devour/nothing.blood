@@ -1,0 +1,38 @@
+namespace devour
+
+priv fn time_shown(s: Services) -> str {
+    let gap = s.until.ms.saturating_sub(s.since.ms)
+    let name = RANGES[1].0.clone()
+    for (word, ms) in RANGES { if ms > 0 && gap >= ms - ms / 10 { name = word.clone() } }
+    name
+}
+
+priv fn begins_text(s: Services) -> str {
+    let minutes = (s.slot_ms() + 30_000) / 60_000
+    if minutes < 2 { "The chart begins in a moment." } else { "The chart begins within $minutes minutes." }
+}
+
+priv fn put_empty(mut g: terminal.Grid, x: u64, y: u64, end: u64, s: Services, what: str, found: u64) {
+    if found > 0 { put(mut g, x, y, end, begins_text(s), style(.Soft, false)); return }
+    if !s.partly && !s.stopped { put(mut g, x, y, end, "No $what in the ${time_shown(s)}.", style(.Soft, false)); return }
+    put(mut g, x, y, end, "No $what found in the ${time_shown(s)},", style(.Soft, false))
+    put(mut g, x, y + 1, end, "but not all was counted.", style(.Soft, false))
+}
+
+fn Tui.put_nothing(t: Tui, mut g: terminal.Grid, x: u64, y: u64, end: u64, s: Services, what: str, found: u64) {
+    put_empty(mut g, x, y, end, s, what, found)
+    if found > 0 || s.partly || s.stopped || (t.view != .Logs && t.view != .Spans) { return }
+    let newest: u64 = 0
+    for r in t.rows { newest = std.num.max(newest, r.at_ns) }
+    if newest == 0 || newest / 1_000_000 >= s.since.ms { return }
+    put(mut g, x, y + 1, end, "The newest in the list is from ${ago_text(newest, s.until)}.", style(.Soft, false))
+}
+
+fn Tui.put_counting(t: Tui, mut g: terminal.Grid, x: u64, y: u64, end: u64) {
+    if !t.rows.is_empty() { put(mut g, x, y, end, "Counting.", style(.Soft, false)) }
+}
+
+fn Tui.no_services_text(t: Tui) -> str {
+    let .Some(s) = t.services else { return "Nothing was received yet." }
+    if s.partly || s.stopped { "Nothing was found in the ${time_shown(s)}, but not all was counted." } else { "Nothing was received in the ${time_shown(s)}." }
+}

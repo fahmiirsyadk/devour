@@ -1,0 +1,19 @@
+namespace acore
+
+test "R6: things are put in order as the sort of the library does it, and equal ones stay as they came" {
+    for seed in 0u64..60 {
+        let r = std.rand.seeded(seed)
+        let len = r.below(1 + seed * 5)
+        let all: Vec<(u64, str, u64)> = [(r.below(1 + seed), "w${r.below(9)}", i) for i in 0..len]
+        let (up, down, words) = (all.clone(), all.clone(), all.clone())
+        put_in_order(mut up, order_of([x.0 for x in all]))
+        put_in_order(mut down, order_of([last_first(x.0) for x in all]))
+        put_in_order(mut words, order_of_words([x.1.clone() for x in all]))
+        let (a, b, c) = (all.clone(), all.clone(), all.clone())
+        a.sort_by { x, y => x.0.cmp(y.0) }
+        b.sort_by { x, y => y.0.cmp(x.0) }
+        c.sort_by { x, y => x.1.cmp(y.1) }
+        if up != a || down != b || words != c { std.test.fail_msg("seed $seed: $all") }
+        assert up == a && down == b && words == c
+    }
+}

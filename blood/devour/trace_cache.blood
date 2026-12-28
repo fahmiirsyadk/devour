@@ -161,7 +161,7 @@ priv fn actor_find_trace(o: ReadOptions, hash: u64, mut open: Option<OpenReader>
         }
         if found.more { break }
     }
-    found.entries.sort_by { a, b => a.start_ns.cmp(b.start_ns) }
+    acore.put_in_order(mut found.entries, acore.order_of([e.start_ns for e in found.entries]))
     spans_document_from(o, found).0
 }
 
@@ -207,7 +207,7 @@ priv fn actor_add_newest_day(mut found: Found<aingest.SpanEntry>, o: ReadOptions
     }
 
     if st.overflowed {
-        add_spans_with_reader(mut found, o, mut reader, hash, std.i64.MAX)?
+        add_spans_with_reader(mut found, o, day, mut reader, hash, std.i64.MAX)?
         put_open(mut open, o.data_dir, day, move reader)
         return
     }
@@ -220,21 +220,21 @@ priv fn actor_add_newest_day(mut found: Found<aingest.SpanEntry>, o: ReadOptions
         if found.entries.len() >= o.limit { found.more = true; break }
         if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
         let .Some(batch) = reader.batch_by_id(st.entries[i].0)? else { continue }
-        decode_span_batch(mut unpacker, batch, o, mut found)
+        decode_span_batch(mut unpacker, batch, day, o, mut found)
     }
     if st.filtered_from < std.i64.MAX && st.filtered_from > 1 && !found.more {
-        add_spans_with_reader(mut found, o, mut reader, hash, st.filtered_from)?
+        add_spans_with_reader(mut found, o, day, mut reader, hash, st.filtered_from)?
     }
     put_open(mut open, o.data_dir, day, move reader)
 }
 
-priv fn add_spans_with_reader(mut found: Found<aingest.SpanEntry>, o: ReadOptions, mut reader: astore.Reader, hash: u64, start_before: i64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+priv fn add_spans_with_reader(mut found: Found<aingest.SpanEntry>, o: ReadOptions, day: acore.Day, mut reader: astore.Reader, hash: u64, start_before: i64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let unpacker = acore.Unpacker.new()
     let before = start_before
     while reader.previous(.Traces, before, .Some(hash))? is .Some(batch) {
         if found.entries.len() >= o.limit { found.more = true; break }
         if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
         before = batch.id
-        decode_span_batch(mut unpacker, batch, o, mut found)
+        decode_span_batch(mut unpacker, batch, day, o, mut found)
     }
 }

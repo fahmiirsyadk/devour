@@ -1,0 +1,98 @@
+namespace acore
+
+pub struct SummarySpan {
+    pub span_id: str,
+    pub parent_id: str,
+    pub service: str,
+    pub name: str,
+    pub start_ns: u64,
+    pub took_ns: u64,
+    pub failed: bool,
+    pub message: str = "",
+}
+
+pub struct OwnTime {
+    pub index: u64,
+    pub own_ns: u64,
+    pub permille: u64,
+}
+
+pub struct TraceSummary {
+    pub total_ns: u64 = 0,
+    pub failed_count: u64 = 0,
+    pub service_count: u64 = 0,
+    pub root_cause: Option<u64> = .None,
+    pub own_times: Vec<OwnTime> = [],
+}
+
+priv fn child_busy_ns(spans: Vec<SummarySpan>, parent_idx: u64) -> u64 {
+    let p = spans[parent_idx].clone()
+    if p.span_id == "" || p.took_ns == 0 { return 0 }
+    let p_start = p.start_ns
+    let p_end = p.start_ns.saturating_add(p.took_ns)
+    let intervals: Vec<(u64, u64)> = []
+    for i in 0..spans.len() {
+        if i == parent_idx || spans[i].parent_id != p.span_id { continue }
+        let s = std.num.max(spans[i].start_ns, p_start)
+        let e = std.num.min(spans[i].start_ns.saturating_add(spans[i].took_ns), p_end)
+        if e > s { intervals.push((s, e)) }
+    }
+    if intervals.is_empty() { return 0 }
+    intervals.sort()
+    let busy: u64 = 0
+    let (cur_s, cur_e) = intervals[0]
+    for i in 1..intervals.len() {
+        let (s, e) = intervals[i]
+        if s <= cur_e {
+            if e > cur_e { cur_e = e }
+        } else {
+            busy = busy.saturating_add(cur_e - cur_s)
+            cur_s = s
+            cur_e = e
+        }
+    }
+    busy.saturating_add(cur_e - cur_s)
+}
+
+pub fn summarize_trace(spans: Vec<SummarySpan>) -> TraceSummary {
+    if spans.is_empty() { return TraceSummary {} }
+    let (begin, end) = (std.u64.MAX, 0u64)
+    let failed_count: u64 = 0
+    let services: Vec<str> = []
+    for s in spans {
+        begin = std.num.min(begin, s.start_ns)
+        end = std.num.max(end, s.start_ns.saturating_add(s.took_ns))
+        if s.failed { failed_count += 1 }
+        if !services.contains(s.service) { services.push(s.service.clone()) }
+    }
+    let total_ns = end.saturating_sub(begin)
+    let own_raw: Vec<u64> = []
+    let own_times: Vec<OwnTime> = []
+    for i in 0..spans.len() {
+        let busy = child_busy_ns(spans, i)
+        let own = spans[i].took_ns.saturating_sub(busy)
+        own_raw.push(own)
+        let permille = if total_ns > 0 { std.num.min((own.to_f64() / total_ns.to_f64() * 1000.0 + 0.5).to_u64(), 1000) } else { 0 }
+        own_times.push(OwnTime { index: i, own_ns: own, permille })
+    }
+    put_in_order(mut own_times, order_of([last_first(o.own_ns) for o in own_times]))
+    let root_cause: Option<u64> = .None
+    for i in 0..spans.len() {
+        if !spans[i].failed { continue }
+        let has_failed_child = false
+        if spans[i].span_id != "" {
+            for j in 0..spans.len() {
+                if j != i && spans[j].failed && spans[j].parent_id == spans[i].span_id { has_failed_child = true; break }
+            }
+        }
+        if has_failed_child { continue }
+        root_cause = match root_cause {
+            .None => .Some(i)
+            .Some(best) => if own_raw[i] > own_raw[best] { .Some(i) } else { .Some(best) }
+        }
+    }
+    if root_cause.is_none() && failed_count > 0 {
+        for i in 0..spans.len() { if spans[i].failed { root_cause = .Some(i); break } }
+    }
+    TraceSummary { total_ns, failed_count, service_count: services.len(), root_cause, own_times }
+}

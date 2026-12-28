@@ -33,7 +33,6 @@ test "K3 K4: a batch is added up, with one for each trace and each hour" {
 }
 
 test "K5: the state of a group" {
-
     let g = ErrorGroup { id: "a", service: "s", source: "span", kind: "T", message: "m", first: Millis { ms: 10 }, last: Millis { ms: 20 }, total: 2 }
     assert g.state(Millis { ms: 5 }) == "new" && g.state(Millis { ms: 11 }) == "open" && g.title() == "T: m"
     g.resolved = .Some(Millis { ms: 30 })
@@ -42,4 +41,112 @@ test "K5: the state of a group" {
     assert g.state(Millis { ms: 5 }) == "back"
     g.ignored = true
     assert g.state(Millis { ms: 5 }) == "ignored"
+}
+
+priv fn failed_in(service: str, at: str, message: str) -> ErrorSeen { ErrorSeen { span_id: at.clone(), ..seen(service, "call", message, "t") } }
+priv fn logged_in(service: str, at: str, message: str) -> ErrorSeen { ErrorSeen { source: "log", ..failed_in(service, at, message) } }
+
+test "K7: an error is passed on only up its own calls, and only with the same message" {
+    let spans: Vec<(str, str)> = [("bank", "pay"), ("web", ""), ("mail", "shop"), ("ok", "shop"), ("pay", "ok"), ("shop", "web")]
+    let (web, shop, pay) = (failed_in("web", "web", "no answer after 3 ms"), failed_in("shop", "shop", "no answer after 9 ms"), failed_in("pay", "pay", "no answer after 1 ms"))
+    let all: Vec<ErrorSeen> = [web.clone(), shop.clone(), pay.clone(), failed_in("bank", "bank", "refused"), failed_in("mail", "mail", "no answer after 5 ms")]
+    assert passed_on_from(web.group(), all, spans) == .Some(pay.group()) && passed_on_from(shop.group(), all, spans) == .Some(pay.group())
+    assert passed_on_from(pay.group(), all, spans) is .None && passed_on_from(all[4].group(), all, spans) is .None && passed_on_from(all[3].group(), all, spans) is .None
+    let log = logged_in("pay", "pay", "no answer after 2 ms")
+    assert passed_on_from(log.group(), [log.clone(), pay.clone()], spans) == .Some(pay.group()) && passed_on_from(pay.group(), [log.clone(), pay.clone()], spans) is .None
+    let deep = logged_in("pay", "bank", "no answer after 2 ms")
+    assert passed_on_from(pay.group(), [deep.clone(), pay.clone()], spans) == .Some(deep.group())
+    let far = ErrorSeen { environment: "test", ..pay.clone() }
+    assert passed_on_from(shop.group(), [shop.clone(), far], spans) is .None
+    let (a, b) = (failed_in("shop", "shop", ""), failed_in("pay", "pay", ""))
+    assert passed_on_from(a.group(), [a.clone(), b], spans) is .None
+    let (a, b) = (failed_in("shop", "", "x"), failed_in("pay", "", "x"))
+    assert passed_on_from(a.group(), [a.clone(), b], spans) is .None && passed_on_from("0000000000000000", all, spans) is .None
+    let round: Vec<(str, str)> = [("shop", "pay"), ("pay", "shop")]
+    assert passed_on_from(shop.group(), [shop.clone(), pay.clone()], round) is .None
+}
+
+test "K7: in any trace the beginning is the deepest one below, as the paths of the spans say" {
+    let (some, none, logs): (u64, u64, u64) = (0, 0, 0)
+    for seed in 0u64..400 {
+        let r = std.rand.seeded(seed)
+        let (paths, spans): (Vec<str>, Vec<(str, str)>) = ([], [])
+        for i in 0..2 + r.below(12) {
+            let up = if i == 0 || r.below(8) == 0 { "" } else { paths[r.below(i)].clone() }
+            let parent = if up == "" { "" } else { up[up.len() - 3..up.len() - 1].clone() }
+            paths.push("$up${10 + i}/")
+            spans.push(("${10 + i}", parent))
+        }
+        let (all, at): (Vec<ErrorSeen>, Vec<u64>) = ([], [])
+        for _ in 0..1 + r.below(10) {
+            let k = r.below(paths.len())
+            let (service, message) = (["a", "b", "c", "d"][r.below(4)].clone(), ["late", "gone"][r.below(2)].clone())
+            all.push(if r.below(3) == 0 { logged_in(service, "${10 + k}", message) } else { failed_in(service, "${10 + k}", message) })
+            at.push(k)
+        }
+        let mixed = spans.clone()
+        for i in 0..mixed.len() { let k = r.below(mixed.len()); let one = mixed[i].clone(); mixed[i] = mixed[k].clone(); mixed[k] = one }
+        for i in 0..all.len() {
+            let id = all[i].group()
+            let want: Option<(u64, str)> = .None
+            for e in 0..all.len() {
+                let mine = false
+                for m in 0..all.len() {
+                    let (deeper, same) = (paths[at[e]] != paths[at[m]] && paths[at[e]].starts_with(paths[at[m]]), at[e] == at[m])
+                    if all[m].group() == id && all[m].message == all[e].message && (deeper || (same && all[m].source == "log" && all[e].source == "span")) { mine = true }
+                }
+                if !mine || all[e].group() == id { continue }
+                let score = paths[at[e]].len() * 2 + (if all[e].source == "span" { 1u64 } else { 0 })
+                if want is .Some((s, g)) && (s > score || (s == score && !(all[e].group().cmp(g) is .Less))) { continue }
+                want = .Some((score, all[e].group()))
+                if all[e].source == "log" { logs += 1 }
+            }
+            let right: Option<str> = if want is .Some((_, g)) { .Some(g) } else { .None }
+            if right.is_some() { some += 1 } else { none += 1 }
+            let got = passed_on_from(id, all, mixed)
+            if got != right { std.test.fail_msg("seed $seed: ${all[i].service} at ${paths[at[i]]} began in ${got ?? "itself"}, and not in ${right ?? "itself"}"); return }
+        }
+    }
+    assert some > 200 && none > 200 && logs > 50
+}
+
+test "K7: every group is in one line, once, and a circle is never made" {
+    let (folded, alone, refused): (u64, u64, u64) = (0, 0, 0)
+    for seed in 0u64..300 {
+        let r = std.rand.seeded(seed)
+        let p = PassedOn.new()
+        let n = 2 + r.below(9)
+        let known: Vec<(str, str)> = []
+        for _ in 0..r.below(14) {
+            let (a, b) = ("g${r.below(n)}", "g${r.below(n)}")
+            let before = p.knows(a)
+            p.learn(a, b)
+            if p.knows(a) && !before { known.push((a, b)) } else { refused += 1 }
+        }
+        let groups: Vec<ErrorGroup> = []
+        for i in 0..n { if r.below(4) != 0 { groups.push(ErrorGroup { id: "g$i", service: "s", source: "span", kind: "T", message: "m", first: Millis { ms: 1 }, last: Millis { ms: 1 + r.below(50) }, total: 1 }) } }
+        let lines = p.lines(groups)
+        let seen_ids: Vec<str> = []
+        let before = std.u64.MAX
+        for l in lines {
+            assert l.last().ms <= before
+            before = l.last().ms
+            seen_ids.push(l.group.id.clone())
+            if l.on.is_empty() { alone += 1 }
+            for g in l.on {
+                seen_ids.push(g.id.clone())
+                folded += 1
+                let at = g.id.clone()
+                for _ in 0..n { for (a, b) in known { if a == at && at != l.group.id { at = b.clone(); break } } }
+                if at != l.group.id { std.test.fail_msg("seed $seed: ${g.id} is in the line of ${l.group.id}"); return }
+            }
+            let at = l.group.id.clone()
+            for _ in 0..n { for (a, b) in known { if a == at { at = b.clone(); break } }; assert at == l.group.id || !groups.any({ g => g.id == at }) }
+        }
+        seen_ids.sort()
+        let want = [g.id.clone() for g in groups]
+        want.sort()
+        if seen_ids != want { std.test.fail_msg("seed $seed: the lines have $seen_ids, and not $want"); return }
+    }
+    assert folded > 100 && alone > 100 && refused > 100
 }

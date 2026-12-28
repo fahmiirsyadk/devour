@@ -37,7 +37,7 @@ fn Tui.shown_service(t: Tui) -> Option<str> { if t.pages.is_empty() { .None } el
 
 /// How many lines one can move over in the page on top.
 pub fn Tui.top_len(t: Tui) -> u64 {
-    if t.shown_service().is_none() { return page_len(t.pages[t.pages.len() - 1], t.cols) }
+    if t.shown_service().is_none() { return page_len(t.pages[t.pages.len() - 1], t.cols, t.height) }
     if t.detail is .Some(o) { 1 + o.operations.len() + o.calls.len() } else { 0 }
 }
 
@@ -116,11 +116,11 @@ pub fn Tui.show_detail(mut t: Tui, move d: Detail) {
 priv fn same_group(a: acore.Group, b: acore.Group) -> bool { a.name == b.name && a.kind == b.kind }
 
 fn Tui.paint_detail_page(mut t: Tui, mut g: terminal.Grid, name: str, cursor: u64) {
-    let title = put_to(mut g, 1, 1, g.cols, if name == "" { "(no name)" } else { plain(name) }, heading()) + 2
+    let title = put_to(mut g, 1, 1, g.cols, service_label(name), heading()) + 2
     if t.detail.is_some() && g.rows >= CHART_FROM {
         let before = t.service.clone()
         t.service = .Some(name.clone())
-        t.paint_volume(mut g, 1, g.cols - 2, CHART_ROWS)
+        t.paint_volume_at(mut g, 1, 2, g.cols - 2, CHART_ROWS)
         t.service = before
     }
     let .Some(o) = t.detail else { put(mut g, 1, 3, g.cols, "Counting.", style(.Soft, false)); return }

@@ -1,0 +1,146 @@
+namespace devour.tests
+
+priv fn call(n: u64, id: str, parent: str, name: str, failed: str) -> str {
+    let trace = "00000000000000000000000000000000$n"
+    "{\"traceId\":\"${trace[trace.len() - 32..trace.len()]}\",\"spanId\":\"$id\",\"parentSpanId\":\"$parent\",\"name\":\"$name\",\"startTimeUnixNano\":\"1000000000\",\"endTimeUnixNano\":\"2000000000\",\"status\":${if failed == "" { "{}" } else { "{\"code\":2,\"message\":\"$failed\"}" }}}"
+}
+priv fn calls(at_ms: u64, service: str, all: str) -> acore.Batch {
+    let b = with_note(at_ms, .Traces, group(service, "Spans", "spans", all))
+    let spots = aingest.Spots.new(false)
+    b.traces = aingest.check_and_note(.Traces, .Json, b.body, mut spots) ?? []
+    b
+}
+
+priv const SHOP: str = "aaaaaaaaaaaaaaa1"
+priv const PAY: str = "aaaaaaaaaaaaaaa2"
+
+priv fn read_lines(mut p: devour.Passed, dir: str, now_ns: u64, within_ns: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+    let (groups, hours) = devour.errors_by_hour(dir, acore.Millis { ms: now - DAY }, .None, .None, acore.Millis { ms: now })?
+    p.look(dir, groups, now_ns, std.sys.Clock.now() + within_ns)?
+    let out: Vec<str> = []
+    for l in p.on.lines(groups) {
+        let sum: u64 = 0
+        for n in hours.of(l.group.id) { sum += n }
+        let on = [g.service.clone() for g in l.on]
+        on.sort()
+        out.push("${l.group.service} ${l.group.kind} $sum > $on")
+    }
+    out.sort()
+    out
+}
+
+test "K7 T25: one error in two services is one line, also when the services send at other times, and equal words alone are not enough" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+        for n in 1u64..6 {
+            let at = now - 20_000 + n
+            store_it(dir, [calls(at, "pay", call(n, PAY, SHOP, "charge card", "no answer after $n ms")), calls(at, "shop", call(n, SHOP, "", "POST /checkout", "no answer after $n ms"))])?
+            store_it(dir, [calls(at, "mail", call(100 + n, PAY, "", "send", "no answer after $n ms"))])?
+        }
+        let _ = devour.group_round(dir)?
+        let p = devour.Passed.new()
+        assert read_lines(mut p, dir, 0, 0)? == ["mail send 5 > []", "pay charge card 5 > []", "shop POST /checkout 5 > []"]
+        assert read_lines(mut p, dir, 0, 10_000_000_000)? == ["mail send 5 > []", "pay charge card 5 > [shop]"]
+        assert read_lines(mut p, dir, 0, 0)? == ["mail send 5 > []", "pay charge card 5 > [shop]"]
+        let at = now - 10_000
+        store_it(dir, [calls(at, "web", call(200, "bbbbbbbbbbbbbbb1", "", "GET /", "queue is full"))])?
+        let _ = devour.group_round(dir)?
+        store_it(dir, [calls(at + 1, "queue", call(201, "bbbbbbbbbbbbbbb2", "", "push", "queue is full"))])?
+        let _ = devour.group_round(dir)?
+        assert read_lines(mut p, dir, 0, 10_000_000_000)?.contains("web GET / 1 > []")
+        store_it(dir, [calls(at + 2, "web", call(202, "bbbbbbbbbbbbbbb1", "", "GET /", "queue is full")), calls(at + 2, "queue", call(202, "bbbbbbbbbbbbbbb2", "bbbbbbbbbbbbbbb1", "push", "queue is full"))])?
+        let _ = devour.group_round(dir)?
+        assert read_lines(mut p, dir, 9_999_999_999, 10_000_000_000)?.contains("web GET / 2 > []")
+        assert read_lines(mut p, dir, 10_000_000_000, 10_000_000_000)? == ["mail send 5 > []", "pay charge card 5 > [shop]", "queue push 2 > [web]"]
+        let broken = calls(at + 3, "pay", call(300, PAY, SHOP, "refund", "it is late"))
+        broken.body = std.bytes.of_str("{")
+        store_it(dir, [broken, calls(at + 3, "shop", call(300, SHOP, "", "POST /refund", "it is late")), calls(at + 3, "bank", call(301, SHOP, "", "x", "it is late"))])?
+        let _ = devour.group_round(dir)?
+        assert read_lines(mut p, dir, 30_000_000_000, 10_000_000_000)?.contains("shop POST /refund 1 > []")
+    }
+}
+
+test "T25: when there was no time to read a whole trace, it is read again and not taken for one without a cause" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let at = std.sys.Clock.wall().ns.to_u64() / 1_000_000 - 20_000
+        store_it(tmp.path(), [calls(at, "shop", call(1, SHOP, "", "POST /checkout", "no answer")), calls(at, "pay", call(1, PAY, SHOP, "charge card", "no answer"))])?
+        let _ = devour.group_round(tmp.path())?
+        let short: u64 = 0
+        for within_us in [10u64, 100, 200, 400, 600, 800, 1_000, 1_500, 2_000, 3_000, 5_000] {
+            let p = devour.Passed.new()
+            if read_lines(mut p, tmp.path(), 0, within_us * 1_000)?.len() == 2 { short += 1 }
+            assert read_lines(mut p, tmp.path(), 2_000_000_000, 10_000_000_000)? == ["pay charge card 1 > [shop]"]
+        }
+        assert short > 0
+    }
+}
+
+priv fn a_group(id: str, service: str, kind: str, count: u64, last_ms: u64) -> acore.ErrorGroup {
+    acore.ErrorGroup { id: id.clone(), service: service.clone(), kind: kind.clone(), message: "no answer", source: if kind == "" { "log" } else { "span" }, count, total: count + 1, first: acore.Millis { ms: last_ms - 1_000 }, last: acore.Millis { ms: last_ms }, trace_id: T }
+}
+
+priv fn some_hours() -> Vec<u64> { [if h < 21 { 0u64 } else { [2u64, 4, 1][h - 21] } for h in 0..devour.HOURS] }
+
+priv fn errors_view() -> devour.Tui {
+    let t = devour.Tui.new(160, 40)
+    t.services = .Some(some_services())
+    press(mut t, "6")
+    let since = acore.Millis { ms: NOON - DAY }
+    let line = acore.ErrorLine { group: a_group("aaaa1111bbbb2222", "pay", "charge card", 7, NOON), on: [a_group("cccc3333dddd4444", "shop", "POST /checkout", 6, NOON + 5_000)] }
+    let quiet = acore.ErrorLine { group: a_group("eeee5555ffff6666", "mail", "", 3_000_000, NOON - 60_000) }
+    let _ = t.tell_time(acore.Millis { ms: NOON + 65_000 })
+    t.error_hours = some_hours()
+    t.show_rows([devour.error_row(quiet, since, Vec.filled<u64>(devour.HOURS, 1u64)), devour.error_row(line, since, some_hours())])
+    t
+}
+
+test "T25: the errors view has the hours of each group, one chart for all and one for the chosen group" {
+    let t = errors_view()
+    let s = screen(mut t, 160, 40)
+    let names = line_of_any(s, "LAST SEEN")
+    assert s[names].contains("LAST 24 HOURS") && s[names].contains("STATE")
+    for (name, value) in [("STATE", "new"), ("SERVICE", "pay, shop"), ("ERROR", "charge card: no answer")] {
+        let at = s[names][0..s[names].find(name) ?? 0].str_width()
+        assert s[names + 2][0..s[names + 2].find(value) ?? 0].str_width() == at
+    }
+    assert s[names + 2].contains("${"▁".repeat(21)}▅▇▃")
+    assert s[names + 1].contains("▇".repeat(24))
+    assert s[names + 1].contains(" 3M ")
+    assert s[names + 2].contains(awatch.time_text(acore.Millis { ms: NOON + 5_000 })[11..19])
+    assert s[4].contains("all errors per hour  7 in the last 24 hours") && s[4].contains("the chosen one per hour  7 in the last 24 hours") && has(s, "1 so far") && has(s, "24 h ago") && !has(s, "requests per second") && !has(s, "p95")
+    press(mut t, "k")
+    assert screen(mut t, 160, 40)[4].contains("the chosen one per hour  24 in the last 24 hours")
+    press(mut t, "jc")
+    assert has(screen(mut t, 160, 40), "errors in 24 hours 7") && has(screen(mut t, 160, 40), "1 so far in this hour")
+    press(mut t, "c")
+    enter(mut t)
+    t.show_beside(T, .Some(a_trace()), "")
+    let s = screen(mut t, 160, 40)
+    assert head_of(s) == ["new in pay, last seen 1 minute ago", "It came 7 times in the last 24 hours", "It began in charge card (pay)", "It went on to POST /checkout in shop"]
+    assert has(s, "went on to · POST /checkout in shop, 6 times, new, id cccc3333dddd4444") && has(s, "Every hour  7 in the last 24 hours")
+    let _ = t.on_key(terminal.KEY_ESCAPE, false)
+    assert has(screen(mut t, 110, 40), "COUNT") && !has(screen(mut t, 110, 40), "LAST 24 HOURS")
+    for open in [false, true] {
+        if open { enter(mut t) }
+        for cols in [40u64, 80, 99, 100, 119, 120, 250] { for rows in [8u64, 19, 20, 24, 34, 60] { for l in screen(mut t, cols, rows) { assert l.str_width() <= cols } } }
+    }
+}
+
+priv fn line_of_any(s: Vec<str>, word: str) -> u64 { for y in 0..s.len() { if s[y].contains(word) { return y } }; 0 }
+
+test "T25: what a line went on to is said in full for one, and counted for more" {
+    let since = acore.Millis { ms: NOON - DAY }
+    let on: Vec<acore.ErrorGroup> = [a_group("1111111111111111", "shop", "POST /checkout", 6, NOON), a_group("2222222222222222", "web", "GET /", 1, NOON), a_group("3333333333333333", "pay", "", 2, NOON)]
+    let r = devour.error_row(acore.ErrorLine { group: a_group("aaaa1111bbbb2222", "pay", "charge card", 7, NOON), on: on.clone() }, since, some_hours())
+    assert r.service == "pay +2" && r.group is .Some(c) && c.went == "It went on to POST /checkout in shop, and 2 more"
+    let all = [v.clone() for (name, v) in r.fields if name == "went on to"]
+    assert all == ["POST /checkout in shop, 6 times, new, id 1111111111111111", "GET / in web, once, new, id 2222222222222222", "a log in pay, 2 times, new, id 3333333333333333"]
+    let long = devour.error_row(acore.ErrorLine { group: a_group("aaaa1111bbbb2222", "a-service-with-a-long-name", "x", 7, NOON), on: [on[0].clone()] }, since, some_hours())
+    assert long.service == "a-service-with-a-long-name +1"
+}

@@ -62,3 +62,12 @@ test "U8 U3: tcp check works over IPv6 loopback, enforces allow_private, and rep
         assert up_cfg.targets[0].look() == .Some("no connection")
     }
 }
+
+test "U3: the client of the program refuses a private address over HTTP, and says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(awatch.client_config(false)) } {
+        for host in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "[::1]"] {
+            let config = Config.parse(std.bytes.of_str("{\"checks\":[{\"name\":\"a\",\"url\":\"http://$host:9/\",\"every_seconds\":10,\"timeout_ms\":1000}]}"))?
+            assert config.targets[0].look() == .Some("private address, not allowed in the settings")
+        }
+    }
+}

@@ -1,0 +1,84 @@
+namespace devour.tests
+
+priv const DAY_MS: u64 = 86_400_000
+
+priv fn counted(ms: u64, logs: u64, requests: u64, at: u64) -> devour.Services {
+    let s = devour.Services { since: acore.Millis { ms: 100 * DAY_MS - ms }, until: acore.Millis { ms: 100 * DAY_MS + 3 } }
+    let slots: Vec<devour.Slot> = [devour.Slot {} for _ in 0..devour.SLOTS]
+    slots[at].logs = logs
+    slots[at].requests = requests
+    if requests > 0 { slots[at].took = Vec.filled<u64>(acore.BUCKETS, 0u64); slots[at].took[20] = requests }
+    s.rows.push(devour.ServiceRow { total: acore.Tally { service: "shop", requests, logs: [0, 0, logs, 0, 0, 0, 0] }, slots })
+    s
+}
+
+priv fn with_list(view: devour.View, move s: devour.Services, age_ms: u64) -> devour.Tui {
+    let t = devour.Tui.new(140, 40)
+    if view == .Spans { let _ = t.on_key('2', false) }
+    let rows = some_rows(5)
+    for i in 0..rows.len() { rows[i].at_ns = (100 * DAY_MS - age_ms - (4 - i) * 1_000) * 1_000_000 }
+    t.show_rows(rows)
+    t.services = .Some(move s)
+    t
+}
+
+priv fn left_chart(line: str) -> str { let (n, out) = (0u64, ""); for c in line.chars() { if n < 70 { out.push_char(c) }; n += 1 }; out.trim() }
+
+test "T12: a chart without anything to draw names the time, and how old the newest in the list is" {
+    for (ms, time, age, ago) in [(900_000u64, "last 15 minutes", 3 * 3_600_000u64, "3 hours ago"), (3_600_000, "last hour", 2 * DAY_MS, "2 days ago"), (21_600_000, "last 6 hours", 7 * 3_600_000, "7 hours ago"), (86_400_000, "last day", DAY_MS + 60_000, "1 day ago")] {
+        for (view, what) in [(devour.View.Logs, "logs"), (devour.View.Spans, "requests")] {
+            let t = with_list(view, counted(ms, 0, 0, 0), age)
+            let s = screen(mut t, 140, 40)
+            assert left_chart(s[6]) == "No $what in the $time." && left_chart(s[7]) == "The newest in the list is from $ago."
+            assert s[4].contains("0 in all") && s[6].contains("No requests in the $time.") && !has(s, "begins")
+            let new = with_list(view, counted(ms, 0, 0, 0), 60_000)
+            let with_new = screen(mut new, 140, 40)
+            assert left_chart(with_new[6]) == "No $what in the $time." && !has(with_new, "The newest in the list")
+        }
+    }
+}
+
+test "T12: a chart whose data is too new says by when it begins, and one with data is drawn" {
+    for (ms, text) in [(900_000u64, "The chart begins in a moment."), (3_600_000, "The chart begins in a moment."), (21_600_000, "The chart begins within 6 minutes."), (86_400_000, "The chart begins within 24 minutes.")] {
+        let t = with_list(.Logs, counted(ms, 7, 3, devour.SLOTS - 1), 1_000)
+        let s = screen(mut t, 140, 40)
+        assert left_chart(s[6]) == text && s[6].ends_with(text) && s[6].split(text).len() == 3 && !has(s, "No logs") && !has(s, "No requests")
+        let only_logs = with_list(.Logs, counted(ms, 7, 0, 30), 1_000)
+        let drawn = screen(mut only_logs, 140, 40)
+        assert !has(drawn, "begins") && !has(drawn, "No logs") && has(drawn, "No requests in the last") && drawn[4].contains("7 in all")
+    }
+}
+
+test "T12 R11: a chart does not say that nothing came when not all was counted, or before counting" {
+    for part in 0u64..2 {
+        for (view, what) in [(devour.View.Logs, "logs"), (devour.View.Spans, "requests")] {
+            let c = counted(900_000, 0, 0, 0)
+            if part == 0 { c.partly = true } else { c.stopped = true }
+            let t = with_list(view, move c, 3 * 3_600_000)
+            let s = screen(mut t, 140, 40)
+            assert left_chart(s[6]) == "No $what found in the last 15 minutes," && left_chart(s[7]) == "but not all was counted."
+            assert !has(s, "No $what in the") && !has(s, "The newest in the list")
+        }
+    }
+    let t = with_list(.Logs, counted(900_000, 0, 0, 0), 1_000)
+    t.services = .None
+    let before = screen(mut t, 140, 40)
+    assert before[6].contains("Counting.") && !has(before, "No logs")
+    t.show_rows([])
+    assert !has(screen(mut t, 140, 40), "Counting.")
+}
+
+test "T16: the services view names the time that it shows" {
+    for (ms, time) in [(900_000u64, "last 15 minutes"), (3_600_000, "last hour"), (21_600_000, "last 6 hours"), (86_400_000, "last day")] {
+        let t = devour.Tui.new(140, 40)
+        let _ = t.on_key('5', false)
+        let none = counted(ms, 0, 0, 0)
+        none.rows = []
+        t.show_services(none.clone())
+        assert has(screen(mut t, 140, 40), "Nothing was received in the $time.")
+        none.stopped = true
+        t.show_services(none)
+        let s = screen(mut t, 140, 40)
+        assert has(s, "Nothing was found in the $time, but not all was counted.") && !has(s, "Nothing was received")
+    }
+}

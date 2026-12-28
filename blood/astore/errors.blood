@@ -145,20 +145,69 @@ priv fn forget(mut db: bsqlite.Database, path: str, sql: str, move value: bsqlit
 @derive(Copy, std.Eq, std.Show)
 pub enum Mark { Resolved, Ignored, Reopened }
 
-/// False when there is no such group.
-pub fn mark_error(dir: str, id: str, mark: Mark, now: acore.Millis) -> bool needs { std.sys.Fs } fails { StoreError } {
+@derive(Copy, std.Eq, std.Show)
+priv struct Marks { priv resolved: Option<acore.Millis>, priv back: Option<acore.Millis>, priv ignored: bool }
+
+pub struct Marked { pub id: str, priv was: Marks, priv given: Marks }
+
+pub fn mark_errors(dir: str, ids: Vec<str>, mark: Mark, now: acore.Millis) -> Option<Vec<Marked>> needs { std.sys.Fs } fails { StoreError } {
     let path = std.path.join(dir, ERRORS_FILE)
+    if !(try { std.sys.Fs.exists(path)? } catch { e => fail StoreError.Io(e) }) { return .None }
     let db = open_errors(path)?
     defer bsqlite.Database.close(move db)
-    let rows = ask(mut db, path, "SELECT id FROM error WHERE id = ?1", [text(id)])?
-    if rows.len() == 0 { return false }
-    let sql = match mark {
-        .Resolved => "UPDATE error SET resolved_ms = ?2, back_ms = NULL, ignored = 0 WHERE id = ?1",
-        .Ignored => "UPDATE error SET ignored = ?2 > 0 WHERE id = ?1",
-        .Reopened => "UPDATE error SET resolved_ms = NULL, back_ms = NULL, ignored = ?2 < 0 WHERE id = ?1",
+    run_sql(mut db, path, "PRAGMA synchronous = FULL")?
+    run_sql(mut db, path, "BEGIN IMMEDIATE")?
+    let done = try mark_all(mut db, path, ids, mark, now)
+    if done is .Ok(.Some(_)) { () } else { let _ = try run_sql(mut db, path, "ROLLBACK") }
+    done?
+}
+
+priv fn mark_all(mut db: bsqlite.Database, path: str, ids: Vec<str>, mark: Mark, now: acore.Millis) -> Option<Vec<Marked>> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<Marked> = []
+    for id in ids {
+        let .Some(was) = marks_of(mut db, path, id)? else { return .None }
+        let given = match mark {
+            .Resolved => Marks { resolved: .Some(now), back: .None, ignored: false },
+            .Ignored => Marks { resolved: was.resolved, back: was.back, ignored: true },
+            .Reopened => Marks { resolved: .None, back: .None, ignored: false },
+        }
+        give_marks(mut db, path, id, given)?
+        out.push(Marked { id: id.clone(), was, given })
     }
-    write(mut db, path, sql, [text(id), whole(now.ms)])?
+    run_sql(mut db, path, "COMMIT")?
+    .Some(out)
+}
+
+pub fn unmark_errors(dir: str, all: Vec<Marked>) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let path = std.path.join(dir, ERRORS_FILE)
+    if !(try { std.sys.Fs.exists(path)? } catch { e => fail StoreError.Io(e) }) { return false }
+    let db = open_errors(path)?
+    defer bsqlite.Database.close(move db)
+    run_sql(mut db, path, "PRAGMA synchronous = FULL")?
+    run_sql(mut db, path, "BEGIN IMMEDIATE")?
+    let done = try unmark_all(mut db, path, all)
+    if done is .Ok(true) { () } else { let _ = try run_sql(mut db, path, "ROLLBACK") }
+    done?
+}
+
+priv fn unmark_all(mut db: bsqlite.Database, path: str, all: Vec<Marked>) -> bool needs { std.sys.Fs } fails { StoreError } {
+    for m in all {
+        let .Some(now) = marks_of(mut db, path, m.id)? else { return false }
+        if now.resolved != m.given.resolved || now.ignored != m.given.ignored { return false }
+        give_marks(mut db, path, m.id, m.was)?
+    }
+    run_sql(mut db, path, "COMMIT")?
     true
+}
+
+priv fn marks_of(mut db: bsqlite.Database, path: str, id: str) -> Option<Marks> needs { std.sys.Fs } fails { StoreError } {
+    let rows = ask(mut db, path, "SELECT resolved_ms, back_ms, ignored FROM error WHERE id = ?1", [text(id)])?
+    if rows.len() == 0 { return .None }
+    .Some(Marks { resolved: when_at(rows, 0, 0), back: when_at(rows, 0, 1), ignored: number_at(rows, 0, 2) == 1 })
+}
+
+priv fn give_marks(mut db: bsqlite.Database, path: str, id: str, m: Marks) needs { std.sys.Fs } fails { StoreError } {
+    write(mut db, path, "UPDATE error SET resolved_ms = ?2, back_ms = ?3, ignored = ?4 WHERE id = ?1", [text(id), moment(m.resolved), moment(m.back), yes(m.ignored)])?
 }
 
 /// Reads while the server may be writing. Linear: call `close`.
@@ -216,6 +265,11 @@ pub fn ErrorReader.fresh(mut r: ErrorReader, since: acore.Millis, service: Optio
 pub fn ErrorReader.hours(mut r: ErrorReader, id: str, from: u64) -> Vec<(u64, u64)> needs { std.sys.Fs } fails { StoreError } {
     let rows = ask(mut r.db, r.path, "SELECT hour, n FROM error_hour WHERE id = ?1 AND hour >= ?2 ORDER BY hour", [text(id), whole(from)])?
     [(number_at(rows, i, 0), number_at(rows, i, 1)) for i in 0..rows.len()]
+}
+
+pub fn ErrorReader.by_hour(mut r: ErrorReader, since: acore.Millis, from: u64) -> Vec<(str, u64, u64)> needs { std.sys.Fs } fails { StoreError } {
+    let rows = ask(mut r.db, r.path, "SELECT h.id, h.hour, h.n FROM error e JOIN error_hour h ON h.id = e.id AND h.hour >= ?2 WHERE e.last_ms >= ?1 ORDER BY h.id, h.hour", [whole(since.ms), whole(from)])?
+    [(text_at(rows, i, 0), number_at(rows, i, 1), number_at(rows, i, 2)) for i in 0..rows.len()]
 }
 
 priv fn when_at(rows: bsqlite.RowSet, i: u64, column: u64) -> Option<acore.Millis> {

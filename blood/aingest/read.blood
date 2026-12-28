@@ -25,6 +25,7 @@ pub struct LogEntry {
     pub trace_id: str = "",
     pub span_id: str = "",
     pub attributes: Vec<Attribute> = [],
+    pub stored: Option<(acore.Day, i64)> = .None,
 }
 
 pub struct SpanEntry {
@@ -42,6 +43,7 @@ pub struct SpanEntry {
     pub span_id: str = "",
     pub parent_id: str = "",
     pub attributes: Vec<Attribute> = [],
+    pub stored: Option<(acore.Day, i64)> = .None,
 }
 
 /// When to show: the event time, else when the collector saw it.
@@ -198,6 +200,7 @@ priv fn shapes_of(m: [u8], filter: Filter, mut out: Shapes) fails { Why } {
                         7 => start = p.value,
                         8 => end = p.value,
                         9 => if filter.only_keys.is_empty() || is_one_of(m, p, filter.only_keys)? { mark_as(mut mark, 9, m[p.from..p.to]) },
+                        11 => if filter.only_keys.is_empty() { mark_as(mut mark, 11, m[p.from..p.to]) },
                         _ => (),
                     }
                 }
@@ -420,6 +423,7 @@ priv fn is_one_of(m: [u8], pair: Part, keys: Vec<str>) -> bool fails { Why } {
 priv fn span_entry(m: [u8], record: Part, from: Origin, only: Vec<str>) -> SpanEntry fails { Why } {
     let all = only.is_empty()
     let e = SpanEntry { service: from.service.clone(), environment: from.environment.clone(), version: from.version.clone() }
+    let thrown: Vec<Attribute> = []
     let at = record.from
     while next_part(m, mut at, record.to)? is .Some(p) {
         match p.number {
@@ -431,6 +435,7 @@ priv fn span_entry(m: [u8], record: Part, from: Origin, only: Vec<str>) -> SpanE
             7 => e.start_ns = p.value,
             8 => e.end_ns = p.value,
             9 => if all || is_one_of(m, p, only)? { e.attributes.push(attribute(m, p)?) },
+            11 => if all && p.wire == LENGTH && thrown.is_empty() { thrown = exception_of(m, p)? },
             15 => {
                 let inner = p.from
                 while next_part(m, mut inner, p.to)? is .Some(s) {
@@ -441,7 +446,21 @@ priv fn span_entry(m: [u8], record: Part, from: Origin, only: Vec<str>) -> SpanE
             _ => (),
         }
     }
+    for t in thrown {
+        e.attributes.retain { a => a.key != t.key }
+        e.attributes.push(t.clone())
+    }
     e
+}
+
+priv fn exception_of(m: [u8], event: Part) -> Vec<Attribute> fails { Why } {
+    let (name, out): (str, Vec<Attribute>) = ("", [])
+    let at = event.from
+    while next_part(m, mut at, event.to)? is .Some(f) {
+        if f.number == 2 { name = text_of(m, f)? }
+        if f.number == 3 && f.wire == LENGTH { out.push(attribute(m, f)?) }
+    }
+    if name == "exception" { out } else { [] }
 }
 
 priv fn attribute(m: [u8], pair: Part) -> Attribute fails { Why } {
