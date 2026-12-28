@@ -46,7 +46,6 @@ priv struct Arg { priv name: str, priv option: str, priv kind: str, priv about: 
 
 priv struct Tool { priv name: str, priv title: str, priv about: str, priv args: Vec<Arg>, priv required: str }
 
-/// Shared argument definitions referenced by index from `TOOL_SPECS`.
 priv const ARGS: [(str, str, str, str); 15] = [
     ("service", "--service", "string", "Only this service, by its exact name"),
     ("environment", "--env", "string", "Only this environment, such as production; an empty name is data without one"),

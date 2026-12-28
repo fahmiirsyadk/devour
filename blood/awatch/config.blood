@@ -99,12 +99,25 @@ priv struct NotifyJson {
 
 priv fn obj_entries(v: std.json.Value, what: str) -> (Vec<str>, Vec<std.json.Value>) fails { BadConfig } {
     let .Object { keys, values } = v else { fail BadConfig { message: "$what must be a JSON object" } }
-    ([keys.get(i).clone() for i in 0..keys.len()], [values.get(i).clone() for i in 0..values.len()])
+    let names: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys.get(i).clone()
+        if names.contains(k) { fail BadConfig { message: "$what: field $k is there twice" } }
+        names.push(k)
+    }
+    (names, [values.get(i).clone() for i in 0..values.len()])
 }
 
 priv fn list_items(v: std.json.Value, field: str) -> Vec<std.json.Value> fails { BadConfig } {
     let .List { items } = v else { fail BadConfig { message: "$field must be a list" } }
     [items.get(i).clone() for i in 0..items.len()]
+}
+
+priv fn each<T: std.Storable>(v: std.json.Value, field: str, read: |std.json.Value| -> Result<T, BadConfig>) -> Vec<T> fails { BadConfig } {
+    let out: Vec<T> = []
+    let items = list_items(v, field)?
+    for i in 0..items.len() { out.push(match read(items[i]) { .Ok(x) => move x, .Err(e) => fail BadConfig { message: "$field[$i]: ${e.message}" } }) }
+    out
 }
 
 priv fn as_str(v: std.json.Value, field: str) -> str fails { BadConfig } {
@@ -145,7 +158,9 @@ priv fn opt_u16(v: std.json.Value, field: str) -> Option<u16> fails { BadConfig 
 
 priv fn as_f64(v: std.json.Value, field: str) -> f64 fails { BadConfig } {
     let .Number { value } = v else { fail BadConfig { message: "$field must be a number" } }
-    try { std.num.parse_f64(value.text)? } catch { _ => fail BadConfig { message: "$field must be a number" } }
+    let n = try { std.num.parse_f64(value.text)? } catch { _ => fail BadConfig { message: "$field must be a number" } }
+    if n - n != 0.0 { fail BadConfig { message: "$field is too large" } }
+    n
 }
 
 priv fn opt_f64(v: std.json.Value, field: str) -> Option<f64> fails { BadConfig } { if v is .Null { .None } else { .Some(as_f64(v, field)?) } }
@@ -159,20 +174,20 @@ priv fn need_f64(v: Option<f64>, what: str, field: str) -> f64 fails { BadConfig
 }
 
 priv fn parse_file(data: [u8]) -> FileJson fails { BadConfig } {
-    let root = try { std.json.decode_value_bytes(data, 64)? } catch { e => fail BadConfig { message: e.format() } }
+    let root = try { std.json.decode_value_bytes(data, 64)? } catch { e => fail BadConfig { message: e.format_in(data) } }
     let (keys, values) = obj_entries(root, "config")?
     let f = FileJson {}
     for i in 0..keys.len() {
         let k = keys[i].clone()
         let v = values[i].clone()
         match k {
-            "checks" => for item in list_items(v, k)? { f.checks.push(parse_check(item)?) }
-            "alerts" => for item in list_items(v, k)? { f.alerts.push(parse_alert(item)?) }
-            "scrape" => for item in list_items(v, k)? { f.scrape.push(parse_scrape(item)?) }
+            "checks" => f.checks = each(v, k) { x => try parse_check(x) }?
+            "alerts" => f.alerts = each(v, k) { x => try parse_alert(x) }?
+            "scrape" => f.scrape = each(v, k) { x => try parse_scrape(x) }?
             "webhook" => if !(v is .Null) { f.webhook = .Some(parse_webhook(v)?) }
-            "notify" => for item in list_items(v, k)? { f.notify.push(parse_notify(item)?) }
-            "quiet_hours" => for item in list_items(v, k)? { f.quiet_hours.push(parse_quiet(item)?) }
-            "slos" => for item in list_items(v, k)? { f.slos.push(parse_slo(item)?) }
+            "notify" => f.notify = each(v, k) { x => try parse_notify(x) }?
+            "quiet_hours" => f.quiet_hours = each(v, k) { x => try parse_quiet(x) }?
+            "slos" => f.slos = each(v, k) { x => try parse_slo(x) }?
             "allow_private_addresses" => f.allow_private_addresses = as_bool(v, k)?
             _ => fail BadConfig { message: "unknown field $k" }
         }

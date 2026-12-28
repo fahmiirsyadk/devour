@@ -211,7 +211,7 @@ priv fn walk(program: str, folder: str, mut t: Term, s: Server, now: u64, mut si
     let _ = t.until("no is no") { l => any_has(l, "r: resolve   i: ignore") && any_has(l, "give back: no route") }?
     must(states_of(program, folder, "give back")? == "new new", "T26: marked without a yes")?
     t.keys("ry")
-    let _ = t.until("resolved") { l => any_has(l, "Resolved \"give back: no route after 7 ms\" in pay, shop   u: undo") && any_has(l, "Nothing found") }?
+    let _ = t.until("resolved") { l => any_has(l, "Resolved \"give back: no route after 7 ms\" in pay, shop   u: undo") && any_has(l, "No open errors") }?
     must(states_of(program, folder, "give back")? == "resolved resolved", "T26: not both are resolved")?
     t.keys("u")
     let _ = t.until("undone") { l => any_has(l, "As before: \"give back") && any_has(l, "pay, shop           give back: no route") }?

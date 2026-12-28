@@ -418,12 +418,12 @@ priv fn Tui.paint_head(t: Tui, mut g: terminal.Grid) {
     put(mut g, 1, 0, g.cols, "DEVOUR", style(.Bold, false))
     let x: u64 = 0
     for i in 0..TABS.len {
-        let (view, name) = TABS[i].clone()
-        let (at, _) = tab_place(i, g.cols)
-        // Only the word is underlined, not its number.
-        let word = name.trim()
+        let view = TABS[i].0
+        let (at, _) = t.tab_place(i)
+        let word = t.tab_word(i)
         if view == t.view && g.cols >= WIDE_COLS { x = put_to(mut g, at - 1, 0, g.cols, " $word ", style(.Bold, true)); continue }
-        put(mut g, at, 0, g.cols, word[0..2], style(.Soft, false))
+        put(mut g, at, 0, g.cols, word[0..1], style(.Soft, false))
+        if word.len() < 3 { x = std.num.min(at + 1, g.cols); continue }
         x = std.num.max(put_to(mut g, at + 2, 0, g.cols, word[2..word.len()], if view == t.view { picked() } else { style(.Soft, false) }), std.num.min(at + 2, g.cols))
     }
     let state = if t.view == .Uptime { "" } else {
@@ -513,7 +513,7 @@ fn Tui.paint_list(mut t: Tui, mut g: terminal.Grid) {
             put_middle(mut g, g.rows - 3, "Nothing stored yet. Send data to `devour serve`.", style(.Soft, false))
             return
         }
-        let text = if t.stopped { "Nothing found yet, and not all was searched." } else { "Nothing found." }
+        let text = if t.stopped { "Nothing found yet, and not all was searched." } else if t.view == .Errors && !t.done { "No open errors." } else { "Nothing found." }
         put(mut g, 1, 2, g.cols, text, style(.Soft, false))
         return
     }
@@ -526,8 +526,10 @@ fn Tui.paint_list(mut t: Tui, mut g: terminal.Grid) {
 }
 
 /// There is no data at all, and the mouth is on the screen (T10).
+priv fn Tui.has_services(t: Tui) -> bool { if t.services is .Some(s) { !s.rows.is_empty() } else { false } }
+
 priv fn Tui.waits(t: Tui) -> bool {
-    t.filters().is_empty() && t.rows.is_empty() && t.pages.is_empty() && !t.help && t.view != .Uptime && t.view != .Metrics && !t.stopped && t.search == "" && !t.errors
+    t.filters().is_empty() && t.rows.is_empty() && t.pages.is_empty() && !t.help && t.view != .Uptime && t.view != .Metrics && !t.stopped && t.search == "" && !t.errors && !t.has_services()
 }
 
 /// The page on top.

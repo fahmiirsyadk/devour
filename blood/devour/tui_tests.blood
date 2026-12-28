@@ -24,6 +24,21 @@ priv fn press(mut t: devour.Tui, keys: str) { for k in keys.chars() { let _ = t.
 
 priv fn has(lines: Vec<str>, part: str) -> bool { lines.any { l => l.contains(part) } }
 
+test "T2: every view can be seen and clicked in the first line, however narrow" {
+    for cols in [40u64, 46, 67, 68, 80, 100, 120] {
+        for (i, name) in [(0u64, "logs"), (1, "spans"), (2, "metrics"), (3, "uptime"), (4, "services"), (5, "errors")] {
+            let t = devour.Tui.new(cols, 24)
+            let _ = t.on_key(0x31u32 + i.to_u32(), false)
+            let line = screen(mut t, cols, 24)[0]
+            for n in 1u64..=6 { assert line.contains(" $n") }
+            assert line.contains("${i + 1} $name") && line.contains("errors") == (cols >= 68 || i == 5)
+            let at = (line.find("6") ?? 0)
+            let _ = t.on_mouse(terminal.MOUSE_PRESS, 0, at, 0)
+            assert t.view == .Errors
+        }
+    }
+}
+
 test "T2 T3: the newest is at the bottom, and an older choice stays where it is" {
     let t = devour.Tui.new(80, 24)
     t.show_rows(some_rows(100))
@@ -49,7 +64,7 @@ test "T2 T3: the newest is at the bottom, and an older choice stays where it is"
 test "T2: a narrow screen also says what is shown" {
     let t = devour.Tui.new(40, 10)
     t.show_rows(some_rows(3))
-    assert screen(mut t, 40, 10)[1].ends_with("live")
+    assert screen(mut t, 40, 10)[0].ends_with("live")
     assert t.on_key('e', false) is .Reload && screen(mut t, 40, 10)[1].contains("only errors")
 }
 

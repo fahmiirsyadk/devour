@@ -313,3 +313,14 @@ test "T5 T19: any size, any keys and any clicks on a service stay within the scr
     }
     assert looked > 500
 }
+
+test "T10 K5: without errors in what is stored, it does not say that nothing is stored" {
+    let t = devour.Tui.new(120, 30)
+    t.view = .Errors
+    assert has(screen(mut t, 120, 30), "Nothing stored yet")
+    t.show_services(some_services())
+    t.waiting = false
+    assert has(screen(mut t, 120, 30), "No open errors.") && !has(screen(mut t, 120, 30), "Nothing stored yet")
+    t.view = .Logs
+    assert has(screen(mut t, 120, 30), "Nothing found.")
+}

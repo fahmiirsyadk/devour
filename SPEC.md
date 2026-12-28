@@ -512,7 +512,7 @@ share the rest, the latter at most half of it.
   may run.
 - **T2** Views: logs, spans, metrics, uptime, services (D12) and errors (K5). Logs and spans show the 500
   matches received last, newest at the bottom, and say when there are older ones. An entry can be opened whole,
-  and from there its trace.
+  and from there its trace. Where not all names fit, only the open view has its name, the others their number.
 - **T3** New data shows within 1 second of being stored (P6) while the bottom row is selected. When the user
   moves up, the selected row stays in place. The screen updates up to 10 times a second, less often when
   reading is expensive.
@@ -678,7 +678,7 @@ Invalid settings are refused at the start, with a message that says what to chan
 - **C11** `retention_days` is 1 to 36,500.
 - **C12** At most 50 checks, with unique names of 1 to 100 characters and no control characters. URLs are
   `http` or `https`. A webhook is `https`, unless private addresses are allowed. Unknown fields in the
-  settings file are refused, so that a typing error is not ignored.
+  settings file are refused, and so is a field that is there twice, so that a typing error is not ignored.
 - **C13** At most 50 alerts, with names unique among alerts and checks. `within_seconds` is 10 to 3,600 (default
   300) and at least `every_seconds` (default 10, limits of C1). `fail_after` and `recover_after` follow C3
   (default 1). A log rule needs `at_least` of 1 or more; a metric rule needs exactly one of `above` and `below`.

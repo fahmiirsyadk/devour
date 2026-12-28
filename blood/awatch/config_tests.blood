@@ -142,3 +142,25 @@ test "C17: alerts on requests and on errors, and every mistake" {
         if !said.contains(part) { std.test.fail_msg("$fields: $said") }
     }
 }
+
+test "C12: a field that is there twice is refused, in every object of the file" {
+    let whole = "{\"checks\":[{\"name\":\"a\",\"tcp\":\"a.example:1\"}],\"alerts\":[{\"name\":\"b\",\"at_least\":1}],\"scrape\":[{\"name\":\"c\",\"url\":\"https://c.example\",\"labels\":{\"l\":\"1\"}}],\"webhook\":{\"url\":\"https://h.example\"},\"notify\":[{\"type\":\"slack\",\"url\":\"https://n.example\"}],\"quiet_hours\":[{\"from\":\"22:00\",\"until\":\"06:00\"}],\"slos\":[{\"name\":\"s\",\"service\":\"shop\",\"target_percent\":99}]}"
+    let _ = parsed(whole)?
+    for (field, first) in [("tcp", "\"b.example:1\""), ("at_least", "2"), ("l", "\"2\""), ("labels", "{}"), ("type", "\"json\""), ("from", "\"21:00\""), ("target_percent", "98"), ("checks", "[]"), ("webhook", "null"), ("slos", "[]")] {
+        let twice = whole.replace("\"$field\":", "\"$field\":$first,\"$field\":")
+        assert twice != whole
+        let said = problem(twice)
+        if !said.contains("$field is there twice") { std.test.fail_msg("$field: $said") }
+    }
+}
+
+test "C13: a limit without end is refused" {
+    for n in ["1e999", "-1e999"] { assert problem(alert("\"metric\":\"m\",\"above\":$n")) == "alerts[0]: above is too large" }
+    let _ = parsed(alert("\"metric\":\"m\",\"above\":1e300"))?
+}
+
+test "C12: a message says where the mistake is" {
+    assert problem("{\"checks\":[{\"name\":\"a\",\"tcp\":\"a.example:1\"},{\"name\":\"b\",\"tcp\":5}]}") == "checks[1]: tcp must be text"
+    assert problem("{\"slos\":[{\"name\":\"a\"}]}") == "slos[0]: slo needs service"
+    assert problem("{\n  \"checks\": oops\n}").contains("2:13")
+}
