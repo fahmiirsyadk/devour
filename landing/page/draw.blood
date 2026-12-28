@@ -73,7 +73,7 @@ fn draw_head(s: Home, mut v: web.View<Msg>) {
         words(mut v, "p", "note", "Single binary for Linux (x86-64, arm64) and macOS (Apple Silicon). Written in Blood.")
         v.nav { v =>
             v.aria_label("On this page")
-            for (href, text) in [("#live", "watch it"), ("#features", "features"), ("#compare", "numbers"), ("./compare/", "comparison"), ("./docs/", "docs"), (REPO, "GitHub")] { v.a(href) { v => v.text(text) } }
+            for (href, text) in [("#live", "demo"), ("#features", "features"), ("#compare", "numbers"), ("./compare/", "comparison"), ("./docs/", "docs"), (REPO, "GitHub")] { v.a(href) { v => v.text(text) } }
         }
         v.div { v =>
             v.class("install")
@@ -89,27 +89,23 @@ fn draw_head(s: Home, mut v: web.View<Msg>) {
     }
 }
 
+fn Home.told(s: Home) -> str { if s.player.scene < s.scenes.len() { s.scenes[s.player.scene].words.clone() } else { "" } }
+
 fn draw_live(s: Home, mut v: web.View<Msg>) {
     v.section { v =>
         v.id("live")
-        words(mut v, "h2", "", "Watch it find the cause")
-        words(mut v, "p", "lead", "A made-up shop sends ${s.rate} logs a second. A new version of its payment service goes out, and checkouts fail.")
+        words(mut v, "h2", "", "Demo")
         v.div { v =>
             v.class("tube")
             v.canvas { v =>
                 v.id("tube")
                 v.role("img")
-                v.aria_label("A recording of devour tui and devour mcp. Each part is described below it.")
+                v.aria_label("A recording of devour tui, its commands and devour mcp. ${s.told()}")
             }
             picture(mut v, "glass")
         }
         v.div { v => v.class("tabs"); for i in 0..s.scenes.len() { press(mut v, s.scenes[i].name, i == s.player.scene, .Scene(i)) } }
-        v.p { v =>
-            v.id("told")
-            if s.player.scene < s.scenes.len() { v.text(s.scenes[s.player.scene].words) }
-            v.kbd { v => v.aria_hidden(); v.text(s.player.told) }
-        }
-        words(mut v, "p", "say", "The real program, recorded in a real terminal. Every key was answered within ${s.slowest} ms.")
+        v.kbd { v => v.id("told"); v.aria_hidden(); v.text(s.player.told) }
     }
 }
 

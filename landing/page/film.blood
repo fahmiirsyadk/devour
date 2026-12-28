@@ -13,8 +13,6 @@ pub struct Film {
     pub wide: bool,
     pub cols: u64 = 0,
     pub rows: u64 = 0,
-    pub rate: u64 = 0,
-    pub slowest: u64 = 0,
     pub end: f64 = 0.0,
     pub scenes: Vec<Scene> = [],
     pub keys: Vec<(f64, str)> = [],
@@ -61,8 +59,6 @@ pub fn Film.read(text: str, wide: bool) -> Option<Film> {
         if first == "take" && parts.len() == 6 {
             f.cols = whole_number(parts[1])
             f.rows = whole_number(parts[2])
-            f.rate = whole_number(parts[3])
-            f.slowest = whole_number(parts[4])
             f.end = whole_number(parts[5]).to_f64()
         } else if first == "scene" && parts.len() == 5 { f.scenes.push(Scene { at: whole_number(parts[1]).to_f64(), still: whole_number(parts[2]).to_f64(), name: parts[3].clone(), words: parts[4].clone() }) }
         else if first == "key" && parts.len() == 3 { f.keys.push((whole_number(parts[1]).to_f64(), parts[2].clone())) }

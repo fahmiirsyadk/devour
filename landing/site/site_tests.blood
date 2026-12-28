@@ -39,5 +39,5 @@ priv fn film(name: str) -> Option<page.Film> { page.Film.read("take\t40\t10\t100
 
 test "both recordings must tell the same story" {
     let (.Some(a), .Some(b)) = (film("Logs"), film("Errors")) else { assert false; return }
-    assert site.state_of(a, a) == .Some("measured\t1,000\t180\nscene\tLogs\tAll.") && site.state_of(a, b) is .None
+    assert site.state_of(a, a) == .Some("scene\tLogs\tAll.\n") && site.state_of(a, b) is .None
 }

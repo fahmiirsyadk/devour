@@ -6,7 +6,7 @@ priv fn film(text: str) -> bool { page.Film.read(text, true) is .Some(_) }
 
 test "a recording is read whole" {
     let .Some(f) = page.Film.read(FILM, true) else { assert false; return }
-    assert f.cols == 40 && f.rows == 10 && f.rate == 1004 && f.slowest == 180 && f.end == 9000.0
+    assert f.cols == 40 && f.rows == 10 && f.end == 9000.0
     assert f.scenes.len() == 2 && f.scenes[1].name == "Errors" && f.scenes[1].still == 8000.0 && f.keys.len() == 1 && f.keys[0].1 == "6"
     assert f.scene_at(0.0) == 0 && f.scene_at(3999.0) == 0 && f.scene_at(4000.0) == 1 && f.scene_at(99999.0) == 1
 }
@@ -42,8 +42,8 @@ priv fn html_of(s: page.Home) -> str {
 }
 
 test "the page is whole before any program runs" {
-    let html = html_of(page.home_new("measured\t1,000\t180\nscene\tLogs\tAll of them.\nscene\tErrors\tOne each."))
-    for part in ["sends 1,000 logs a second", ">Logs</button>", ">Errors</button>", "All of them.", "within 180 ms", "603k", "kill -9", "VictoriaTraces"] { assert html.contains(part) }
+    let html = html_of(page.home_new("scene\tLogs\tAll of them.\nscene\tErrors\tOne each."))
+    for part in [">Demo</h2>", ">Logs</button>", ">Errors</button>", "devour mcp. All of them.", "603k", "kill -9", "VictoriaTraces"] { assert html.contains(part) }
     for (_, id, _, _) in page.PICS { assert html.contains("id=\"$id\"") }
 }
 

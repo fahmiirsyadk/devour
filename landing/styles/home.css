@@ -16,15 +16,13 @@
   .install { width: min(100vw - 32px, 700px); margin: 40px calc(50% - min(50vw - 16px, 350px)) 0; scroll-margin-top: 24px; }
   .install .say { margin-top: 14px; min-height: 2.9em; }
   .tabs { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 22px; margin-bottom: 12px; }
-  .tube { position: relative; width: var(--page); margin-inline: calc(50% - min(50vw - 16px, 620px)); aspect-ratio: 120 / 71; }
+  .tube { --w: min(100vw - 32px, 900px); position: relative; width: var(--w); margin: 26px calc(50% - var(--w) / 2) 0; aspect-ratio: 120 / 71; }
   .tube canvas { position: absolute; inset: 0; height: 100%; border-radius: 10px; }
   #glass { image-rendering: auto; }
-  #live .tabs { width: var(--page); margin: 18px calc(50% - min(50vw - 16px, 620px)) 6px; }
-  #told { min-height: 4.4em; position: relative; }
-  #told kbd {
+  #live .tabs { gap: 0 12px; width: min(100vw - 32px, 900px); margin: 18px calc(50% - min(50vw - 16px, 450px)) 6px; }
+  #told {
     display: block;
     min-height: 1.9em;
-    margin-top: 8px;
     font-size: 16px;
     color: var(--bone);
   }
@@ -87,7 +85,7 @@
 }
 @media (max-width: 731px) {
   .page-home {
-    .tube { aspect-ratio: 46 / 57; }
+    .tube { --w: min(100vw - 32px, 460px); aspect-ratio: 46 / 57; }
     .bento article { grid-column: span 12; padding: 28px 22px; }
   }
 }
@@ -98,7 +96,6 @@
     .gains h3 { font-size: 23px; }
     .gains p { font-size: 18px; }
     .more { grid-template-columns: minmax(0, 1fr); }
-    #told { min-height: 6.4em; }
     .bento h3 { font-size: 28px; }
     .rows { --n: 92px; --r: 70px; font-size: 18px; }
     .bento #term { min-height: 340px; }

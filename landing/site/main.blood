@@ -27,10 +27,10 @@ fn named(out: str, mut files: Vec<str>, stem: str, end: str, bytes: Vec<u8>) -> 
 
 pub fn state_of(narrow: page.Film, wide: page.Film) -> Option<str> {
     if narrow.scenes.len() != wide.scenes.len() { return .None }
-    let out = "measured\t${page.shown((wide.rate / 100 * 100).to_f64())}\t${std.num.max(narrow.slowest, wide.slowest)}"
+    let out = ""
     for i in 0..wide.scenes.len() {
         if narrow.scenes[i].name != wide.scenes[i].name || narrow.scenes[i].words != wide.scenes[i].words { return .None }
-        out.push("\nscene\t${wide.scenes[i].name}\t${wide.scenes[i].words}")
+        out.push("scene\t${wide.scenes[i].name}\t${wide.scenes[i].words}\n")
     }
     .Some(out)
 }

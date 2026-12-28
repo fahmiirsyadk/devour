@@ -23,8 +23,6 @@ pub struct Home {
     pub skull: Skull = Skull {},
     pub player: Player = Player {},
     pub scenes: Vec<Scene> = [],
-    pub rate: str = "",
-    pub slowest: str = "",
     pub command: u64 = 0,
     pub copied: bool = false,
     pub service: u64 = 0,
@@ -48,7 +46,6 @@ pub fn home_new(state: str) -> Home {
     for line in state.split("\n") {
         let p = line.split("\t")
         if p.len() == 3 && p[0] == "scene" { s.scenes.push(Scene { at: 0.0, still: 0.0, name: p[1].clone(), words: p[2].clone() }) }
-        if p.len() == 3 && p[0] == "measured" { s.rate = p[1].clone(); s.slowest = p[2].clone() }
     }
     s
 }
