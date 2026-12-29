@@ -283,9 +283,22 @@ fn ColumnData.at(d: ColumnData, place: ColumnPlace) -> Option<u64> {
     .None
 }
 
+pub fn unpack_column(place: ColumnPlace, stored: [u8], mut unpacker: Unpacker) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if !place.is_packed() {
+        out.push_bytes(stored)
+        return out
+    }
+    if stored.len != place.len { return out }
+    if (try unpacker.unpack(.Deflate, stored, place.raw)) is .Ok(raw) {
+        out.push_bytes(raw)
+    }
+    out
+}
+
 pub fn ColumnData.is_sound(d: ColumnData) -> bool {
     if d.places.len() != d.bytes.len() { return false }
-    for i in 0..d.places.len() { if d.bytes[i].len() != d.places[i].len || checksum(d.bytes[i].view_of()) != d.places[i].sum { return false } }
+    for i in 0..d.places.len() { if d.bytes[i].len() != d.places[i].raw_len() || checksum(d.bytes[i].view_of()) != d.places[i].sum { return false } }
     true
 }
 

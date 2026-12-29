@@ -215,6 +215,10 @@ used 14% of one core.
 | CPU without new logs | 0.15% of one core | 0.15% |
 | Disk for each log | 33 bytes | 49 bytes |
 
+- After per-column raw DEFLATE level 1 was added to `.columns` (S15, Blood 0.0.26), the `.columns` file on `checks shop`
+  (8,050 logs) shrank from 216,050 bytes (26.8 bytes/log) to 64,960 bytes (8.1 bytes/log, −70%). The 500,000-log table above
+  has not been re-measured yet.
+
 ## 0.1.3 beside 0.1.2
 
 Measured on 28 December 2026 on the same laptop, in turns, on mains power. Both were built the same way, against glibc.

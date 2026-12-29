@@ -10,7 +10,8 @@ pub const SEGMENT_HEAD: u64 = 32
 pub const MAX_SEGMENT_HEADER: u64 = 4_194_304
 pub const MAX_SEGMENT_DATA: u64 = 33_554_432
 priv const SEGMENT_MAGIC: u64 = 0x31_4C_4F_43_52_56_45_44
-priv const SEGMENT_FORM: u64 = 2
+priv const SEGMENT_FORM: u64 = 3
+priv const SEGMENT_FORM_PLAIN: u64 = 2
 pub const MAX_OTHERS: u64 = 64
 
 @overflow(wrap)
@@ -40,7 +41,11 @@ pub fn checksum(bytes: [u8], seed: u64 = 0) -> u64 {
 }
 
 @derive(Copy, std.Eq)
-pub struct ColumnPlace { pub at: u64, pub len: u64, pub sum: u64 }
+pub struct ColumnPlace { pub at: u64, pub len: u64, pub raw: u64 = 0, pub sum: u64 }
+
+pub fn ColumnPlace.raw_len(p: ColumnPlace) -> u64 { if p.raw == 0 { p.len } else { p.raw } }
+
+pub fn ColumnPlace.is_packed(p: ColumnPlace) -> bool { p.raw != 0 }
 
 pub struct WholeColumn { pub low: i64, pub high: i64, pub width: u64, pub gaps: bool, pub numbers: u64, pub sum: Option<i64>, pub place: ColumnPlace }
 
@@ -86,7 +91,7 @@ priv fn put_signed(mut out: Vec<u8>, n: i64) { put(mut out, if n >= 0 { n.to_u64
 
 priv fn put_some(mut out: Vec<u8>, bytes: [u8]) { put(mut out, bytes.len); for b in bytes { out.push(b) } }
 
-priv fn put_place(mut out: Vec<u8>, p: ColumnPlace) { put(mut out, p.at); put(mut out, p.len); put_long(mut out, p.sum) }
+priv fn put_place(mut out: Vec<u8>, p: ColumnPlace) { put(mut out, p.at); put(mut out, p.len); put(mut out, p.raw); put_long(mut out, p.sum) }
 
 priv fn put_codes(mut out: Vec<u8>, c: CodeColumn) {
     put(mut out, c.values.len())
@@ -185,12 +190,18 @@ priv fn take_some(from: [u8], mut at: u64) -> Option<Vec<u8>> {
     .Some(std.slice.to_vec(from[at - len..at]))
 }
 
-priv fn take_place(from: [u8], mut at: u64, size: SegmentSize) -> Option<ColumnPlace> {
-    let p = ColumnPlace { at: take(from, mut at)?, len: take(from, mut at)?, sum: take_long(from, mut at)? }
-    if p.at > size.data || p.len > size.data - p.at { .None } else { .Some(p) }
+priv fn take_place(from: [u8], mut at: u64, size: SegmentSize, form: u64) -> Option<ColumnPlace> {
+    let offset = take(from, mut at)?
+    let len = take(from, mut at)?
+    let raw = if form == SEGMENT_FORM { take(from, mut at)? } else { 0u64 }
+    let sum = take_long(from, mut at)?
+    let p = ColumnPlace { at: offset, len, raw, sum }
+    if p.at > size.data || p.len > size.data - p.at { return .None }
+    if p.raw != 0 && (p.len == 0 || p.len >= p.raw || p.raw > MAX_SEGMENT_DATA) { return .None }
+    .Some(p)
 }
 
-priv fn take_codes(from: [u8], mut at: u64, size: SegmentSize, rows: u64) -> Option<CodeColumn> {
+priv fn take_codes(from: [u8], mut at: u64, size: SegmentSize, rows: u64, form: u64) -> Option<CodeColumn> {
     let n = take(from, mut at)?
     if n > MAX_CODES { return .None }
     let c = CodeColumn { values: [], counts: [], place: ColumnPlace { at: 0, len: 0, sum: 0 } }
@@ -202,26 +213,28 @@ priv fn take_codes(from: [u8], mut at: u64, size: SegmentSize, rows: u64) -> Opt
         all += count
         c.counts.push(count)
     }
-    c.place = take_place(from, mut at, size)?
-    if c.place.len != 0 && c.place.len != words_for(rows) * LANES { return .None }
-    if c.place.len == 0 && !(n == 0 || (n == 1 && all == rows)) { return .None }
+    c.place = take_place(from, mut at, size, form)?
+    let raw = c.place.raw_len()
+    if raw != 0 && raw != words_for(rows) * LANES { return .None }
+    if raw == 0 && !(n == 0 || (n == 1 && all == rows)) { return .None }
     .Some(c)
 }
 
-priv fn take_whole(from: [u8], mut at: u64, size: SegmentSize, rows: u64, slot: bool = false) -> Option<WholeColumn> {
+priv fn take_whole(from: [u8], mut at: u64, size: SegmentSize, rows: u64, form: u64, slot: bool = false) -> Option<WholeColumn> {
     let (low, high) = (take_signed(from, mut at)?, take_signed(from, mut at)?)
     let (width, gaps, numbers) = (take(from, mut at)?, take(from, mut at)? == 1, take(from, mut at)?)
     let sum: Option<i64> = if take(from, mut at)? == 1 { .Some(take_signed(from, mut at)?) } else { .None }
-    let place = take_place(from, mut at, size)?
-    if low > high || numbers > rows || !(width == 1 || width == 2 || width == 4 || width == 8) || (place.len != words_for(rows) * LANES * width && !(slot && place.len == 0 && low == high)) { return .None }
+    let place = take_place(from, mut at, size, form)?
+    let raw = place.raw_len()
+    if low > high || numbers > rows || !(width == 1 || width == 2 || width == 4 || width == 8) || (raw != words_for(rows) * LANES * width && !(slot && raw == 0 && low == high)) { return .None }
     .Some(WholeColumn { low, high, width, gaps, numbers, sum, place })
 }
 
-priv fn take_text(from: [u8], mut at: u64, size: SegmentSize, rows: u64) -> Option<TextColumn> {
-    let t = TextColumn { templates: take_codes(from, mut at, size, rows)?, slots: [] }
+priv fn take_text(from: [u8], mut at: u64, size: SegmentSize, rows: u64, form: u64) -> Option<TextColumn> {
+    let t = TextColumn { templates: take_codes(from, mut at, size, rows, form)?, slots: [] }
     let used = take(from, mut at)?
     if used > TEMPLATE_SLOTS { return .None }
-    for _ in 0..used { t.slots.push(take_whole(from, mut at, size, rows, true)?) }
+    for _ in 0..used { t.slots.push(take_whole(from, mut at, size, rows, form, true)?) }
     for v in t.templates.values { let marks: u64 = 0; for b in v { if b == SLOT { marks += 1 } }; if marks > used { return .None } }
     .Some(t)
 }
@@ -229,7 +242,8 @@ priv fn take_text(from: [u8], mut at: u64, size: SegmentSize, rows: u64) -> Opti
 pub fn read_segment(size: SegmentSize, head: [u8]) -> Option<Segment> {
     if head.len != size.header || checksum(head) ^ (size.data << 1) != size.sum { return .None }
     let at: u64 = 0
-    if take(head, mut at)? != SEGMENT_FORM { return .None }
+    let form = take(head, mut at)?
+    if form != SEGMENT_FORM && form != SEGMENT_FORM_PLAIN { return .None }
     let after = take_signed(head, mut at)?
     let n = take(head, mut at)?
     if n == 0 || n > SEGMENT_MOST { return .None }
@@ -250,18 +264,18 @@ pub fn read_segment(size: SegmentSize, head: [u8]) -> Option<Segment> {
         batches.push(SegmentBatch { id, received_at: Millis { ms: ms.to_u64() }, rows: own, first_ns, last_ns })
     }
     let last_mark = take_long(head, mut at)?
-    let levels = take_codes(head, mut at, size, rows)?
-    let origins: Option<CodeColumn> = if take(head, mut at)? == 1 { .Some(take_codes(head, mut at, size, rows)?) } else { .None }
+    let levels = take_codes(head, mut at, size, rows, form)?
+    let origins: Option<CodeColumn> = if take(head, mut at)? == 1 { .Some(take_codes(head, mut at, size, rows, form)?) } else { .None }
     let more_columns = take(head, mut at)? == 1
     let many = take(head, mut at)?
     if many > MAX_COLUMNS { return .None }
     let columns: Vec<NamedColumn> = []
     for _ in 0..many {
         let name = take_some(head, mut at)?
-        let column: Column = match take(head, mut at)? { 0 => .Lost, 1 => .Codes(take_codes(head, mut at, size, rows)?), 2 => .Whole(take_whole(head, mut at, size, rows)?), 3 => .Text(take_text(head, mut at, size, rows)?), _ => return .None }
+        let column: Column = match take(head, mut at)? { 0 => .Lost, 1 => .Codes(take_codes(head, mut at, size, rows, form)?), 2 => .Whole(take_whole(head, mut at, size, rows, form)?), 3 => .Text(take_text(head, mut at, size, rows, form)?), _ => return .None }
         columns.push(NamedColumn { name, column })
     }
-    let text: Option<TextColumn> = if take(head, mut at)? == 1 { .Some(take_text(head, mut at, size, rows)?) } else { .None }
+    let text: Option<TextColumn> = if take(head, mut at)? == 1 { .Some(take_text(head, mut at, size, rows, form)?) } else { .None }
     let more_others = take(head, mut at)? == 1
     let (others, grades): (Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>) = ([], [])
     let named = take(head, mut at)?

@@ -120,10 +120,18 @@ pub fn ColumnsFile.span(f: ColumnsFile, i: u64) -> (i64, i64) { (f.segments[i].a
 
 pub fn ColumnsFile.data(f: ColumnsFile, i: u64, places: Vec<acore.ColumnPlace>) -> acore.ColumnData needs { std.sys.Fs } fails { StoreError } {
     let d = acore.ColumnData { places: places.clone(), bytes: [] }
+    let unpacker = acore.Unpacker.new()
+    let raw = std.bytes.Bytes.new()
     for p in places {
-        let b = std.bytes.Bytes.with_capacity(p.len)
-        let _ = try { read_all(f.fd, f.segments[i].at + acore.SEGMENT_HEAD + f.segments[i].size.header + p.at, p.len, mut b)? } catch { e => fail StoreError.Io(e) }
-        d.bytes.push(move b)
+        if !p.is_packed() {
+            let b = std.bytes.Bytes.with_capacity(p.len)
+            let _ = try { read_all(f.fd, f.segments[i].at + acore.SEGMENT_HEAD + f.segments[i].size.header + p.at, p.len, mut b)? } catch { e => fail StoreError.Io(e) }
+            d.bytes.push(move b)
+        } else {
+            raw.clear()
+            let _ = try { read_all(f.fd, f.segments[i].at + acore.SEGMENT_HEAD + f.segments[i].size.header + p.at, p.len, mut raw)? } catch { e => fail StoreError.Io(e) }
+            d.bytes.push(acore.unpack_column(p, raw.view_of(), mut unpacker))
+        }
     }
     d
 }

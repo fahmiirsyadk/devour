@@ -2,7 +2,8 @@ namespace aingest
 
 priv fn data_of(bytes: [u8], places: Vec<acore.ColumnPlace>, from: u64) -> acore.ColumnData {
     let d = acore.ColumnData { places: places.clone(), bytes: [] }
-    for p in places { let b = std.bytes.Bytes.new(); b.push_bytes(bytes[from + p.at..from + p.at + p.len]); d.bytes.push(move b) }
+    let unpacker = acore.Unpacker.new()
+    for p in places { d.bytes.push(acore.unpack_column(p, bytes[from + p.at..from + p.at + p.len], mut unpacker)) }
     d
 }
 

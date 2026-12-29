@@ -307,7 +307,9 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   - It is written without `fsync`. When it cannot be written, for example on a full disk, only counting is slower, and it is
     tried again after 60 seconds.
 - **S15** The file is a list of segments. A segment holds whole batches in a row, 65,536 logs at most, and begins with a header
-  that names its batches and columns. The header and each column have a checksum, and the header is written last.
+  that names its batches and columns. Each column's data block is stored compressed with raw DEFLATE (level 1) when that
+  makes it shorter, and as-is otherwise (S7). The header and each column's uncompressed data have a checksum, and the header
+  is written last.
   - While logs come, a small segment is written every 250 ms, once there are 1,024 new ones. After 32,768 logs, and at the
     end of the program, one segment takes the place of the small ones, at the same place in the file. Who reads them just
     then sees a wrong checksum, and counts from the batches.

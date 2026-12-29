@@ -54,3 +54,34 @@ test "S7: a damaged or too long body is an error" {
     // After errors, the same unpacker still unpacks cleanly.
     assert u.unpack(.Deflate, b.body, 10_000)? == Vec.filled<u8>(10_000, 7u8)
 }
+
+test "S15 R7 R9: compressed column data round-trips, shrinks, and catches corruption" {
+    let m = SegmentMaker.new(0)
+    let orig = origin_value("shop", "prod", "1.0")
+    for i in 0u64..2_048 {
+        m.log(if i % 8 == 0 { 17 } else { 9 }, orig)
+        m.time(1_798_500_000_000_000_000u64 + i * 1_000_000)
+        m.attribute(b"method", std.bytes.of_str(if i % 4 == 0 { "POST" } else { "GET" }))
+        m.attribute(b"status", if i % 8 == 0 { b"500" } else { b"200" })
+        m.text(std.bytes.of_str("GET /api/orders/${i % 20} answered in ${i % 50} ms"))
+    }
+    m.end_batch(1, Millis { ms: 1_798_500_000_000 }, 2_048, 42)
+    let (head, data) = m.parts()
+    let .Some(size) = segment_size(head) else { assert false; return }
+    let .Some(seg) = read_segment(size, head[SEGMENT_HEAD..head.len()]) else { assert false; return }
+    // Levels column has 2048 rows (> PACK_FROM) with repetitive codes, so it must be stored compressed and shorter.
+    assert seg.levels.place.is_packed()
+    assert seg.levels.place.len < seg.levels.place.raw
+    assert seg.levels.place.raw_len() == words_for(2_048) * LANES
+    // Round-trip unpack succeeds and passes checksum verification.
+    let u = Unpacker.new()
+    let stored = data[seg.levels.place.at..seg.levels.place.at + seg.levels.place.len]
+    let unpacked = unpack_column(seg.levels.place, stored, mut u)
+    let good = ColumnData { places: [seg.levels.place], bytes: [unpacked] }
+    assert good.is_sound()
+    // R7: flipping a byte in the compressed payload must be caught by is_sound().
+    let damaged = std.slice.to_vec(stored)
+    damaged[damaged.len() / 2] = damaged[damaged.len() / 2] ^ 0xffu8
+    let bad = ColumnData { places: [seg.levels.place], bytes: [unpack_column(seg.levels.place, damaged, mut u)] }
+    assert !bad.is_sound()
+}

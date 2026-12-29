@@ -30,6 +30,18 @@ pub fn Packer.pack(mut p: Packer, mut b: Batch) {
     if p.short.cap() > KEEP { p.short = [] }
 }
 
+/// Compresses `bytes` with level 1 and appends the result to `out` if it is shorter
+/// than `bytes`. Returns `true` when compressed bytes were appended, `false` otherwise.
+fn Packer.pack_bytes(mut p: Packer, bytes: [u8], mut out: Vec<u8>) -> bool {
+    if bytes.len < PACK_FROM { return false }
+    p.short.clear()
+    let _ = std.compress.deflate.deflate_level_with_scratch_into(bytes, 1, mut p.scratch, mut p.short)
+    let shorter = !p.short.is_empty() && p.short.len() < bytes.len
+    if shorter { out.append_copy(p.short) }
+    if p.short.cap() > KEEP { p.short = [] }
+    shorter
+}
+
 /// The stored body is damaged, or longer than allowed.
 @derive(Copy, std.Eq, std.Show)
 pub struct Unreadable {}
