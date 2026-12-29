@@ -1,0 +1,64 @@
+namespace acore
+
+pub struct KeyTable { priv seed: u64, priv keys: std.bytes.Bytes, priv ends: Vec<u64>, priv marks: Vec<u64>, priv slots: Vec<u32> }
+
+pub fn KeyTable.new(seed: u64) -> KeyTable { KeyTable { seed, keys: std.bytes.Bytes.new(), ends: [], marks: [], slots: [] } }
+
+pub fn KeyTable.len(t: KeyTable) -> u64 { t.ends.len() }
+
+pub fn KeyTable.size(t: KeyTable) -> u64 { t.keys.len() + t.ends.len() * 16 + t.slots.len() * 4 }
+
+pub fn KeyTable.key(t: KeyTable, i: u64) -> [u8] { t.keys.view_of()[(if i == 0 { 0 } else { t.ends[i - 1] })..t.ends[i]] }
+
+priv fn KeyTable.grow(mut t: KeyTable) {
+    let n = if t.slots.is_empty() { 16u64 } else { t.slots.len() * 2 }
+    let slots = Vec.filled<u32>(n, 0u32)
+    for i in 0..t.marks.len() {
+        let at = t.marks[i] & (n - 1)
+        while slots[at] != 0 { at = (at + 1) & (n - 1) }
+        slots[at] = (i + 1).to_u32()
+    }
+    t.slots = slots
+}
+
+pub fn KeyTable.place(mut t: KeyTable, key: [u8]) -> (u64, bool) {
+    if (t.ends.len() + 1) * 2 > t.slots.len() { t.grow() }
+    let mark = checksum(key, t.seed)
+    let n = t.slots.len()
+    let at = mark & (n - 1)
+    while t.slots[at] != 0 {
+        let i = (t.slots[at] - 1).to_u64()
+        if t.marks[i] == mark && t.key(i).eq(key) { return (i, false) }
+        at = (at + 1) & (n - 1)
+    }
+    t.keys.push_bytes(key)
+    t.ends.push(t.keys.len())
+    t.marks.push(mark)
+    t.slots[at] = t.ends.len().to_u32()
+    (t.ends.len() - 1, true)
+}
+
+pub fn KeyTable.find(t: KeyTable, key: [u8]) -> Option<u64> {
+    if t.slots.is_empty() { return .None }
+    let mark = checksum(key, t.seed)
+    let n = t.slots.len()
+    let at = mark & (n - 1)
+    while t.slots[at] != 0 {
+        let i = (t.slots[at] - 1).to_u64()
+        if t.marks[i] == mark && t.key(i).eq(key) { return .Some(i) }
+        at = (at + 1) & (n - 1)
+    }
+    .None
+}
+
+priv fn put_key_part(mut key: std.bytes.Bytes, v: [u8]) { key.push_u32_le(v.len.to_u32()); key.push_bytes(v) }
+
+priv fn key_parts(key: [u8]) -> Vec<(u64, u64)> {
+    let (at, out): (u64, Vec<(u64, u64)>) = (0, [])
+    while at + 4 <= key.len {
+        let n = key[at].to_u64() | (key[at + 1].to_u64() << 8) | (key[at + 2].to_u64() << 16) | (key[at + 3].to_u64() << 24)
+        out.push((at + 4, at + 4 + n))
+        at += 4 + n
+    }
+    out
+}

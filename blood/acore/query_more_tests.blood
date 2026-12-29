@@ -1,0 +1,198 @@
+namespace acore
+
+priv fn row_of(fields: Vec<(str, str)>) -> QueryRow { let row = QueryRow.new(); for (n, v) in fields { row.put(std.bytes.of_str(n), std.bytes.of_str(v)) }; row }
+
+priv fn text_of(run: QueryRun) -> Vec<str> {
+    let (own, out) = (run.clone(), std.bytes.Bytes.new())
+    own.take_out(mut out)
+    [l.clone() for l in std.text.from_utf8_lossy(out).split("\n") if l != ""]
+}
+
+priv fn asked_of(query: str, rows: Vec<QueryRow>, parts: u64 = 0) -> Vec<str> fails { BadQuery, QueryTooLarge } {
+    let q = Query.parse(query, 5_000_000_000)?
+    let run = QueryRun.new(q, 3)
+    if parts == 0 { for r in rows { run.push(r) } } else {
+        let n = rows.len() / parts + 1
+        for k in 0..parts {
+            let part = run.new_part()
+            for i in k * n..std.num.min(rows.len(), (k + 1) * n) { part.push(rows[i]) }
+            run.absorb(part)
+        }
+    }
+    run.finish()?
+    text_of(run)
+}
+
+priv fn some_rows() -> Vec<QueryRow> {
+    [row_of([("_time", "1970-01-01T00:00:0${i}Z"), ("_msg", "log $i"), ("a", if i % 2 == 0 { "x" } else { "y" }), ("n", "$i")]) for i in 1..6]
+}
+
+test "Y13: the pipes that need every row give what LogsQL says" {
+    let wrong = ""
+    for (query, want) in [
+        ("* | running_stats by (a) sum(n) s | fields n, s", "{\"n\":\"2\",\"s\":\"2\"}{\"n\":\"4\",\"s\":\"6\"}{\"n\":\"1\",\"s\":\"1\"}{\"n\":\"3\",\"s\":\"4\"}{\"n\":\"5\",\"s\":\"9\"}"),
+        ("* | total_stats by (a) count() c, max(n) m | fields n, c, m | limit 2", "{\"n\":\"2\",\"c\":\"2\",\"m\":\"4\"}{\"n\":\"4\",\"c\":\"2\",\"m\":\"4\"}"),
+        ("* | running_stats first(n) offset 1 f, last(n) offset 1 l | fields n, f, l | limit 3", "{\"n\":\"1\"}{\"n\":\"2\",\"f\":\"2\",\"l\":\"1\"}{\"n\":\"3\",\"f\":\"2\",\"l\":\"2\"}"),
+        ("* | fields a, n | facets", "{\"field_name\":\"a\",\"field_value\":\"y\",\"hits\":\"3\"}{\"field_name\":\"a\",\"field_value\":\"x\",\"hits\":\"2\"}{\"field_name\":\"n\",\"field_value\":\"1\",\"hits\":\"1\"}{\"field_name\":\"n\",\"field_value\":\"2\",\"hits\":\"1\"}{\"field_name\":\"n\",\"field_value\":\"3\",\"hits\":\"1\"}{\"field_name\":\"n\",\"field_value\":\"4\",\"hits\":\"1\"}{\"field_name\":\"n\",\"field_value\":\"5\",\"hits\":\"1\"}"),
+        ("* | fields a, n | facets 1 max_values_per_field 4", "{\"field_name\":\"a\",\"field_value\":\"y\",\"hits\":\"3\"}"),
+        ("n:1 | fields a | facets", ""), ("n:1 | fields a | facets keep_const_fields", "{\"field_name\":\"a\",\"field_value\":\"y\",\"hits\":\"1\"}"),
+        ("* | generate_sequence 3", "{\"_msg\":\"0\"}{\"_msg\":\"1\"}{\"_msg\":\"2\"}"), ("* | generate_sequence 10000000 | limit 2", "{\"_msg\":\"0\"}{\"_msg\":\"1\"}"),
+        ("n:1 | set_stream_fields a, n, none | fields _stream", "{\"_stream\":\"{a=\\\"y\\\",n=\\\"1\\\"}\"}"),
+        ("n:<3 | join by (a) rows({a=x,b=1},{a=x,b=2,n=9}) | fields n, b", "{\"n\":\"1\"}{\"n\":\"2\",\"b\":\"1\"}{\"n\":\"2\",\"b\":\"2\"}"),
+        ("n:<3 | join by (a) rows({a=x,b=1}) prefix p. inner | fields n, p.b", "{\"n\":\"2\",\"p.b\":\"1\"}"),
+        ("n:1 | fields n | union rows({c=1},{d=2})", "{\"n\":\"1\"}{\"c\":\"1\"}{\"d\":\"2\"}"),
+        ("* | stats histogram(n) h", "{\"h\":\"[{\\\"vmrange\\\":\\\"1.896e+00...2.154e+00\\\",\\\"hits\\\":1},{\\\"vmrange\\\":\\\"2.783e+00...3.162e+00\\\",\\\"hits\\\":1},{\\\"vmrange\\\":\\\"3.594e+00...4.084e+00\\\",\\\"hits\\\":1},{\\\"vmrange\\\":\\\"4.642e+00...5.275e+00\\\",\\\"hits\\\":1},{\\\"vmrange\\\":\\\"8.799e-01...1.000e+00\\\",\\\"hits\\\":1}]\"}"),
+        ("* | stats by (a) json_values(n) sort by (n desc) limit 2 as v | sort by (a)", "{\"a\":\"x\",\"v\":\"[{\\\"n\\\":\\\"4\\\"},{\\\"n\\\":\\\"2\\\"}]\"}{\"a\":\"y\",\"v\":\"[{\\\"n\\\":\\\"5\\\"},{\\\"n\\\":\\\"3\\\"}]\"}"),
+        ("* | stats row_min(n, a) r, field_max(n, a) f", "{\"r\":\"{\\\"a\\\":\\\"y\\\"}\",\"f\":\"y\"}"),
+        ("* | stats count() switch (case (n:>3) big, case (a:x) x, default rest)", "{\"big\":\"2\",\"x\":\"2\",\"rest\":\"2\"}"),
+        ("* | field_names filter s as f | fields f", "{\"f\":\"_msg\"}"), ("* | uniq by (a) filter y with hits", "{\"a\":\"y\",\"hits\":\"3\"}"), ("* | field_values n filter 3", "{\"n\":\"3\",\"hits\":\"1\"}"),
+        ("options(global_filter=(a:x), concurrency=2) * | count() c", "{\"c\":\"2\"}"), ("options(time_offset=1s) _time:=1970-01-01T00:00:03Z | fields _time, n", "{\"_time\":\"1970-01-01T00:00:03Z\",\"n\":\"2\"}"),
+        ("* | math rand() as r | filter r:>=0 r:<1 | uniq by (r) | count() c", "{\"c\":\"5\"}"),
+    ] {
+        for parts in [0u64, 1, 3] {
+            let got = std.text.join(asked_of(query, some_rows(), parts)?, "")
+            if got != want { wrong.push("$query in $parts: $got, not $want\n") }
+        }
+    }
+    assert wrong == ""
+}
+
+test "Y11 Y13 Y14: what is not clear is refused" {
+    for query in ["* | running_stats median(n)", "* | running_stats first(a, b)", "* | total_stats count() c, sum(n) c", "* | facets 0", "* | generate_sequence 0", "* | generate_sequence 99999999999", "* | join by () (*)", "* | join by (a)", "* | join by (a*) (*)", "* | union", "* | union (nosuch:",
+        "* | limit 1 | stream_context before 1", "* | stream_context", "* | stream_context before 5000", "a:in(b c)", "a:in(b:1 | fields x, y)", "a:in(b:1 | fields x*)", "options(what=1) *", "options(global_filter=(a:in(* | fields a))) *", "options(concurrency=2 *", "* | stats field_min(a) x", "* | stats histogram(a, b) x", "* | stats count() switch ()",
+        "ip:ipv6_range(zz)", "ip:ipv6_range(\"::1/129\")", "* | block_stats", "* | blocks_count", "* | query_stats", "a:value_type(string)", "* | uniq by (a, b) filter x"] {
+        if (try Query.parse(query, 0)).is_ok() { assert "$query is accepted" == "" }
+    }
+    let deep = "a:1"
+    for _ in 0..200 { deep = "a:in($deep | fields a)" }
+    assert (try Query.parse(deep, 0)).is_err()
+}
+
+test "Y13: syslog in every form is taken apart" {
+    let now = days_from(2026, 6, 15) * DAY_NS
+    let wrong = ""
+    for (text, want) in [
+        ("<165>1 2003-10-11T22:14:15.003Z host app 12 ID47 [ex@1 a=\"3\" b=\"x \\] y\"] hello", "priority=165;facility_keyword=local4;level=notice;facility=20;severity=5;format=rfc5424;timestamp=2003-10-11T22:14:15.003Z;hostname=host;app_name=app;proc_id=12;msg_id=ID47;ex@1.a=3;ex@1.b=x ] y;message=hello"),
+        ("<34>Jun  3 12:08:33 abcd systemd[1]: Starting", "priority=34;facility_keyword=auth;level=critical;facility=4;severity=2;format=rfc3164;timestamp=2026-06-03T12:08:33Z;hostname=abcd;app_name=systemd;proc_id=1;message=Starting"),
+        ("Dec 31 23:59:59 h a: x", "format=rfc3164;timestamp=2025-12-31T23:59:59Z;hostname=h;app_name=a;message=x"), ("Feb 30 23:59:59 h a: x", "format=rfc3164;message=Feb 30 23:59:59 h a: x"),
+        ("<14>Jan  1 00:00:00 h CEF:0|v|p|1|2|n|3|a=b c d=e", "priority=14;facility_keyword=user;level=info;facility=1;severity=6;format=rfc3164;timestamp=2026-01-01T00:00:00Z;hostname=h;app_name=CEF;cef.version=0;cef.device_vendor=v;cef.device_product=p;cef.device_version=1;cef.device_event_class_id=2;cef.name=n;cef.severity=3;cef.extension.a=b c;cef.extension.d=e"),
+        ("1 - h a p m @cee:{\"x\":{\"y\":1}}", "format=rfc5424;timestamp=-;hostname=h;app_name=a;proc_id=p;msg_id=m;x.y=1"), ("<14", ""), ("", ""), ("plain", "format=rfc3164;message=plain"),
+    ] {
+        let got = std.text.join(["$n=${std.text.from_utf8_lossy(v)}" for (n, v) in read_syslog(std.bytes.of_str(text), 0, now)], ";")
+        if got != want { wrong.push("$text: $got, not $want\n") }
+    }
+    assert wrong == ""
+}
+
+test "Y13 R9: any bytes can be read as syslog without a crash" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let bits = ["<", ">", "34", "1 ", " ", "Jun  3 12:08:33", "2026-01-01T00:00:00Z", "[", "]", "=", "\"", "\\", "CEF:", "|", "@cee:", "{", "}", "a", ":", "é", "-"]
+    for _ in 0..2_000 {
+        let text = ""
+        for _ in 0..r.below(16) { text.push(bits[r.below(bits.len)]) }
+        let b = std.bytes.of_str(text)
+        for (name, _) in read_syslog(b, 0, 0) { assert name.len() <= 64 + text.len() }
+        let _ = read_syslog(b.view_of()[0..r.below(b.len() + 1)], 0, 0)
+    }
+}
+
+test "Y14: a pattern and an IPv6 network hold what they name and nothing else" {
+    let wrong = ""
+    for (filter, text, want) in [
+        ("pattern_match(\"took <N>ms\")", "it took 12ms", true), ("pattern_match(\"took <N>ms\")", "it took xms", false), ("pattern_match_full(\"<IP4>\")", "10.0.0.1", true), ("pattern_match_full(\"<IP4>\")", "10.0.0", false), ("pattern_match_prefix(\"<W>: x\")", "ssh: x y", true), ("pattern_match_prefix(\"<W>: x\")", "a ssh: x y", false),
+        ("pattern_match_suffix(\"id <UUID>\")", "id 2edfed59-3e98-4073-bbb2-28d321ca71a7", true), ("pattern_match(\"<UUID>\")", "2edfed59-3e98-4073-bbb2", false), ("pattern_match_full(\"<DATETIME>\")", "2026-12-24T07:00:00.123+07:00", true), ("pattern_match_full(\"<DATE> <TIME>\")", "2026/12/24 07:00:00", true),
+        ("ipv6_range(\"2001:db8::/32\")", "2001:db8:1::5", true), ("ipv6_range(\"2001:db8::/32\")", "2001:db9::", false), ("ipv6_range(\"::1\", \"::ff\")", "::a0", true), ("ipv6_range(\"::ffff:10.0.0.0/104\")", "10.2.3.4", true), ("ipv6_range(\"::/0\")", "1:2:3:4:5:6:7:8", true), ("ipv6_range(\"::/0\")", "1:2:3:4:5:6:7", false), ("ipv6_range(\"::/0\")", "1::2::3", false), ("ipv6_range(\"::/0\")", ":::", false),
+    ] {
+        let got = !asked_of("v:$filter", [row_of([("v", text.clone())])])?.is_empty()
+        if got != want { wrong.push("$filter on $text: $got\n") }
+    }
+    assert wrong == ""
+}
+
+priv struct Plain { priv at: i64, priv stream: u64, priv hit: bool }
+
+priv fn plain_context(all: Vec<Plain>, before: u64, after: u64, window: i64, late: i64) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = []
+    for s in 0u64..4 {
+        let own: Vec<Plain> = [x.clone() for x in all if x.stream == s]
+        own.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+        for i in 0..own.len() {
+            let near = own[i].hit
+            for j in 0..own.len() {
+                if !own[j].hit { continue }
+                let clear = true
+                for k in (if i < j { i + 1..j } else { j + 1..std.num.max(i, j + 1) }) { if own[k].hit { clear = false } }
+                if !clear { continue }
+                if j > i && j - i <= before && own[j].at - own[i].at <= window + late { near = true }
+                if j < i && i - j <= after && own[i].at - own[j].at <= window { near = true }
+            }
+            if near { out.push((s, own[i].at)) }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn sizes_of(n: Neighbours) -> u64 { let all = 0u64; for r in n.rows() { if !r.get(MSG).eq(b"---") { all += r.size() } }; all }
+
+test "Y12 R5 R6 R7: stream_context gives the logs that a plain search finds, in any order" (seed: u64) {
+    let (r, some, planted) = (std.rand.seeded(seed), 0u64, 0u64)
+    for _ in 0..120 {
+        let (all, rows): (Vec<Plain>, Vec<QueryRow>) = ([], [])
+        let at = 0i64
+        for _ in 0..r.below(40) {
+            at += 1 + r.below(9).to_i64()
+            let x = Plain { at: at * 1_000_000_000, stream: r.below(4), hit: r.below(5) == 0 }
+            let time = std.bytes.Bytes.new()
+            put_time(mut time, x.at)
+            rows.push(row_of([("_time", std.text.from_utf8_lossy(time)), ("_stream", "{s=\"${x.stream}\"}"), ("_msg", "m")]))
+            all.push(x)
+        }
+        let how = Around { before: r.below(5), after: r.below(5), window: (1 + r.below(30)).to_i64() * 1_000_000_000 }
+        let near = Neighbours.new(how, [rows[i].clone() for i in 0..rows.len() if all[i].hit])?
+        let order: Vec<u64> = [i for i in 0..rows.len()]
+        while near.next() is .Some(q) {
+            r.shuffle(mut order)
+            for i in order { if all[i].at >= q.span().0 && all[i].at <= q.span().1 { near.add(rows[i]) } }
+        }
+        assert near.held() >= sizes_of(near) && near.held() <= 2 * sizes_of(near)
+        let (got, last): (Vec<(u64, i64)>, i64) = ([], 0)
+        for row in near.rows() {
+            let t = exact_time(row.get(TIME)) ?? 0
+            if row.get(MSG).eq(b"---") { assert t == last + 1; continue }
+            last = t
+            got.push(((row.get(b"_stream")[4] - '0').to_u64(), t))
+        }
+        got.sort()
+        let want = plain_context(all, how.before, how.after, how.window, 0)
+        assert got == want
+        if want.len() > 3 { some += 1 }
+        if plain_context(all, how.before + 1, how.after, how.window, 0) != got || plain_context(all, how.before, how.after, how.window, 1_000_000_000) != got { planted += 1 }
+    }
+    assert some > 20 && planted > 5
+}
+
+test "Y13 R5 R6 R7: running and total numbers are those of a plain sum, however the logs are split" (seed: u64) {
+    let (r, planted) = (std.rand.seeded(seed), 0u64)
+    for _ in 0..40 {
+        let made: Vec<(u64, u64, i64)> = [(i, r.below(3), r.below(100).to_i64() - 50) for i in 0..1 + r.below(40)]
+        r.shuffle(mut made)
+        let rows: Vec<QueryRow> = []
+        for (i, g, n) in made { let time = std.bytes.Bytes.new(); put_time(mut time, i.to_i64() * 1_000_000_000); rows.push(row_of([("_time", std.text.from_utf8_lossy(time)), ("g", "$g"), ("n", "$n"), ("i", "$i")])) }
+        for total in [false, true] {
+            let got = asked_of("* | ${if total { "total_stats" } else { "running_stats" }} by (g) sum(n) s, count() c, last(n) offset 1 l | fields i, s, c, l | sort by (i)", rows, r.below(5))?
+            assert got.len() == made.len()
+            let lines: Vec<str> = []
+            for (i, g, own) in made {
+                let (sum, count, best, prior): (i64, u64, Vec<(u64, i64)>, str) = (0, 0, [], "")
+                for (j, h, m) in made { if h == g && (total || j <= i) { sum += m; count += 1; best.push((j, m)) } }
+                best.sort()
+                if best.len() > 1 { prior = ",\"l\":\"${best[best.len() - 2].1}\"" }
+                lines.push("{\"i\":\"$i\",\"s\":\"$sum\",\"c\":\"$count\"$prior}")
+                if own != 0 && !got.contains("{\"i\":\"$i\",\"s\":\"${sum - own}\",\"c\":\"$count\"$prior}") { planted += 1 }
+            }
+            for l in lines { if !got.contains(l) { assert std.text.join(got, "\n") == "it holds $l" } }
+        }
+    }
+    assert planted > 500
+}

@@ -10,7 +10,8 @@ pub const SEGMENT_HEAD: u64 = 32
 pub const MAX_SEGMENT_HEADER: u64 = 4_194_304
 pub const MAX_SEGMENT_DATA: u64 = 33_554_432
 priv const SEGMENT_MAGIC: u64 = 0x31_4C_4F_43_52_56_45_44
-priv const SEGMENT_FORM: u64 = 1
+priv const SEGMENT_FORM: u64 = 2
+pub const MAX_OTHERS: u64 = 64
 
 @overflow(wrap)
 priv fn mixed(state: simd<u32, 8>, block: simd<u32, 8>) -> simd<u32, 8> { std.simd.u32x8.rotate_left((state ^ block) * std.simd.u32x8.splat(0x9E37_79B1u32), 15) }
@@ -52,7 +53,7 @@ pub enum Column { Lost, Codes(CodeColumn), Whole(WholeColumn), Text(TextColumn) 
 pub struct NamedColumn { pub name: Vec<u8>, pub column: Column }
 
 @derive(Copy)
-pub struct SegmentBatch { pub id: i64, pub received_at: Millis, pub rows: u64 }
+pub struct SegmentBatch { pub id: i64, pub received_at: Millis, pub rows: u64, pub first_ns: i64, pub last_ns: i64 }
 
 pub struct SegmentOrigin { pub service: str, pub environment: str, pub version: str }
 
@@ -66,6 +67,9 @@ pub struct Segment {
     pub columns: Vec<NamedColumn>,
     pub more_columns: bool,
     pub text: Option<TextColumn>,
+    pub others: Vec<Vec<u8>>,
+    pub more_others: bool,
+    pub grades: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 pub fn Segment.last(s: Segment) -> i64 { if s.batches.is_empty() { s.after } else { s.batches[s.batches.len() - 1].id } }
@@ -116,6 +120,8 @@ pub fn Segment.head(s: Segment, data: Vec<u8>) -> Vec<u8> {
         put(mut head, (b.id - id).to_u64())
         put_signed(mut head, b.received_at.ms.to_i64() - at)
         put(mut head, b.rows)
+        put_signed(mut head, b.first_ns)
+        put(mut head, (b.last_ns - b.first_ns).to_u64())
         id = b.id
         at = b.received_at.ms.to_i64()
     }
@@ -137,6 +143,11 @@ pub fn Segment.head(s: Segment, data: Vec<u8>) -> Vec<u8> {
         put(mut head, 1)
         put_text(mut head, t)
     } else { put(mut head, 0) }
+    put(mut head, if s.more_others { 1 } else { 0 })
+    put(mut head, s.others.len())
+    for n in s.others { put_some(mut head, n) }
+    put(mut head, s.grades.len())
+    for (level, grade) in s.grades { put_some(mut head, level); put_some(mut head, grade) }
     let out = Vec.with_capacity<u8>(SEGMENT_HEAD + head.len())
     put_long(mut out, SEGMENT_MAGIC)
     put_long(mut out, head.len())
@@ -232,7 +243,11 @@ pub fn read_segment(size: SegmentSize, head: [u8]) -> Option<Segment> {
         let own = take(head, mut at)?
         if ms < 0 || own > SEGMENT_MOST - rows { return .None }
         rows += own
-        batches.push(SegmentBatch { id, received_at: Millis { ms: ms.to_u64() }, rows: own })
+        let first_ns = take_signed(head, mut at)?
+        let width = take(head, mut at)?
+        if width > std.i64.MAX.to_u64() { return .None }
+        let last_ns = first_ns.checked_add(width.to_i64()) ?? { return .None }
+        batches.push(SegmentBatch { id, received_at: Millis { ms: ms.to_u64() }, rows: own, first_ns, last_ns })
     }
     let last_mark = take_long(head, mut at)?
     let levels = take_codes(head, mut at, size, rows)?
@@ -247,8 +262,16 @@ pub fn read_segment(size: SegmentSize, head: [u8]) -> Option<Segment> {
         columns.push(NamedColumn { name, column })
     }
     let text: Option<TextColumn> = if take(head, mut at)? == 1 { .Some(take_text(head, mut at, size, rows)?) } else { .None }
+    let more_others = take(head, mut at)? == 1
+    let (others, grades): (Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>) = ([], [])
+    let named = take(head, mut at)?
+    if named > MAX_OTHERS { return .None }
+    for _ in 0..named { others.push(take_some(head, mut at)?) }
+    let graded = take(head, mut at)?
+    if graded > 8 { return .None }
+    for _ in 0..graded { grades.push((take_some(head, mut at)?, take_some(head, mut at)?)) }
     if at != head.len { return .None }
-    .Some(Segment { after, batches, last_mark, rows, levels, origins, columns, more_columns, text })
+    .Some(Segment { after, batches, last_mark, rows, levels, origins, columns, more_columns, text, others, more_others, grades })
 }
 
 pub fn origin_value(service: str, environment: str, version: str) -> Vec<u8> {

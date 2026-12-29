@@ -1,0 +1,165 @@
+namespace aingest
+
+priv const START_NS: u64 = 1_798_000_000_000_000_000
+
+priv fn varied_logs(mut r: std.rand.Rng, rows: u64, at: u64) -> str {
+    let records: Vec<str> = []
+    for i in 0..rows {
+        let own: Vec<str> = []
+        if r.below(9) > 0 { own.push("{\"key\":\"size\",\"value\":{\"intValue\":\"${r.below(3_000)}\"}}") }
+        own.push("{\"key\":\"bytes\",\"value\":{\"intValue\":\"${10 + r.below(5_000)}\"}}")
+        if r.below(5) > 0 { own.push("{\"key\":\"status\",\"value\":{\"intValue\":\"${[200i64, 200, 404, 500, -5][r.below(5)]}\"}}") }
+        if r.below(7) > 0 { own.push("{\"key\":\"way\",\"value\":{\"stringValue\":\"${["GET", "PUT", "get", "", "über"][r.below(5)]}\"}}") }
+        own.push("{\"key\":\"path\",\"value\":{\"stringValue\":\"${["/p/${r.below(900)}", "/p/0${r.below(40)}", "/q/${r.below(9)}/${r.below(300)}", "/home"][r.below(4)]}\"}}")
+        if r.below(3) == 0 { own.push("{\"key\":\"took\",\"value\":{\"stringValue\":\"${["20ms", "1.5s", "abc"][r.below(3)]}\"}}") }
+        if r.below(3) == 0 { own.push("{\"key\":\"part\",\"value\":{\"doubleValue\":${["0.5", "3.0", "1e-7"][r.below(3)]}}}") }
+        if r.below(40) == 0 { own.push("{\"key\":\"http\",\"value\":{\"kvlistValue\":{\"values\":[{\"key\":\"way\",\"value\":{\"stringValue\":\"GET\"}}]}}}") }
+        if r.below(30) == 0 { own.push("{\"key\":\"zone\",\"value\":{\"stringValue\":\"inner\"}}") }
+        let body = ["GET /p/${r.below(300)} in ${r.below(90)} ms", "slow bank ${r.below(5)}", "paid", "GETTER x${r.below(700)}y${r.below(3)}", "Paid 7 of 07", ""][r.below(6)].clone()
+        let severity = [0u64, 9, 9, 13, 17][r.below(5)]
+        records.push("{\"timeUnixNano\":\"${if r.below(50) == 0 { 0 } else { at + i * 1_000_000 }}\",\"severityNumber\":$severity,${if severity == 13 { "\"severityText\":\"WARNING\"," } else { "" }}\"body\":{\"stringValue\":\"$body\"},\"attributes\":[${std.text.join(own, ",")}]}")
+    }
+    let named = if r.below(8) == 0 { "" } else { "{\"key\":\"service.name\",\"value\":{\"stringValue\":\"${["shop", "pay"][r.below(2)]}\"}}," }
+    "{\"resourceLogs\":[{\"resource\":{\"attributes\":[$named{\"key\":\"zone\",\"value\":{\"stringValue\":\"${["a", "b"][r.below(2)]}\"}}]},\"scopeLogs\":[{\"logRecords\":[${std.text.join(records, ",")}]}]}]}"
+}
+
+priv const FILTERS: [str; 64] = [
+    "*", "GET", "paid", "i(paid)", "get*", "GET*", "i(get*)", "*ETT*", "7", "\"07\"", "0*", "\"/p/12\"", "\"/p/1\"*", "=paid", "=\"GET /p/1\"*", "=\"slow bank 3\"", "\"slow bank\"", "seq(GET, ms)",
+    "~\"p.id\"", "_msg:\"\"", "_msg:*", "contains_any(paid, slow)", "contains_all(GET, \"in\")", "contains_all(7, ms)", "in(paid, \"slow bank 1\")", "contains_common_case(Paid)",
+    "size:>100", "size:<=2.5KB", "size:range(100, 200]", "size:7", "size:=70", "size:\"\"", "size:*", "size:in(1, 2, 300)", "size:contains_any(5, 6)", "size:len_range(2, 2)", "status:5", "status:=\"-5\"", "status:>=404", "status:!=200", "bytes:>4000", "bytes:<10",
+    "way:GET", "way:\"\"", "way:i(get)", "way:über", "path:=\"/p/12\"", "path:\"/p/1\"", "path:=\"/q/3\"*", "path:q", "path:home", "took:>1s", "took:*", "part:>1", "part:3", "http.way:GET", "http:*", "zone:a", "none:\"\"", "none:*",
+    "{service.name=shop}", "{service.name!=shop}", "{zone=a}", "severity_text:WARNING",
+]
+
+priv const TAILS: [str; 40] = [
+    "extract \"GET <p> in <ms> ms\" | stats by (p) count() n, max(ms) m", "extract \"/p/<n>\" from path | stats sum(n) s, count_uniq(n) u", "math bytes / 10 + size as x | stats max(x) a, min(x) b, count() n", "replace (\"/p/\", \"\") at path | uniq by (path) with hits", "collapse_nums | stats by (_msg) count() n", "format \"<way>-<status>-<service.name>\" as f | stats by (f) count() n", "split \" \" as w | unroll (w) | stats by (w) count() n", "unpack_words as w drop_duplicates | stats by (w) count() n",
+    "extract_regexp \"(?P<n>[0-9]+)\" | stats by (n) count() n2", "len(path) as l | stats by (l) count() n", "rename path as p | stats by (p, way) count() n", "copy size as s | filter s:>1000 | stats sum(s) t, count() n", "math bytes * 2 as b | sort by (b desc, path, _msg) limit 5 | fields b, path, _msg", "unroll (took) | stats by (took, severity_text) count() n",
+    "count() n", "stats by (status) count() n, sum(size) s, min(size) a, max(size) b, avg(bytes) c", "stats by (way, severity) count() n, count(status) m, sum(status) k", "stats by (service.name) sum(bytes) s, max(bytes) t, count_uniq(way) u", "stats by (path) count() n", "stats count_uniq(path) n",
+    "stats by (_time:100ms) count() n", "stats by (_time:1s, way) sum(bytes) s, count() n", "stats quantile(0.9, bytes) q, median(bytes) m", "stats uniq_values(status) v", "stats count() if (status:>300) a, count() if (way:GET) b, sum(bytes) if (way:GET) c", "uniq by (path)", "uniq by (way, status) with hits", "uniq by (bytes) with hits",
+    "top 5 by (path)", "top 3 by (status) rank", "field_values way", "stats by (size:500) count() n", "stats by (severity_text, severity_number) count() n", "stats by (zone) count() n", "stats sum_len(way) l, count_empty(way) e", "stats min(status) a, max(status) b, sum(status) c", "stats by (part) count() n", "stats by (took) count() n, rate() r", "filter way:GET | stats by (status) count() n", "stats by (service, environment) count() n, count(size) m",
+]
+
+priv fn sorted_lines(mut run: acore.QueryRun) -> Vec<str> fails { acore.QueryTooLarge } {
+    run.finish()?
+    let out = std.bytes.Bytes.new()
+    run.take_out(mut out)
+    let all = [l.clone() for l in std.text.from_utf8_lossy(out).split("\n")]
+    all.sort()
+    all
+}
+
+priv fn by_columns(q: acore.Query, s: acore.Segment, bytes: [u8], at: u64, bodies: Vec<Vec<u8>>, mut into: acore.QueryRun, skip: u64 = 0) -> Option<u64> {
+    let (plan, x) = (acore.QueryPlan.new(q), acore.QueryScratch.new())
+    if plan.builds {
+        let work = plan.row_work(s, mut x)?
+        let (scan, from, read, d, part) = (QueryScan.new(q), 0u64, 0u64, data_of(bytes, work.places(), at), into.new_part())
+        for i in 0..s.batches.len() {
+            let b = s.batches[i]
+            from += b.rows
+            if plan.is_outside(b) { continue }
+            if plan.group(b).0 { if !work.pour(d, from - b.rows + (if i == 0 { skip } else { 0 }), from, mut part) { return .None }; continue }
+            read += 1
+            try { scan.run(.Protobuf, bodies[i], b.received_at, mut part)? } catch { _ => return .None }
+        }
+        into.absorb(part)
+        return .Some(read)
+    }
+    if !plan.gathers { return .None }
+    let work = plan.work(s, mut x)?
+    let scan = QueryScan.new(q)
+    let (tables, from, read) = (acore.QueryTables.new(3), 0u64, 0u64)
+    for i in 0..s.batches.len() {
+        let b = s.batches[i]
+        from += b.rows
+        if plan.is_outside(b) { continue }
+        let (whole, step) = plan.group(b)
+        if !whole {
+            read += 1
+            try { scan.run(.Protobuf, bodies[i], b.received_at, mut into)? } catch { _ => return .None }
+            continue
+        }
+        for k in 0..work.passes.len() {
+            let w = work.passes[k].work.between(from - b.rows + (if i == 0 { skip } else { 0 }), from)
+            let list = acore.GroupList.new()
+            if !w.add_to(data_of(bytes, w.places(), at), mut list) { return .None }
+            tables.add(step, work.layout, work.passes[k].measure, k == 0, list)
+        }
+    }
+    tables.pour(plan, mut into)
+    .Some(read)
+}
+
+priv fn made_segment(mut r: std.rand.Rng, mut bodies: Vec<Vec<u8>>) -> (Vec<u8>, u64) fails { Invalid } {
+    let maker = acore.SegmentMaker.new(0)
+    for i in 0..2 + r.below(4) {
+        let at = START_NS + i * 400_000_000
+        let wire = to_protobuf(.Logs, std.bytes.of_str(varied_logs(mut r, 20 + r.below(200), at)))?.into_vec()
+        let rows = add_to_segment(wire, mut maker)?
+        maker.end_batch(1 + i.to_i64(), acore.Millis { ms: at / 1_000_000 }, rows, 5)
+        bodies.push(wire)
+    }
+    let bytes = maker.finish()
+    let size = acore.segment_size(bytes) ?? { return (bytes, 0) }
+    (bytes, size.header)
+}
+
+test "Y9 S19 R5 R6 R7: a query on columns gives the rows that reading the logs gives, and a planted mistake is seen" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (by_column, unknown, read, some, seen, pruned) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    for _ in 0..3 {
+        let bodies: Vec<Vec<u8>> = []
+        let (bytes, header) = made_segment(mut r, mut bodies)?
+        let at = acore.SEGMENT_HEAD + header
+        let size = acore.segment_size(bytes) ?? { assert false; return }
+        let .Some(s) = acore.read_segment(size, bytes[acore.SEGMENT_HEAD..at]) else { assert false; return }
+        for _ in 0..120 {
+            let (a, b) = (FILTERS[r.below(64)], FILTERS[r.below(64)])
+            let time = ["", "", "_time:<2026-12-23T04:26:41Z ", "_time:[2026-12-23T04:26:40.5Z, 2026-12-23T04:26:41.3Z] "][r.below(4)].clone()
+            let filter = "$time${match r.below(5) { 0 => "$a $b", 1 => "($a or $b)", 2 => "!($a $b)", 3 => "$a !$b", _ => a.clone() }}"
+            let text = "$filter | ${TAILS[r.below(40)]}"
+            let q = acore.Query.parse(text, 0)?
+            let (slow, fast) = (acore.QueryRun.new(q, 1), acore.QueryRun.new(q, 2))
+            let scan = QueryScan.new(q)
+            for i in 0..bodies.len() { scan.run(.Protobuf, bodies[i], s.batches[i].received_at, mut slow)? }
+            let want = sorted_lines(mut slow)?
+            let .Some(n) = by_columns(q, s, bytes, at, bodies, mut fast) else { unknown += 1; continue }
+            let got = sorted_lines(mut fast)?
+            assert "$text\n${std.text.join(got, "\n")}" == "$text\n${std.text.join(want, "\n")}"
+            by_column += 1
+            read += n
+            if want.len() > 1 { some += 1 }
+            if r.below(4) == 0 {
+                let wrong = acore.QueryRun.new(q, 2)
+                let _ = by_columns(q, s, bytes, at, bodies, mut wrong, 1)
+                if sorted_lines(mut wrong)? != want { seen += 1 }
+            }
+        }
+        for _ in 0..60 {
+            let filter = "${FILTERS[r.below(64)]} ${FILTERS[r.below(64)]}"
+            let q = acore.Query.parse(filter, 0)?
+            let .Some(w) = acore.QueryPlan.new(q).sift(s, mut acore.QueryScratch.new()) else { continue }
+            let hits = w.hits(data_of(bytes, w.sieve_places(), at), s) ?? { assert false; return }
+            for i in 0..bodies.len() {
+                let run = acore.QueryRun.new(q, 1)
+                let scan = QueryScan.new(q)
+                scan.run(.Protobuf, bodies[i], s.batches[i].received_at, mut run)?
+                assert "$filter ${hits[i] || run.rows() == 0}" == "$filter true"
+                if !hits[i] { pruned += 1 }
+            }
+        }
+    }
+    assert by_column > 100 && unknown > 10 && read > 5 && some > 50 && pruned > 5 && seen > 0
+}
+
+test "Y9: a spread that is made of groups is that of the rows" {
+    let q = acore.Query.parse("* | stats stddev(n) d", 0)?
+    let (one, many, row) = (acore.QueryRun.new(q, 1), acore.QueryRun.new(q, 1), acore.QueryRow.new())
+    for (n, times) in [(3u64, 5u64), (10, 1), (40, 7), (1, 2)] {
+        row.clear()
+        row.put(b"n", std.bytes.of_str("$n"))
+        many.push_group(row, times, .None, true)
+        for _ in 0..times { one.push(row) }
+    }
+    let (a, b) = (sorted_lines(mut one)?, sorted_lines(mut many)?)
+    assert a[1][0..18] == b[1][0..18] && a[1].len() > 18
+}

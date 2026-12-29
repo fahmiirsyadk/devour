@@ -51,6 +51,9 @@ priv enum Form {
     Loki,
     /// Not telemetry but the report of a job, which `Peer.beat` names (H10).
     Beat,
+    Lines,
+    Elastic,
+    ElasticInfo,
     Sentry,
 }
 
@@ -67,6 +70,7 @@ priv struct Accepted {
     priv brotli: bool = false,
     priv old: bool = false,
     priv public: bool = false,
+    priv head: bool = false,
 }
 
 /// What a job said.
@@ -89,6 +93,8 @@ priv struct Peer {
     priv origin: Option<u64> = .None,
     /// The one HTTP/2 connection in here, once the client has shown that it speaks it (H11).
     priv grpc: Vec<Grpc> = [],
+    priv wants: Vec<LineWants> = [],
+    priv reply: str = "",
 }
 
 priv fn conn_config(config: ServerConfig) -> http.Config {
@@ -185,6 +191,17 @@ priv fn read_head(mut peer: Peer, config: ServerConfig, stopping: bool, now: htt
                     if !has_body { peer.conn.at += end; peer.conn.scan = 0 }
                     answer(mut peer, config, encoding, .Some(refused), head_only, keep && !has_body, now)
                     return
+                }
+            }
+            if accepted.form is .ElasticInfo { peer.reply = elastic_answer(http.path_bytes(rx, head)) ?? "" }
+            if accepted.form is (.Lines | .Elastic) {
+                peer.wants = match (try line_wants(rx, head)) {
+                    .Ok(w) => [w]
+                    .Err(refused) => {
+                        if !has_body { peer.conn.at += end; peer.conn.scan = 0 }
+                        answer(mut peer, config, encoding, .Some(refused), head_only, keep && !has_body, now)
+                        return
+                    }
                 }
             }
             if accepted.form is .Beat { peer.beat = reported(http.path_bytes(rx, head)) }
@@ -318,7 +335,7 @@ priv fn has_key(value: [u8], key: Option<KeyHash>) -> bool {
     while from < value.len() && (value[from] == ' ' || value[from] == '\t') { from += 1 }
     let given = value[from..value.len()]
     if is_word(value[0..space], b"bearer") { return KeyHash.of(given).same(expected) }
-    if !is_word(value[0..space], b"basic") { return false }
+    if !is_word(value[0..space], b"basic") && !is_word(value[0..space], b"apikey") { return false }
     let .Some(pair) = bytes_of(given) else { return false }
     let colon = std.bytes.find_byte(pair, 0, pair.len(), ':')
     colon < pair.len() && KeyHash.of(pair[colon + 1..pair.len()]).same(expected)
@@ -342,6 +359,15 @@ priv fn accept_head(rx: [u8], head: http.RequestHead, config: ServerConfig, keep
         if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
         let brotli = is_word(header_token(rx, head, "content-encoding"), b"br")
         return Accepted { signal: .Logs, encoding: .Json, gzip: !brotli && gzip_or_plain(rx, head)?, keep, form: .Sentry, project, brotli, old, public: !own }
+    }
+    if path.eq(b"/insert/jsonline") || path.starts_with(std.bytes.of_str(ELASTIC)) {
+        let bulk = path.eq(b"/insert/elasticsearch/_bulk")
+        let lines = path.eq(b"/insert/jsonline")
+        if !bulk && !lines && elastic_answer(path).is_none() { fail Refused { status: 404, message: "unknown path" } }
+        if (bulk || lines) && !(head.method is (.Post | .Put)) { fail Refused { status: 405, message: "use POST" } }
+        if !authorized(rx, head, config.key) { fail Refused { status: 401, message: WRONG_KEY } }
+        if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
+        return Accepted { signal: .Logs, encoding: .Json, gzip: gzip_or_plain(rx, head)?, keep, form: if lines { .Lines } else if bulk { .Elastic } else { .ElasticInfo }, head: head.method is .Head }
     }
     let form: Form = if path.eq(b"/api/v1/write") { .RemoteWrite } else if path.eq(b"/loki/api/v1/push") { .Loki } else { .Otlp }
     if form != Form.Otlp { return accept_push(rx, head, config, form, keep)? }
@@ -427,6 +453,14 @@ priv fn wall_now() -> acore.Millis needs { std.sys.Clock } {
 /// is stored whole or not at all (H8).
 priv fn finish(mut peer: Peer, config: ServerConfig, request: Accepted, stopping: bool, now: http.Now) needs { Intake, std.sys.Clock } {
     let body = std.mem.replace<std.bytes.Bytes>(mut peer.body, std.bytes.Bytes.new())
+    if request.form is .ElasticInfo { return answer_text(mut peer, config, true, request.head, request.keep && !stopping, now) }
+    if request.form is (.Lines | .Elastic) {
+        match (try store_lines(mut peer, request, move body, config, stopping)) {
+            .Ok(_) => answer_text(mut peer, config, request.form is .Elastic, false, request.keep && !stopping, now)
+            .Err(r) => answer(mut peer, config, .Json, .Some(r), false, request.keep && !stopping, now)
+        }
+        return
+    }
     let result = if request.form is .Beat { try hear(peer, stopping) } else { try store(request, move body, config, stopping) }
     let refused: Option<Refused> = match result {
         .Ok(_) => .None,
@@ -434,6 +468,28 @@ priv fn finish(mut peer: Peer, config: ServerConfig, request: Accepted, stopping
     }
     if refused is .None && (request.form is .RemoteWrite | .Loki) { return no_content(mut peer, config, request.keep && !stopping, now, false) }
     answer(mut peer, config, request.encoding, move refused, false, request.keep && !stopping, now)
+}
+
+priv fn store_lines(mut peer: Peer, request: Accepted, move body: std.bytes.Bytes, config: ServerConfig, stopping: bool) needs { Intake, std.sys.Clock } fails { Refused } {
+    if stopping { fail Refused { status: 503, message: "shutting down" } }
+    let content = if request.gzip { gunzip(body, config)? } else { body.into_vec() }
+    let wants = std.mem.replace(mut peer.wants, [])
+    let now = std.sys.Clock.wall().ns
+    let Written { body: written, records, reply } = if request.form is .Lines { from_json_lines(content, wants[0], config.max_body, now)? } else { from_elastic(content, wants[0], config.max_body, now)? }
+    if records > 0 { keep(.Logs, .Protobuf, written.into_vec(), config)? }
+    peer.reply = reply
+}
+
+priv fn answer_text(mut peer: Peer, config: ServerConfig, elastic: bool, head_only: bool, keep: bool, now: http.Now) {
+    let body = std.mem.replace(mut peer.reply, "")
+    let w = http.begin_response(mut peer.conn.tx, 200, now.date)
+    let _ = http.push_header(mut peer.conn.tx, w, "content-type", "application/json")
+    if elastic { let _ = http.push_header(mut peer.conn.tx, w, "x-elastic-product", "Elasticsearch") }
+    if !keep { let _ = http.push_header(mut peer.conn.tx, w, "connection", "close") }
+    let _ = http.push_header(mut peer.conn.tx, w, "content-length", std.text.show(body.len()))
+    http.finish_headers(mut peer.conn.tx, move w)
+    if !head_only { peer.conn.tx.push_str(body) }
+    answered(mut peer, config, keep, now)
 }
 
 priv fn store(request: Accepted, move body: std.bytes.Bytes, config: ServerConfig, stopping: bool) needs { Intake, std.sys.Clock } fails { Refused } {

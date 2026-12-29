@@ -1,0 +1,580 @@
+namespace acore
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+priv const MAX_CAPITALS: u64 = 8
+
+pub enum Test {
+    Whole(Phrase), Start(Phrase), Part(Vec<u8>), Same(Vec<u8>), SameStart(Vec<u8>), OneOf(Vec<Vec<u8>>), AnyOf(Vec<Phrase>), AllOf(Vec<Phrase>),
+    Folded(Phrase), FoldedStart(Phrase), InOrder(Vec<Phrase>), Like(Regex), Between { low: f64, high: f64 }, TextBetween { low: Vec<u8>, high: Option<Vec<u8>> },
+    Length { least: u64, most: u64 }, Address { low: u32, high: u32 }, SameAs(Vec<u8>), NotAfter { other: Vec<u8>, strictly: bool }, InList(Vec<Vec<u8>>),
+    Among(KeyTable), Sub { at: u64, how: str }, Shape(TextShape), Address6 { low: Vec<u8>, high: Vec<u8> },
+}
+
+pub enum QueryFilter {
+    All, Never, Both(Vec<QueryFilter>), Either(Vec<QueryFilter>), Not(Vec<QueryFilter>), Field { name: Vec<u8>, many: bool, is: Test },
+    Label { name: Vec<u8>, like: Vec<Regex>, same: Vec<u8> }, Time { from: i64, to: i64 }, Near(Vec<(i64, i64)>), Hours { from: i64, to: i64, zone: i64 }, Days { from: i64, to: i64, zone: i64 },
+}
+
+pub struct QueryScratch { priv low: std.bytes.Bytes, priv run: RegexRun }
+
+pub fn QueryScratch.new() -> QueryScratch { QueryScratch { low: std.bytes.Bytes.new(), run: RegexRun.new() } }
+
+priv fn starts(s: [u8], with: [u8]) -> bool { s.len >= with.len && s[0..with.len].eq(with) }
+
+priv fn runes_in(s: [u8]) -> u64 {
+    let (at, n) = (0u64, 0u64)
+    while at < s.len { at += rune_at(s, at).1; n += 1 }
+    n
+}
+
+priv fn is_not_after(a: [u8], b: [u8], strictly: bool) -> bool { if is_before(a, b) { true } else { !strictly && !is_before(b, a) } }
+
+priv fn json_list_has(s: [u8], wanted: Vec<Vec<u8>>) -> bool {
+    let from = 0u64
+    while from < s.len && std.text.is_ascii_space(s[from]) { from += 1 }
+    if from >= s.len || s[from] != '[' { return false }
+    let doc = try { std.json.decode_value_bytes(s, 64)? } catch { _ => return false }
+    if doc is .List { items } {
+        for v in items.view_of() {
+            let text: str = match v { .Str { value } => value.clone(), .List { .. } | .Object { .. } => continue, _ => std.text.show(v) }
+            for w in wanted { if std.bytes.of_str(text).view_of().eq(w) { return true } }
+        }
+    }
+    false
+}
+
+fn Test.holds(t: Test, s: [u8], row: QueryRow, mut x: QueryScratch) -> bool {
+    match t {
+        .Whole(p) => p.is_in(s)
+        .Start(p) => p.begins_in(s)
+        .Part(p) => p.is_empty() || std.bytes.find(s, 0, s.len, p) < s.len
+        .Same(p) => s.eq(p)
+        .SameStart(p) => starts(s, p)
+        .OneOf(all) => { for p in all { if s.eq(p) { return true } }; false }
+        .AnyOf(all) => { for p in all { if p.is_in(s) { return true } }; false }
+        .AllOf(all) => { for p in all { if !p.is_in(s) { return false } }; true }
+        .Folded(p) => { lower_bytes(s, mut x.low); p.is_in(x.low) }
+        .FoldedStart(p) => { lower_bytes(s, mut x.low); p.begins_in(x.low) }
+        .InOrder(all) => {
+            let at = 0u64
+            for p in all { if p.is_empty() { continue }; if p.find(s[at..s.len], 0) is .Some(i) { at += i + p.bytes.len() } else { return false } }
+            true
+        }
+        .Like(r) => r.is_in(s, mut x.run)
+        .Between { low, high } => if compared_number(s) is .Some(n) { n >= low && n <= high } else { false }
+        .TextBetween { low, high } => !(std.bytes.cmp(s, low) is .Less) && !(high is .Some(h) && !(std.bytes.cmp(s, h) is .Less))
+        .Length { least, most } => { let n = runes_in(s); n >= least && n <= most }
+        .Address { low, high } => if parse_ipv4(s) is .Some(n) { n >= low && n <= high } else { false }
+        .SameAs(other) => s.eq(row.get(other))
+        .NotAfter { other, strictly } => is_not_after(s, row.get(other), strictly)
+        .InList(all) => json_list_has(s, all)
+        .Among(all) => all.find(s).is_some()
+        .Sub { .. } => false
+        .Shape(p) => p.is_in(s)
+        .Address6 { low, high } => if parse_ipv6(s) is .Some(n) { !(std.bytes.cmp(n, low) is .Less) && !(std.bytes.cmp(high, n) is .Less) } else { false }
+    }
+}
+
+fn is_near(all: Vec<(i64, i64)>, first: i64, last: i64) -> bool {
+    let (low, high) = (0u64, all.len())
+    while low < high { let mid = (low + high) / 2; if all[mid].1 < first { low = mid + 1 } else { high = mid } }
+    low < all.len() && all[low].0 <= last
+}
+
+priv const TIME: [u8; 5] = ['_', 't', 'i', 'm', 'e']
+
+pub fn QueryFilter.holds(f: QueryFilter, row: QueryRow, mut x: QueryScratch) -> bool {
+    match f {
+        .All => true
+        .Never => false
+        .Both(all) => { for g in all { if !g.holds(row, mut x) { return false } }; true }
+        .Either(all) => { for g in all { if g.holds(row, mut x) { return true } }; false }
+        .Not(one) => !one[0].holds(row, mut x)
+        .Field { name, many, is } => {
+            if !many { return is.holds(row.get(name), row, mut x) }
+            for i in 0..row.len() { if starts(row.name(i), name) && is.holds(row.value(i), row, mut x) { return true } }
+            false
+        }
+        .Label { name, like, same } => { let v = row.stream_value(name); if like.is_empty() { v.eq(same) } else { like[0].is_in(v, mut x.run) } }
+        .Time { from, to } => if exact_time(row.get(TIME)) is .Some(t) { t >= from && t <= to } else { false }
+        .Near(all) => if exact_time(row.get(TIME)) is .Some(t) { is_near(all, t, t) } else { false }
+        .Hours { from, to, zone } => if exact_time(row.get(TIME)) is .Some(t) { let at = (((t + zone) % DAY_NS) + DAY_NS) % DAY_NS; at >= from && at <= to } else { false }
+        .Days { from, to, zone } => if exact_time(row.get(TIME)) is .Some(t) {
+            let days = (t + zone - ((((t + zone) % DAY_NS) + DAY_NS) % DAY_NS)) / DAY_NS
+            let day = (((days + 4) % 7) + 7) % 7
+            day >= from && day <= to
+        } else { false }
+    }
+}
+
+priv fn add_name(mut out: Vec<str>, name: [u8], many: bool) {
+    let s = std.text.from_utf8_lossy(name)
+    if many { s.push("*") }
+    if !out.contains(s) { out.push(s) }
+}
+
+pub fn QueryFilter.fields(f: QueryFilter, mut out: Vec<str>) {
+    match f {
+        .All | .Never => ()
+        .Both(all) | .Either(all) | .Not(all) => for g in all { g.fields(mut out) }
+        .Field { name, many, is } => {
+            add_name(mut out, name, many)
+            if is is .SameAs(o) { add_name(mut out, o, false) }
+            if is is .NotAfter { other, .. } { add_name(mut out, other, false) }
+        }
+        .Label { name, .. } => add_name(mut out, name, false)
+        _ => add_name(mut out, TIME, false)
+    }
+}
+
+pub fn QueryFilter.span(f: QueryFilter) -> (i64, i64) {
+    match f {
+        .Time { from, to } => (from, to)
+        .Both(all) => {
+            let (a, b) = (std.i64.MIN, std.i64.MAX)
+            for g in all { let (c, d) = g.span(); a = std.num.max(a, c); b = std.num.min(b, d) }
+            (a, b)
+        }
+        _ => (std.i64.MIN, std.i64.MAX)
+    }
+}
+
+pub fn QueryFilter.needles(f: QueryFilter, mut out: Vec<Vec<u8>>) {
+    match f {
+        .Both(all) => for g in all { g.needles(mut out) }
+        .Field { name, many, is } => if !many && std.text.from_utf8_lossy(name) == "_msg" {
+            match is { .Whole(p) | .Start(p) => if !p.is_empty() { out.push(p.bytes.clone()) }, .Part(b) => if !b.is_empty() { out.push(b.clone()) }, .Like(r) => if !r.must.is_empty() { out.push(r.must.clone()) }, _ => () }
+        }
+        _ => ()
+    }
+}
+
+priv fn field_is(name: str, move is: Test) -> QueryFilter {
+    let n = if name == "" { "_msg" } else { name.clone() }
+    if n.ends_with("*") { .Field { name: std.bytes.of_str(n[0..n.len() - 1]), many: true, is } } else { .Field { name: std.bytes.of_str(n), many: false, is } }
+}
+
+priv fn not_of(f: QueryFilter) -> QueryFilter { if f is .Not(one) { one[0].clone() } else { .Not([f.clone()]) } }
+
+priv fn regex_of(text: str) -> Regex fails { BadQuery } { try { Regex.new(text)? } catch { e => fail refuse("the regular expression `$text` is not understood: ${e.why}") } }
+
+priv fn like(name: str, text: str) -> QueryFilter fails { BadQuery } {
+    if text == "" || text == ".*" { return .All }
+    if text == ".+" { return field_is(name, .Start(Phrase.new("", true))) }
+    field_is(name, .Like(regex_of(text)?))
+}
+
+fn QueryParse.filter(mut p: QueryParse) -> QueryFilter fails { BadQuery } {
+    if p.is_end() { fail refuse("a filter is missing before ${p.shown()}; `*` is every log") }
+    p.either("")?
+}
+
+fn QueryParse.either(mut p: QueryParse, name: str) -> QueryFilter fails { BadQuery } {
+    p.deeper()?
+    let all: Vec<QueryFilter> = [p.both(name)?]
+    while p.take("or") { all.push(p.both(name)?) }
+    p.depth -= 1
+    if all.len() == 1 { all[0].clone() } else { .Either(all) }
+}
+
+fn QueryParse.both(mut p: QueryParse, name: str) -> QueryFilter fails { BadQuery } {
+    let all: Vec<QueryFilter> = []
+    while true {
+        all.push(p.one(name)?)
+        if p.is("or") || p.is_end() { break }
+        let _ = p.take("and")
+    }
+    if all.len() == 1 { all[0].clone() } else { .Both(all) }
+}
+
+priv const LATER: [str; 2] = ["value_type", "_stream_id"]
+
+fn QueryParse.follows(p: QueryParse, what: str) -> bool { p.at + 1 < p.all.len() && !p.all[p.at + 1].quoted && p.all[p.at + 1].text == what }
+
+fn QueryParse.one(mut p: QueryParse, name: str) -> QueryFilter fails { BadQuery } {
+    if p.all[p.at].text == "" && !p.all[p.at].quoted { fail refuse("a filter is missing at the end") }
+    if !p.spaced() && p.at > 0 {
+        let before = p.all[p.at - 1].raw.clone()
+        let fine = match std.text.lower(before) { "|" | ":" | "(" | "!" | "-" => true, "not" | "and" | "or" => p.is("("), _ => false }
+        if !fine { fail refuse("a space or `:` is missing between `$before` and ${p.shown()}; put the whole text in quotes if it is one") }
+    }
+    if p.is("{") { return p.stream(name)? }
+    if p.is("*") { return p.star(name)? }
+    if p.is("(") {
+        p.next()
+        let f = p.either(name)?
+        p.need(")", "the filter")?
+        return f
+    }
+    if p.is_any(["not", "!", "-"]) { p.deeper()?; p.next(); let f = p.one(name)?; p.depth -= 1; return not_of(f) }
+    if p.take("=") { return p.same(name)? }
+    if p.take("!=") { return not_of(p.same(name)?) }
+    if p.take("~") { return p.tilde(name)? }
+    if p.take("!~") { return not_of(p.tilde(name)?) }
+    if p.is(">") || p.is("<") { return p.compared(name)? }
+    if p.is("_time") && p.follows(":") && name == "" { p.next(); p.next(); return p.time()? }
+    if p.is("_stream") && p.follows(":") && name == "" { p.next(); p.next(); return p.stream("_stream")? }
+    if p.is("range") && (p.follows("(") || p.follows("[")) { return p.range(name)? }
+    if p.follows("(") {
+        let what = p.all[p.at].low.clone()
+        for w in LATER { if what == w { fail refuse("the filter `$what` is about storage details, and is not supported") } }
+        match what {
+            "i" | "exact" => { p.next(); return p.maybe_start(name, what == "i")? }
+            "in" | "contains_any" | "contains_all" => { p.next(); return p.listed(name, what)? }
+            "contains_common_case" | "equals_common_case" => {
+                p.next()
+                let all: Vec<str> = []
+                for w in p.words_in(what)? { for v in common_cases(w)? { if !all.contains(v) { all.push(v.clone()) } } }
+                return field_is(name, if what == "contains_common_case" { .AnyOf([Phrase.new(v) for v in all]) } else { .OneOf([std.bytes.of_str(v) for v in all]) })
+            }
+            "seq" => { p.next(); let all = p.words_in(what)?; return field_is(name, .InOrder([Phrase.new(w) for w in all])) }
+            "re" => { p.next(); let all = p.words_in(what)?; if all.len() != 1 { fail refuse("`re` needs one regular expression") }; return like(name, all[0])? }
+            "json_array_contains_any" => { p.next(); let all = p.words_in(what)?; return field_is(name, .InList([std.bytes.of_str(w) for w in all])) }
+            "contains_string" | "eq_string" => {
+                p.next()
+                let all = p.words_in(what)?
+                if all.is_empty() || (what == "eq_string" && all.len() < 2) { fail refuse("`$what` needs a text and what to look for") }
+                for i in 1..all.len() { if if what == "eq_string" { all[0] == all[i] } else { all[0].contains(all[i]) } { return .All } }
+                return .Never
+            }
+            "eq_field" | "le_field" | "lt_field" => {
+                p.next()
+                let all = p.words_in(what)?
+                if all.len() != 1 { fail refuse("`$what` needs one other field") }
+                let other = std.bytes.of_str(if all[0] == "" { "_msg" } else { all[0].clone() })
+                return field_is(name, if what == "eq_field" { .SameAs(other) } else { .NotAfter { other, strictly: what == "lt_field" } })
+            }
+            "string_range" => {
+                p.next()
+                let all = p.words_in(what)?
+                if all.len() != 2 { fail refuse("`string_range` needs two texts") }
+                return field_is(name, .TextBetween { low: std.bytes.of_str(all[0]), high: .Some(std.bytes.of_str(all[1])) })
+            }
+            "len_range" => {
+                p.next()
+                let all = p.words_in(what)?
+                if all.len() != 2 { fail refuse("`len_range` needs two numbers") }
+                return field_is(name, .Length { least: length_of(all[0])?, most: length_of(all[1])? })
+            }
+            "ipv6_range" => {
+                p.next()
+                let all = p.words_in(what)?
+                let (low, high) = addresses6(all)?
+                return field_is(name, .Address6 { low, high })
+            }
+            "pattern_match" | "pattern_match_full" | "pattern_match_prefix" | "pattern_match_suffix" => {
+                p.next()
+                let all = p.words_in(what)?
+                if all.len() != 1 { fail refuse("`$what` needs one pattern, such as \"user <N> from <IP4>\"") }
+                return field_is(name, .Shape(TextShape.new(all[0], what)))
+            }
+            "ipv4_range" => { p.next(); let all = p.words_in(what)?; let (low, high) = addresses(all)?; return field_is(name, .Address { low, high }) }
+            _ => ()
+        }
+    }
+    p.phrase(name)?
+}
+
+priv fn length_of(s: str) -> u64 fails { BadQuery } {
+    if match std.text.lower(s) { "inf" | "+inf" => true, _ => false } { return std.u64.MAX }
+    let n = query_number(std.bytes.of_str(s))
+    if n is .Some(v) && v >= 0.0 && v < 1e15 { v.to_u64() } else { fail refuse("`$s` is not a length") }
+}
+
+priv fn addresses(all: Vec<str>) -> (u32, u32) fails { BadQuery } {
+    if all.is_empty() || all.len() > 2 { fail refuse("`ipv4_range` needs one address, a network such as 10.0.0.0/8, or two addresses") }
+    let first = std.bytes.of_str(all[0])
+    if all.len() == 2 {
+        let (Some(a), Some(b)) = (parse_ipv4(first), parse_ipv4(std.bytes.of_str(all[1]))) else { fail refuse("`ipv4_range` needs addresses such as 10.0.0.1") }
+        return (a, b)
+    }
+    let cut = std.bytes.find_byte(first, 0, first.len(), '/')
+    let .Some(a) = parse_ipv4(first[0..cut]) else { fail refuse("`${all[0]}` is not an IPv4 address or network") }
+    if cut == first.len() { return (a, a) }
+    let bits = try { std.num.parse_u64(std.text.from_utf8_lossy(first[cut + 1..first.len()]))? } catch { _ => 99u64 }
+    if bits > 32 { fail refuse("`${all[0]}` is not an IPv4 network") }
+    let mask: u32 = if bits == 0 { 0 } else { (0xffff_ffffu64 << (32 - bits) & 0xffff_ffff).to_u32() }
+    (a & mask, a | (0xffff_ffff ^ mask))
+}
+
+priv fn common_cases(w: str) -> Vec<str> fails { BadQuery } {
+    let out: Vec<str> = [w.clone(), std.text.upper(w), std.text.lower(w)]
+    let (b, caps): (Vec<u8>, Vec<u64>) = (std.bytes.of_str(w), [])
+    for i in 0..b.len() { if b[i] >= 'A' && b[i] <= 'Z' { caps.push(i) } }
+    if caps.len() > MAX_CAPITALS { fail refuse("`$w` has more than $MAX_CAPITALS capital letters; use i(...)") }
+    for pick in 0..1u64 << caps.len() {
+        let c = b.clone()
+        for k in 0..caps.len() { if (pick >> k) & 1 == 1 { c[caps[k]] = c[caps[k]] + 32 } }
+        let s = std.text.from_utf8_lossy(c)
+        if !out.contains(s) { out.push(s) }
+    }
+    out
+}
+
+fn QueryParse.maybe_start(mut p: QueryParse, name: str, fold: bool) -> QueryFilter fails { BadQuery } {
+    p.need("(", "the name of the filter")?
+    let (text, start) = ("", p.take("*"))
+    if !start { text = p.word()?; if !p.spaced() { start = p.take("*") } }
+    p.need(")", "the text")?
+    field_is(name, if fold { let low = std.text.lower(text); if start { .FoldedStart(Phrase.new(low, true)) } else { .Folded(Phrase.new(low)) } }
+        else if start { .SameStart(std.bytes.of_str(text)) } else { .Same(std.bytes.of_str(text)) })
+}
+
+fn QueryParse.listed(mut p: QueryParse, name: str, what: str) -> QueryFilter fails { BadQuery } {
+    let begin = p.at
+    p.need("(", what)?
+    let (all, every): (Vec<str>, bool) = ([], false)
+    while !p.take(")") {
+        if p.take("*") && (p.is(",") || p.is(")")) { every = true } else {
+            let one: Option<str> = try { Option.Some(p.word()?) } catch { _ => Option<str>.None }
+            if one is .Some(w) && (p.is(",") || p.is(")")) { all.push(w.clone()) } else {
+                p.at = begin
+                return p.inner_filter(name, what)?
+            }
+        }
+        if !p.is(")") { p.need(",", "a value of `$what`")? }
+    }
+    if every { return .All }
+    field_is(name, match what { "in" => .OneOf([std.bytes.of_str(w) for w in all]), "contains_any" => .AnyOf([Phrase.new(w) for w in all]), _ => .AllOf([Phrase.new(w) for w in all]) })
+}
+
+fn QueryParse.phrase(mut p: QueryParse, name: str) -> QueryFilter fails { BadQuery } {
+    let text = if name == "" { p.word_until([":"])? } else { p.word()? }
+    if !p.spaced() && p.is("*") {
+        p.next()
+        if name == "" && p.take(":") { return p.one("$text*")? }
+        return field_is(name, .Start(Phrase.new(text, true)))
+    }
+    if name == "" && p.take(":") {
+        match text {
+            "_time" => return p.time()?
+            "_stream" => return p.stream("_stream")?
+            "_stream_id" => fail refuse("the filter `_stream_id` is about storage details, and is not supported")
+            "" => return p.one("_msg")?
+            _ => return p.one(text)?
+        }
+    }
+    field_is(name, .Whole(Phrase.new(text)))
+}
+
+fn QueryParse.star(mut p: QueryParse, name: str) -> QueryFilter fails { BadQuery } {
+    p.next()
+    if name == "" && p.take(":") { return p.one("*")? }
+    if p.spaced() || p.is_end() { return if name == "" { .All } else { field_is(name, .Start(Phrase.new("", true))) } }
+    let text = p.word()?
+    if p.spaced() || !p.take("*") { fail refuse("`*$text` needs another `*` right after it") }
+    if !p.spaced() && !p.is_end() { fail refuse("a space is missing after `*$text*`") }
+    field_is(name, .Part(std.bytes.of_str(text)))
+}
+
+fn QueryParse.close_by(p: QueryParse, name: str, what: str) fails { BadQuery } { if p.spaced() && name == "" { fail refuse("`$what` needs its value right after it, or the name of a field and `:` before it") } }
+
+fn QueryParse.same(mut p: QueryParse, name: str) -> QueryFilter fails { BadQuery } {
+    p.close_by(name, "=")?
+    let text = p.word()?
+    if !p.spaced() && p.take("*") { return field_is(name, .SameStart(std.bytes.of_str(text))) }
+    field_is(name, .Same(std.bytes.of_str(text)))
+}
+
+fn QueryParse.tilde(mut p: QueryParse, name: str) -> QueryFilter fails { BadQuery } {
+    p.close_by(name, "~")?
+    if p.is("-") { fail refuse("the regular expression after `~` must be in quotes when it begins with `-`") }
+    let text = p.word()?
+    like(name, text)?
+}
+
+priv fn step_real(n: f64, up: bool) -> f64 {
+    if n == 0.0 { return if up { std.f64.from_bits(1) } else { -std.f64.from_bits(1) } }
+    let bits = n.to_bits()
+    std.f64.from_bits(if (n > 0.0) == up { bits + 1 } else { bits - 1 })
+}
+
+priv fn above(n: f64) -> f64 { if n != n || n == std.f64.INFINITY { n } else { step_real(n, true) } }
+
+priv fn below(n: f64) -> f64 { if n != n || n == -std.f64.INFINITY { n } else { step_real(n, false) } }
+
+fn QueryParse.compared(mut p: QueryParse, name: str) -> QueryFilter fails { BadQuery } {
+    let more = p.is(">")
+    p.next()
+    let same = !p.spaced() && p.take("=")
+    p.close_by(name, if more { ">" } else { "<" })?
+    let text = p.word()?
+    if compared_number(std.bytes.of_str(text)) is .Some(n) {
+        return field_is(name, if more { .Between { low: if same { n } else { above(n) }, high: std.f64.INFINITY } } else { .Between { low: -std.f64.INFINITY, high: if same { n } else { below(n) } } })
+    }
+    let edge = std.bytes.of_str(text)
+    if more != same { edge.push(0u8) }
+    field_is(name, if more { .TextBetween { low: edge, high: .None } } else { .TextBetween { low: [], high: .Some(edge) } })
+}
+
+fn QueryParse.edge_number(mut p: QueryParse) -> f64 fails { BadQuery } {
+    let s = p.word()?
+    if compared_number(std.bytes.of_str(s)) is .Some(n) { n } else { fail refuse("`$s` is not a number") }
+}
+
+fn QueryParse.range(mut p: QueryParse, name: str) -> QueryFilter fails { BadQuery } {
+    p.next()
+    let with_low = p.is("[")
+    p.next()
+    let low = p.edge_number()?
+    p.need(",", "the lower end of `range`")?
+    let high = p.edge_number()?
+    let with_high = p.is("]")
+    if !with_high && !p.is(")") { fail refuse("`range` needs `)` or `]` at its end, not ${p.shown()}") }
+    p.next()
+    field_is(name, .Between { low: if with_low { low } else { above(low) }, high: if with_high { high } else { below(high) } })
+}
+
+fn QueryParse.stream(mut p: QueryParse, name: str) -> QueryFilter fails { BadQuery } {
+    if name != "" && name != "_stream" { fail refuse("`{` selects streams and does not belong to the field `$name`") }
+    p.need("{", "`_stream:`")?
+    let either: Vec<QueryFilter> = []
+    while true {
+        let both: Vec<QueryFilter> = []
+        while !p.is("}") {
+            both.push(p.label()?)
+            if !p.take(",") { break }
+        }
+        either.push(if both.len() == 1 { both[0].clone() } else if both.is_empty() { .All } else { .Both(both) })
+        if p.take("}") { break }
+        p.need("or", "a label")?
+        if p.is("}") { fail refuse("a label is missing after `or`") }
+    }
+    if either.len() == 1 { either[0].clone() } else { .Either(either) }
+}
+
+fn QueryParse.label(mut p: QueryParse) -> QueryFilter fails { BadQuery } {
+    let label = p.word()?
+    let name = std.bytes.of_str(label)
+    let how = p.all[p.at].low.clone()
+    match how {
+        "=" | "!=" => { p.next(); let text = p.word()?; let f = QueryFilter.Label { name, like: [], same: std.bytes.of_str(text) }; if how == "=" { f } else { not_of(f) } }
+        "=~" | "!~" => { p.next(); let text = p.word()?; let f = QueryFilter.Label { name, like: [regex_of("^(?:$text)$")?], same: [] }; if how == "=~" { f } else { not_of(f) } }
+        "in" | "not_in" => {
+            p.next()
+            p.need("(", "`$how`")?
+            let (all, every): (Vec<QueryFilter>, bool) = ([], false)
+            while !p.take(")") {
+                if p.take("*") { every = true } else { let text = p.word()?; all.push(.Label { name: name.clone(), like: [], same: std.bytes.of_str(text) }) }
+                if !p.is(")") { p.need(",", "a value")? }
+            }
+            let f: QueryFilter = if every { .All } else { .Either(all) }
+            if how == "in" { f } else { not_of(f) }
+        }
+        _ => fail refuse("=, !=, =~, !~, in or not_in is expected after the label `$label`, not ${p.shown()}")
+    }
+}
+
+fn QueryParse.span_of(mut p: QueryParse) -> i64 fails { BadQuery } {
+    let s = p.word()?
+    if parse_span(std.bytes.of_str(s)) is .Some(n) && n < 9e18 && n > -9e18 { n.to_i64() } else { fail refuse("`$s` is not a duration such as 5m, 2h or 1.5d") }
+}
+
+priv fn less(a: i64, b: i64) -> i64 {
+    if a == std.i64.MIN || a == std.i64.MAX { return a }
+    a.saturating_sub(b)
+}
+
+fn QueryParse.is_moment(p: QueryParse) -> bool {
+    let t = p.all[p.at].clone()
+    if t.low == "now" && !t.quoted { return true }
+    t.text.len() >= 4 && digits_from(std.bytes.of_str(t.text), 0) == 4 && (t.text.len() == 4 || match t.text.byte(4) { '-' | '+' | 'Z' | 'z' => true, _ => false })
+}
+
+fn QueryParse.moment(mut p: QueryParse) -> TimeRead fails { BadQuery } {
+    let s = p.word()?
+    if s == "now" { return TimeRead { ns: p.now, until: p.now } }
+    if s.starts_with("now-") && parse_span(std.bytes.of_str(s[4..s.len()])) is .Some(n) { let t = less(p.now, n.to_i64()); return TimeRead { ns: t, until: t } }
+    if parse_time(std.bytes.of_str(s)) is .Some(t) { t } else { fail refuse("`$s` is not a time such as 2026-12-24, 2026-12-24T07:00Z or now-1h") }
+}
+
+fn QueryParse.time(mut p: QueryParse) -> QueryFilter fails { BadQuery } {
+    if p.is("day_range") { return p.hours()? }
+    if p.is("week_range") { return p.days()? }
+    let (from, to): (i64, i64) = if p.is("offset") { (std.i64.MIN, p.now) } else { p.time_span()? }
+    if p.take("offset") { let by = p.span_of()?; from = less(from, by); to = less(to, by) }
+    .Time { from, to }
+}
+
+fn QueryParse.time_span(mut p: QueryParse) -> (i64, i64) fails { BadQuery } {
+    if p.is("[") || p.is("(") {
+        let with_from = p.is("[")
+        p.next()
+        let from = p.moment()?
+        p.need(",", "the first time")?
+        let to = p.moment()?
+        let with_to = p.is("]")
+        if !with_to && !p.is(")") { fail refuse("`_time` needs `)` or `]` at its end, not ${p.shown()}") }
+        p.next()
+        return (if with_from { from.ns } else { from.ns + 1 }, if with_to { std.num.max(to.until - 1, to.ns) } else { to.ns - 1 })
+    }
+    if p.is(">") || p.is("<") {
+        let more = p.is(">")
+        p.next()
+        let same = p.take("=")
+        if p.is_moment() {
+            let t = p.moment()?
+            return if more { (if same { t.ns } else { t.ns + 1 }, std.i64.MAX) } else { (std.i64.MIN, if same { std.num.max(t.until - 1, t.ns) } else { t.ns - 1 }) }
+        }
+        let by = p.span_of()?
+        if by < 0 { by = -by }
+        return if more { (std.i64.MIN, less(p.now, if same { by } else { by + 1 })) } else { (less(p.now, if same { by } else { by - 1 }), p.now - 1) }
+    }
+    let _ = p.take("=")
+    if p.is_moment() { let t = p.moment()?; return (t.ns, std.num.max(t.until - 1, t.ns)) }
+    let by = p.span_of()?
+    (less(p.now, if by < 0 { -by } else { by }), p.now - 1)
+}
+
+fn QueryParse.opened(mut p: QueryParse) -> bool fails { BadQuery } {
+    p.next()
+    let open = p.is("(")
+    if !open && !p.is("[") { fail refuse("`(` or `[` is expected, not ${p.shown()}") }
+    p.next()
+    open
+}
+
+fn QueryParse.closed(mut p: QueryParse) -> bool fails { BadQuery } {
+    let open = p.is(")")
+    if !open && !p.is("]") { fail refuse("`)` or `]` is expected, not ${p.shown()}") }
+    p.next()
+    open
+}
+
+fn QueryParse.hour(mut p: QueryParse) -> i64 fails { BadQuery } {
+    let s = p.word()?
+    let b = std.bytes.of_str(s)
+    if b.len() == 5 && b[2] == ':' && two(b, 0) is .Some(h) && two(b, 3) is .Some(m) && h <= 24 && m < 60 { return std.num.min((h * 60 + m) * 60_000_000_000, DAY_NS - 1) }
+    fail refuse("`$s` is not a time of the day such as 08:00")
+}
+
+fn QueryParse.hours(mut p: QueryParse) -> QueryFilter fails { BadQuery } {
+    let without_from = p.opened()?
+    let from = p.hour()?
+    p.need(",", "the first time")?
+    let to = p.hour()?
+    if p.closed()? { to = if to == 0 { DAY_NS - 1 } else { to - 1 } }
+    if without_from { from += 1 }
+    let zone = if p.take("offset") { p.span_of()? } else { 0 }
+    .Hours { from, to, zone }
+}
+
+priv const WEEK: [str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+
+fn QueryParse.week_day(mut p: QueryParse) -> i64 fails { BadQuery } {
+    let s = p.word()?
+    let low = std.text.lower(s)
+    for i in 0u64..7 { if low == WEEK[i] || low == WEEK[i][0..3] { return i.to_i64() } }
+    fail refuse("`$s` is not a day such as Mon")
+}
+
+fn QueryParse.days(mut p: QueryParse) -> QueryFilter fails { BadQuery } {
+    let without_from = p.opened()?
+    let from = p.week_day()?
+    p.need(",", "the first day")?
+    let to = p.week_day()?
+    if p.closed()? { to = if to == 0 { 6 } else { to - 1 } }
+    if without_from { from = if from == 6 { 0 } else { from + 1 } }
+    let zone = if p.take("offset") { p.span_of()? } else { 0 }
+    .Days { from, to, zone }
+}

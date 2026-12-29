@@ -1,0 +1,294 @@
+namespace devour
+
+priv struct Sent { priv at_ms: u64, priv day: u64, priv n: Option<i64>, priv way: str, priv text: str, priv service: str }
+
+priv const DAY_MS: u64 = 86_400_000
+
+priv fn sent_logs(mut r: std.rand.Rng, mut store: astore.SqliteStore, batches: u64) -> Vec<Sent> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let all: Vec<Sent> = []
+    for i in 0..batches {
+        let (at, service, records) = ((20_000 + i / 5) * DAY_MS + i * 1_000, ["shop", "pay"][r.below(2)].clone(), Vec.new<str>())
+        for _ in 0..1 + r.below(12) {
+            let x = Sent { at_ms: at, day: at / DAY_MS, n: if r.below(5) == 0 { .None } else { .Some(r.below(40).to_i64() - 5) }, way: ["GET", "POST", ""][r.below(3)].clone(), text: ["paid order", "order failed: timeout", "Timeout of bank", "unpaid"][r.below(4)].clone(), service: service.clone() }
+            let own: Vec<str> = []
+            if x.n is .Some(n) { own.push("{\"key\":\"n\",\"value\":{\"intValue\":\"$n\"}}") }
+            if x.way != "" { own.push("{\"key\":\"way\",\"value\":{\"stringValue\":\"${x.way}\"}}") }
+            records.push("{\"timeUnixNano\":\"${at * 1_000_000}\",\"body\":{\"stringValue\":\"${x.text}\"},\"attributes\":[${std.text.join(own, ",")}]}")
+            all.push(x)
+        }
+        let b: [acore.Batch; 1] = [acore.Batch { received_at: acore.Millis { ms: at }, signal: .Logs, encoding: .Json, body: std.bytes.of_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"$service\"}}]},\"scopeLogs\":[{\"logRecords\":[${std.text.join(records, ",")}]}]}]}") }]
+        store.write(mut b)?
+    }
+    all
+}
+
+priv fn asked_rows(dir: str, text: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadOption, astore.StoreError, std.json.Bad, NotFound } {
+    let open = OpenDays.new(false)
+    defer open.release()
+    let doc = std.json.decode<std.json.Value>(query_document(text, ReadOptions { data_dir: dir.clone(), limit: 100_000 }, true, mut open)?.into_str_lossy())?
+    match doc.get("rows")? { .List { items } => [x.clone() for x in items.view_of()], _ => [] }
+}
+
+priv fn text_in(v: std.json.Value, key: str) -> str { if (try v.get(key)) is .Ok(x) && x is .Str { value } { value.clone() } else { "" } }
+
+priv fn is_word_in(text: str, word: str) -> bool { for w in text.replace(":", " ").split(" ") { if w == word { return true } }; false }
+
+priv fn made_filter(mut r: std.rand.Rng, depth: u64) -> (str, u64, i64) {
+    let k = r.below(40).to_i64() - 5
+    match r.below(8) { 0 => ("timeout", 0, 0), 1 => ("n:>$k", 1, k), 2 => ("n:<=$k", 2, k), 3 => ("way:=GET", 3, 0), 4 => ("way:\"\"", 4, 0), 5 => ("*paid*", 5, 0), 6 => ("service.name:~\"^s\"", 6, 0), _ => ("n:\"$k\"", 7, k) }
+}
+
+priv fn fits(x: Sent, how: u64, k: i64) -> bool {
+    match how {
+        0 => is_word_in(x.text, "timeout")
+        1 => x.n is .Some(n) && n > k
+        2 => x.n is .Some(n) && n <= k
+        3 => x.way == "GET"
+        4 => x.way == ""
+        5 => x.text.contains("paid")
+        6 => x.service == "shop"
+        _ => x.n is .Some(n) && (n == k || (n == -k && k > 0))
+    }
+}
+
+test "Y1 Y5 R5 R6 R7: queries give what going through the sent logs gives, and a planted mistake is seen" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-query")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let r = std.rand.seeded(seed)
+        let all = sent_logs(mut r, mut store, 24)?
+        let (some, planted) = (0u64, 0u64)
+        for _ in 0..40 {
+            let ((a, how_a, ka), (b, how_b, kb)) = (made_filter(mut r, 0), made_filter(mut r, 0))
+            let join = r.below(3)
+            let text = match join { 0 => "$a $b", 1 => "$a or $b", _ => "$a !$b" }
+            let kept: Vec<Sent> = []
+            for x in all {
+                let (p, q) = (fits(x, how_a, ka), fits(x, how_b, kb))
+                if match join { 0 => p && q, 1 => p || q, _ => p && !q } { kept.push(x.clone()) }
+            }
+            let rows = asked_rows(tmp.path(), "$text | stats by (way) count() c, sum(n) s, count(n) m, max(n) high")?
+            let total = 0u64
+            for row in rows {
+                let (way, c, m, s, high): (str, u64, u64, i64, i64) = (text_in(row, "way"), 0, 0, 0, std.i64.MIN)
+                for x in kept { if x.way == way { c += 1; if x.n is .Some(n) { m += 1; s += n; high = std.num.max(high, n) } } }
+                assert "$text: ${text_in(row, "c")} ${text_in(row, "m")}" == "$text: $c $m" && c > 0
+                assert text_in(row, "s") == (if m == 0 { "NaN" } else { "$s" }) && text_in(row, "high") == (if m == 0 { "" } else { "$high" })
+                total += c
+            }
+            assert total == kept.len()
+            if total > 0 { some += 1 }
+            let edge = if how_a == 1 { a.replace(":>", ":>=") } else if how_a == 2 { a.replace(":<=", ":<") } else { continue }
+            let other = asked_rows(tmp.path(), "$edge | count() c")?
+            let right = 0u64
+            for x in all { if fits(x, how_a, ka) { right += 1 } }
+            if text_in(other[0], "c") != "$right" { planted += 1 }
+        }
+        assert some > 10 && planted > 0
+        let sorted = asked_rows(tmp.path(), "n:* | sort by (n desc, _time) limit 7 | fields n")?
+        let numbers: Vec<i64> = []
+        for x in all { if x.n is .Some(n) { numbers.push(n) } }
+        numbers.sort()
+        assert sorted.len() == 7
+        for i in 0u64..7 { assert text_in(sorted[i], "n") == "${numbers[numbers.len() - 1 - i]}" }
+    }
+}
+
+test "Y4: a time in the query bounds what is read, and gives the same rows" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-query-time")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let r = std.rand.seeded(seed)
+        let all = sent_logs(mut r, mut store, 30)?
+        for day in 20_000u64..20_007 {
+            let at = std.bytes.Bytes.new()
+            acore.put_time(mut at, (day * DAY_MS * 1_000_000).to_i64())
+            let from = std.text.from_utf8_lossy(at.view_of()[0..10])
+            let want = 0u64
+            for x in all { if x.day == day { want += 1 } }
+            assert text_in(asked_rows(tmp.path(), "_time:$from | count() c")?[0], "c") == "$want"
+            let after = query_asked("_time:>=$from", ReadOptions {})?
+            assert after.o.since == .Some(acore.Millis { ms: day * DAY_MS - CLOCK_AHEAD_MS })
+        }
+    }
+}
+
+test "Y8 R10: a query that is cut at any batch says so, and one that needs too much is refused by name" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-query-cut")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let all = sent_logs(mut std.rand.seeded(5), mut store, 12)?
+        let (cut, whole) = (0u64, 0u64)
+        for ms in 0u64..30 {
+            provide { std.sys.Clock.Test } {
+                std.sys.Clock.Test.reset()
+                std.sys.Clock.Test.advance(std.time.millis((20_100 * DAY_MS).to_i64()))
+                std.sys.Clock.Test.set_step(std.time.millis(1))
+                let o = ReadOptions { data_dir: tmp.path().clone(), until: .Some((20_100 * DAY_MS + ms) * 1_000_000), since: .Some(acore.Millis { ms: 0 }) }
+                let open = OpenDays.new(false)
+                defer open.release()
+                let doc = std.json.decode<std.json.Value>(query_document("* | count() c", o, true, mut open)?.into_str_lossy())?
+                let stopped = (try doc.get("stopped_early")).is_ok()
+                let count = match doc.get("rows")? { .List { items } => text_in(items[0], "c"), _ => "" }
+                let from = std.text.show(doc.get("since_ms")?)
+                let since = if from == "null" { std.u64.MAX } else { std.num.parse_u64(from)? }
+                let want = 0u64
+                for x in all { if x.at_ms >= since { want += 1 } }
+                assert count == "$want"
+                if stopped { cut += 1 } else { whole += 1; assert want == all.len() }
+            }
+        }
+        assert cut > 5 && whole > 0
+        for (text, pipe) in [("* | sort by (n)", "sort"), ("* | uniq by (_time, n, _msg)", "uniq"), ("* | top by (_time, n, _msg)", "top"), ("* | stats by (_time, n) values(_msg) v", "stats"), ("* | field_names", "field_names")] {
+            let asked = query_asked(text, ReadOptions { data_dir: tmp.path().clone() })?
+            let small = acore.QueryRun.new(asked.query, 1, 200)
+            let open = OpenDays.new(false)
+            defer open.release()
+            let _ = asked.run(mut small, mut open) { _, _ => () }?
+            let refused = ""
+            try { small.finish()? } catch { e => { refused = e.pipe } }
+            assert refused == pipe
+        }
+    }
+}
+
+priv fn made_queries(mut r: std.rand.Rng) -> str {
+    let filter = ["*", "paid", "took", "i(PAID)", "n:>300", "n:7", "way:=w1", "way:!=w2 paid", "(way:w1 or n:<50)", "id:=i7", "host:\"10.0.1\"*", "!paid", "{service.name=shop}", "\"took 1\"*"][r.below(14)].clone()
+    let time = ["", "", "_time:3s ", "_time:>2s "][r.below(4)].clone()
+    let tail = ["count() c", "stats by (way) count() c, sum(n) s, min(n) a, max(n) b", "stats by (host) count() c", "stats by (_time:500ms) count() c", "stats by (id) count() c", "stats count_uniq(id) u, quantile(0.5, n) q", "uniq by (way, severity_text) with hits", "top 4 by (id)", "sort by (_time desc, id) limit 9 | fields _time, id", "sort by (n desc, id, _time) limit 5 | fields n, id", "fields id, n | sort by (id, n)", "extract \"took <ms> ms\" | stats by (ms) count() c", "math n * 3 as m | stats sum(m) s, count_uniq(m) u", "extract \"<w> <ms> ms\" | sort by (_time desc, id, ms) limit 6 | fields _time, id, ms", "split \" \" as w | unroll w | stats by (w, way) count() c", "sort by (n desc, id, way) limit 7 | fields n, id, way",
+        "stats by (way) histogram(n) h", "fields way, n, host | facets", "fields id, n, way | running_stats by (id, n, way) count() c", "stats by (way) json_values(id, n) sort by (id, n) v, row_min(n, n) a, field_max(n, n) b", "stats by (way) count() switch (case (n:>300) big, default rest)", "stats by (way) count() c | total_stats sum(c) t",
+        "join by (way) rows({way=w1,k=a},{way=w1,k=b}) | stats by (way, k) count() c", "sample 3 | stats by (way) count() c", "fields way | union rows({way=x}) | stats by (way) count() c", "set_stream_fields way | stats by (_stream) count() c"][r.below(26)].clone()
+    "$time$filter | $tail"
+}
+
+test "Y9 R5 R6 R10: queries with columns on disk give what they give without, whatever happens to the file" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-query-columns")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let (r, sealer, some) = (std.rand.seeded(seed), Sealer.new(), 0u64)
+        let open = OpenDays.new(true)
+        defer open.release()
+        let path = std.path.join(tmp.path(), astore.columns_file_name(acore.day_of(wall_now())))
+        for turn in 0u64..10 {
+            for _ in 0..1 + r.below(4) {
+                let b: [acore.Batch; 1] = [acore.Batch { received_at: wall_now(), signal: .Logs, encoding: .Json, body: std.bytes.of_str(made_logs(mut r, 1 + r.below(700))) }]
+                store.write(mut b)?
+            }
+            if r.below(3) > 0 { let _ = sealer.round(tmp.path(), std.sys.Clock.now() + 5_000_000_000)? }
+            if r.below(4) == 0 && std.sys.Fs.exists(path)? {
+                let bytes = std.sys.Fs.read(path)?
+                if bytes.len() > 100 { let i = r.below(bytes.len()); bytes[i] = bytes[i] ^ 1; std.sys.Fs.write(path, bytes)? }
+            }
+            for _ in 0u64..8 {
+                let text = made_queries(mut r)
+                let now = (wall_now().ms * 1_000_000).to_i64()
+                let asked = QueryAsked { query: acore.Query.parse(text, now)?, o: ReadOptions { data_dir: tmp.path().clone() } }
+                let lines: Vec<Vec<str>> = []
+                for with in [true, false] {
+                    let run = acore.QueryRun.new(asked.query, 1)
+                    if with { let _ = asked.run(mut run, mut open) { _, _ => () }? } else {
+                        let reading = QueryReading { asked: asked.clone(), plan: acore.QueryPlan.new(asked.query), columns: false, out: Queried {}, scan: aingest.QueryScan.new(asked.query), unpacker: acore.Unpacker.new(), tables: acore.QueryTables.new(0), before: 0, over: false }
+                        reading.days(mut run, mut open) { _, _ => () }?
+                    }
+                    run.finish()?
+                    let out = std.bytes.Bytes.new()
+                    run.take_out(mut out)
+                    let all = [l.clone() for l in std.text.from_utf8_lossy(out).split("\n")]
+                    all.sort()
+                    lines.push(all)
+                }
+                assert "$text\n${std.text.join(lines[0], "\n")}" == "$text\n${std.text.join(lines[1], "\n")}"
+                if lines[0].len() > 1 { some += 1 }
+            }
+        }
+        assert some > 40
+    }
+}
+
+test "Y11 Y12 R5 R6 R7: queries inside a query, and logs around a match, are those found by hand" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-query-inner")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let r = std.rand.seeded(seed)
+        let all = sent_logs(mut r, mut store, 24)?
+        let (some, planted) = (0u64, 0u64)
+        for _ in 0..12 {
+            let ((a, how_a, ka), (b, how_b, kb)) = (made_filter(mut r, 0), made_filter(mut r, 0))
+            let numbers: Vec<i64> = []
+            for x in all { if fits(x, how_a, ka) && x.n is .Some(n) { numbers.push(n) } }
+            let (inside, pairs, both, outside) = (0u64, 0u64, 0u64, 0u64)
+            for x in all {
+                if fits(x, how_b, kb) { both += 1 }
+                if fits(x, how_a, ka) { both += 1 }
+                if !fits(x, how_b, kb) { continue }
+                let own = 0u64
+                if x.n is .Some(n) { for m in numbers { if m == n { own += 1 } } }
+                pairs += own
+                if own > 0 { inside += 1 } else { outside += 1 }
+            }
+            assert "$b in $a: ${text_in(asked_rows(tmp.path(), "($b) n:in($a n:* | fields n) | count() c")?[0], "c")}" == "$b in $a: $inside"
+            assert "$b not in $a: ${text_in(asked_rows(tmp.path(), "($b) !n:in($a n:* | uniq by (n)) | count() c")?[0], "c")}" == "$b not in $a: $outside"
+            assert "$b join $a: ${text_in(asked_rows(tmp.path(), "$b | join by (n) ($a n:* | fields n) inner | count() c")?[0], "c")}" == "$b join $a: $pairs"
+            assert "$b union $a: ${text_in(asked_rows(tmp.path(), "$b | union ($a) | count() c")?[0], "c")}" == "$b union $a: $both"
+            if inside > 0 && outside > 0 { some += 1 }
+            if inside != pairs { planted += 1 }
+        }
+        assert some > 1 && planted > 0
+        let hits = asked_rows(tmp.path(), "n:>30 | stats by (_stream, _time) count() c")?
+        let near = asked_rows(tmp.path(), "n:>30 | stream_context before 1 after 1 | filter n:>30 | count() c")?
+        let want = 0u64
+        for x in all { if x.n is .Some(n) && n > 30 { want += 1 } }
+        assert (hits.is_empty() && want == 0) || text_in(near[0], "c") == "$want"
+    }
+}
+
+test "Y11 Y12 R10 R15: a query inside another that is cut, or needs too much, refuses the whole query" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-query-inner-cut")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let all = sent_logs(mut std.rand.seeded(6), mut store, 12)?
+        let texts = ["n:in(* | fields n) | count() c", "* | join by (n) (* | fields n) | count() c", "* | union (*) | count() c", "* | stream_context before 1 | count() c"]
+        for text in texts {
+            let (refused, whole, answers): (u64, u64, Vec<str>) = (0, 0, [])
+            for ms in 0u64..40 {
+                provide { std.sys.Clock.Test } {
+                    std.sys.Clock.Test.reset()
+                    std.sys.Clock.Test.advance(std.time.millis((20_100 * DAY_MS).to_i64()))
+                    std.sys.Clock.Test.set_step(std.time.millis(1))
+                    let o = ReadOptions { data_dir: tmp.path().clone(), until: .Some((20_100 * DAY_MS + ms * 3) * 1_000_000), since: .Some(acore.Millis { ms: 0 }) }
+                    let open = OpenDays.new(false)
+                    defer open.release()
+                    let (why, out) = ("", "")
+                    try { out = query_document(text, o, true, mut open)?.into_str_lossy() } catch { BadOption { message } => { why = message }, e => { why = e.message() } }
+                    if why != "" { assert why.contains("did not finish in time"); refused += 1; continue }
+                    let doc = std.json.decode<std.json.Value>(out)?
+                    if (try doc.get("stopped_early")).is_ok() { continue }
+                    whole += 1
+                    if doc.get("rows")? is .List { items } { let c = text_in(items[0], "c"); if !answers.contains(c) { answers.push(c) } }
+                }
+            }
+            assert "$text ${refused > 0 && whole > 0} ${answers.len()}" == "$text true 1"
+        }
+        let open = OpenDays.new(false)
+        defer open.release()
+        for (text, pipe) in [("n:in(* | sort by (n) | fields n)", "sort"), ("* | join by (n) (*)", "the rows of one part"), ("* | stream_context before 9", "the rows of one part")] {
+            let q = acore.Query.parse(text, 0)?
+            let why = ""
+            try { let _ = query_ready(q, ReadOptions { data_dir: tmp.path().clone() }, mut open, 300)? } catch { QueryRefused { why: w } => { why = w }, e => { why = e.message() } }
+            assert "$text: $why".contains("`$pipe` needs more than")
+        }
+        assert all.len() > 20
+    }
+}

@@ -1,0 +1,96 @@
+namespace checks
+
+priv fn url_text(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) { if std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) { out.push(std.text.from_utf8_lossy([b])) } else { out.push("%"); out.push(std.text.fmt_hex_u64_upper(b.to_u64(), 2)) } }
+    out
+}
+
+priv fn rows_from(text: str) -> Vec<std.json.Value> fails { Failed } {
+    let out: Vec<std.json.Value> = []
+    for line in text.lines() { if line != "" { out.push(parsed(line)?) } }
+    out
+}
+
+priv fn by_hand(all: Vec<Counts>, keep: u64) -> Vec<Counts> {
+    [x.clone() for x in all if match keep {
+        0 => true
+        1 => (x.status ?? 0) >= 500
+        2 => x.text == "timeout of bank" && x.service == "pay"
+        3 => x.way == ""
+        4 => x.bytes is .Some(b) && b > 100 && b <= 4_000
+        5 => x.text != "paid" && x.way != "GET"
+        _ => (x.level == "error" || x.level == "fatal") && x.place == "live"
+    }]
+}
+
+priv fn queries_by_hand(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let s = Server.start(program, folder)?
+    let all: Vec<Counts> = []
+    {
+        errdefer s.kill()
+        all = send_counted(s, mut std.rand.seeded(17))?
+        pause(600)
+    }
+    s.end()?
+    let w = web_start(program, folder)?
+    {
+        errdefer w.kill()
+        asked_everywhere(program, folder, w.url, all)?
+    }
+    w.end()?
+}
+
+priv fn asked_everywhere(program: str, folder: str, url: str, all: Vec<Counts>) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let c = Agent.start(program, folder, false)?
+    {
+        errdefer c.kill()
+        let met = 0u64
+        for (filter, keep) in [("*", 0u64), ("status:>=500", 1), ("\"timeout of\" {service.name=pay}", 2), ("way:\"\"", 3), ("bytes:range(100, 4KB]", 4), ("!paid !way:=GET", 5), ("severity:in(error, fatal) environment:=live", 6)] {
+            let fits = by_hand(all, keep)
+            let query = "_time:1d $filter | stats by (service, severity) count() as n, sum(bytes) as total | sort by (service, severity)"
+            let r = run(program, ["query", "--data-dir", folder.clone(), query.clone()], .None)?
+            must(r.code == 0 && r.err == "", "Y1: $query: ${r.code} ${cut(r.err)}")?
+            let rows = rows_from(r.out)?
+            let seen = 0u64
+            for row in rows {
+                let (n, total, numbers): (u64, u64, u64) = (0, 0, 0)
+                for x in fits { if x.service == text_or_none(row, "service") && x.level == text_at(row, "severity") { n += 1; if x.bytes is .Some(b) { total += b; numbers += 1 } } }
+                must(text_at(row, "n") == "$n" && n > 0 && text_at(row, "total") == (if numbers == 0 { "NaN" } else { "$total" }), "Y5: $filter: ${std.text.show(row)}, not $n and $total")?
+                seen += n
+            }
+            must(seen == fits.len(), "Y5: $filter: $seen logs, not ${fits.len()}")?
+            if seen > 0 { met += 1 }
+            let g = fetch("GET", "$url/api/query?query=${url_text(query)}", [])?
+            must(g.status == 200 && items_at(parsed(g.body)?, "rows") == rows && text_at(parsed(g.body)?, "more") == "false", "B4: $query: ${g.status} ${cut(g.body)}")?
+            let quoted_query = quoted(query)
+            must(items_at(parsed(c.good("query_logs", "{\"query\":$quoted_query}")?)?, "rows") == rows, "M9: $query")?
+        }
+        must(met == 7, "Y5: $met filters found something")?
+        let (places, inside, total): (Vec<str>, u64, u64) = ([], 0, 0)
+        for x in all { if (x.status ?? 0) >= 500 && !places.contains(x.place) { places.push(x.place.clone()) } }
+        for x in all { if places.contains(x.place) { inside += 1 }; if x.service == "pay" { total += 1 } }
+        for (query, want) in [("environment:in(status:>=500 | fields environment) | count() c", "{\"c\":\"$inside\"}"), ("* | stats by (service) count() c | join by (service) rows({service=pay,name=bank}) inner | fields c, name", "{\"c\":\"$total\",\"name\":\"bank\"}"),
+            ("* | stats by (service) count() c | total_stats sum(c) t | filter service:=pay | fields t", "{\"t\":\"${all.len()}\"}"), ("* | generate_sequence 2 | running_stats count() c | fields c", "{\"c\":\"1\"}\n{\"c\":\"2\"}")] {
+            let r = run(program, ["query", "--data-dir", folder.clone(), query.clone()], .None)?
+            must(r.code == 0 && r.out.trim() == want, "Y11: $query: ${r.code} ${cut(r.out)} ${cut(r.err)}, not $want")?
+        }
+        let few = parsed(fetch("GET", "$url/api/query?limit=3&query=${url_text("* | fields n, status")}", [])?.body)?
+        must(items_at(few, "rows").len() == 3 && text_at(few, "more") == "true", "B4: ${cut(std.text.show(few))}")?
+        for (query, part) in [("* | nopipe", "nopipe"), ("* | block_stats", "not supported"), ("(a", ")"), ("~\"(\"", "regular expression"), ("", "filter"), ("x:in(* | count() y)", "must end with")] {
+            let r = run(program, ["query", "--data-dir", folder.clone(), query.clone()], .None)?
+            must(r.code == 2 && r.out == "" && r.err.contains(part), "Y1: $query: ${r.code} ${cut(r.err)}")?
+            let g = fetch("GET", "$url/api/query?query=${url_text(query)}", [])?
+            must(g.status == 400 && text_at(parsed(g.body)?, "error").contains(part), "B4: $query: ${g.status} ${cut(g.body)}")?
+        }
+        for query in ["", "service=shop&query=x", "query=x&query=y", "query=x&limit=5000", "query=x&since=never"] {
+            let g = fetch("GET", "$url/api/query?$query", [])?
+            must(g.status == 400, "B4: query?$query: ${g.status} ${cut(g.body)}")?
+        }
+    }
+    c.end()?
+}
+
+priv fn text_or_none(v: std.json.Value, path: str) -> str { let s = text_at(v, path); if s == "null" { "" } else { s } }
+
+pub fn check_query(program: str, root: str) -> bool needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } { told("queries in LogsQL, against counting by hand, by command, HTTP and MCP", try queries_by_hand(program, "$root/queries")) }

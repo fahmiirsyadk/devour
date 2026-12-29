@@ -1,0 +1,278 @@
+namespace acore
+
+priv const NS_SECOND: f64 = 1_000_000_000.0
+
+priv fn real_of(s: [u8]) -> Option<f64> {
+    let v = try { std.num.parse_f64(std.text.from_utf8_lossy(s))? } catch { _ => return .None }
+    if v != v || v == std.f64.INFINITY || v == -std.f64.INFINITY { .None } else { .Some(v) }
+}
+
+priv fn plain_real(s: [u8]) -> Option<f64> {
+    let from: u64 = if s.len > 0 && s[0] == '-' { 1 } else { 0 }
+    let whole = digits_from(s, from)
+    if whole == from || whole > from + 18 { return .None }
+    if whole == s.len {
+        let n = 0i64
+        for i in from..whole { n = n * 10 + (s[i] - '0').to_i64() }
+        return .Some(if from == 1 { -n.to_f64() } else { n.to_f64() })
+    }
+    if s[whole] != '.' || whole + 1 == s.len || digits_from(s, whole + 1) != s.len { return .None }
+    real_of(s)
+}
+
+priv fn leading_real(s: [u8], at: u64) -> Option<(f64, u64)> {
+    let whole = digits_from(s, at)
+    if whole == at { return .None }
+    let end = if whole + 1 < s.len && s[whole] == '.' && s[whole + 1] >= '0' && s[whole + 1] <= '9' { digits_from(s, whole + 1) } else { whole }
+    .Some((plain_real(s[at..end]) ?? real_of(s[at..end])?, end))
+}
+
+priv fn begins(s: [u8], at: u64, with: str) -> bool {
+    if at + with.len() > s.len { return false }
+    for i in 0..with.len() { if s[at + i] != with.byte(i) { return false } }
+    true
+}
+
+priv const TIME_UNITS: [(str, f64); 10] = [
+    ("µs", 1e3), ("ms", 1e6), ("ns", 1.0), ("y", 31_536_000e9), ("w", 604_800e9), ("d", 86_400e9), ("h", 3_600e9), ("m", 60e9), ("s", 1e9), ("us", 1e3),
+]
+priv const SIZE_UNITS: [(str, f64); 17] = [
+    ("KiB", 1_024.0), ("MiB", 1_048_576.0), ("GiB", 1_073_741_824.0), ("TiB", 1_099_511_627_776.0), ("Ki", 1_024.0), ("Mi", 1_048_576.0), ("Gi", 1_073_741_824.0), ("Ti", 1_099_511_627_776.0),
+    ("KB", 1e3), ("MB", 1e6), ("GB", 1e9), ("TB", 1e12), ("B", 1.0), ("K", 1e3), ("M", 1e6), ("G", 1e9), ("T", 1e12),
+]
+
+priv fn in_units(s: [u8], units: [(str, f64)]) -> Option<f64> {
+    let minus = s.len > 0 && s[0] == '-'
+    let (at, sum): (u64, f64) = (if minus { 1 } else { 0 }, 0.0)
+    if at == s.len { return .None }
+    while at < s.len {
+        let (n, end) = leading_real(s, at)?
+        let hit = false
+        for (name, size) in units { if begins(s, end, name) { sum += (n * size).trunc(); at = end + name.len(); hit = true; break } }
+        if !hit { return .None }
+    }
+    .Some(if minus { -sum } else { sum })
+}
+
+pub fn parse_span(s: [u8]) -> Option<f64> { if s.len == 0 || s[s.len - 1] < 'd' { .None } else { in_units(s, TIME_UNITS[0..9]) } }
+
+pub fn parse_size(s: [u8]) -> Option<f64> { if s.len == 0 || s[s.len - 1] < 'B' { .None } else { in_units(s, SIZE_UNITS) } }
+
+pub fn parse_real(s: [u8]) -> Option<f64> { plain_real(s) }
+
+pub fn parse_ipv4(s: [u8]) -> Option<u32> {
+    if s.len < 7 || s.len > 15 { return .None }
+    let (at, out) = (0u64, 0u32)
+    for k in 0u64..4 {
+        let end = digits_from(s, at)
+        if end == at || end > at + 3 || (end > at + 1 && s[at] == '0') { return .None }
+        let n = 0u32
+        for i in at..end { n = n * 10 + (s[i] - '0').to_u32() }
+        if n > 255 { return .None }
+        out = (out << 8) | n
+        if k < 3 { if end >= s.len || s[end] != '.' { return .None }; at = end + 1 } else if end != s.len { return .None }
+    }
+    .Some(out)
+}
+
+pub fn ipv4_text(n: u32) -> str { "${n >> 24}.${(n >> 16) & 255}.${(n >> 8) & 255}.${n & 255}" }
+
+pub fn query_number(s: [u8]) -> Option<f64> {
+    if s.len == 0 || s.len > 128 { return .None }
+    if plain_real(s) is .Some(n) { return .Some(n) }
+    let first = s[0]
+    if !((first >= '0' && first <= '9') || first == '-' || first == '+' || first == '.' || first == 'i' || first == 'I') { return .None }
+    if parse_span(s) is .Some(n) { return .Some(n) }
+    if parse_size(s) is .Some(n) { return .Some(n) }
+    let at: u64 = if first == '-' || first == '+' { 1 } else { 0 }
+    let rest = std.text.ascii_lower_str(std.text.from_utf8_lossy(s[at..s.len]))
+    if rest == "inf" || rest == "infinity" { return .Some(if first == '-' { -std.f64.INFINITY } else { std.f64.INFINITY }) }
+    if rest.starts_with("0x") && rest.len() > 2 && rest.len() <= 17 {
+        let n = 0u64
+        for i in 2..rest.len() {
+            let b = rest.byte(i)
+            n = n * 16 + (if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { return .None }).to_u64()
+        }
+        return .Some(if first == '-' { -n.to_f64() } else { n.to_f64() })
+    }
+    for b in s { if !((b >= '0' && b <= '9') || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-') { return .None } }
+    real_of(if first == '+' { s[1..s.len] } else { s })
+}
+
+priv fn two(s: [u8], at: u64) -> Option<i64> {
+    if at + 2 > s.len || digits_from(s[at..at + 2], 0) != 2 { return .None }
+    .Some((s[at] - '0').to_i64() * 10 + (s[at + 1] - '0').to_i64())
+}
+
+pub fn days_from(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let of_era = y - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+pub fn date_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let of_era = z - era * 146_097
+    let y = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365
+    let of_year = of_era - (365 * y + y / 4 - y / 100)
+    let m = (5 * of_year + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    (y + era * 400 + (if month <= 2 { 1 } else { 0 }), month, of_year - (153 * m + 2) / 5 + 1)
+}
+
+pub struct TimeRead { pub ns: i64, pub until: i64 }
+
+priv fn zone_at(s: [u8]) -> Option<(u64, i64)> {
+    if s.len > 0 && (s[s.len - 1] == 'Z' || s[s.len - 1] == 'z') { return .Some((s.len - 1, 0)) }
+    if s.len >= 10 && s[s.len - 3] == ':' && (s[s.len - 6] == '+' || s[s.len - 6] == '-') {
+        let (h, m) = (two(s, s.len - 5)?, two(s, s.len - 2)?)
+        if h > 23 || m > 59 { return .None }
+        return .Some((s.len - 6, (h * 3_600 + m * 60) * (if s[s.len - 6] == '-' { -1 } else { 1 })))
+    }
+    .Some((s.len, 0))
+}
+
+pub fn parse_time(s: [u8]) -> Option<TimeRead> {
+    let (n, zone) = zone_at(s)?
+    if n < 4 || digits_from(s, 0) < 4 || (n > 4 && s[4] != '-') { return .None }
+    let year = two(s, 0)? * 100 + two(s, 2)?
+    if year < 1_700 || year > 2_200 { return .None }
+    let (month, day, h, m, sec, part, unit) = (1i64, 1i64, 0i64, 0i64, 0i64, 0i64, 0i64)
+    if n > 4 { if n < 7 { return .None }; month = two(s, 5)? }
+    if n > 7 { if s[7] != '-' || n < 10 { return .None }; day = two(s, 8)?; unit = 86_400_000_000_000 }
+    if n > 10 { if (s[10] != 'T' && s[10] != 't' && s[10] != ' ') || n < 13 { return .None }; h = two(s, 11)?; unit = 3_600_000_000_000 }
+    if n > 13 { if s[13] != ':' || n < 16 { return .None }; m = two(s, 14)?; unit = 60_000_000_000 }
+    if n > 16 { if s[16] != ':' || n < 19 { return .None }; sec = two(s, 17)?; unit = 1_000_000_000 }
+    if n > 19 {
+        if s[19] != '.' || n < 21 || n > 29 || digits_from(s[0..n], 20) != n { return .None }
+        for i in 20..n { part = part * 10 + (s[i] - '0').to_i64() }
+        for _ in n..29 { part *= 10 }
+        unit = if n == 23 { 1_000_000 } else if n == 26 { 1_000 } else { 1 }
+    }
+    if month < 1 || month > 12 || day < 1 || h > 23 || m > 59 || sec > 59 { return .None }
+    let first = days_from(year, month, day)
+    let (_, back, _) = date_of(first)
+    if back != month { return .None }
+    let ns = ((first * 86_400 + h * 3_600 + m * 60 + sec - zone) * 1_000_000_000) + part
+    let until = if n == 4 { ns + (days_from(year + 1, 1, 1) - first) * 86_400_000_000_000 } else if n == 7 {
+        ns + (days_from(if month == 12 { year + 1 } else { year }, if month == 12 { 1 } else { month + 1 }, 1) - first) * 86_400_000_000_000
+    } else { ns + unit }
+    .Some(TimeRead { ns, until })
+}
+
+pub fn exact_time(s: [u8]) -> Option<i64> {
+    if s.len < 20 || s[4] != '-' || (s[10] != 'T' && s[10] != ' ') { return .None }
+    .Some(parse_time(s)?.ns)
+}
+
+priv fn put_padded(mut out: std.bytes.Bytes, n: i64, width: u64) {
+    let text = "$n"
+    for _ in text.len()..width { out.push_byte('0') }
+    out.push_str(text)
+}
+
+pub fn put_time(mut out: std.bytes.Bytes, ns: i64) {
+    let day = 86_400_000_000_000i64
+    let over = ((ns % day) + day) % day
+    let (days, left) = ((ns - over) / day, over)
+    let (y, m, d) = date_of(days)
+    put_padded(mut out, y, 4); out.push_byte('-'); put_padded(mut out, m, 2); out.push_byte('-'); put_padded(mut out, d, 2); out.push_byte('T')
+    let secs = left / 1_000_000_000
+    put_padded(mut out, secs / 3_600, 2); out.push_byte(':'); put_padded(mut out, secs / 60 % 60, 2); out.push_byte(':'); put_padded(mut out, secs % 60, 2)
+    let part = left % 1_000_000_000
+    if part > 0 {
+        let width = 9u64
+        while part % 10 == 0 { part = part / 10; width -= 1 }
+        out.push_byte('.')
+        put_padded(mut out, part, width)
+    }
+    out.push_byte('Z')
+}
+
+pub fn compared_number(s: [u8]) -> Option<f64> {
+    if query_number(s) is .Some(n) { return .Some(n) }
+    if exact_time(s) is .Some(t) { return .Some(t.to_f64()) }
+    if parse_ipv4(s) is .Some(ip) { return .Some(ip.to_f64()) }
+    .None
+}
+
+priv fn whole_in(s: [u8]) -> Option<i64> {
+    let from: u64 = if s.len > 0 && s[0] == '-' { 1 } else { 0 }
+    let end = digits_from(s, from)
+    if end == from || end != s.len || end - from > 19 || (s[from] == '0' && end - from > 1) { return .None }
+    try { .Some(std.num.parse_i64(std.text.from_utf8_lossy(s))?) } catch { _ => .None }
+}
+
+pub fn is_before(a: [u8], b: [u8]) -> bool {
+    if a.eq(b) { return false }
+    if whole_in(a) is .Some(x) && whole_in(b) is .Some(y) { return x < y }
+    if exact_time(a) is .Some(x) && exact_time(b) is .Some(y) { return x < y }
+    if query_number(a) is .Some(x) && query_number(b) is .Some(y) { return x < y }
+    is_before_naturally(a, b)
+}
+
+priv fn run_value(s: [u8], from: u64, to: u64) -> Option<u64> {
+    let n = 0u64
+    for i in from..to { if n > 1_844_674_407_370_955_160 { return .None }; n = n * 10 + (s[i] - '0').to_u64() }
+    .Some(n)
+}
+
+pub fn is_before_naturally(a: [u8], b: [u8]) -> bool {
+    let (i, j) = (0u64, 0u64)
+    while true {
+        if i == a.len { return j < b.len }
+        if j == b.len { return false }
+        let (x, y) = (a[i], b[j])
+        let (dx, dy) = (x >= '0' && x <= '9', y >= '0' && y <= '9')
+        if !dx || !dy {
+            if dx != dy { return dx }
+            if x != y { return x < y }
+            i += 1
+            j += 1
+            continue
+        }
+        let (ei, ej) = (digits_from(a, i), digits_from(b, j))
+        let (Some(m), Some(n)) = (run_value(a, i, ei), run_value(b, j, ej)) else { return std.bytes.cmp(a[i..a.len], b[j..b.len]) is .Less }
+        if m != n { return m < n }
+        if ei - i != ej - j { return ei - i < ej - j }
+        i = ei
+        j = ej
+    }
+    false
+}
+
+pub fn real_text(v: f64) -> str {
+    if v != v { return "NaN" }
+    if v == std.f64.INFINITY { return "+Inf" }
+    if v == -std.f64.INFINITY { return "-Inf" }
+    if v == v.trunc() && v < 9e15 && v > -9e15 { return "${v.to_i64()}" }
+    let text = "$v"
+    let at = 0u64
+    while at < text.len() && text.byte(at) != 'e' && text.byte(at) != 'E' { at += 1 }
+    if at == text.len() { return if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text } }
+    let power = try { std.num.parse_i64(if text.byte(at + 1) == '+' { text[at + 2..text.len()] } else { text[at + 1..text.len()] })? } catch { _ => return text }
+    let minus = text.byte(0) == '-'
+    let mantissa = text[if minus { 1 } else { 0 }..at].clone()
+    let digits = mantissa.replace(".", "")
+    let dot = 0u64
+    for i in 0..at { if text.byte(i) == '.' { dot = 1 } }
+    let whole = digits.len().to_i64() - (if dot == 1 { digits.len().to_i64() - 1 } else { 0 })
+    let place = whole + power
+    let bare = if dot == 1 && digits.ends_with("0") { digits[0..digits.len() - 1].clone() } else { digits }
+    let out = if minus { "-" } else { "" }
+    if place <= 0 { out.push("0."); out.push(std.text.repeat("0", (-place).to_u64())); out.push(bare) }
+    else if place.to_u64() >= bare.len() { out.push(bare); out.push(std.text.repeat("0", place.to_u64() - bare.len())) }
+    else { out.push(bare[0..place.to_u64()]); out.push("."); out.push(bare[place.to_u64()..bare.len()]) }
+    out
+}
+
+priv const LEVEL_TITLES: [str; 6] = ["Trace", "Debug", "Info", "Warn", "Error", "Fatal"]
+
+pub fn level_title(level: u64) -> str {
+    if level == 0 || level > 24 { return "Unspecified" }
+    let step = (level - 1) % 4
+    "${LEVEL_TITLES[(level - 1) / 4]}${if step == 0 { "" } else { "${step + 1}" }}"
+}

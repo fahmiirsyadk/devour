@@ -1,0 +1,92 @@
+namespace acore
+
+priv fn ran(query: str, fields: Vec<(str, str)>) -> str fails { BadQuery, QueryTooLarge } {
+    let row = QueryRow.new()
+    for (name, value) in fields { row.put(std.bytes.of_str(name), std.bytes.of_str(value)) }
+    let run = QueryRun.new(Query.parse(query, 5_000_000_000)?, 1)
+    run.push(row)
+    run.finish()?
+    let out = std.bytes.Bytes.new()
+    run.take_out(mut out)
+    std.text.from_utf8_lossy(out).trim().clone()
+}
+
+test "Y10: pipes change a log as the documentation of LogsQL says" {
+    let wrong = ""
+    for (query, message, want) in [
+        ("extract \"ip=<ip> \" ", "foo ip=1.2.3.4 baz", "{\"ip\":\"1.2.3.4\"}"), ("extract \"a=<a> b=<b>\"", "a=\"x y\" b=2", "{\"a\":\"x y\",\"b\":\"2\"}"), ("extract \"a=<plain:a> b=<b>\"", "a=\"x y\" b=2", "{\"a\":\"\\\"x y\\\"\",\"b\":\"2\"}"),
+        ("extract \"<_> <b> <_>\"", "one two three", "{\"b\":\"two\"}"), ("extract \"&lt;<x>&gt;\"", "a <b> c", "{\"x\":\"b\"}"), ("extract_regexp \"(?P<a>\\\\d+)-(?P<b>\\\\w+)?\"", "x 12- y", "{\"a\":\"12\"}"),
+        ("math n * 2 + 1 as x", "", "{\"x\":\"7\"}"), ("math 2 + 3 * 4 ^ 2 as x", "", "{\"x\":\"50\"}"), ("math (2 + 3) * 4 as x", "", "{\"x\":\"20\"}"), ("math 10 - 4 - 3 as x", "", "{\"x\":\"3\"}"), ("math 1h / 1m as x", "", "{\"x\":\"60\"}"), ("math nosuch default 7 as x", "", "{\"x\":\"7\"}"),
+        ("math round(12.345, 0.01) as x", "", "{\"x\":\"12.35\"}"), ("math now() / 1s as x", "", "{\"x\":\"5\"}"), ("math _msg + 1 as x", "abc", "{\"x\":\"NaN\"}"), ("math max(1, n, 2) - min(n, 9) as x", "", "{\"x\":\"0\"}"),
+        ("unpack_json", "{\"a\":1,\"b\":{\"c\":[1,\"x\"],\"d\":null},\"e\":\"\"}", "{\"a\":\"1\",\"b.c\":\"[1,\\\"x\\\"]\"}"), ("unpack_json", "{broken", ""), ("unpack_json fields (a) result_prefix p_", "{\"a\":true,\"b\":2}", "{\"p_a\":\"true\"}"),
+        ("unpack_logfmt", "a=1 b=\"x y\" c", "{\"a\":\"1\",\"b\":\"x y\"}"), ("collapse_nums as x", "", ""),
+        ("split \",\" as x", "a,b,", "{\"x\":\"[\\\"a\\\",\\\"b\\\",\\\"\\\"]\"}"), ("unpack_words as x", "a-b тест", "{\"x\":\"[\\\"a\\\",\\\"b\\\",\\\"тест\\\"]\"}"), ("format \"<duration:ns>\" as x", "", "{\"x\":\"1h1m1.5s\"}"), ("format \"<time:ts>\" as x", "", "{\"x\":\"2026-12-24T07:00:00.25Z\"}"),
+        ("hash(_msg) as x", "abc", "{\"x\":\"7930733036767641\"}"), ("json_array_len(_msg) as x", "[1,2]", "{\"x\":\"2\"}"), ("coalesce (none, _msg) as x", "y", "{\"x\":\"y\"}"), ("coalesce (none) default z as x", "y", "{\"x\":\"z\"}"),
+    ] {
+        let got = try { ran("* | $query | delete n, ns, ts, _msg", [("_msg", message.clone()), ("n", "3"), ("ns", "3661500000000"), ("ts", "1798095600.25")])? } catch { _ => "" }
+        if got != want { wrong.push("$query on $message: $got, not $want\n") }
+    }
+    for (query, message, want) in [
+        ("replace (a, b)", "banana", "bbnbnb"), ("replace (a, b) limit 1", "banana", "bbnana"), ("replace_regexp (\"(\\\\w)a\", \"<$${1}>\")", "banana", "<b><n><n>"), ("replace_regexp (\"x*\", \"-\")", "abc", "-a-b-c-"), ("replace if (nosuch:*) (a, b)", "banana", "banana"),
+        ("collapse_nums", "took 12ms at 1a2b3c4d v1.2 x12y", "took <N>ms at <N> v<N>.<N> x12y"), ("collapse_nums prettify", "2026-12-24T07:00:00.123Z from 10.0.0.1", "<DATETIME> from <IP4>"), ("decolorize", "\u{1b}[1;31mred\u{1b}[0m", "red"),
+    ] {
+        let got = ran("* | $query | fields _msg", [("_msg", message.clone())])?
+        if got != "{\"_msg\":\"$want\"}" { wrong.push("$query on $message: $got, not $want\n") }
+    }
+    assert wrong == ""
+}
+
+priv fn odd_text(mut r: std.rand.Rng) -> str { std.text.join([["a", "7", " ", "\"", "\\", "=", "é", ",", "%", "+", "<", "\n", "x y", "[", "{"][r.below(15)].clone() for _ in 0..1 + r.below(9)], "") }
+
+test "Y10 R9: what one pipe packs, another takes apart unchanged" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..60 {
+        let (a, b) = (odd_text(mut r), odd_text(mut r))
+        let want = ran("* | fields a, b", [("a", a.clone()), ("b", b.clone())])?
+        for there in ["pack_json as p | delete a, b | unpack_json from p", "pack_logfmt as p | delete a, b | unpack_logfmt from p", "format \"<hexencode:a>|<base64encode:b>\" as p | delete a, b | extract \"<a>|<b>\" from p | format \"<hexdecode:a>\" as a | format \"<base64decode:b>\" as b",
+            "format \"<urlencode:a>&amp;<urlencode:b>\" as p | delete a, b | extract \"<a>&amp;<b>\" from p | format \"<urldecode:a>\" as a | format \"<urldecode:b>\" as b", "format \"<q:a> <q:b>\" as p | delete a, b | extract \"<a> <b>\" from p"] {
+            assert "$there ${ran("* | $there | fields a, b", [("a", a.clone()), ("b", b.clone())])?}" == "$there $want"
+        }
+        if a.contains(",") { continue }
+        assert ran("* | format \"<a>,<a>\" as p | split \",\" from p | unroll (p) | stats by (p) count() n | delete p", [("a", a.clone())])? == "{\"n\":\"2\"}"
+    }
+}
+
+priv enum Calc { Whole(i64), Pair { op: u64, a: Vec<Calc>, b: Vec<Calc> } }
+
+priv fn made_sum(mut r: std.rand.Rng, depth: u64) -> Calc { if depth == 0 || r.below(4) == 0 { .Whole(r.below(9).to_i64()) } else { let op = r.below(4); let left = if op == 3 { 0 } else { depth - 1 }; .Pair { op, a: [made_sum(mut r, left)], b: [made_sum(mut r, left)] } } }
+
+priv const RANKS: [u64; 4] = [2, 2, 3, 1]
+
+priv fn shown_sum(s: Calc, above: u64, right: bool) -> str {
+    match s {
+        .Whole(n) => "$n"
+        .Pair { op, a, b } => {
+            let rank = RANKS[op]
+            let text = "${shown_sum(a[0], rank, false)} ${["+", "-", "*", "&"][op]} ${shown_sum(b[0], rank, true)}"
+            if rank < above || (rank == above && right) { "($text)" } else { text }
+        }
+    }
+}
+
+priv fn sum_value(s: Calc) -> i64 {
+    match s {
+        .Whole(n) => n
+        .Pair { op, a, b } => { let (x, y) = (sum_value(a[0]), sum_value(b[0])); match op { 0 => x + y, 1 => x - y, 2 => x * y, _ => x & y } }
+    }
+}
+
+test "Y10 R5 R6 R7: calculations keep their order, and one without its brackets is seen" (seed: u64) {
+    let (r, seen) = (std.rand.seeded(seed), 0u64)
+    for _ in 0..200 {
+        let s = made_sum(mut r, 4)
+        let text = shown_sum(s, 0, false)
+        assert "$text = ${ran("* | math $text as x", [("a", "b")])?}" == "$text = {\"a\":\"b\",\"x\":\"${sum_value(s)}\"}"
+        if ran("* | math ${text.replace("(", "").replace(")", "")} as x", [("a", "b")])? != "{\"a\":\"b\",\"x\":\"${sum_value(s)}\"}" { seen += 1 }
+    }
+    assert seen > 20
+}
+
+test "Y1: a pipe that is not clear is refused" {
+    for query in ["extract \"nofield\"", "extract \"<a><b>\"", "extract \"<a\"", "extract_regexp \"x\"", "math", "math n +", "math max(1) as x", "replace (a)", "unroll", "coalesce () as x", "split", "time_add x", "format \"<nope:a>\"", "sample 0", "sample x"] { assert (try Query.parse("* | $query", 0)).is_err() }
+}

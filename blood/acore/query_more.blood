@@ -1,0 +1,549 @@
+namespace acore
+
+priv const MOST_SEQUENCE: u64 = 10_000_000
+
+fn QueryParse.options(mut p: QueryParse) -> i64 fails { BadQuery } {
+    let later = 0i64
+    if !p.is("options") || !p.follows("(") { return later }
+    p.next()
+    p.next()
+    while !p.take(")") {
+        let name = p.word()?
+        p.need("=", "the option `$name`")?
+        match name {
+            "concurrency" | "parallel_readers" => { let _ = p.count(name)? }
+            "allow_partial_response" => { let v = p.word()?; if v != "true" && v != "false" && v != "1" && v != "0" { fail refuse("`$name` is true or false") } }
+            "time_offset" => later = p.span_of()?
+            "global_filter" => { p.need("(", "`global_filter=`")?; let n = p.subs.len(); let f = p.filter()?; p.need(")", "the filter of `global_filter`")?; if p.subs.len() != n { fail refuse("a query inside `global_filter` is not supported") }; p.global.push(f) }
+            _ => fail refuse("the option `$name` is not supported")
+        }
+        if !p.is(")") { p.need(",", "an option")? }
+    }
+    later
+}
+
+fn QueryFilter.moved(f: QueryFilter, by: i64) -> QueryFilter {
+    match f {
+        .Both(all) => .Both([g.moved(by) for g in all])
+        .Either(all) => .Either([g.moved(by) for g in all])
+        .Not(one) => .Not([one[0].moved(by)])
+        .Time { from, to } => .Time { from: less(from, by), to: less(to, by) }
+        .Hours { from, to, zone } => .Hours { from, to, zone: zone + by }
+        .Days { from, to, zone } => .Days { from, to, zone: zone + by }
+        _ => f.clone()
+    }
+}
+
+fn QueryParse.inner(mut p: QueryParse, what: str) -> u64 fails { BadQuery } {
+    p.need("(", "`$what`")?
+    let q = p.query()?
+    p.need(")", "the query inside `$what`")?
+    p.subs.push(q)
+    p.subs.len() - 1
+}
+
+fn QueryParse.inner_filter(mut p: QueryParse, name: str, what: str) -> QueryFilter fails { BadQuery } {
+    let at = p.inner(what)?
+    let .Some(last) = p.subs[at].last_field() else { fail refuse("the query inside `$what` must end with `| fields` or `| uniq by` and one name") }
+    p.subs[at].pipes.push(.Uniq { by: [last], hits: [], limit: 0 })
+    field_is(name, .Sub { at, how: what.clone() })
+}
+
+pub fn Query.last_field(q: Query) -> Option<Vec<u8>> {
+    if q.pipes.is_empty() { return .None }
+    match q.pipes[q.pipes.len() - 1] {
+        .Fields(all) => if all.len() == 1 && !all[0].ends_with("*") { .Some(std.bytes.of_str(all[0])) } else { .None }
+        .Uniq { by, .. } => if by.len() == 1 { .Some(by[0].clone()) } else { .None }
+        _ => .None
+    }
+}
+
+fn QueryParse.around(mut p: QueryParse) -> Around fails { BadQuery } {
+    p.next()
+    let (a, some) = (Around { before: 0, after: 0, window: 3_600_000_000_000 }, false)
+    while true {
+        if p.take("before") { a.before = p.count("before")?; some = true } else if p.take("after") { a.after = p.count("after")?; some = true } else { break }
+    }
+    if !some { fail refuse("`stream_context` needs `before` or `after` and a number") }
+    if a.before > 1_000 || a.after > 1_000 { fail refuse("`stream_context` takes at most 1000 logs before and after") }
+    if p.take("time_window") { a.window = p.span_of()?; if a.window <= 0 { fail refuse("`time_window` must be more than 0") } }
+    a
+}
+
+fn QueryParse.rows(mut p: QueryParse) -> Vec<QueryRow> fails { BadQuery } {
+    p.need("(", "`rows`")?
+    let out: Vec<QueryRow> = []
+    while !p.take(")") {
+        p.need("{", "`rows(`")?
+        let row = QueryRow.new()
+        while !p.take("}") {
+            let name = p.all[p.at].text.clone()
+            p.next()
+            if !p.take(":") { p.need("=", "the name `$name`")? }
+            let value = p.word()?
+            row.put(std.bytes.of_str(name), std.bytes.of_str(value))
+            if !p.is("}") { p.need(",", "a value")? }
+        }
+        out.push(row)
+        let _ = p.take(",")
+    }
+    out
+}
+
+fn QueryParse.cases(mut p: QueryParse, s: QueryStat, mut all: Vec<QueryStat>) fails { BadQuery } {
+    p.need("(", "`switch`")?
+    let (seen, rest, from): (Vec<QueryFilter>, Vec<QueryStat>, u64) = ([], [], all.len())
+    while !p.take(")") {
+        let one = s.clone()
+        if p.take("default") {
+            if !rest.is_empty() { fail refuse("`default` is there twice in `switch`") }
+            let _ = p.take("as")
+            one.into = std.bytes.of_str(p.field()?)
+            rest.push(one.clone())
+        } else {
+            if !p.take("case") && !p.take("if") { fail refuse("`case`, `if` or `default` is expected in `switch`, not ${p.shown()}") }
+            p.need("(", "`case`")?
+            let f: QueryFilter = if p.is(")") { .All } else { p.filter()? }
+            p.need(")", "the filter of `case`")?
+            seen.push(f.clone())
+            let _ = p.take("as")
+            one.only = [f.clone()]
+            one.into = std.bytes.of_str(p.field()?)
+        }
+        all.push(one)
+        if !p.is(")") { p.need(",", "a case")? }
+    }
+    if all.len() == from { fail refuse("`switch` needs a case") }
+    for r in rest { for i in from..all.len() { if all[i].into == r.into && !seen.is_empty() { all[i].only = [.Not([.Either(seen.clone())])] } } }
+}
+
+fn QueryParse.running(mut p: QueryParse, total: bool, mut out: Vec<QueryPipe>) fails { BadQuery } {
+    let what = if total { "total_stats" } else { "running_stats" }
+    let by: Vec<Vec<u8>> = []
+    if p.take("by") || p.is("(") { by = bytes_of(only_whole(p.fields_in("`by`")?, what)?) }
+    let all: Vec<QueryStat> = []
+    while true {
+        let name = p.all[p.at].low.clone()
+        let kind: StatKind = match name { "count" => .Count, "sum" => .Sum, "min" => .Min, "max" => .Max, "first" => .First, "last" => .Last, _ => fail refuse("there is no function ${p.shown()} for `$what`") }
+        p.next()
+        let fields = p.fields_in(name)?
+        let shown = if fields.is_empty() { "*" } else { std.text.join(fields, ", ") }
+        if (kind == .First || kind == .Last) && (fields.len() != 1 || fields[0].ends_with("*")) { fail refuse("`$name` needs one field") }
+        if fields.is_empty() || fields.contains("*") { fields = ["*"] }
+        let s = QueryStat { kind, fields: [], many: [], phi: 0.0, limit: 0, only: [], into: [], source: [], order: [] }
+        for f in fields { let many = f.ends_with("*"); s.many.push(many); s.fields.push(std.bytes.of_str(f[0..if many { f.len() - 1 } else { f.len() }])) }
+        let shift = ""
+        if (kind == .First || kind == .Last) && p.take("offset") { s.limit = p.count("offset")?; shift = " offset ${s.limit}"; if s.limit > 100_000 { fail refuse("`offset` is at most 100000") } }
+        if p.is(",") || p.is_end() { s.into = std.bytes.of_str("$name($shown)$shift") } else { let _ = p.take("as"); s.into = std.bytes.of_str(p.field()?) }
+        for o in all { if o.into == s.into { fail refuse("two results are named `${std.text.from_utf8_lossy(s.into)}`") } }
+        all.push(s)
+        if !p.take(",") { break }
+    }
+    out.push(.Running { total, by, all })
+}
+
+fn QueryParse.more_pipes(mut p: QueryParse, what: str, mut out: Vec<QueryPipe>) -> bool fails { BadQuery } {
+    match what {
+        "running_stats" | "total_stats" => { p.next(); p.running(what == "total_stats", mut out)? }
+        "stream_context" => fail refuse("`stream_context` must be the first pipe")
+        "join" => {
+            p.next()
+            if !p.take("by") { let _ = p.take("on") }
+            let by = bytes_of(only_whole(p.fields_in("`join`")?, what)?)
+            if by.is_empty() { fail refuse("`join` needs fields: `join by (...)`") }
+            let (sub, rows): (Option<u64>, Vec<QueryRow>) = (.None, [])
+            if p.take("rows") { rows = p.rows()? } else { sub = .Some(p.inner("join")?) }
+            let inner = p.take("inner")
+            let prefix = if p.take("prefix") { p.word()? } else { "" }
+            if !inner { inner = p.take("inner") }
+            out.push(.Join { by, sub, rows, inner, prefix })
+        }
+        "union" => { p.next(); out.push(if p.take("rows") { .Union { sub: .None, rows: p.rows()? } } else { .Union { sub: .Some(p.inner("union")?), rows: [] } }) }
+        "facets" => {
+            p.next()
+            let (limit, most, longest, every): (u64, u64, u64, bool) = (10, 1_000, 128, false)
+            if !p.is_end() && is_digit(p.all[p.at].raw.byte(0)) { limit = p.count("facets")? }
+            while true {
+                if p.take("max_values_per_field") { most = p.count("max_values_per_field")? } else if p.take("max_value_len") { longest = p.count("max_value_len")? } else if p.take("keep_const_fields") { every = true } else { break }
+            }
+            if limit == 0 || most == 0 || longest == 0 { fail refuse("the numbers of `facets` must be at least 1") }
+            out.push(.Facets { limit, most, longest, every })
+        }
+        "generate_sequence" => { p.next(); let n = p.count(what)?; if n == 0 || n > MOST_SEQUENCE { fail refuse("`generate_sequence` takes 1 to $MOST_SEQUENCE") }; out.push(.Sequence(n)) }
+        "sample" => { p.next(); let n = p.count(what)?; if n == 0 { fail refuse("`sample` needs a number of at least 1") }; out.push(.Sample(n)) }
+        "set_stream_fields" => { p.next(); let only: Vec<QueryFilter> = []; p.condition(mut only)?; let fields = p.fields_listed()?; out.push(.Change { only, how: .SetStream(fields) }) }
+        "unpack_syslog" => {
+            p.next()
+            let only: Vec<QueryFilter> = []
+            p.condition(mut only)?
+            let from = copy_of(MSG)
+            if !p.is_any(["offset", "result_prefix", "keep_original_fields"]) && !p.is_end() { let _ = p.take("from"); from = std.bytes.of_str(p.field()?) }
+            let zone = if p.take("offset") { p.span_of()? } else { 0 }
+            let prefix = if p.take("result_prefix") { p.word()? } else { "" }
+            out.push(.Change { only, how: .Syslog { from, zone, prefix, keep: Keeping { old: p.take("keep_original_fields"), filled: false }, now: p.now } })
+        }
+        _ => return false
+    }
+    true
+}
+
+pub fn Query.subs(q: Query) -> Vec<Query> {
+    let out = q.subs.clone()
+    for i in 0..q.pipes.len() {
+        let (at, prefix, by): (u64, str, Vec<Vec<u8>>) = match q.pipes[i] {
+            .Join { by, sub, prefix, .. } => { let .Some(k) = sub else { continue }; (k, prefix.clone(), by.clone()) }
+            .Union { sub, .. } => { let .Some(k) = sub else { continue }; (k, "", []) }
+            _ => continue
+        }
+        let .Some(names) = q.needs_from(i + 1, []) else { continue }
+        let (own, plain): (Vec<str>, bool) = ([std.text.from_utf8_lossy(n) for n in by], true)
+        for n in names {
+            if n.ends_with("*") && prefix != "" { plain = false }
+            if n.starts_with(prefix) { let s = n[prefix.len()..n.len()].clone(); if !own.contains(s) { own.push(s) } }
+        }
+        if plain { out[at].pipes.push(.Fields(own)) }
+    }
+    out
+}
+
+pub fn Query.around(q: Query) -> Option<Around> { q.around }
+
+fn QueryFilter.filled(f: QueryFilter, lists: Vec<Vec<Vec<u8>>>, seed: u64) -> QueryFilter {
+    match f {
+        .Both(all) => .Both([g.filled(lists, seed) for g in all])
+        .Either(all) => .Either([g.filled(lists, seed) for g in all])
+        .Not(one) => .Not([one[0].filled(lists, seed)])
+        .Field { name, many, is } => {
+            let .Sub { at, how } = is else { return f.clone() }
+            let all = KeyTable.new(seed)
+            for v in lists[at] { let _ = all.place(v) }
+            let chosen: Test = match how {
+                "in" => .Among(all)
+                "contains_any" => .AnyOf([Phrase.new(std.text.from_utf8_lossy(all.key(i))) for i in 0..all.len()])
+                _ => .AllOf([Phrase.new(std.text.from_utf8_lossy(all.key(i))) for i in 0..all.len()])
+            }
+            .Field { name: name.clone(), many, is: chosen }
+        }
+        _ => f.clone()
+    }
+}
+
+pub fn Query.fill(q: Query, answers: Vec<Vec<QueryRow>>, seed: u64) -> Query {
+    let lists: Vec<Vec<Vec<u8>>> = []
+    for i in 0..answers.len() {
+        let own: Vec<Vec<u8>> = []
+        if q.subs[i].last_field() is .Some(name) { for row in answers[i] { own.push(copy_of(row.get(name))) } }
+        lists.push(own)
+    }
+    let out = Query { filter: q.filter.filled(lists, seed), pipes: [], subs: [], around: q.around.clone(), ranges: [] }
+    for p in q.pipes {
+        out.pipes.push(match p {
+            .Keep(f) => .Keep(f.filled(lists, seed))
+            .Change { only, how } => .Change { only: [f.filled(lists, seed) for f in only], how: how.clone() }
+            .Unroll { only, fields } => .Unroll { only: [f.filled(lists, seed) for f in only], fields: fields.clone() }
+            .Stats { by, all } => {
+                let some: Vec<QueryStat> = []
+                for s in all { let one = s.clone(); one.only = [f.filled(lists, seed) for f in s.only]; some.push(one) }
+                .Stats { by: by.clone(), all: some }
+            }
+            .Join { by, sub, rows, inner, prefix } => .Join { by: by.clone(), sub: .None, rows: if sub is .Some(i) { answers[i].clone() } else { rows.clone() }, inner, prefix: prefix.clone() }
+            .Union { sub, rows } => .Union { sub: .None, rows: if sub is .Some(i) { answers[i].clone() } else { rows.clone() } }
+            _ => p.clone()
+        })
+    }
+    out
+}
+
+pub fn Query.of_matches(q: Query) -> Query { Query { filter: q.filter.clone(), pipes: [.Fields(["_time", "_stream"])], subs: [], around: .None, ranges: [] } }
+
+fn Query.of_streams(names: Vec<Vec<u8>>, ranges: Vec<(i64, i64)>) -> Query { Query { filter: .Both([.Time { from: ranges[0].0, to: ranges[ranges.len() - 1].1 }, .Near(ranges.clone()), .Field { name: std.bytes.of_str("_stream"), many: false, is: .OneOf(names.clone()) }]), pipes: [], subs: [], around: .None, ranges: ranges.clone() } }
+
+pub fn Query.of_rest(q: Query) -> Query { Query { filter: .All, pipes: q.pipes.clone(), subs: [], around: .None, ranges: [] } }
+
+pub const MOST_STREAMS: u64 = 100
+pub const MOST_MATCHES: u64 = 1_000
+
+priv struct Nearby { priv at: i64, priv open: bool, priv before: Vec<(i64, QueryRow)>, priv same: Vec<(i64, QueryRow)>, priv after: Vec<(i64, QueryRow)> }
+
+priv struct NearStream { priv name: Vec<u8>, priv all: Vec<Nearby> }
+
+pub struct Neighbours { priv how: Around, priv streams: Vec<NearStream>, priv held: u64, priv window: i64 }
+
+pub fn Neighbours.new(how: Around, matches: Vec<QueryRow>) -> Neighbours fails { BadQuery } {
+    let (n, order) = (Neighbours { how: how.clone(), streams: [], held: 0, window: 0 }, matches.clone())
+    order.sort_by { a, b => std.bytes.cmp(a.get(TIME), b.get(TIME)) }
+    for row in order {
+        let .Some(at) = exact_time(row.get(TIME)) else { continue }
+        let name = copy_of(row.get(STREAM))
+        let k = 0u64
+        while k < n.streams.len() && n.streams[k].name != name { k += 1 }
+        if k == n.streams.len() { n.streams.push(NearStream { name, all: [] }) }
+        let last = n.streams[k].all.len()
+        if last > 0 && n.streams[k].all[last - 1].at == at { continue }
+        n.streams[k].all.push(Nearby { at, open: true, before: [], same: [], after: [] })
+        if last >= MOST_MATCHES { fail refuse("more than $MOST_MATCHES logs of one stream match before `stream_context`; add a filter") }
+    }
+    if n.streams.len() > MOST_STREAMS { fail refuse("logs of more than $MOST_STREAMS streams match before `stream_context`; add a filter") }
+    for s in mut n.streams { s.all.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } } }
+    n
+}
+
+priv const STREAM: [u8; 7] = ['_', 's', 't', 'r', 'e', 'a', 'm']
+
+pub fn Neighbours.is_empty(n: Neighbours) -> bool { n.streams.is_empty() }
+
+pub fn Neighbours.next(mut n: Neighbours) -> Option<Query> {
+    let (now, how) = (n.window, n.how.clone())
+    if now == how.window { return .None }
+    n.window = if now == 0 { std.num.min(10_000_000, how.window) } else { std.num.min(now.saturating_mul(30), how.window) }
+    let (ranges, names): (Vec<(i64, i64)>, Vec<Vec<u8>>) = ([], [])
+    for k in 0..n.streams.len() {
+        let (all, waits) = (std.mem.take(mut n.streams[k].all), false)
+        for i in 0..all.len() {
+            if now > 0 {
+                let early = how.before == 0 || all[i].before.len() == how.before || (i > 0 && all[i].at - all[i - 1].at <= now)
+                let late = how.after == 0 || all[i].after.len() == how.after || (i + 1 < all.len() && all[i + 1].at - all[i].at <= now)
+                if early && late { all[i].open = false }
+            }
+            if !all[i].open { continue }
+            waits = true
+            for (_, row) in all[i].before { n.held -= row.size() }
+            for (_, row) in all[i].same { n.held -= row.size() }
+            for (_, row) in all[i].after { n.held -= row.size() }
+            all[i].before = []
+            all[i].same = []
+            all[i].after = []
+            ranges.push((if how.before > 0 { less(all[i].at, n.window) } else { all[i].at }, if how.after > 0 { all[i].at.saturating_add(n.window) } else { all[i].at }))
+        }
+        n.streams[k].all = all
+        if waits { names.push(n.streams[k].name.clone()) }
+    }
+    if ranges.is_empty() { return .None }
+    ranges.sort()
+    let joined: Vec<(i64, i64)> = []
+    for (a, b) in ranges {
+        let last = joined.len()
+        if last > 0 && a <= joined[last - 1].1 { joined[last - 1].1 = std.num.max(joined[last - 1].1, b) } else { joined.push((a, b)) }
+    }
+    .Some(Query.of_streams(names, joined))
+}
+
+priv fn near_order(a: (i64, QueryRow), b: (i64, QueryRow)) -> Ordering {
+    if a.0 != b.0 { return if a.0 < b.0 { .Less } else { .Greater } }
+    let (x, y) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    a.1.put_json(mut x)
+    b.1.put_json(mut y)
+    std.bytes.cmp(x, y)
+}
+
+priv fn keep_near(mut all: Vec<(i64, QueryRow)>, t: i64, row: QueryRow, most: u64, newest: bool) -> i64 {
+    if most == 0 { return 0 }
+    if all.len() >= most {
+        let worst = 0u64
+        for i in 1..all.len() { if (if newest { all[i].0 < all[worst].0 } else { all[i].0 > all[worst].0 }) { worst = i } }
+        if if newest { t <= all[worst].0 } else { t >= all[worst].0 } { return 0 }
+        let change = row.size().to_i64() - all[worst].1.size().to_i64()
+        all[worst] = (t, row.clone())
+        return change
+    }
+    all.push((t, row.clone()))
+    row.size().to_i64()
+}
+
+pub fn Neighbours.add(mut n: Neighbours, row: QueryRow) {
+    let .Some(t) = exact_time(row.get(TIME)) else { return }
+    let how = n.how
+    for k in 0..n.streams.len() {
+        if !n.streams[k].name.view_of().eq(row.get(STREAM)) { continue }
+        let (low, high) = (0u64, n.streams[k].all.len())
+        while low < high { let mid = (low + high) / 2; if n.streams[k].all[mid].at < t { low = mid + 1 } else { high = mid } }
+        let more = 0i64
+        if low < n.streams[k].all.len() && n.streams[k].all[low].at == t { if n.streams[k].all[low].open { n.streams[k].all[low].same.push((t, row.clone())); more = row.size().to_i64() } } else {
+            if low < n.streams[k].all.len() && n.streams[k].all[low].open && n.streams[k].all[low].at - t <= n.window { more += keep_near(mut n.streams[k].all[low].before, t, row, how.before, true) }
+            if low > 0 && n.streams[k].all[low - 1].open && t - n.streams[k].all[low - 1].at <= n.window { more += keep_near(mut n.streams[k].all[low - 1].after, t, row, how.after, false) }
+        }
+        n.held = (n.held.to_i64() + more).to_u64()
+    }
+}
+
+pub fn Neighbours.held(n: Neighbours) -> u64 { n.held }
+
+pub fn Neighbours.rows(n: Neighbours) -> Vec<QueryRow> {
+    let (out, streams): (Vec<QueryRow>, Vec<u64>) = ([], [i for i in 0..n.streams.len()])
+    streams.sort_by { a, b => if n.streams[a].all[0].at < n.streams[b].all[0].at { .Less } else if n.streams[a].all[0].at > n.streams[b].all[0].at { .Greater } else { .Equal } }
+    for k in streams {
+        let (chunks, last): (Vec<Vec<(i64, QueryRow)>>, Option<(i64, QueryRow)>) = ([], .None)
+        for near in n.streams[k].all {
+            let all = near.before.clone()
+            for x in near.same { all.push(x.clone()) }
+            for x in near.after { all.push(x.clone()) }
+            all.sort_by { a, b => near_order(a, b) }
+            let own: Vec<(i64, QueryRow)> = []
+            for x in all { if last is .Some(l) && !(near_order(l, x) is .Less) { continue }; own.push(x.clone()) }
+            if own.is_empty() { continue }
+            last = .Some(own[own.len() - 1].clone())
+            chunks.push(own)
+        }
+        for c in chunks {
+            for (_, row) in c { out.push(row.clone()) }
+            if n.streams.len() < 2 && chunks.len() < 2 { continue }
+            let (mark, time) = (QueryRow.new(), std.bytes.Bytes.new())
+            put_time(mut time, c[c.len() - 1].0 + 1)
+            mark.put(TIME, time)
+            mark.put(STREAM, n.streams[k].name)
+            mark.put(MSG, b"---")
+            out.push(mark)
+        }
+    }
+    out
+}
+
+pub struct TextShape { priv how: str, priv texts: Vec<Vec<u8>>, priv holes: Vec<str> }
+
+pub fn TextShape.new(text: str, how: str) -> TextShape {
+    let (s, before, at) = (TextShape { how: how.clone(), texts: [], holes: [] }, std.bytes.Bytes.new(), 0u64)
+    let b = std.bytes.of_str(text)
+    while at < b.len() {
+        let hit = false
+        for name in ["<N>", "<UUID>", "<IP4>", "<TIME>", "<DATE>", "<DATETIME>", "<W>"] {
+            if !begins(b, at, name) { continue }
+            s.texts.push(copy_of(before))
+            before.clear()
+            s.holes.push(name.clone())
+            at += name.len()
+            hit = true
+            break
+        }
+        if !hit { before.push_byte(b[at]); at += 1 }
+    }
+    s.texts.push(copy_of(before))
+    s
+}
+
+priv fn number_end(s: [u8], at: u64) -> Option<u64> {
+    let (end, letters) = (at, false)
+    while end < s.len && is_hex_byte(s[end]) { if !is_digit(s[end]) { letters = true }; end += 1 }
+    if end == at || (end < s.len && is_word_byte(s[end]) && !is_one_byte(s[end], "_TZsmhun")) || (letters && (end - at < 4 || (end - at) % 2 == 1)) { .None } else { .Some(end) }
+}
+
+priv fn numbers_end(s: [u8], at: u64, many: u64, between: u8) -> Option<u64> {
+    let end = number_end(s, at)?
+    for _ in 1..many { if end >= s.len || s[end] != between { return .None }; end = number_end(s, end + 1)? }
+    .Some(end)
+}
+
+priv fn time_end(s: [u8], at: u64) -> Option<u64> {
+    let end = numbers_end(s, at, 3, ':')?
+    if end < s.len && (s[end] == '.' || s[end] == ',') && number_end(s, end + 1) is .Some(e) { .Some(e) } else { .Some(end) }
+}
+
+priv fn date_end(s: [u8], at: u64) -> Option<u64> { if numbers_end(s, at, 3, '-') is .Some(e) { .Some(e) } else { numbers_end(s, at, 3, '/') } }
+
+priv fn hole_end(s: [u8], at: u64, hole: str) -> Option<u64> {
+    match hole {
+        "<N>" => number_end(s, at)
+        "<UUID>" => numbers_end(s, at, 5, '-')
+        "<IP4>" => numbers_end(s, at, 4, '.')
+        "<TIME>" => time_end(s, at)
+        "<DATE>" => date_end(s, at)
+        "<DATETIME>" => {
+            let day = date_end(s, at)?
+            if day >= s.len || (s[day] != 'T' && s[day] != ' ') { return .None }
+            let end = time_end(s, day + 1)?
+            if end < s.len && s[end] == 'Z' { return .Some(end + 1) }
+            if end < s.len && (s[end] == '-' || s[end] == '+') && numbers_end(s, end + 1, 2, ':') is .Some(e) { return .Some(e) }
+            .Some(end)
+        }
+        _ => {
+            if at >= s.len { return .None }
+            if s[at] == '"' || s[at] == '\'' || s[at] == '`' { return if quoted_end(s, at) is .Some((_, e)) { .Some(e) } else { .None } }
+            let end = at
+            while end < s.len { let (c, n) = rune_at(s, end); if c == 0xfffd || !is_word_rune(c) { break }; end += n }
+            .Some(end)
+        }
+    }
+}
+
+fn TextShape.end(p: TextShape, s: [u8], from: u64) -> Option<u64> {
+    let at = from
+    for i in 0..p.texts.len() {
+        if !starts(s[at..s.len], p.texts[i]) { return .None }
+        at += p.texts[i].len()
+        if i < p.holes.len() { at = hole_end(s, at, p.holes[i])? }
+    }
+    .Some(at)
+}
+
+fn TextShape.begin(p: TextShape, s: [u8], from: u64) -> Option<u64> {
+    if !p.texts[0].is_empty() { return text_after(s, from, p.texts[0]) }
+    if p.holes.is_empty() { return .Some(from) }
+    for i in from..s.len {
+        if p.holes[0] == "<W>" { let (c, _) = rune_at(s, i); if s[i] & 0xc0 != 0x80 && c != 0xfffd && is_word_rune(c) { return .Some(i) } }
+        else if is_hex_byte(s[i]) && (i == 0 || !is_word_byte(s[i - 1]) || is_one_byte(s[i - 1], "_TXxvshm")) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TextShape.is_in(p: TextShape, s: [u8]) -> bool {
+    match p.how {
+        "pattern_match_full" => return p.end(s, 0) == .Some(s.len)
+        "pattern_match_prefix" => return p.end(s, 0).is_some()
+        _ => ()
+    }
+    let (at, last) = (0u64, p.how == "pattern_match_suffix")
+    if last && p.holes.is_empty() && p.texts[0].is_empty() { return true }
+    while at <= s.len {
+        let .Some(from) = p.begin(s, at) else { return false }
+        if p.end(s, from) is .Some(e) && (!last || e == s.len) { return true }
+        at = from + 1
+    }
+    false
+}
+
+pub fn parse_ipv6(s: [u8]) -> Option<Vec<u8>> {
+    let out = Vec.filled<u8>(16, 0u8)
+    if parse_ipv4(s) is .Some(n) { out[10] = 0xff; out[11] = 0xff; for k in 0u64..4 { out[12 + k] = ((n >> (24 - 8 * k).to_u32()) & 255).to_u8() }; return .Some(out) }
+    if s.len < 2 || s.len > 45 { return .None }
+    let (groups, gap, at): (Vec<u64>, Option<u64>, u64) = ([], .None, 0)
+    if s[0] == ':' { if s[1] != ':' { return .None }; gap = .Some(0); at = 2 }
+    while at < s.len {
+        if groups.len() == 8 { return .None }
+        let (n, from) = (0u64, at)
+        while at < s.len && at < from + 5 && hex_digit(s[at].to_u32()) is .Some(d) { n = n * 16 + d.to_u64(); at += 1 }
+        if at < s.len && s[at] == '.' && groups.len() <= 6 {
+            let v4 = parse_ipv4(s[from..s.len])?
+            groups.push((v4 >> 16).to_u64())
+            groups.push((v4 & 0xffff).to_u64())
+            at = s.len
+            break
+        }
+        if at == from || at > from + 4 { return .None }
+        groups.push(n)
+        if at == s.len { break }
+        if s[at] != ':' { return .None }
+        at += 1
+        if at == s.len { return .None }
+        if s[at] == ':' { if gap.is_some() { return .None }; gap = .Some(groups.len()); at += 1 }
+    }
+    if gap.is_none() && groups.len() != 8 || gap.is_some() && groups.len() > 7 { return .None }
+    let cut = gap ?? 8
+    for i in 0..groups.len() { let k = if i < cut { i } else { 8 - groups.len() + i }; out[k * 2] = (groups[i] >> 8).to_u8(); out[k * 2 + 1] = (groups[i] & 255).to_u8() }
+    .Some(out)
+}
+
+fn addresses6(all: Vec<str>) -> (Vec<u8>, Vec<u8>) fails { BadQuery } {
+    if all.is_empty() || all.len() > 2 { fail refuse("`ipv6_range` needs one address, a network such as 2001:db8::/32, or two addresses") }
+    let first = std.bytes.of_str(all[0])
+    if all.len() == 2 {
+        let (Some(a), Some(b)) = (parse_ipv6(first), parse_ipv6(std.bytes.of_str(all[1]))) else { fail refuse("`ipv6_range` needs addresses such as 2001:db8::1") }
+        return (a, b)
+    }
+    let cut = std.bytes.find_byte(first, 0, first.len(), '/')
+    let .Some(low) = parse_ipv6(first[0..cut]) else { fail refuse("`${all[0]}` is not an IPv6 address or network") }
+    let high = low.clone()
+    if cut == first.len() { return (low, high) }
+    let bits = try { std.num.parse_u64(std.text.from_utf8_lossy(first[cut + 1..first.len()]))? } catch { _ => 999u64 }
+    if bits > 128 { fail refuse("`${all[0]}` is not an IPv6 network") }
+    for k in bits..128 { let bit = (0x80u32 >> (k % 8).to_u32()).to_u8(); low[k / 8] = low[k / 8] & ~bit; high[k / 8] = high[k / 8] | bit }
+    (low, high)
+}

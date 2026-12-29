@@ -69,72 +69,140 @@ A million spans of five services in 1,953 requests, on battery, median of 5 to 9
 
 Before, an entry was made of each span and then left out, and the notes were read again for each batch.
 
-## Counting logs, beside VictoriaLogs
+## Counting logs
 
 The same laptop, on mains power, on 29 December 2026, with its processor held at 1.2 GHz by the system (it can reach 4.5), so all
-times are longer than usual, for both. Devour is the version after 0.1.3, with columns (S14). VictoriaLogs is 1.57.0 with
-its default settings. The files are on the NVMe disk, one program runs at a time, in turns, and both gave the same answers.
+times are longer than usual. Devour is the version after 0.1.3, with columns (S14). The files are on the NVMe disk.
 
 ### Half a million logs
 
 500,000 different logs of one service with five attributes, as OTLP Protobuf in 500 requests from 8 clients. Median of five runs.
 
-| | Devour | VictoriaLogs |
-|---|---|---|
-| Taking them all in | 1.14 s (1.00–1.21) | 2.02 s (1.94–2.19) |
-| CPU for each log | 12 µs | 21 µs |
-| Peak memory while taking in, without file cache | 14 MiB | 653 MiB |
-| Disk for each log | 49 bytes | 19 bytes |
+| | Devour |
+|---|---|
+| Taking them all in | 1.14 s (1.00–1.21) |
+| CPU for each log | 12 µs |
+| Peak memory while taking in, without file cache | 14 MiB |
+| Disk for each log | 49 bytes |
 
 One question over HTTP on a new connection, for all of them. Cold is the first question after a start, with the files out of the
 page cache:
 
-| Question | Devour, cold | VictoriaLogs, cold | Devour, warm | VictoriaLogs, warm | Warm, times as fast |
-|---|---|---|---|---|---|
-| All | 1.6 ms | 3.7 ms | 1.4 ms | 3.4 ms | 2.4 |
-| By method | 1.9 ms | 58 ms | 1.5 ms | 51 ms | 33 |
-| By status | 1.7 ms | 54 ms | 1.7 ms | 48 ms | 28 |
-| By status and method | 6.2 ms | 120 ms | 3.5 ms | 105 ms | 30 |
-| By path, of which there are 10,000 | 15 ms | 214 ms | 13 ms | 178 ms | 14 |
-| Sum of bytes | 1.7 ms | 29 ms | 1.5 ms | 21 ms | 14 |
-| Status 404 | 1.7 ms | 20 ms | 1.5 ms | 21 ms | 14 |
-| Status 400 to 599 | 1.8 ms | 26 ms | 1.7 ms | 22 ms | 13 |
-| Bytes from 10,000 to 20,000 | 5.3 ms | 32 ms | 2.0 ms | 28 ms | 14 |
-| A word in most logs | 1.9 ms | 102 ms | 1.5 ms | 83 ms | 56 |
-| A path in the text of few logs | 6.6 ms | 91 ms | 2.8 ms | 65 ms | 23 |
-| One of 10,000 paths | 5.8 ms | 50 ms | 2.3 ms | 30 ms | 13 |
-| One of 65,536 addresses | 5.2 ms | 33 ms | 2.5 ms | 27 ms | 11 |
-| A word in no log | 1.6 ms | 5.7 ms | 1.5 ms | 3.2 ms | 2.2 |
+| Question | Devour, cold | Devour, warm |
+|---|---|---|
+| All | 1.6 ms | 1.4 ms |
+| By method | 1.9 ms | 1.5 ms |
+| By status | 1.7 ms | 1.7 ms |
+| By status and method | 6.2 ms | 3.5 ms |
+| By path, of which there are 10,000 | 15 ms | 13 ms |
+| Sum of bytes | 1.7 ms | 1.5 ms |
+| Status 404 | 1.7 ms | 1.5 ms |
+| Status 400 to 599 | 1.8 ms | 1.7 ms |
+| Bytes from 10,000 to 20,000 | 5.3 ms | 2.0 ms |
+| A word in most logs | 1.9 ms | 1.5 ms |
+| A path in the text of few logs | 6.6 ms | 2.8 ms |
+| One of 10,000 paths | 5.8 ms | 2.3 ms |
+| One of 65,536 addresses | 5.2 ms | 2.5 ms |
+| A word in no log | 1.6 ms | 1.5 ms |
 
-- A request that does nothing takes 0.8 ms on a new connection, with either program. So *All* and *A word in no log* cannot
-  become ten times as fast.
-- The disk needs 2.5 ms for the first 4 KiB after it slept. That is much of the cold times over 4 ms, where Devour is 6 to
-  19 times as fast.
-- VictoriaLogs gives all 10,000 paths, and Devour the 500 largest and how many there are.
+- A request that does nothing takes 0.8 ms on a new connection, which is most of *All* and *A word in no log*.
+- The disk needs 2.5 ms for the first 4 KiB after it slept. That is much of the cold times over 4 ms.
+- *By path* gives the 500 largest and how many there are.
+
+### Queries in LogsQL
+
+`GET /api/query` of `devour web` (Y9), over the same half a million logs. Warm, the median of five, in milliseconds, with the processor at 1.2 GHz, on 29 December 2026. A second round differed by up
+to a third.
+
+| Query | Devour |
+|---|---|
+| `* \| count() n` | 1.7 |
+| `GET \| count() n` | 1.9 |
+| `nosuchterm \| count() n` | 1.8 |
+| `http.response.status_code:>=500 \| count() n` | 1.6 |
+| `* \| stats by (http.request.method) count() n` | 2.0 |
+| `* \| stats by (http.response.status_code) count() n, sum(bytes) s, max(bytes) m` | 4.7 |
+| `* \| stats by (_time:1m) count() n` | 1.7 |
+| `~"/product/77[0-9]+ 5" \| count() n` | 43 |
+| `* \| stats quantile(0.95, bytes) p` | 74 |
+| `* \| top 5 by (url.path)` | 24 |
+| `* \| uniq by (client.address) \| count() n` | 75 |
+| `url.path:="/product/7700" \| sort by (_time desc) limit 20` | 45 |
+| `"/product/7700" \| limit 20` | 18 |
+| `* \| sort by (bytes desc) limit 10` | 59 |
+| `i(get) bytes:range(100,200) \| count() n` | 2.6 |
+| `* \| stats count_uniq(url.path) n` | 14 |
+| `* \| extract "<m> <path> <code> in <ms> ms" \| stats by (m) count() n, max(ms) x` | 274 |
+| `* \| extract_regexp "in (?P<ms>[0-9]+) ms" \| stats avg(ms) a` | 436 |
+| `* \| math bytes / 1KB as kb \| stats max(kb) m, sum(kb) s` | 150 |
+| `* \| format "<http.request.method> <url.path>" as f \| stats count_uniq(f) n` | 170 |
+| `* \| replace ("/product/", "") at url.path \| stats count_uniq(url.path) n` | 142 |
+| `* \| collapse_nums \| stats by (_msg) count() n` | 122 |
+| `* \| unpack_words as w \| unroll w \| top 3 by (w)` | 1,427 |
+| `http.response.status_code:=503 \| extract "in <ms> ms" \| sort by (_time desc) limit 10 \| fields ms` | 28 |
+
+- Without columns these queries took 80 to 1,300 ms, and what [LIMITATIONS.md](LIMITATIONS.md) names still does.
+- Larger data was not measured this way.
+
+The pipes, functions and queries inside a query that came last (Y11–Y14), measured in the same way on the same day:
+
+| Query | Devour |
+|---|---|
+| `* \| stats by (http.request.method) count() n \| total_stats sum(n) t` | 1.6 |
+| `* \| stats by (_time:1m) count() n \| running_stats sum(n) t \| fields _time, t` | 1.9 |
+| `_msg:pattern_match("in <N> ms") \| count() n` | 48 |
+| `* \| stats by (http.request.method) json_values(bytes) sort by (bytes desc) limit 3 v` | 66 |
+| `url.path:in(http.response.status_code:=503 \| fields url.path) \| count() n` | 37 |
+| `* \| stats by (http.request.method) field_max(bytes, bytes) r` | 52 |
+| `* \| join by (http.request.method) (* \| stats by (http.request.method) count() total) \| stats by (total) count() n` | 115 |
+| `* \| stats histogram(bytes) h` | 60 |
+| `"/product/7700" \| stream_context before 2 after 2 \| count() n` | 433 |
+| `http.response.status_code:=503 \| union (http.response.status_code:=404) \| count() n` | 39 |
+| `* \| set_stream_fields http.request.method \| stats by (_stream) count() n` | 472 |
+| `* \| facets max_values_per_field 100 \| filter field_name:http.request.method` | 641 |
+| `* \| sample 10 \| stats by (http.request.method) count() n \| count() m` | 475 |
+| `* \| generate_sequence 100000 \| count() n` | 64 |
+| `http.response.status_code:=503 \| running_stats by (http.request.method) count() n \| stats max(n) m` | 316 |
+
+- What needs the time of each log, or all its fields, is not told by the columns and is slower: `facets`,
+  `sample`, `running_stats` over logs, and the logs around a match.
+
+### Taking in JSON lines, bulk and syslog
+
+150,000 logs of about 250 bytes by JSON lines and again by bulk, then 100,000 syslog messages on one TCP connection, on
+29 December 2026. **Rough numbers:** other programs were busy on the machine, so they are only a rough guide.
+
+| | Devour |
+|---|---|
+| JSON lines | 94,000 a second, 3.5 s of CPU |
+| Elasticsearch bulk | 76,000 a second, 3.9 s |
+| Syslog on one connection | 66,000 a second, 2.0 s |
+| Peak memory | 21 MB |
+| Disk | 15 MB |
 
 ### Twenty million logs, and logs that come meanwhile
 
-| Question, warm | Devour, 20 million | VictoriaLogs, 20 million | Times | Devour, live | VictoriaLogs, live | Times |
-|---|---|---|---|---|---|---|
-| All | 4.8 ms | 6.7 ms | 1.4 | 3.9 ms | 2.6 ms | 0.7 |
-| By method | 5.0 ms | 480 ms | 95 | 5.3 ms | 74 ms | 14 |
-| By status | 6.0 ms | 486 ms | 82 | 5.3 ms | 69 ms | 13 |
-| By status and method | 39 ms | 973 ms | 25 | 8.1 ms | 141 ms | 17 |
-| By path | 129 ms | 2,915 ms | 23 | 22 ms | 324 ms | 15 |
-| Sum of bytes | 5.1 ms | 168 ms | 33 | 4.9 ms | 32 ms | 6.6 |
-| Status 404 | 6.0 ms | 211 ms | 35 | 4.9 ms | 29 ms | 6.0 |
-| Bytes from 10,000 to 20,000 | 20 ms | 270 ms | 14 | 6.3 ms | 42 ms | 6.7 |
-| A word in most logs | 5.8 ms | 811 ms | 141 | 4.2 ms | 124 ms | 29 |
-| A path in the text of few logs | 35 ms | 655 ms | 19 | 6.3 ms | 100 ms | 16 |
-| One of 10,000 paths | 23 ms | 254 ms | 11 | 5.5 ms | 39 ms | 7.0 |
-| One of 65,536 addresses | 25 ms | 241 ms | 9.7 | 7.1 ms | 35 ms | 5.0 |
-| A path, by status | 33 ms | 276 ms | 8.2 | 7.4 ms | 51 ms | 7.0 |
-| A word in no log | 5.4 ms | 17 ms | 3.1 | 2.9 ms | 3.0 ms | 1.0 |
+| Question, warm | Devour, 20 million | Devour, live |
+|---|---|---|
+| All | 4.8 ms | 3.9 ms |
+| By method | 5.0 ms | 5.3 ms |
+| By status | 6.0 ms | 5.3 ms |
+| By status and method | 39 ms | 8.1 ms |
+| By path | 129 ms | 22 ms |
+| Sum of bytes | 5.1 ms | 4.9 ms |
+| Status 404 | 6.0 ms | 4.9 ms |
+| Bytes from 10,000 to 20,000 | 20 ms | 6.3 ms |
+| A word in most logs | 5.8 ms | 4.2 ms |
+| A path in the text of few logs | 35 ms | 6.3 ms |
+| One of 10,000 paths | 23 ms | 5.5 ms |
+| One of 65,536 addresses | 25 ms | 7.1 ms |
+| A path, by status | 33 ms | 7.4 ms |
+| A word in no log | 5.4 ms | 2.9 ms |
 
 One run of each. *Live* is 10,000 logs a second for 20 seconds on top of two million, with ten questions a second. Meanwhile Devour
-used 14% of one core and VictoriaLogs 270%. With only the logs of the last seconds stored, neither is clearly faster.
+used 14% of one core.
 
-- Both took about 50 seconds to take in twenty million. Devour was asked 100 seconds later, because the columns had to catch up.
+- Taking in twenty million took about 50 seconds. The questions came 100 seconds later, because the columns had to catch up.
   Before they have, the rest is counted from the batches: an earlier build needed 0.3 to 1.4 seconds for the same questions
   twelve seconds after five million logs.
 

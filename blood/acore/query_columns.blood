@@ -1,0 +1,631 @@
+namespace acore
+
+pub enum Picked { All, None, Unknown, Some(Sieve), Not(Vec<Picked>), Both(Vec<Picked>), Either(Vec<Picked>) }
+
+priv const MOST_WAYS: u64 = 64
+
+pub struct QueryPlan { priv filter: QueryFilter, priv from: i64, priv to: i64, priv groups: Vec<Vec<u8>>, priv measures: Vec<Vec<u8>>, pub gathers: bool, priv step: Option<(i64, i64)>, pub best: Option<TopKey>, priv edge: Option<i64>, pub builds: bool, priv needs: Vec<Vec<u8>>, priv ranges: Vec<(i64, i64)> }
+
+pub struct TopKey { priv name: Vec<u8>, pub down: bool, pub most: u64 }
+
+pub const MOST_BEST: u64 = 10_000
+
+pub struct QueryPass { pub work: SegmentWork, pub measure: Option<u64> }
+
+pub struct QueryWork { pub passes: Vec<QueryPass>, pub layout: u64 }
+
+priv fn without_time(f: QueryFilter) -> QueryFilter {
+    match f {
+        .Time { .. } => .All
+        .Both(all) => {
+            let left: Vec<QueryFilter> = []
+            for g in all { let one = without_time(g); if !(one is .All) { left.push(one) } }
+            if left.is_empty() { .All } else { .Both(left) }
+        }
+        _ => f.clone()
+    }
+}
+
+priv fn add_field(mut all: Vec<Vec<u8>>, name: [u8]) { for n in all { if n.view_of().eq(name) { return } }; all.push(copy_of(name)) }
+
+pub fn QueryPlan.new(q: Query, keeps: bool = false) -> QueryPlan {
+    let (kept, i): (Vec<QueryFilter>, u64) = ([q.filter.clone()], 0)
+    while i < q.pipes.len() && q.pipes[i] is .Keep(f) { kept.push(f.clone()); i += 1 }
+    let whole: QueryFilter = .Both(kept)
+    let (from, to) = whole.span()
+    let p = QueryPlan { filter: without_time(whole), from, to, groups: [], measures: [], gathers: false, step: .None, best: .None, edge: .None, builds: false, needs: [], ranges: q.ranges.clone() }
+    if i < q.pipes.len() {
+        p.gathers = p.takes(q.pipes[i])
+        if q.pipes[i] is .Sort { by, down, offset, limit, apart, .. } && limit > 0 && apart.is_empty() && !by[0].name.view_of().eq(TIME) {
+            let most = offset.saturating_add(limit)
+            if most <= MOST_BEST { p.best = .Some(TopKey { name: by[0].name.clone(), down: down != by[0].down, most }) }
+        }
+    }
+    if !p.gathers && gathers_rows(q.pipes, keeps) && q.needs(false) is .Some(names) {
+        p.builds = names.len() <= 16
+        for n in names { if n.ends_with("*") || n == "_time" { p.builds = false }; p.needs.push(std.bytes.of_str(n)) }
+    }
+    p
+}
+
+priv fn gathers_rows(pipes: Vec<QueryPipe>, keeps: bool) -> bool {
+    for x in pipes { match x { .Limit(_) | .Offset(_) => return false, _ => if gathers(x) { return true } } }
+    keeps
+}
+
+priv fn QueryPlan.takes(mut p: QueryPlan, pipe: QueryPipe) -> bool {
+    match pipe {
+        .Uniq { by, .. } | .Top { by, .. } => { for n in by { add_field(mut p.groups, n) } }
+        .Stats { by, all } => {
+            for b in by {
+                if !b.name.view_of().eq(TIME) { add_field(mut p.groups, b.name); continue }
+                let .Some(size) = b.size else { return false }
+                if p.step.is_some() || b.word == "month" || b.word == "year" { return false }
+                p.step = .Some((std.num.max(size.to_i64(), 1), b.shift.to_i64() + (if b.word == "week" { 3 * DAY_NS } else { 0 })))
+            }
+            for s in all {
+                for f in s.only {
+                    let names: Vec<str> = []
+                    f.fields(mut names)
+                    for n in names { if n.ends_with("*") { return false }; add_field(mut p.groups, std.bytes.of_str(n)) }
+                }
+                if s.kind == .Rate || (s.kind == .Count && s.many[0] && s.fields[0].is_empty()) { continue }
+                for m in s.many { if m { return false } }
+                if s.is_measure() { for f in s.fields { add_field(mut p.measures, f) }; continue }
+                if match s.kind { .Any | .Values | .FieldMin | .FieldMax | .RowAny | .RowMin | .RowMax | .JsonValues | .First | .Last => true, _ => false } { return false }
+                for f in s.fields { add_field(mut p.groups, f) }
+            }
+        }
+        _ => return false
+    }
+    for n in p.groups { if n.view_of().eq(TIME) { return false } }
+    let left: Vec<Vec<u8>> = []
+    for m in p.measures { if m.view_of().eq(TIME) { return false }; if !p.groups.contains(m) { left.push(m.clone()) } }
+    p.measures = left
+    p.measures.len() <= 16
+}
+
+pub fn QueryPlan.group(p: QueryPlan, b: SegmentBatch) -> (bool, Option<i64>) {
+    if b.first_ns < p.from || b.last_ns > p.to { return (false, .None) }
+    let .Some((size, shift)) = p.step else { return (true, .None) }
+    let (x, y) = (floor_to(b.first_ns, size, shift), floor_to(b.last_ns, size, shift))
+    (x == y, .Some(x))
+}
+
+pub fn QueryPlan.reads_columns(p: QueryPlan) -> bool { !(p.filter is .All) || !p.groups.is_empty() || !p.measures.is_empty() }
+
+pub fn QueryPlan.is_outside(p: QueryPlan, b: SegmentBatch) -> bool {
+    if b.last_ns < p.from || b.first_ns > p.to { return true }
+    !p.ranges.is_empty() && !is_near(p.ranges, b.first_ns, b.last_ns)
+}
+
+fn Segment.has(s: Segment, name: [u8]) -> bool {
+    for c in s.columns { if c.name.view_of().eq(name) { return true } }
+    s.more_columns
+}
+
+fn Segment.told(s: Segment, name: [u8]) -> Option<Source> {
+    let text = std.text.from_utf8_lossy(name)
+    for n in s.others { if n.view_of().eq(name) { return .None } }
+    if s.more_others { return .None }
+    match text {
+        "_time" | "_stream" | "_stream_id" | "trace_id" | "span_id" | "event_name" => return .None
+        "_msg" => { if s.has(name) { return .None }; return if s.text is .Some(t) { .Some(.Text(t.clone())) } else { .None } }
+        "service.name" => return if s.has(name) { .None } else { s.source("service", true) }
+        "service" | "environment" | "version" | "severity" => return if s.has(name) { .None } else { s.source(text, true) }
+        "severity_number" | "severity_text" => return s.graded(text == "severity_text")
+        _ => if text.starts_with("scope.") { return .None }
+    }
+    s.source(text, false)
+}
+
+fn Segment.graded(s: Segment, names: bool) -> Option<Source> {
+    let .Codes { place, values, counts } = source_of(s.levels, s.rows) else { return .None }
+    let out: Vec<Option<Vec<u8>>> = []
+    for i in 0..values.len() {
+        let level: Vec<u8> = if values[i] is .Some(v) { v.clone() } else { [] }
+        let found: Option<Vec<u8>> = .None
+        for (known, grade) in s.grades { if known == level { found = .Some(grade.clone()) } }
+        if counts[i] == 0 { out.push(.None); continue }
+        let at = 0u64
+        let grade = found?
+        let n = take(grade, mut at)?
+        out.push(.Some(if !names { std.bytes.of_str("$n") } else if at == grade.len() { std.bytes.of_str(level_title(n)) } else { copy_of(grade[at..grade.len()]) }))
+    }
+    .Some(.Codes { place, values: out, counts })
+}
+
+priv fn both_ways(a: TextWays, b: TextWays) -> Option<TextWays> {
+    match a {
+        .Never => .Some(.Never)
+        .Always => .Some(b.clone())
+        .Some(x) => match b {
+            .Never => .Some(.Never)
+            .Always => .Some(a.clone())
+            .Some(y) => {
+                if x.len() * y.len() > MOST_WAYS { return .None }
+                let out: Vec<Vec<SlotTest>> = []
+                for p in x { for q in y { let one = p.clone(); for t in q { one.push(t) }; out.push(one) } }
+                .Some(.Some(out))
+            }
+        }
+    }
+}
+
+priv fn either_way(a: TextWays, b: TextWays) -> TextWays {
+    match a {
+        .Never => b.clone()
+        .Always => .Always
+        .Some(x) => match b { .Never => a.clone(), .Always => .Always, .Some(y) => { let out = x.clone(); for w in y { out.push(w.clone()) }; .Some(out) } }
+    }
+}
+
+fn Phrase.ways(p: Phrase, key: [u8]) -> TextWays { phrase_ways(key, p.bytes, p.starts, p.ends, false) }
+
+priv fn low_key(key: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for b in key { if b >= 0x80 && b != SLOT { return .None }; out.push(if b < 0x80 { std.text.ascii_lower(b) } else { b }) }
+    .Some(out)
+}
+
+fn Test.ways(t: Test, key: [u8], mut x: QueryScratch) -> Option<TextWays> {
+    let slots = false
+    for b in key { if b == SLOT { slots = true; break } }
+    if !slots || t.on_nothing() {
+        if t is .SameAs(_) || t is .NotAfter { .. } { return .None }
+        return .Some(if slots { if t is .Start(_) || t is .FoldedStart(_) { .Always } else { .Never } } else if t.holds(key, QueryRow.new(), mut x) { .Always } else { .Never })
+    }
+    match t {
+        .Whole(p) | .Start(p) => .Some(p.ways(key))
+        .Folded(p) | .FoldedStart(p) => .Some(p.ways(low_key(key)?))
+        .Part(b) => .Some(ways_in(key, b))
+        .Same(b) => .Some(same_ways(key, b))
+        .SameStart(b) => .Some(phrase_ways(key, b, false, false, true))
+        .OneOf(all) => { let out: TextWays = .Never; for b in all { out = either_way(out, same_ways(key, b)) }; .Some(out) }
+        .AnyOf(all) => { let out: TextWays = .Never; for p in all { if !p.is_empty() { out = either_way(out, p.ways(key)) } }; .Some(out) }
+        .AllOf(all) => { let out: TextWays = .Always; for p in all { if p.is_empty() { return .Some(.Never) }; out = both_ways(out, p.ways(key))? }; .Some(out) }
+        _ => .None
+    }
+}
+
+fn Test.on_nothing(t: Test) -> bool { match t { .Whole(p) | .Start(p) | .Folded(p) | .FoldedStart(p) => p.is_empty(), .Same(b) => b.is_empty(), _ => false } }
+
+priv fn same_ways(key: [u8], wanted: [u8]) -> TextWays {
+    let (own, numbers) = (std.bytes.Bytes.new(), Vec.new<u64>())
+    if !split_text(wanted, mut own, mut numbers) { return .Never }
+    equal_in(key, own, numbers)
+}
+
+priv fn picked(k: Kept) -> Picked { match k { .All => .All, .None => .None, .Unknown => .Unknown, .Some(s) => .Some(s.clone()) } }
+
+fn Test.pick(t: Test, source: Source, rows: u64, mut x: QueryScratch) -> Picked {
+    if t is .SameAs(_) || t is .NotAfter { .. } { return .Unknown }
+    let row = QueryRow.new()
+    let bare = t.holds(b"", row, mut x)
+    match source {
+        .Nothing => if bare { .All } else { .None }
+        .Codes { place, values, counts } => {
+            let good: [bool; 256] = [false; 256]
+            for i in 0..values.len() { good[i] = if values[i] is .Some(v) { t.holds(v, row, mut x) } else { bare } }
+            picked(keep_good(place, counts, good))
+        }
+        .Whole(w) => match t.pick_whole(w) { .Unknown => .Some(.EachWhole { of: w.clone(), is: t.clone() }), p => p }
+        .Text(c) => {
+            let (always, some, counts): ([bool; 256], Vec<(u8, Vec<Vec<SlotTest>>)>, Vec<u64>) = ([false; 256], [], [rows - std.num.min(rows, c.templates.present(rows))])
+            always[0] = bare
+            for i in 0..c.templates.values.len() {
+                counts.push(c.templates.counts[i])
+                let .Some(ways) = t.ways(c.templates.values[i], mut x) else { return .Some(.Each { text: c.clone(), is: t.clone() }) }
+                match ways {
+                    .Never => ()
+                    .Always => always[i + 1] = true
+                    .Some(all) => match settled(all, c.slots) { .Never => (), .Always => always[i + 1] = true, .Some(left) => some.push(((i + 1).to_u8(), left.clone())) }
+                }
+            }
+            if some.is_empty() { return picked(keep_good(c.templates.place, counts, always)) }
+            .Some(.Text { place: c.templates.place, always, some, slots: c.slots.clone(), outside: false })
+        }
+    }
+}
+
+priv const EXACT_REAL: i64 = 9_007_199_254_740_992
+
+priv fn whole_between(w: WholeColumn, low: i64, high: i64) -> Picked {
+    if low > high || high < w.low || low > w.high { return .None }
+    let (a, b) = (std.num.max(low, w.low), std.num.min(high, w.high))
+    if !w.gaps && a == w.low && b == w.high { return .All }
+    let shift: u64 = if w.gaps { 1 } else { 0 }
+    .Some(.Between { place: w.place, width: w.width, low: (a - w.low).to_u64() + shift, high: (b - w.low).to_u64() + shift, outside: false })
+}
+
+priv fn whole_missing(w: WholeColumn) -> Picked { if w.gaps { .Some(.Between { place: w.place, width: w.width, low: 0, high: 0, outside: false }) } else { .None } }
+
+priv fn whole_word(w: WholeColumn, text: [u8]) -> Picked {
+    if text.len == 0 { return whole_missing(w) }
+    if whole_text(text) is .Some(n) { whole_between(w, n, n) } else { .None }
+}
+
+fn Test.pick_whole(t: Test, w: WholeColumn) -> Picked {
+    match t {
+        .Between { low, high } => {
+            if w.low < -EXACT_REAL || w.high > EXACT_REAL { return .Unknown }
+            if low != low || high != high { return .None }
+            let a = if low <= -EXACT_REAL.to_f64() { std.i64.MIN } else if low > EXACT_REAL.to_f64() { return .None } else { low.ceil().to_i64() }
+            let b = if high >= EXACT_REAL.to_f64() { std.i64.MAX } else if high < -EXACT_REAL.to_f64() { return .None } else { high.floor().to_i64() }
+            whole_between(w, a, b)
+        }
+        .Same(b) => whole_word(w, b)
+        .OneOf(all) => .Either([whole_word(w, b) for b in all])
+        .Whole(p) => { if p.is_empty() { return whole_missing(w) }; if w.low < 0 { .Unknown } else { whole_word(w, p.bytes) } }
+        .AnyOf(all) => { if w.low < 0 { return .Unknown }; .Either([if p.is_empty() { whole_missing(w) } else { whole_word(w, p.bytes) } for p in all]) }
+        .Start(p) => if p.is_empty() { if w.gaps { .Not([whole_missing(w)]) } else { .All } } else { .Unknown }
+        _ => .Unknown
+    }
+}
+
+fn Segment.pick(s: Segment, f: QueryFilter, loose: bool, mut x: QueryScratch) -> Picked {
+    match f {
+        .All => .All
+        .Never => .None
+        .Both(all) => {
+            let out: Vec<Picked> = []
+            let unknown = false
+            for g in all { match s.pick(g, loose, mut x) { .All => (), .None => return .None, .Unknown => if !loose { unknown = true }, p => out.push(p) } }
+            if unknown { .Unknown } else if out.is_empty() { .All } else { .Both(out) }
+        }
+        .Either(all) => {
+            let out: Vec<Picked> = []
+            for g in all { match s.pick(g, loose, mut x) { .All => return .All, .None => (), .Unknown => return .Unknown, p => out.push(p) } }
+            if out.is_empty() { .None } else { .Either(out) }
+        }
+        .Not(one) => match s.pick(one[0], false, mut x) { .All => .None, .None => .All, .Unknown => .Unknown, p => .Not([p]) }
+        .Field { name, many, is } => if many { .Unknown } else if s.told(name) is .Some(source) { is.pick(source, s.rows, mut x) } else { .Unknown }
+        .Label { name, like, same } => {
+            if name.view_of().eq(b"event_name") { return .Unknown }
+            let source: Option<Source> = if name.view_of().eq(b"service.name") { s.source("service", true) } else {
+                for n in s.others { if n == name { return .Unknown } }
+                if s.more_others { .None } else { .Some(.Nothing) }
+            }
+            let is: Test = if like.is_empty() { .Same(same.clone()) } else { .Like(like[0].clone()) }
+            if source is .Some(y) { is.pick(y, s.rows, mut x) } else { .Unknown }
+        }
+        _ => .Unknown
+    }
+}
+
+fn Picked.sift(p: Picked, mut mask: Vec<u32>, d: ColumnData, rows: u64) -> bool {
+    match p {
+        .All => true
+        .None => { for i in 0..mask.len() { mask[i] = 0 }; true }
+        .Unknown => false
+        .Some(s) => s.sift(mut mask, d, rows)
+        .Both(all) => { for q in all { if !q.sift(mut mask, d, rows) { return false } }; true }
+        .Not(one) => {
+            let inside = mask.clone()
+            if !one[0].sift(mut inside, d, rows) { return false }
+            for i in 0..mask.len() { mask[i] = mask[i] & ~inside[i] }
+            true
+        }
+        .Either(all) => {
+            let any = Vec.filled<u32>(mask.len(), 0u32)
+            for q in all {
+                let own = mask.clone()
+                if !q.sift(mut own, d, rows) { return false }
+                for i in 0..any.len() { any[i] = any[i] | own[i] }
+            }
+            for i in 0..mask.len() { mask[i] = any[i] }
+            true
+        }
+    }
+}
+
+fn Picked.add_places(p: Picked, mut add: Vec<ColumnPlace>) {
+    match p { .Some(s) => s.add_places(mut add), .Both(all) | .Either(all) | .Not(all) => for q in all { q.add_places(mut add) }, _ => () }
+}
+
+fn SegmentWork.sieve(mut w: SegmentWork, p: Picked) -> bool {
+    match p {
+        .All => true
+        .None => { w.nothing = true; true }
+        .Unknown => false
+        .Some(s) => { if s is .Each { .. } || s is .EachWhole { .. } { w.tree.push(p.clone()) } else { w.steps.push(s.clone()) }; true }
+        .Both(all) => { for q in all { if !w.sieve(q) { return false } }; true }
+        _ => { w.tree.push(p.clone()); true }
+    }
+}
+
+priv fn as_text(w: WholeColumn, rows: u64) -> Option<TextColumn> {
+    if w.gaps || w.low < 0 { return .None }
+    .Some(TextColumn { templates: CodeColumn { values: [[SLOT]], counts: [rows], place: ColumnPlace { at: 0, len: 0, sum: checksum([]) } }, slots: [w.clone()] })
+}
+
+pub fn QueryPlan.work(p: QueryPlan, s: Segment, mut x: QueryScratch) -> Option<QueryWork> {
+    let base = SegmentWork { steps: [], by: [], sum: .None, nothing: false, rows: s.rows, from: 0, to: s.rows, values_of: .None, tree: [] }
+    if !base.sieve(s.pick(p.filter, false, mut x)) { return .None }
+    let (sources, layout, wholes): (Vec<Source>, u64, Vec<(u64, WholeColumn)>) = ([], 0, [])
+    for n in p.groups { sources.push(s.told(n)?) }
+    for i in 0..p.measures.len() {
+        match s.told(p.measures[i])? {
+            .Whole(w) => { if w.sum.is_none() || w.low < -(1i64 << 47) || w.high > (1i64 << 47) { return .None }; wholes.push((i, w.clone())) }
+            .Text(_) => return .None
+            y => { sources.push(y); layout = layout | (1u64 << i) }
+        }
+    }
+    let places = 1u64
+    for y in sources {
+        let text: Option<TextColumn> = match y { .Text(t) => .Some(t.clone()), .Whole(w) => .Some(as_text(w, s.rows)?), _ => .None }
+        if text is .Some(t) {
+            if sources.len() != 1 || !wholes.is_empty() || number_groups_of(t).is_none() { return .None }
+            base.values_of = .Some(t)
+            continue
+        }
+        if y is .Codes { values, .. } { places *= values.len() }
+        base.by.push(y.clone())
+    }
+    if places > MOST_PLACES { return .None }
+    let passes: Vec<QueryPass> = []
+    for (i, w) in wholes { let own = base.clone(); own.sum = .Some(.Whole(w.clone())); passes.push(QueryPass { work: own, measure: .Some(i) }) }
+    if passes.is_empty() { passes.push(QueryPass { work: base, measure: .None }) }
+    .Some(QueryWork { passes, layout })
+}
+
+pub fn SegmentWork.between(w: SegmentWork, from: u64, to: u64) -> SegmentWork {
+    let out = w.clone()
+    out.from = from
+    out.to = to
+    if from >= to { out.nothing = true }
+    out
+}
+
+fn QueryPlan.sieve_edge(p: QueryPlan, s: Segment, mut w: SegmentWork) {
+    if p.best is .Some(b) && p.edge is .Some(n) && s.told(b.name) is .Some(source) && source is .Whole(c) && (b.down || !c.gaps) {
+        let _ = w.sieve(if b.down { whole_between(c, n, std.i64.MAX) } else { whole_between(c, std.i64.MIN, n) })
+    }
+}
+
+pub fn QueryPlan.sift(p: QueryPlan, s: Segment, mut x: QueryScratch) -> Option<SegmentWork> {
+    let w = SegmentWork { steps: [], by: [], sum: .None, nothing: false, rows: s.rows, from: 0, to: s.rows, values_of: .None, tree: [] }
+    if !w.sieve(s.pick(p.filter, true, mut x)) { return .None }
+    p.sieve_edge(s, mut w)
+    if w.nothing || !w.steps.is_empty() || !w.tree.is_empty() { .Some(w) } else { .None }
+}
+
+pub fn SegmentWork.sieve_places(w: SegmentWork) -> Vec<ColumnPlace> {
+    let (add, out): (Vec<ColumnPlace>, Vec<ColumnPlace>) = ([], [])
+    if w.nothing { return out }
+    for s in w.steps { s.add_places(mut add) }
+    for t in w.tree { t.add_places(mut add) }
+    for p in add { if p.len > 0 && !out.contains(p) { out.push(p) } }
+    out
+}
+
+pub fn SegmentWork.hits(w: SegmentWork, d: ColumnData, s: Segment) -> Option<Vec<bool>> {
+    if w.nothing { return .Some([false for _ in s.batches]) }
+    let mask = w.mask(d)?
+    let (out, at): (Vec<bool>, u64) = ([], 0)
+    for b in s.batches {
+        let hit = false
+        for r in at..at + b.rows { if (mask[r / LANES] >> (r % LANES).to_u32()) & 1 == 1 { hit = true; break } }
+        at += b.rows
+        out.push(hit)
+    }
+    .Some(out)
+}
+
+pub struct QueryTables { priv all: Vec<QueryTable>, priv seed: u64 }
+
+priv struct QueryTable { priv step: Option<i64>, priv layout: u64, priv measure: Option<u64>, priv first: bool, priv logs: LogCount }
+
+pub fn QueryTables.new(seed: u64) -> QueryTables { QueryTables { all: [], seed } }
+
+pub fn QueryTables.add(mut t: QueryTables, step: Option<i64>, layout: u64, measure: Option<u64>, first: bool, list: GroupList) {
+    for k in 0..t.all.len() {
+        let i = t.all.len() - 1 - k
+        if t.all[i].step == step && t.all[i].layout == layout && t.all[i].measure == measure && t.all[i].first == first { list.join(mut t.all[i].logs); return }
+    }
+    let logs = LogCount.new(t.seed)
+    list.join(mut logs)
+    t.all.push(QueryTable { step, layout, measure, first, logs })
+}
+
+pub fn QueryTables.is_exact(t: QueryTables) -> bool { for x in t.all { if x.logs.other() > 0 { return false } }; true }
+
+pub fn QueryTables.pour(t: QueryTables, p: QueryPlan, mut run: QueryRun) {
+    let row = QueryRow.new()
+    for x in t.all {
+        let names = p.groups.clone()
+        for i in 0..p.measures.len() { if (x.layout >> i) & 1 == 1 { names.push(p.measures[i].clone()) } }
+        let time = std.bytes.Bytes.new()
+        if x.step is .Some(ns) { put_time(mut time, ns) }
+        x.logs.each { values, times, sum =>
+            row.clear()
+            if time.len() > 0 { row.put(TIME, time) }
+            for i in 0..names.len() { row.put(names[i], std.bytes.of_str(values[i] ?? "")) }
+            let measure: Option<([u8], Sum)> = if x.measure is .Some(m) { .Some((p.measures[m].view_of(), sum.clone())) } else { .None }
+            run.push_group(row, times, measure, x.first)
+        }
+    }
+}
+
+fn Test.sift_texts(t: Test, c: TextColumn, mut mask: Vec<u32>, codes: [u8], d: ColumnData) -> bool {
+    let (x, row, text) = (QueryScratch.new(), QueryRow.new(), std.bytes.Bytes.new())
+    let bare = t.holds(b"", row, mut x)
+    let (places, settled): (Vec<Option<u64>>, [u8; 256]) = ([], [0; 256])
+    for s in c.slots { places.push(if s.place.len == 0 { .None } else { .Some(d.at(s.place) ?? { return false }) }) }
+    settled[0] = if bare { 1 } else { 2 }
+    for k in 0..c.templates.values.len() {
+        let slots = false
+        for b in c.templates.values[k] { if b == SLOT { slots = true; break } }
+        if !slots { settled[k + 1] = if t.holds(c.templates.values[k], row, mut x) { 1 } else { 2 } }
+    }
+    for m in 0..mask.len() {
+        let left = mask[m]
+        while left != 0 {
+            let i = left.trailing_zeros()
+            left = left & (left - 1)
+            let r = m * LANES + i.to_u64()
+            let code = codes[r].to_u64()
+            let good = settled[code] == 1
+            if settled[code] == 0 {
+                text.clear()
+                let k = 0u64
+                for b in c.templates.values[code - 1] {
+                    if b != SLOT { text.push_byte(b); continue }
+                    let v = if places[k] is .Some(p) { wide_at(d.bytes[p].view_of(), c.slots[k].width, r) } else { 0 }
+                    text.push_u64(c.slots[k].low.to_u64() + v)
+                    k += 1
+                }
+                good = t.holds(text, row, mut x)
+            }
+            if !good { mask[m] = mask[m] & ~(1u32 << i) }
+        }
+    }
+    true
+}
+
+fn Test.sift_wholes(t: Test, c: WholeColumn, mut mask: Vec<u32>, data: [u8]) {
+    let (x, row, text) = (QueryScratch.new(), QueryRow.new(), std.bytes.Bytes.new())
+    let bare = t.holds(b"", row, mut x)
+    let shift: u64 = if c.gaps { 1 } else { 0 }
+    for m in 0..mask.len() {
+        let left = mask[m]
+        while left != 0 {
+            let i = left.trailing_zeros()
+            left = left & (left - 1)
+            let v = wide_at(data, c.width, m * LANES + i.to_u64())
+            let good = bare
+            if v >= shift { text.clear(); push_whole(mut text, c.low + (v - shift).to_i64()); good = t.holds(text, row, mut x) }
+            if !good { mask[m] = mask[m] & ~(1u32 << i) }
+        }
+    }
+}
+
+pub fn QueryPlan.top_work(p: QueryPlan, s: Segment, mut x: QueryScratch) -> Option<SegmentWork> {
+    let b = p.best?
+    let w = SegmentWork { steps: [], by: [], sum: .None, nothing: false, rows: s.rows, from: 0, to: s.rows, values_of: .None, tree: [] }
+    if !w.sieve(s.pick(p.filter, false, mut x)) { return .None }
+    let source = s.told(b.name)?
+    if source is .Whole(c) && (b.down || !c.gaps) { w.sum = .Some(source.clone()); .Some(w) } else { .None }
+}
+
+pub fn SegmentWork.top_places(w: SegmentWork) -> Vec<ColumnPlace> {
+    let out = w.sieve_places()
+    if !w.nothing && w.sum is .Some(y) && y.place() is .Some(p) && !out.contains(p) { out.push(p) }
+    out
+}
+
+pub fn SegmentWork.add_best(w: SegmentWork, d: ColumnData, down: bool, most: u64, mut best: Vec<i64>) -> bool {
+    if w.nothing { return true }
+    let .Some(y) = w.sum else { return false }
+    let .Whole(c) = y else { return false }
+    let .Some(mask) = w.mask(d) else { return false }
+    let .Some(at) = d.at(c.place) else { return false }
+    let (data, shift): ([u8], u64) = (d.bytes[at].view_of(), if c.gaps { 1 } else { 0 })
+    keep_best(mut best, down, most)
+    let edge: Option<i64> = if best.len() >= most { .Some(best[0]) } else { .None }
+    for m in 0..mask.len() {
+        let left = mask[m]
+        while left != 0 {
+            let i = m * LANES + left.trailing_zeros().to_u64()
+            left = left & (left - 1)
+            let v = wide_at(data, c.width, i)
+            if v < shift { continue }
+            let n = c.low + (v - shift).to_i64()
+            if edge is .Some(e) && (if down { n <= e } else { n >= e }) { continue }
+            best.push(n)
+            if best.len() >= most * 2 + 64 { keep_best(mut best, down, most); edge = .Some(best[0]) }
+        }
+    }
+    keep_best(mut best, down, most)
+    true
+}
+
+pub fn keep_best(mut best: Vec<i64>, down: bool, most: u64) {
+    best.sort()
+    if best.len() > most {
+        let from = if down { best.len() - most } else { 0 }
+        let kept: Vec<i64> = [best[from + k] for k in 0..most]
+        best = kept
+    }
+    if !down && !best.is_empty() { let last = best.len() - 1; let n = best[0]; best[0] = best[last]; best[last] = n }
+}
+
+pub fn QueryPlan.set_edge(mut p: QueryPlan, best: Vec<i64>) { if p.best is .Some(b) && best.len() >= b.most { p.edge = .Some(best[0]) } }
+
+pub struct RowWork { priv work: SegmentWork, priv names: Vec<Vec<u8>>, priv sources: Vec<Source> }
+
+pub fn QueryPlan.row_work(p: QueryPlan, s: Segment, mut x: QueryScratch) -> Option<RowWork> {
+    let w = SegmentWork { steps: [], by: [], sum: .None, nothing: false, rows: s.rows, from: 0, to: s.rows, values_of: .None, tree: [] }
+    if !w.sieve(s.pick(p.filter, false, mut x)) { return .None }
+    p.sieve_edge(s, mut w)
+    let out = RowWork { work: w, names: [], sources: [] }
+    for n in p.needs { match s.told(n)? { .Nothing => (), y => { out.names.push(n.clone()); out.sources.push(y) } } }
+    .Some(out)
+}
+
+pub fn RowWork.places(r: RowWork) -> Vec<ColumnPlace> {
+    let out = r.work.sieve_places()
+    if r.work.nothing { return out }
+    for y in r.sources {
+        let add: Vec<ColumnPlace> = match y { .Codes { place, .. } => [place], .Whole(w) => [w.place], .Text(t) => { let all = [x.place for x in t.slots]; all.push(t.templates.place); all }, .Nothing => [] }
+        for p in add { if p.len > 0 && !out.contains(p) { out.push(p) } }
+    }
+    out
+}
+
+priv fn put_template(mut out: std.bytes.Bytes, key: [u8], slots: Vec<WholeColumn>, places: Vec<Option<u64>>, d: ColumnData, row: u64) {
+    let k = 0u64
+    for b in key {
+        if b != SLOT { out.push_byte(b); continue }
+        out.push_u64(slots[k].low.to_u64() + (if places[k] is .Some(p) { wide_at(d.bytes[p].view_of(), slots[k].width, row) } else { 0 }))
+        k += 1
+    }
+}
+
+pub fn RowWork.pour(r: RowWork, d: ColumnData, from: u64, to: u64, mut into: QueryRun) -> bool {
+    if r.work.nothing || from >= to { return true }
+    let .Some(mask) = r.work.between(from, to).mask(d) else { return false }
+    let (row, text) = (QueryRow.new(), std.bytes.Bytes.new())
+    let places: Vec<Vec<Option<u64>>> = []
+    for y in r.sources {
+        let own: Vec<ColumnPlace> = match y { .Codes { place, .. } => [place], .Whole(w) => [w.place], .Text(t) => { let all = [t.templates.place]; for x in t.slots { all.push(x.place) }; all }, .Nothing => [] }
+        let at: Vec<Option<u64>> = []
+        for p in own { at.push(if p.len == 0 { .None } else { .Some(d.at(p) ?? { return false }) }) }
+        places.push(at)
+    }
+    let slot_places: Vec<Vec<Option<u64>>> = [[at[k] for k in std.num.min(1, at.len())..at.len()] for at in places]
+    for m in from / LANES..mask.len() {
+        let left = mask[m]
+        while left != 0 {
+            let i = m * LANES + left.trailing_zeros().to_u64()
+            left = left & (left - 1)
+            row.clear()
+            for k in 0..r.sources.len() {
+                match r.sources[k] {
+                    .Nothing => ()
+                    .Codes { values, .. } => {
+                        let code = if places[k][0] is .Some(p) { d.bytes[p].view_of()[i].to_u64() } else { values.len() - 1 }
+                        if values[code] is .Some(v) { row.append(r.names[k], v) }
+                    }
+                    .Whole(w) => {
+                        let v = if places[k][0] is .Some(p) { wide_at(d.bytes[p].view_of(), w.width, i) } else { 0 }
+                        if w.gaps { if v == 0 { continue }; v -= 1 }
+                        text.clear()
+                        push_whole(mut text, w.low + v.to_i64())
+                        row.append(r.names[k], text)
+                    }
+                    .Text(t) => {
+                        let code = if places[k][0] is .Some(p) { d.bytes[p].view_of()[i].to_u64() } else { t.templates.values.len() }
+                        if code == 0 { continue }
+                        text.clear()
+                        put_template(mut text, t.templates.values[code - 1], t.slots, slot_places[k], d, i)
+                        row.append(r.names[k], text)
+                    }
+                }
+            }
+            into.push_fit(row)
+        }
+        if (m + 1) * LANES >= to { break }
+    }
+    true
+}

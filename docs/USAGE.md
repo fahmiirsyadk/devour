@@ -12,6 +12,9 @@ the current folder; `--data-dir` chooses another.
 | OpenTelemetry SDKs and Collector | the defaults work on the same machine (`/v1/traces`, `/v1/logs`, `/v1/metrics`, `/v1development/profiles`). The Collector over gRPC needs `tls: { insecure: true }` |
 | Prometheus | `remote_write: [{ url: http://127.0.0.1:4318/api/v1/write }]` |
 | Alloy, Promtail, Fluent Bit (Loki output) | `url: http://127.0.0.1:4318/loki/api/v1/push` |
+| Vector, Fluent Bit, scripts (JSON lines) | `http://127.0.0.1:4318/insert/jsonline?_msg_field=message&_time_field=time&_stream_fields=host` |
+| Filebeat, Logstash, Fluentd (Elasticsearch) | the address `http://127.0.0.1:4318/insert/elasticsearch`, with the parameters `_msg_field=message` and `_time_field=@timestamp` |
+| rsyslog, syslog-ng, routers | `devour serve --syslog 127.0.0.1:514`, on UDP and TCP |
 | Sentry SDKs | the DSN `http://devour@127.0.0.1:4318/1`: errors, logs, traces, metrics, profiles, sessions, feedback, and check-ins as heartbeats. Any number is a project |
 
 To take data from other machines, make a key and listen on another address:
@@ -22,6 +25,14 @@ devour serve --listen 0.0.0.0:4318 --ingest-key-hash <hash>
 ```
 
 Senders give the key as `Bearer`, as the password of `Basic`, or in the DSN: `http://<key>@<host>:4318/1`. There is no TLS, so put a proxy in front.
+
+Syslog has no key. To take it from other machines, name who may send, and the zone of times without one:
+
+```bash
+devour serve --syslog 0.0.0.0:514 --syslog-from 10.0.0.0/8 --syslog-offset 7h
+```
+
+A port below 1024 needs root or `CAP_NET_BIND_SERVICE`.
 
 Web pages may send only from the sites that you name. Give them a key of their own, because everybody can read it:
 
@@ -68,12 +79,13 @@ To trim noisy traffic before queuing, pass `--drop-logs-below <debug|info|warn|e
 | `devour export` | stream one UTC day of logs, spans and metrics as NDJSON (`--day YYYY-MM-DD`) for DuckDB, Parquet, or S3 |
 | `devour patterns` | similar log lines grouped into `<*>` templates, sorted by count |
 | `devour count` | how many logs match, in groups with `--by status,method`, and the sum of a number with `--sum bytes` |
+| `devour query` | search, transform and count logs with LogsQL, the language of VictoriaLogs: `devour query '_time:1h error \| stats by (service) count() n'`. [What is supported](LOGSQL.md) |
 | `devour metrics` | the last value of every metric. `--name <name> --points yes` shows its points, and `--sum-by route` adds up its series |
 | `devour profiles` | functions consuming the most CPU (or another `--type`) from OTLP v1.12 and Sentry profiles, sorted by `self` or `--sort total`, filterable by `--service`, `--env`, `--trace`, `--span`, and `--contains` |
 | `devour errors` | errors in groups. `<id>` shows one with its stack trace, and `--resolve <id>` marks it as fixed until it is `back` |
 | `devour uptime` | checks, alerts and the last incidents |
 | `devour slo` | evaluate availability and latency SLOs (`"slos"` in `uptime.json`), remaining error budget, and burn rate |
-| `devour web` | read-only HTTP JSON API (`GET /api/{services,service,deploys,errors,patterns,count,lens,story,logs,spans,series,profiles,uptime,status,state,events}`) on `http://127.0.0.1:4319` |
+| `devour web` | read-only HTTP JSON API (`GET /api/{services,service,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,status,state,events}`) on `http://127.0.0.1:4319` |
 
 `--since 2h` and `--until` choose a time in most of them, and `--env production` an environment. All can run while `devour serve` does.
 

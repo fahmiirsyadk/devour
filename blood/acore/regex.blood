@@ -1,0 +1,549 @@
+namespace acore
+
+pub const REGEX_STEPS: u64 = 2_000
+priv const REGEX_DEPTH: u64 = 100
+priv const REGEX_REPEATS: u64 = 1_000
+priv const LAST_RUNE: u32 = 0x10ffff
+
+pub struct BadRegex { pub why: str }
+
+@derive(Copy)
+priv enum RegexStep { One(u32), Set { at: u64, outside: bool }, Split { a: u64, b: u64 }, Jump(u64), Begin, End, LineBegin, LineEnd, Edge(bool), Save(u64), Done }
+
+priv enum RegexNode { Empty, Leaf(RegexStep), Both(Vec<RegexNode>), Either(Vec<RegexNode>), Repeat { of: Vec<RegexNode>, least: u64, most: Option<u64>, lazy: bool }, Group { of: Vec<RegexNode>, n: u64 } }
+
+pub struct Regex { priv steps: Vec<RegexStep>, priv sets: Vec<Vec<(u32, u32)>>, priv must: Vec<u8>, priv names: Vec<str>, priv literal: bool, priv head: Vec<u8> }
+
+@derive(Copy)
+priv struct Flags { priv fold: bool, priv lines: bool, priv dot: bool, priv lazy: bool }
+
+priv struct RegexParse { priv text: Vec<u8>, priv at: u64, priv sets: Vec<Vec<(u32, u32)>>, priv names: Vec<str>, priv flags: Flags, priv depth: u64 }
+
+priv const DIGITS: [(u32, u32); 1] = [(0x30, 0x39)]
+priv const WORDS: [(u32, u32); 4] = [(0x30, 0x39), (0x41, 0x5a), (0x5f, 0x5f), (0x61, 0x7a)]
+priv const SPACES: [(u32, u32); 3] = [(0x09, 0x0a), (0x0c, 0x0d), (0x20, 0x20)]
+
+priv fn bad(why: str) -> BadRegex { BadRegex { why: why.clone() } }
+
+priv fn RegexParse.has(p: RegexParse, b: u8) -> bool { p.at < p.text.len() && p.text[p.at] == b }
+
+priv fn RegexParse.rune(mut p: RegexParse) -> u32 fails { BadRegex } {
+    if p.at >= p.text.len() { fail bad("it ends too early") }
+    let (c, n) = rune_at(p.text, p.at)
+    p.at += n
+    c
+}
+
+priv fn outside_of(set: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let (out, from): (Vec<(u32, u32)>, u32) = ([], 0)
+    for (a, b) in set { if a > from { out.push((from, a - 1)) }; from = b + 1 }
+    if from <= LAST_RUNE { out.push((from, LAST_RUNE)) }
+    out
+}
+
+priv fn class_of(b: u32) -> Option<Vec<(u32, u32)>> {
+    match b {
+        0x64 => .Some([x for x in DIGITS])
+        0x44 => .Some(outside_of(DIGITS))
+        0x77 => .Some([x for x in WORDS])
+        0x57 => .Some(outside_of(WORDS))
+        0x73 => .Some([x for x in SPACES])
+        0x53 => .Some(outside_of(SPACES))
+        _ => .None
+    }
+}
+
+priv fn hex_digit(b: u32) -> Option<u32> {
+    if b >= 0x30 && b <= 0x39 { return .Some(b - 0x30) }
+    let l = b | 0x20
+    if l >= 0x61 && l <= 0x66 { .Some(l - 0x61 + 10) } else { .None }
+}
+
+priv fn RegexParse.escaped(mut p: RegexParse, c: u32) -> u32 fails { BadRegex } {
+    match c {
+        0x6e => 0x0a
+        0x74 => 0x09
+        0x72 => 0x0d
+        0x66 => 0x0c
+        0x76 => 0x0b
+        0x61 => 0x07
+        0x78 => {
+            let (n, wide) = (0u32, p.has('{'))
+            if wide { p.at += 1 }
+            let count = 0u64
+            while if wide { !p.has('}') } else { count < 2 } {
+                let .Some(d) = hex_digit(p.rune()?) else { fail bad("a character after \\x is not hexadecimal") }
+                n = n * 16 + d
+                count += 1
+                if n > LAST_RUNE { fail bad("the character after \\x does not exist") }
+            }
+            if wide { p.at += 1; if count == 0 { fail bad("\\x{} is empty") } }
+            n
+        }
+        _ => {
+            if c >= 0x80 || is_word_byte(c.to_u8()) { fail bad("\\${rune_text(c)} is not supported") }
+            c
+        }
+    }
+}
+
+priv fn put_rune(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()); return }
+    if c < 0x800 { out.push_byte((0xc0 | (c >> 6)).to_u8()) }
+    else {
+        if c < 0x10000 { out.push_byte((0xe0 | (c >> 12)).to_u8()) } else { out.push_byte((0xf0 | (c >> 18)).to_u8()); out.push_byte((0x80 | ((c >> 12) & 63)).to_u8()) }
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+    }
+    out.push_byte((0x80 | (c & 63)).to_u8())
+}
+
+priv fn rune_text(c: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    put_rune(mut b, c)
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn other_cases(c: u32) -> Vec<u32> {
+    if c < 0x80 {
+        let b = c.to_u8()
+        return if b >= 'a' && b <= 'z' { [c - 32] } else if b >= 'A' && b <= 'Z' { [c + 32] } else { [] }
+    }
+    let (one, out): (str, Vec<u32>) = (rune_text(c), [])
+    for other in [std.text.lower(one), std.text.upper(one)] {
+        let b = std.bytes.of_str(other)
+        if b.is_empty() { continue }
+        let (x, n) = rune_at(b, 0)
+        if n == b.len() && x != c { out.push(x) }
+    }
+    out
+}
+
+priv fn RegexParse.add_set(mut p: RegexParse, set: Vec<(u32, u32)>, outside: bool) -> RegexNode {
+    p.sets.push(set.clone())
+    .Leaf(.Set { at: p.sets.len() - 1, outside })
+}
+
+priv fn RegexParse.one(mut p: RegexParse, c: u32) -> RegexNode {
+    if p.flags.fold {
+        let others = other_cases(c)
+        if !others.is_empty() {
+            let set: Vec<(u32, u32)> = [(c, c)]
+            for o in others { set.push((o, o)) }
+            return p.add_set(set, false)
+        }
+    }
+    .Leaf(.One(c))
+}
+
+priv const NAMED_CLASSES: [(str, str); 12] = [
+    ("alnum", "09AZaz"), ("alpha", "AZaz"), ("digit", "09"), ("lower", "az"), ("upper", "AZ"), ("xdigit", "09AFaf"),
+    ("word", "09AZaz__"), ("punct", "!/:@[`{~"), ("blank", "  \t\t"), ("graph", "!~"), ("print", " ~"), ("ascii", "\0\x7f"),
+]
+
+priv fn RegexParse.bracket(mut p: RegexParse) -> RegexNode fails { BadRegex } {
+    let outside = p.has('^')
+    if outside { p.at += 1 }
+    let (set, first): (Vec<(u32, u32)>, bool) = ([], true)
+    while first || !p.has(']') {
+        first = false
+        if p.at + 1 < p.text.len() && p.text[p.at] == '[' && p.text[p.at + 1] == ':' {
+            let hit = false
+            for (name, ends) in NAMED_CLASSES {
+                let whole = "[:$name:]"
+                if !begins(p.text, p.at, whole) { continue }
+                p.at += whole.len()
+                let i = 0u64
+                while i + 1 < ends.len() { set.push((ends.byte(i).to_u32(), ends.byte(i + 1).to_u32())); i += 2 }
+                hit = true
+                break
+            }
+            if hit { continue }
+            fail bad("a class such as [:alpha:] is not known")
+        }
+        let from = p.rune()?
+        if from == 0x5c {
+            let c = p.rune()?
+            if class_of(c) is .Some(some) { for x in some { set.push(x) }; continue }
+            from = p.escaped(c)?
+        }
+        let to = from
+        if p.at + 1 < p.text.len() && p.text[p.at] == '-' && p.text[p.at + 1] != ']' {
+            p.at += 1
+            to = p.rune()?
+            if to == 0x5c { let c = p.rune()?; to = p.escaped(c)? }
+            if to < from { fail bad("a range of characters goes backwards") }
+        }
+        set.push((from, to))
+        if p.flags.fold {
+            if to - from > 200 { fail bad("a range is too long for (?i)") }
+            for c in from..to + 1 { for o in other_cases(c) { set.push((o, o)) } }
+        }
+    }
+    p.at += 1
+    p.add_set(set, outside)
+}
+
+priv fn RegexParse.group(mut p: RegexParse) -> RegexNode fails { BadRegex } {
+    let before = p.flags
+    let n: Option<u64> = .None
+    if p.has('?') {
+        p.at += 1
+        if p.has('P') || p.has('<') {
+            if p.has('P') { p.at += 1 }
+            if !p.has('<') { fail bad("(?P needs a name in < and >") }
+            p.at += 1
+            let from = p.at
+            while p.at < p.text.len() && is_word_byte(p.text[p.at]) { p.at += 1 }
+            if p.at == from || !p.has('>') { fail bad("the name of a group is not clear") }
+            p.names.push(std.text.from_utf8_lossy(p.text[from..p.at]))
+            p.at += 1
+            n = .Some(p.names.len())
+        } else {
+            let on = true
+            while !p.has(')') && !p.has(':') {
+                match p.rune()? {
+                    0x69 => p.flags.fold = on
+                    0x6d => p.flags.lines = on
+                    0x73 => p.flags.dot = on
+                    0x55 => p.flags.lazy = on
+                    0x2d => on = false
+                    _ => fail bad("what follows (? is not supported")
+                }
+            }
+            p.at += 1
+            if p.text[p.at - 1] == ')' { return .Empty }
+        }
+    } else { p.names.push(""); n = .Some(p.names.len()) }
+    let inner = p.either()?
+    if !p.has(')') { fail bad("a ) is missing") }
+    p.at += 1
+    p.flags = before
+    if n is .Some(k) { .Group { of: [inner], n: k } } else { inner }
+}
+
+priv fn RegexParse.number(mut p: RegexParse) -> Option<u64> {
+    let (n, from) = (0u64, p.at)
+    while p.at < p.text.len() && is_digit(p.text[p.at]) && p.at < from + 6 { n = n * 10 + (p.text[p.at] - '0').to_u64(); p.at += 1 }
+    if p.at == from { .None } else { .Some(n) }
+}
+
+priv fn RegexParse.counted(mut p: RegexParse) -> Option<(u64, Option<u64>)> {
+    let from = p.at
+    p.at += 1
+    if p.number() is .Some(least) {
+        if p.has('}') { p.at += 1; return .Some((least, .Some(least))) }
+        if p.has(',') {
+            p.at += 1
+            let most = p.number()
+            if p.has('}') { p.at += 1; return .Some((least, most)) }
+        }
+    }
+    p.at = from
+    .None
+}
+
+priv fn RegexParse.atom(mut p: RegexParse) -> RegexNode fails { BadRegex } {
+    let c = p.rune()?
+    match c {
+        0x28 => p.group()?
+        0x5b => p.bracket()?
+        0x2e => if p.flags.dot { p.add_set([(0, LAST_RUNE)], false) } else { p.add_set([(0x0a, 0x0a)], true) }
+        0x5e => .Leaf(if p.flags.lines { .LineBegin } else { .Begin })
+        0x24 => .Leaf(if p.flags.lines { .LineEnd } else { .End })
+        0x2a | 0x2b | 0x3f => fail bad("there is nothing to repeat before ${rune_text(c)}")
+        0x5c => {
+            let e = p.rune()?
+            if class_of(e) is .Some(set) { return p.add_set(set, false) }
+            match e {
+                0x62 => .Leaf(.Edge(true))
+                0x42 => .Leaf(.Edge(false))
+                0x41 => .Leaf(.Begin)
+                0x7a => .Leaf(.End)
+                _ => { let x = p.escaped(e)?; p.one(x) }
+            }
+        }
+        _ => p.one(c)
+    }
+}
+
+priv fn RegexParse.both(mut p: RegexParse) -> RegexNode fails { BadRegex } {
+    let all: Vec<RegexNode> = []
+    while p.at < p.text.len() && !p.has('|') && !p.has(')') {
+        let a = p.atom()?
+        let repeated = false
+        while p.at < p.text.len() {
+            let b = p.text[p.at]
+            let range: Option<(u64, Option<u64>)> = if b == '*' { .Some((0, .None)) } else if b == '+' { .Some((1, .None)) } else if b == '?' { .Some((0, .Some(1))) } else { .None }
+            if range.is_some() { p.at += 1 } else if b == '{' { range = p.counted() }
+            let .Some((least, most)) = range else { break }
+            if repeated { fail bad("something is repeated twice; put it in brackets") }
+            if least > REGEX_REPEATS || (most is .Some(m) && (m > REGEX_REPEATS || m < least)) { fail bad("the numbers of a repetition are not in order, or over $REGEX_REPEATS") }
+            let lazy = p.has('?')
+            if lazy { p.at += 1 }
+            a = .Repeat { of: [a], least, most, lazy: lazy != p.flags.lazy }
+            repeated = true
+        }
+        all.push(a)
+    }
+    if all.len() == 1 { all[0].clone() } else if all.is_empty() { .Empty } else { .Both(all) }
+}
+
+priv fn RegexParse.either(mut p: RegexParse) -> RegexNode fails { BadRegex } {
+    p.depth += 1
+    if p.depth > REGEX_DEPTH { fail bad("there are more than $REGEX_DEPTH brackets in one another") }
+    let all: Vec<RegexNode> = [p.both()?]
+    while p.has('|') { p.at += 1; all.push(p.both()?) }
+    p.depth -= 1
+    if all.len() == 1 { all[0].clone() } else { .Either(all) }
+}
+
+priv fn put_step(mut out: Vec<RegexStep>, s: RegexStep) -> u64 fails { BadRegex } {
+    if out.len() >= REGEX_STEPS { fail bad("it is too large (over $REGEX_STEPS steps)") }
+    out.push(s)
+    out.len() - 1
+}
+
+priv fn split_to(near: u64, far: u64, lazy: bool) -> RegexStep { if lazy { .Split { a: far, b: near } } else { .Split { a: near, b: far } } }
+
+priv fn put_node(mut out: Vec<RegexStep>, node: RegexNode) fails { BadRegex } {
+    match node {
+        .Empty => ()
+        .Leaf(s) => { let _ = put_step(mut out, s)? }
+        .Both(all) => for n in all { put_node(mut out, n)? }
+        .Group { of, n } => {
+            let _ = put_step(mut out, .Save(n * 2))?
+            put_node(mut out, of[0])?
+            let _ = put_step(mut out, .Save(n * 2 + 1))?
+        }
+        .Either(all) => {
+            let ends: Vec<u64> = []
+            for i in 0..all.len() {
+                if i + 1 == all.len() { put_node(mut out, all[i])?; break }
+                let split = put_step(mut out, .Done)?
+                put_node(mut out, all[i])?
+                ends.push(put_step(mut out, .Done)?)
+                let next = out.len()
+                out[split] = .Split { a: split + 1, b: next }
+            }
+            let end = out.len()
+            for e in ends { out[e] = .Jump(end) }
+        }
+        .Repeat { of, least, most, lazy } => {
+            for _ in 0..least { put_node(mut out, of[0])? }
+            if most is .Some(m) {
+                let splits: Vec<u64> = []
+                for _ in least..m { splits.push(put_step(mut out, .Done)?); put_node(mut out, of[0])? }
+                let end = out.len()
+                for s in splits { out[s] = split_to(s + 1, end, lazy) }
+            } else {
+                let split = put_step(mut out, .Done)?
+                put_node(mut out, of[0])?
+                let _ = put_step(mut out, .Jump(split))?
+                let end = out.len()
+                out[split] = split_to(split + 1, end, lazy)
+            }
+        }
+    }
+}
+
+priv fn longest_text(node: RegexNode) -> (Vec<u8>, bool) {
+    let parts: Vec<RegexNode> = match node { .Both(all) => all.clone(), _ => [node.clone()] }
+    let (best, now, whole): (std.bytes.Bytes, std.bytes.Bytes, bool) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), true)
+    for n in parts {
+        if n is .Leaf(s) && s is .One(c) { put_rune(mut now, c) } else {
+            whole = false
+            if now.len() > best.len() { best = now.clone() }
+            now.clear()
+        }
+    }
+    if now.len() > best.len() { best = now.clone() }
+    (best.into_vec(), whole)
+}
+
+priv fn first_text(node: RegexNode) -> Vec<u8> {
+    let parts: Vec<RegexNode> = match node { .Both(all) => all.clone(), _ => [node.clone()] }
+    let out = std.bytes.Bytes.new()
+    for n in parts { if n is .Leaf(s) && s is .One(c) { put_rune(mut out, c) } else { break } }
+    out.into_vec()
+}
+
+pub fn Regex.new(text: str) -> Regex fails { BadRegex } {
+    let p = RegexParse { text: std.bytes.of_str(text), at: 0, sets: [], names: [], flags: Flags { fold: false, lines: false, dot: true, lazy: false }, depth: 0 }
+    let node = p.either()?
+    if p.at < p.text.len() { fail bad("a ) is too much") }
+    let steps: Vec<RegexStep> = []
+    put_node(mut steps, node)?
+    let _ = put_step(mut steps, .Done)?
+    let (must, whole) = longest_text(node)
+    Regex { steps, sets: p.sets, literal: whole && !must.is_empty(), must, names: p.names, head: first_text(node) }
+}
+
+pub fn Regex.names(r: Regex) -> Vec<str> { r.names.clone() }
+
+pub struct RegexRun { priv now: Vec<u64>, priv next: Vec<u64>, priv seen: Vec<u64>, priv turn: u64, priv stack: Vec<u64> }
+
+pub fn RegexRun.new() -> RegexRun { RegexRun { now: [], next: [], seen: [], turn: 0, stack: [] } }
+
+priv fn is_word_at(s: [u8], at: u64) -> bool { at < s.len && is_word_byte(s[at]) }
+
+priv fn RegexRun.follow(mut run: RegexRun, r: Regex, s: [u8], at: u64, from: u64) -> bool {
+    run.stack.clear()
+    run.stack.push(from)
+    while !run.stack.is_empty() {
+        let i = run.stack[run.stack.len() - 1]
+        run.stack.truncate(run.stack.len() - 1)
+        if run.seen[i] == run.turn { continue }
+        run.seen[i] = run.turn
+        match r.steps[i] {
+            .Done => return true
+            .Jump(to) => run.stack.push(to)
+            .Split { a, b } => { run.stack.push(b); run.stack.push(a) }
+            .Save(_) => run.stack.push(i + 1)
+            .Begin => if at == 0 { run.stack.push(i + 1) }
+            .End => if at == s.len { run.stack.push(i + 1) }
+            .LineBegin => if at == 0 || s[at - 1] == '\n' { run.stack.push(i + 1) }
+            .LineEnd => if at == s.len || s[at] == '\n' { run.stack.push(i + 1) }
+            .Edge(want) => if ((at > 0 && is_word_byte(s[at - 1])) != is_word_at(s, at)) == want { run.stack.push(i + 1) }
+            _ => run.next.push(i)
+        }
+    }
+    false
+}
+
+priv fn Regex.takes(r: Regex, i: u64, c: u32) -> bool {
+    match r.steps[i] {
+        .One(want) => want == c
+        .Set { at, outside } => {
+            for (a, b) in r.sets[at] { if c >= a && c <= b { return !outside } }
+            outside
+        }
+        _ => false
+    }
+}
+
+pub fn Regex.is_in(r: Regex, s: [u8], mut run: RegexRun) -> bool {
+    if !r.must.is_empty() && std.bytes.find(s, 0, s.len, r.must) >= s.len { return false }
+    if r.literal { return true }
+    if run.seen.len() < r.steps.len() { run.seen = Vec.filled<u64>(r.steps.len(), 0u64); run.turn = 0 }
+    run.now.clear()
+    let at = 0u64
+    let only_begin = r.steps[0] is .Begin
+    while true {
+        run.turn += 1
+        run.next.clear()
+        for k in 0..run.now.len() { let i = run.now[k]; if run.follow(r, s, at, i) { return true } }
+        if (at == 0 || !only_begin) && run.follow(r, s, at, 0) { return true }
+        if at >= s.len { return false }
+        let (c, n) = rune_at(s, at)
+        run.now.clear()
+        for k in 0..run.next.len() { let i = run.next[k]; if r.takes(i, c) { run.now.push(i + 1) } }
+        at += n
+        if only_begin && run.now.is_empty() { return false }
+    }
+    false
+}
+
+pub struct RegexFind { priv now: Vec<u64>, priv next: Vec<u64>, priv seen: Vec<u64>, priv turn: u64, priv now_marks: Vec<u64>, priv next_marks: Vec<u64>, priv marks: Vec<u64> }
+
+pub const NO_MARK: u64 = std.u64.MAX
+
+pub fn RegexFind.new() -> RegexFind { RegexFind { now: [], next: [], seen: [], turn: 0, now_marks: [], next_marks: [], marks: [] } }
+
+fn RegexFind.enter(mut f: RegexFind, r: Regex, s: [u8], at: u64, i: u64) {
+    if f.seen[i] == f.turn { return }
+    f.seen[i] = f.turn
+    let onward = match r.steps[i] {
+        .Jump(to) => { f.enter(r, s, at, to); return }
+        .Split { a, b } => { f.enter(r, s, at, a); f.enter(r, s, at, b); return }
+        .Save(n) => {
+            let before = f.marks[n]
+            f.marks[n] = at
+            f.enter(r, s, at, i + 1)
+            f.marks[n] = before
+            return
+        }
+        .Begin => at == 0
+        .End => at == s.len
+        .LineBegin => at == 0 || s[at - 1] == '\n'
+        .LineEnd => at == s.len || s[at] == '\n'
+        .Edge(want) => ((at > 0 && is_word_byte(s[at - 1])) != is_word_at(s, at)) == want
+        _ => { f.next.push(i); for m in f.marks { f.next_marks.push(m) }; return }
+    }
+    if onward { f.enter(r, s, at, i + 1) }
+}
+
+pub fn Regex.find(r: Regex, s: [u8], from: u64, mut f: RegexFind) -> Option<Vec<u64>> {
+    if !r.must.is_empty() && std.bytes.find(s, from, s.len, r.must) >= s.len { return .None }
+    let width = (r.names.len() + 1) * 2
+    if f.seen.len() != r.steps.len() { f.seen = Vec.filled<u64>(r.steps.len(), 0u64); f.turn = 0 }
+    f.now.clear()
+    f.now_marks.clear()
+    let (at, found): (u64, Option<Vec<u64>>) = (from, .None)
+    while true {
+        f.turn += 1
+        f.next.clear()
+        f.next_marks.clear()
+        for k in 0..f.now.len() {
+            f.marks.clear()
+            for m in k * width..(k + 1) * width { f.marks.push(f.now_marks[m]) }
+            let i = f.now[k]
+            f.enter(r, s, at, i)
+        }
+        if found.is_none() {
+            if f.now.is_empty() && !r.head.is_empty() {
+                at = std.bytes.find(s, at, s.len, r.head)
+                if at >= s.len { return .None }
+            }
+            f.marks.clear()
+            for m in 0..width { f.marks.push(if m == 0 { at } else { NO_MARK }) }
+            f.enter(r, s, at, 0)
+        }
+        if f.next.is_empty() && (found.is_some() || at >= s.len) { return found }
+        let (c, n): (u32, u64) = if at < s.len { rune_at(s, at) } else { (0, 0) }
+        f.now.clear()
+        f.now_marks.clear()
+        for k in 0..f.next.len() {
+            let i = f.next[k]
+            if r.steps[i] is .Done {
+                let got = std.slice.to_vec(f.next_marks.view_of()[k * width..(k + 1) * width])
+                got[1] = at
+                found = .Some(got)
+                break
+            }
+            if n > 0 && r.takes(i, c) { f.now.push(i + 1); for m in k * width..(k + 1) * width { f.now_marks.push(f.next_marks[m]) } }
+        }
+        if at >= s.len || (f.now.is_empty() && found.is_some()) { return found }
+        at += n
+    }
+    found
+}
+
+pub fn Regex.find_all(r: Regex, s: [u8], limit: u64, mut f: RegexFind) -> Vec<Vec<u64>> {
+    let (out, at, last): (Vec<Vec<u64>>, u64, u64) = ([], 0, NO_MARK)
+    while at <= s.len && (limit == 0 || out.len() < limit) {
+        let .Some(m) = r.find(s, at, mut f) else { break }
+        let keep = !(m[1] == m[0] && m[0] == last)
+        if m[1] == at { at += if at < s.len { rune_at(s, at).1 } else { 1 } } else { at = m[1] }
+        last = m[1]
+        if keep { out.push(m) }
+    }
+    out
+}
+
+pub fn Regex.expand(r: Regex, with: [u8], s: [u8], m: Vec<u64>, mut out: std.bytes.Bytes) {
+    let at = 0u64
+    while at < with.len {
+        if with[at] != '$' || at + 1 == with.len { out.push_byte(with[at]); at += 1; continue }
+        if with[at + 1] == '$' { out.push_byte('$'); at += 2; continue }
+        let braced = with[at + 1] == '{'
+        let from = at + (if braced { 2 } else { 1 })
+        let to = from
+        while to < with.len && is_word_byte(with[to]) { to += 1 }
+        if to == from || (braced && (to == with.len || with[to] != '}')) { out.push_byte('$'); at += 1; continue }
+        let name = std.text.from_utf8_lossy(with[from..to])
+        let k: Option<u64> = .None
+        if digits_from(with[from..to], 0) == to - from { k = try { .Some(std.num.parse_u64(name)?) } catch { _ => .None } } else { for i in 0..r.names.len() { if r.names[i] == name { k = .Some(i + 1); break } } }
+        if k is .Some(n) && n * 2 + 1 < m.len() && m[n * 2] != NO_MARK { out.push_bytes(s[m[n * 2]..m[n * 2 + 1]]) }
+        at = to + (if braced { 1 } else { 0 })
+    }
+}

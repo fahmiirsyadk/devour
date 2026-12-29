@@ -30,6 +30,7 @@ priv fn add_groups(m: [u8], mut to: acore.SegmentMaker) fails { Why } {
         if group.number != 1 || group.wire != LENGTH { continue }
         let from = group_origin(m, group)?
         let origin = acore.origin_value(from.service, from.environment, from.version)
+        name_others(m, group, mut to)?
         let inner = group.from
         while next_part(m, mut inner, group.to)? is .Some(scope) {
             if scope.number != 2 || scope.wire != LENGTH { continue }
@@ -39,19 +40,62 @@ priv fn add_groups(m: [u8], mut to: acore.SegmentMaker) fails { Why } {
     }
 }
 
+priv fn name_others(m: [u8], group: Part, mut to: acore.SegmentMaker) fails { Why } {
+    let at = group.from
+    while next_part(m, mut at, group.to)? is .Some(p) {
+        if p.wire != LENGTH { continue }
+        let inner = p.from
+        while next_part(m, mut inner, p.to)? is .Some(x) {
+            if x.wire != LENGTH || x.number != 1 { continue }
+            if p.number == 1 { name_pair(m, x, b"", mut to, MAX_DEPTH)?; continue }
+            let scope = x.from
+            if p.number == 2 { while next_part(m, mut scope, x.to)? is .Some(y) { if y.number == 3 && y.wire == LENGTH { name_pair(m, y, b"scope.attributes", mut to, MAX_DEPTH)? } } }
+        }
+    }
+}
+
+priv fn name_pair(m: [u8], pair: Part, prefix: [u8], mut to: acore.SegmentMaker, depth: u32) fails { Why } {
+    let (from, end, value) = short_pair(m, pair) ?? long_pair(m, pair)?
+    let name = std.bytes.Bytes.new()
+    if prefix.len > 0 { name.push_bytes(prefix); name.push_byte('.') }
+    name.push_bytes(m[from..end])
+    let x = last_part(m, value)?
+    if x is .Some(p) && p.number == 6 { name_inner(m, p, name, mut to, depth)?; return }
+    if std.text.from_utf8_lossy(name) != "service.name" { to.other(name) }
+}
+
+priv fn name_inner(m: [u8], list: Part, prefix: [u8], mut to: acore.SegmentMaker, depth: u32) fails { Why } {
+    let at = list.from
+    if list.number != 6 { return }
+    while next_part(m, mut at, list.to)? is .Some(pair) { if pair.number == 1 && pair.wire == LENGTH { name_pair(m, pair, prefix, mut to, deeper(depth)?)? } }
+}
+
 priv fn add_record(m: [u8], record: Part, origin: [u8], mut to: acore.SegmentMaker) fails { Why } {
-    let severity: u64 = 0
-    let text: Option<Part> = .None
+    let (severity, time, seen): (u64, u64, u64) = (0, 0, 0)
+    let (text, name): (Option<Part>, Option<Part>) = (.None, .None)
     let at = record.from
     while next_part(m, mut at, record.to)? is .Some(p) {
-        if p.number == 2 { severity = p.value }
-        if p.number == 5 { text = .Some(p) }
+        match p.number {
+            1 => time = p.value
+            2 => severity = p.value
+            3 => name = .Some(p)
+            5 => text = .Some(p)
+            11 => seen = p.value
+            12 => if p.to > p.from { to.other(b"event_name") }
+            _ => ()
+        }
     }
     to.log(severity, origin)
+    to.time(if time != 0 { time } else { seen })
+    let (a, b) = if name is .Some(p) { (p.from, p.to) } else { (0u64, 0u64) }
+    to.grade(severity, m[a..b])
     at = record.from
     while next_part(m, mut at, record.to)? is .Some(p) { if p.number == 6 && p.wire == LENGTH { add_attribute(m, p, mut to)? } }
     if text is .Some(p) {
-        if last_part(m, p)? is .Some(x) && x.number == 1 { to.text(m[x.from..x.to]) } else { to.text(std.bytes.of_str(any_value(m, p)?.text)) }
+        if last_part(m, p)? is .Some(x) && x.number == 1 { to.text(m[x.from..x.to]) } else {
+            if last_part(m, p)? is .Some(x) && (x.number == 6 || x.number == 4) { name_inner(m, x, b"", mut to, MAX_DEPTH)?; to.other(b"_msg") }
+            to.text(std.bytes.of_str(any_value(m, p)?.text))
+        }
     } else { to.text(b"") }
 }
 
@@ -60,6 +104,8 @@ priv fn add_attribute(m: [u8], pair: Part, mut to: acore.SegmentMaker) fails { W
     if last_part(m, value)? is .Some(x) {
         if x.number == 1 { to.attribute(m[from..end], m[x.from..x.to]); return }
         if x.number == 3 { to.whole(m[from..end], whole_of(x.value)); return }
+        if x.number == 6 { to.other(m[from..end]); name_inner(m, x, m[from..end], mut to, MAX_DEPTH)? }
+        if x.number == 4 && acore.real_text(std.f64.from_bits(x.value)) != any_value(m, value)?.text { to.other(m[from..end]) }
     }
     to.attribute(m[from..end], std.bytes.of_str(any_value(m, value)?.text))
 }

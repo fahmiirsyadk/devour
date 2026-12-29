@@ -1,0 +1,182 @@
+namespace acore
+
+priv const FACILITIES: [str; 24] = ["kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp", "ntp", "security", "console", "solaris-cron", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"]
+priv const SEVERITIES: [str; 8] = ["emerg", "alert", "critical", "error", "warning", "notice", "info", "debug"]
+priv const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+pub struct SyslogRead { priv found: Vec<(str, Vec<u8>)>, priv zone: i64, priv now: i64 }
+
+fn SyslogRead.add(mut r: SyslogRead, name: str, value: [u8]) { r.found.push((name.clone(), copy_of(value))) }
+
+pub fn read_syslog(given: [u8], zone: i64, now: i64) -> Vec<(str, Vec<u8>)> {
+    let (r, at) = (SyslogRead { found: [], zone, now }, 0u64)
+    while at < given.len && is_one_byte(given[at], " \t\n\r") { at += 1 }
+    let s = given[at..given.len]
+    if s.len == 0 { return [] }
+    if s[0] != '<' { r.rest(s); return r.found }
+    let end = std.bytes.find_byte(s, 1, s.len, '>')
+    if end >= s.len { return [] }
+    r.add("priority", s[1..end])
+    let n: u64 = try { std.num.parse_u64(std.text.from_utf8_lossy(s[1..end]))? } catch { _ => return r.found }
+    r.add("facility_keyword", std.bytes.of_str(if n / 8 < 24 { FACILITIES[n / 8] } else { "unknown" }))
+    r.add("level", std.bytes.of_str(SEVERITIES[n % 8]))
+    r.add("facility", std.bytes.of_str("${n / 8}"))
+    r.add("severity", std.bytes.of_str("${n % 8}"))
+    r.rest(s[end + 1..s.len])
+    r.found
+}
+
+fn SyslogRead.rest(mut r: SyslogRead, s: [u8]) {
+    if s.len == 0 { return }
+    if begins(s, 0, "1 ") { r.newer(s[2..s.len]) } else { r.older(s) }
+}
+
+fn SyslogRead.newer(mut r: SyslogRead, s: [u8]) {
+    r.add("format", b"rfc5424")
+    if s.len == 0 { return }
+    let at = 0u64
+    for name in ["timestamp", "hostname", "app_name", "proc_id", "msg_id"] {
+        let end = std.bytes.find_byte(s, at, s.len, ' ')
+        r.add(name, s[at..end])
+        if end >= s.len { return }
+        at = end + 1
+    }
+    if begins(s, at, "- ") { r.message(s[at + 2..s.len]); return }
+    if begins(s, at, "@cee:") { r.message(s[at..s.len]); return }
+    while true {
+        let .Some(end) = r.structured(s, at) else { return }
+        at = end
+        if at < s.len && s[at] == ' ' { r.message(s[at + 1..s.len]); return }
+    }
+}
+
+fn SyslogRead.structured(mut r: SyslogRead, s: [u8], from: u64) -> Option<u64> {
+    if from >= s.len || s[from] != '[' { return .None }
+    let begin = std.bytes.find_byte2(s, from + 1, s.len, ' ', ']')
+    if begin >= s.len { return .None }
+    let id = std.text.from_utf8_lossy(s[from + 1..begin])
+    let equal = std.bytes.find_byte(s, from + 1, begin, '=')
+    if equal < begin { r.add(std.text.from_utf8_lossy(s[from + 1..equal]), s[equal + 1..begin]); id = "" }
+    let i = begin
+    while i < s.len && (s[i] != ']' || (i > begin && s[i - 1] == '\\')) {
+        if s[i] == ' ' { i += 1; continue }
+        i = std.bytes.find_byte(s, i, s.len, '=') + 1
+        if i >= s.len { return .None }
+        if s[i] == '"' {
+            i += 1
+            while i < s.len && !(s[i] == '"' && s[i - 1] != '\\') { i += 1 }
+            if i >= s.len { return .None }
+            i += 1
+        } else {
+            i = std.bytes.find_byte2(s, i, s.len, ' ', ']')
+            if i >= s.len { return .None }
+        }
+    }
+    if i >= s.len { return .None }
+    let (text, k) = (std.bytes.Bytes.new(), begin)
+    while k < i { if s[k] == '\\' && k + 1 < i && s[k + 1] == ']' { k += 1 }; text.push_byte(s[k]); k += 1 }
+    let all = flat_logfmt(std.bytes.of_str(std.text.from_utf8_lossy(text).trim()))
+    if all.is_empty() && id != "" { r.add(id, b"") }
+    for (name, value) in all { r.add(if id == "" { name.clone() } else { "$id.$name" }, value) }
+    .Some(i + 1)
+}
+
+fn SyslogRead.message(mut r: SyslogRead, s: [u8]) {
+    let before = r.found.len()
+    let good = if begins(s, 0, "CEF:") { r.cef(s[4..s.len]) } else if begins(s, 0, "@cee:") {
+        if json_in(s[5..s.len], '{') is .Some(v) { flat_json(v, "", [], mut r.found); true } else { false }
+    } else { false }
+    if good { return }
+    r.found.truncate(before)
+    r.add("message", s)
+}
+
+fn SyslogRead.older(mut r: SyslogRead, s: [u8]) {
+    r.add("format", b"rfc3164")
+    if s.len < 15 { r.message(s); return }
+    let end = if s[10] == 'T' { std.bytes.find_byte(s, 0, s.len, ' ') } else { 15 }
+    let time: Option<i64> = if s[10] != 'T' { short_time(s[0..15], r.zone, r.now) } else if end < s.len { exact_time(s[0..end]) } else { .None }
+    let .Some(t) = time else { r.message(s); return }
+    let text = std.bytes.Bytes.new()
+    put_time(mut text, t)
+    r.add("timestamp", text)
+    if end >= s.len { return }
+    if s[end] != ' ' { r.message(s[end..s.len]); return }
+    let at = end + 1
+    let stop = std.bytes.find_byte(s, at, s.len, ' ')
+    let plain = true
+    for b in s[at..stop] { if b == ':' || b == '[' { plain = false } }
+    if plain { r.add("hostname", s[at..stop]); if stop >= s.len { return }; at = stop + 1 }
+    let begin = at
+    while at < s.len && !is_one_byte(s[at], "[: ") { at += 1 }
+    let app = copy_of(s[begin..at])
+    r.add("app_name", app)
+    if at < s.len && s[at] == '[' {
+        let close = std.bytes.find_byte(s, at, s.len, ']')
+        if close >= s.len { return }
+        r.add("proc_id", s[at + 1..close])
+        at = close + 1
+    }
+    if at < s.len && s[at] == ':' { at += 1 }
+    if at < s.len && s[at] == ' ' { at += 1 }
+    if at >= s.len { return }
+    let before = r.found.len()
+    if app.view_of().eq(b"CEF") { if r.cef(s[at..s.len]) { return }; r.found.truncate(before) }
+    r.message(s[at..s.len])
+}
+
+priv fn short_time(s: [u8], zone: i64, now: i64) -> Option<i64> {
+    let (name, month) = (std.text.lower(std.text.from_utf8_lossy(s[0..3])), 0i64)
+    for i in 0..12 { if MONTHS[i] == name { month = i.to_i64() + 1 } }
+    if month == 0 || s[3] != ' ' || s[6] != ' ' || s[9] != ':' || s[12] != ':' { return .None }
+    let day = if s[4] == ' ' { if is_digit(s[5]) { (s[5] - '0').to_i64() } else { return .None } } else { two(s, 4)? }
+    let (hour, minute, second) = (two(s, 7)?, two(s, 10)?, two(s, 13)?)
+    if day < 1 || day > days_from(2000, month + 1, 1) - days_from(2000, month, 1) && month != 12 || day > 31 || hour > 23 || minute > 59 || second > 59 { return .None }
+    let (year, _, _) = date_of(floor_to(now, DAY_NS, 0) / DAY_NS)
+    let clock = (hour * 3_600 + minute * 60 + second) * 1_000_000_000 - zone
+    let t = days_from(year, month, day) * DAY_NS + clock
+    .Some(if t - DAY_NS > now { days_from(year - 1, month, day) * DAY_NS + clock } else { t })
+}
+
+priv fn free_byte(s: [u8], from: u64, b: u8) -> Option<u64> {
+    let at = from
+    while true {
+        at = std.bytes.find_byte(s, at, s.len, b)
+        if at >= s.len { return .None }
+        let k = at
+        while k > from && s[k - 1] == '\\' { k -= 1 }
+        if (at - k) % 2 == 0 { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn cef_text(s: [u8]) -> Vec<u8> {
+    let (out, i) = (std.bytes.Bytes.new(), 0u64)
+    while i < s.len {
+        if s[i] == '\\' && i + 1 < s.len { i += 1; out.push_byte(if s[i] == 'n' { '\n' } else if s[i] == 'r' { '\r' } else { s[i] }) } else { out.push_byte(s[i]) }
+        i += 1
+    }
+    out.into_vec()
+}
+
+fn SyslogRead.cef(mut r: SyslogRead, s: [u8]) -> bool {
+    let at = 0u64
+    for name in ["version", "device_vendor", "device_product", "device_version", "device_event_class_id", "name", "severity"] {
+        let .Some(end) = free_byte(s, at, '|') else { return false }
+        r.add("cef.$name", cef_text(s[at..end]))
+        at = end + 1
+    }
+    while at < s.len {
+        let .Some(equal) = free_byte(s, at, '=') else { return false }
+        let name = "cef.extension.${std.text.from_utf8_lossy(cef_text(s[at..equal]))}"
+        at = equal + 1
+        let .Some(next) = free_byte(s, at, '=') else { r.add(name, cef_text(s[at..s.len])); return true }
+        let end = next
+        while end > at && s[end - 1] != ' ' { end -= 1 }
+        if end == at { return false }
+        r.add(name, cef_text(s[at..end - 1]))
+        at = end
+    }
+    true
+}

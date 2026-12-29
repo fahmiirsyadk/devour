@@ -1,0 +1,187 @@
+namespace acore
+
+pub const MAX_QUERY_BYTES: u64 = 16_384
+priv const QUERY_DEPTH: u64 = 64
+
+pub struct BadQuery { pub why: str }
+
+priv struct Token { priv text: str, priv raw: str, priv low: str, priv quoted: bool, priv spaced: bool }
+
+pub struct QueryParse { priv all: Vec<Token>, priv at: u64, priv now: i64, priv depth: u64, priv subs: Vec<Query>, priv global: Vec<QueryFilter> }
+
+priv fn refuse(why: str) -> BadQuery { BadQuery { why: why.clone() } }
+
+priv fn is_space_rune(c: u32) -> bool { (c >= 9 && c <= 13) || c == 0x20 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 }
+
+priv fn quoted_end(s: [u8], at: u64) -> Option<(str, u64)> {
+    let (quote, i, out) = (s[at], at + 1, std.bytes.Bytes.new())
+    while i < s.len {
+        let b = s[i]
+        if b == quote { return .Some((std.text.from_utf8_lossy(out), i + 1)) }
+        if quote == '`' || b != '\\' {
+            if b == '\n' && quote == '"' { return .None }
+            if !(quote == '`' && b == '\r') { out.push_byte(b) }
+            i += 1
+            continue
+        }
+        if i + 1 >= s.len { return .None }
+        let e = s[i + 1]
+        i += 2
+        let wide: u64 = match e { 'x' => 2, 'u' => 4, 'U' => 8, _ => 0 }
+        if wide > 0 {
+            if i + wide > s.len { return .None }
+            let c = 0u32
+            for k in i..i + wide { c = (c << 4) | hex_digit(s[k].to_u32())? }
+            if c > 0x10ffff || (c >= 0xd800 && c < 0xe000) { return .None }
+            put_rune(mut out, c)
+            i += wide
+            continue
+        }
+        out.push_byte(match e {
+            'n' => '\n'
+            't' => '\t'
+            'r' => '\r'
+            'a' => 7
+            'b' => 8
+            'f' => 12
+            'v' => 11
+            '\\' => '\\'
+            _ => if e == quote { e } else { return .None }
+        })
+    }
+    .None
+}
+
+priv fn tokens_of(text: str) -> Vec<Token> {
+    let (s, out, at, spaced): (Vec<u8>, Vec<Token>, u64, bool) = (std.bytes.of_str(text), [], 0, false)
+    while at < s.len() {
+        let (c, n) = rune_at(s, at)
+        if is_space_rune(c) { spaced = true; at += n; continue }
+        if c == 0x23 {
+            while at < s.len() && s[at] != '\n' { at += 1 }
+            continue
+        }
+        let end = at
+        while end < s.len() { let (x, m) = rune_at(s, end); if !is_word_rune(x) || x == 0xfffd { break }; end += m }
+        let read: Option<(str, u64)> = if end == at && (c == 0x22 || c == 0x27 || c == 0x60) { quoted_end(s, at) } else { .None }
+        if read is .Some((inner, to)) {
+            out.push(Token { text: inner.clone(), raw: text[at..to].clone(), low: "", quoted: true, spaced })
+            at = to
+            spaced = false
+            continue
+        }
+        if end == at {
+            end = at + n
+            let next = if end < s.len() { s[end] } else { 0u8 }
+            if (c == 0x3d && next == '~') || (c == 0x21 && (next == '~' || next == '=')) { end += 1 }
+        }
+        let word = text[at..end].clone()
+        out.push(Token { raw: word.clone(), low: std.text.lower(word), text: word, quoted: false, spaced })
+        at = end
+        spaced = false
+    }
+    out.push(Token { text: "", raw: "", low: "", quoted: false, spaced })
+    out
+}
+
+pub fn QueryParse.new(text: str, now: i64) -> QueryParse fails { BadQuery } {
+    if text.len() > MAX_QUERY_BYTES { fail refuse("the query is longer than $MAX_QUERY_BYTES bytes") }
+    QueryParse { all: tokens_of(text), at: 0, now, depth: 0, subs: [], global: [] }
+}
+
+fn QueryParse.is(p: QueryParse, word: str) -> bool { !p.all[p.at].quoted && p.all[p.at].low == word }
+
+fn QueryParse.is_any(p: QueryParse, words: [str]) -> bool {
+    if p.all[p.at].quoted { return false }
+    for w in words { if p.all[p.at].low == w { return true } }
+    false
+}
+
+fn QueryParse.next(mut p: QueryParse) { if p.at + 1 < p.all.len() { p.at += 1 } }
+
+fn QueryParse.take(mut p: QueryParse, word: str) -> bool { if p.is(word) && word != "" { p.next(); true } else { false } }
+
+fn QueryParse.spaced(p: QueryParse) -> bool { p.all[p.at].spaced }
+
+fn QueryParse.is_end(p: QueryParse) -> bool { !p.all[p.at].quoted && match p.all[p.at].low { "" | "|" | ")" | ";" => true, _ => false } }
+
+fn QueryParse.shown(p: QueryParse) -> str { if p.all[p.at].raw == "" { "the end" } else { "`${p.all[p.at].raw}`" } }
+
+fn QueryParse.need(mut p: QueryParse, word: str, after: str) fails { BadQuery } { if !p.take(word) { fail refuse("`$word` is missing after $after, before ${p.shown()}") } }
+
+priv fn is_word_text(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let at = 0u64
+    while at < b.len() { let (c, n) = rune_at(b, at); if c == 0xfffd || !is_word_rune(c) { return false }; at += n }
+    at > 0
+}
+
+fn QueryParse.may_join(p: QueryParse, stops: [str]) -> bool {
+    let t = p.all[p.at].clone()
+    if t.quoted || t.text == "" { return false }
+    for s in stops { if t.low == s { return false } }
+    match t.text { "+" | "-" | "/" | ":" | "." | "$" => true, _ => is_word_text(t.text) }
+}
+
+fn QueryParse.word_until(mut p: QueryParse, stops: [str]) -> str fails { BadQuery } {
+    if p.all[p.at].quoted { let s = p.all[p.at].text.clone(); p.next(); return s }
+    if !p.may_join(stops) { fail refuse("a name or value is expected, not ${p.shown()}; put it in quotes if it is one") }
+    if !p.spaced() && p.at > 0 && is_word_text(p.all[p.at - 1].raw) && p.is_any(["/", ".", "$"]) { fail refuse("a space is missing before ${p.shown()}") }
+    let s = p.all[p.at].text.clone()
+    p.next()
+    while !p.spaced() && p.may_join(stops) { s.push(p.all[p.at].raw); p.next() }
+    match s { "+" | "-" | "/" | ":" | "." | "$" => fail refuse("`$s` alone is not a name or value; put it in quotes if it is one"), _ => () }
+    s
+}
+
+fn QueryParse.word(mut p: QueryParse) -> str fails { BadQuery } { p.word_until([])? }
+
+fn QueryParse.field(mut p: QueryParse) -> str fails { BadQuery } { let s = p.word()?; if s == "" { "_msg" } else { s } }
+
+fn QueryParse.field_or_many(mut p: QueryParse) -> str fails { BadQuery } {
+    if p.take("*") { return "*" }
+    let s = p.field()?
+    if !p.spaced() && p.take("*") { s.push("*") }
+    s
+}
+
+fn QueryParse.words_in(mut p: QueryParse, what: str) -> Vec<str> fails { BadQuery } {
+    p.need("(", what)?
+    let out: Vec<str> = []
+    while !p.take(")") {
+        out.push(p.word()?)
+        if !p.is(")") { p.need(",", "a value of $what")? }
+    }
+    out
+}
+
+fn QueryParse.fields_in(mut p: QueryParse, what: str) -> Vec<str> fails { BadQuery } {
+    p.need("(", what)?
+    let out: Vec<str> = []
+    while !p.take(")") {
+        out.push(p.field_or_many()?)
+        if !p.is(")") { p.need(",", "a field of $what")? }
+    }
+    out
+}
+
+fn QueryParse.fields_listed(mut p: QueryParse) -> Vec<str> fails { BadQuery } {
+    let out: Vec<str> = [p.field_or_many()?]
+    while p.take(",") { out.push(p.field_or_many()?) }
+    out
+}
+
+priv fn only_whole(names: Vec<str>, what: str) -> Vec<str> fails { BadQuery } {
+    for n in names { if n.ends_with("*") { fail refuse("`$n` is not allowed in $what, which needs whole names") } }
+    names.clone()
+}
+
+fn QueryParse.count(mut p: QueryParse, what: str) -> u64 fails { BadQuery } {
+    let s = p.word()?
+    try { std.num.parse_u64(s.replace("_", ""))? } catch { _ => fail refuse("$what needs a whole number, not `$s`") }
+}
+
+fn QueryParse.deeper(mut p: QueryParse) fails { BadQuery } {
+    p.depth += 1
+    if p.depth > QUERY_DEPTH { fail refuse("there are more than $QUERY_DEPTH brackets in one another") }
+}

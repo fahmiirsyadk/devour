@@ -1,0 +1,353 @@
+namespace aingest
+
+priv struct LineWants {
+    priv time: Vec<str> = ["_time"], priv message: Vec<str> = [], priv stream: Vec<str> = [], priv ignore: Vec<str> = [],
+    priv decolor: Vec<str> = [], priv whole: Vec<str> = [], priv extra: Vec<(str, str)> = [],
+}
+
+@derive(Copy, std.Eq)
+priv enum CellKind { Text, Whole, Real, Truth }
+
+@derive(Copy)
+priv struct LineCell { priv name_from: u64, priv name_to: u64, priv from: u64, priv to: u64, priv kind: CellKind }
+
+priv struct Line { priv text: std.bytes.Bytes, priv cells: Vec<LineCell> }
+
+fn Line.new() -> Line { Line { text: std.bytes.Bytes.new(), cells: [] } }
+
+priv fn line_name(l: Line, i: u64) -> [u8] from { l } { l.text.view_of()[l.cells[i].name_from..l.cells[i].name_to] }
+
+priv fn line_value(l: Line, i: u64) -> [u8] from { l } { l.text.view_of()[l.cells[i].from..l.cells[i].to] }
+
+priv fn put_cell(mut l: Line, name: [u8], value: [u8], kind: CellKind) {
+    if value.len == 0 { return }
+    let a = l.text.len()
+    l.text.push_bytes(name)
+    let b = l.text.len()
+    l.text.push_bytes(value)
+    l.cells.push(LineCell { name_from: a, name_to: b, from: b, to: l.text.len(), kind })
+}
+
+priv fn cell_of(l: Line, name: [u8]) -> Option<u64> {
+    for i in 0..l.cells.len() { if line_name(l, i).eq(name) { return .Some(i) } }
+    .None
+}
+
+priv fn listed_name(name: [u8], all: Vec<str>) -> bool {
+    for n in all {
+        let b = std.bytes.of_str(n)
+        if n.ends_with("*") { if name.starts_with(b.view_of()[0..b.len() - 1]) { return true } } else if name.eq(b) { return true }
+    }
+    false
+}
+
+priv fn is_plain_whole(v: [u8]) -> bool {
+    let from: u64 = if v.len > 1 && v[0] == '-' { 1 } else { 0 }
+    if v.len == from || v.len > from + 18 || (v[from] == '0' && v.len > 1) { return false }
+    for b in v[from..v.len] { if b < '0' || b > '9' { return false } }
+    true
+}
+
+priv const DEEPEST: u64 = 32
+
+priv struct LineReader { priv line: Line, priv prefix: std.bytes.Bytes, priv name: std.bytes.Bytes, priv scratch: std.bytes.Bytes }
+
+fn LineReader.new() -> LineReader { LineReader { line: Line.new(), prefix: std.bytes.Bytes.new(), name: std.bytes.Bytes.new(), scratch: std.bytes.Bytes.new() } }
+
+priv fn read_line(mut r: LineReader, m: [u8], wants: LineWants) -> bool {
+    r.line.text.clear()
+    r.line.cells.clear()
+    r.prefix.clear()
+    let p = std.json.Pull.with_surrogates(m, .Replace)
+    try { if !(p.peek_kind()? is .Object) { return false }; read_fields(mut r, m, mut p, wants, 0)?; p.at_end() } catch { std.json.Bad { .. } => false }
+}
+
+priv fn read_fields(mut r: LineReader, m: [u8], mut p: std.json.Pull, wants: LineWants, depth: u64) fails { std.json.Bad } {
+    p.enter_object()?
+    while p.next_field_key_bytes(mut r.scratch)? is .Some(key) {
+        r.name.clear()
+        r.name.push_bytes(r.prefix)
+        r.name.push_bytes(key)
+        match p.peek_kind()? {
+            .Null => p.read_null()?
+            .Str => { let v = p.read_str_bytes(mut r.scratch)?; put_cell(mut r.line, if r.name.is_empty() { b"_msg"[0..] } else { r.name.view_of() }, v, .Text) }
+            .Bool => { let v = p.read_bool()?; put_cell(mut r.line, r.name, if v { b"true"[0..] } else { b"false"[0..] }, .Truth) }
+            .Number => { let v = p.read_raw()?; put_cell(mut r.line, r.name, v, if is_plain_whole(v) { .Whole } else { .Text }) }
+            .Array => { let v = plain_json(p.read_raw()?); put_cell(mut r.line, r.name, v, .Text) }
+            .Object => {
+                if depth >= DEEPEST || (!wants.whole.is_empty() && wants.whole.contains(std.text.from_utf8_lossy(r.name))) { let v = plain_json(p.read_raw()?); put_cell(mut r.line, r.name, v, .Text); continue }
+                let before = r.prefix.len()
+                r.prefix.clear()
+                r.prefix.push_bytes(r.name)
+                r.prefix.push_byte('.')
+                read_fields(mut r, m, mut p, wants, depth + 1)?
+                r.prefix.truncate(before)
+            }
+        }
+    }
+}
+
+priv fn plain_json(m: [u8]) -> Vec<u8> {
+    let (out, quoted, i) = (std.bytes.Bytes.with_capacity(m.len), false, 0u64)
+    while i < m.len {
+        let b = m[i]
+        if quoted && b == '\\' && i + 1 < m.len {
+            out.push_byte(b)
+            i += 1
+        } else if b == '"' { quoted = !quoted } else if !quoted && (b == ' ' || b == '\t' || b == '\r' || b == '\n') { i += 1; continue }
+        out.push_byte(m[i])
+        i += 1
+    }
+    out.into_vec()
+}
+
+priv const SERVICE_FIELDS: [str; 8] = ["service.name", "service_name", "service", "app", "application", "app_name", "kubernetes.container.name", "container_name"]
+priv const LEVEL_FIELDS: [str; 4] = ["level", "log.level", "detected_level", "severity"]
+
+priv struct LineGroup { priv resource: std.bytes.Bytes, priv scope: std.bytes.Bytes }
+
+priv struct Role { priv name: Vec<u8>, priv time: u64, priv message: u64, priv service: u64, priv level: u64, priv dropped: bool, priv streams: bool, priv labels: bool, priv id: u32, priv decolor: bool }
+
+priv const NO_RANK: u64 = 1_000
+
+priv fn rank_in(name: [u8], all: [str]) -> u64 { for i in 0..all.len { if name.eq(std.bytes.of_str(all[i])) { return i } }; NO_RANK }
+
+priv fn role_of(name: [u8], w: LineWants) -> Role {
+    let own = name.eq(b"_time") || name.eq(b"_stream_id") || name.eq(b"_stream")
+    let extra = false
+    for (n, _) in w.extra { if name.eq(std.bytes.of_str(n)) { extra = true } }
+    let message = rank_in(name, w.message)
+    if message == NO_RANK && name.eq(b"_msg") { message = NO_RANK - 1 }
+    let id: u32 = if name.eq(b"trace_id") || name.eq(b"trace.id") { 9 } else if name.eq(b"span_id") || name.eq(b"span.id") { 10 } else { 0 }
+    Role { name: name.to_vec(), time: rank_in(name, w.time), message, service: rank_in(name, SERVICE_FIELDS), level: rank_in(name, LEVEL_FIELDS), dropped: own || extra || listed_name(name, w.ignore), streams: w.stream.contains(std.text.from_utf8_lossy(name)), labels: name.eq(b"_stream"), id, decolor: listed_name(name, w.decolor) }
+}
+
+priv struct LineLogs { priv wants: LineWants, priv places: acore.KeyTable, priv groups: Vec<LineGroup>, priv limit: u64, priv size: u64, priv records: u64, priv now: i64, priv resource: std.bytes.Bytes, priv record: std.bytes.Bytes, priv taken: Vec<bool>, priv streamed: Vec<bool>, priv roles: Vec<Role> }
+
+fn LineLogs.new(wants: LineWants, limit: u64, now: i64) -> LineLogs {
+    LineLogs { wants: wants.clone(), places: acore.KeyTable.new(bits_of(now)), groups: [], limit, size: 0, records: 0, now, resource: std.bytes.Bytes.new(), record: std.bytes.Bytes.new(), taken: [], streamed: [], roles: [] }
+}
+
+priv fn line_time(v: [u8], now: i64) -> Option<i64> {
+    if v.len == 0 || v.eq(b"0") || v.eq(b"-") { return .Some(now) }
+    let t = if v.len > 4 && v[4] == '-' { acore.exact_time(v)? } else { acore.unix_time(v)? }
+    .Some(if t == 0 { now } else { t })
+}
+
+priv fn best_cell(l: LineLogs, line: Line, what: (Role) -> u64) -> Option<u64> {
+    let (best, at) = (NO_RANK, 0u64)
+    for i in 0..line.cells.len() { let r = what(l.roles[i]); if r < best { best = r; at = i } }
+    if best == NO_RANK { .None } else { .Some(at) }
+}
+
+priv fn put_cell_attribute(mut out: std.bytes.Bytes, number: u32, name: [u8], value: [u8], kind: CellKind) {
+    if kind == .Text { return put_attribute(mut out, number, name, value) }
+    let (inner, pair) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    if kind == .Truth { put_number(mut inner, 2, if value.len == 4 { 1 } else { 0 }) } else { put_number(mut inner, 3, bits_of(whole_text(value))) }
+    put_bytes(mut pair, 1, name)
+    put_bytes(mut pair, 2, inner)
+    put_bytes(mut out, number, pair)
+}
+
+priv fn bits_of(n: i64) -> u64 { if n >= 0 { n.to_u64() } else { ~(-(n + 1)).to_u64() } }
+
+priv fn whole_text(v: [u8]) -> i64 {
+    let (n, minus) = (0i64, v.len > 0 && v[0] == '-')
+    for b in v { if b != '-' { n = n * 10 + (b - '0').to_i64() } }
+    if minus { -n } else { n }
+}
+
+priv fn pino_level(v: [u8], kind: CellKind) -> u64 { if kind != .Whole || v.len != 2 || v[1] != '0' { 0 } else { match v[0] { '1' => 1, '2' => 5, '3' => 9, '4' => 13, '5' => 17, '6' => 21, _ => 0 } } }
+
+priv fn add_line(mut l: LineLogs, line: Line) -> bool fails { Refused } {
+    l.taken.clear()
+    l.streamed.clear()
+    let labelled: Option<u64> = .None
+    for i in 0..line.cells.len() {
+        let name = line_name(line, i)
+        if i == l.roles.len() { l.roles.push(role_of(name, l.wants)) } else if !l.roles[i].name.view_of().eq(name) { l.roles[i] = role_of(name, l.wants) }
+        l.taken.push(l.roles[i].dropped)
+        l.streamed.push(false)
+        if l.roles[i].labels { labelled = .Some(i) }
+    }
+    let at = l.now
+    let timed = best_cell(l, line) { r => r.time }
+    if timed is .Some(i) { l.taken[i] = true; at = line_time(line_value(line, i), l.now) ?? { return false } }
+    let message = best_cell(l, line) { r => r.message }
+    if message is .Some(i) { l.taken[i] = true }
+    if l.wants.stream.is_empty() {
+        if labelled is .Some(k) { for x in labels_of(line_value(line, k))? { if cell_of(line, x.name) is .Some(i) && !l.taken[i] { l.streamed[i] = true } } }
+    } else { for i in 0..line.cells.len() { if l.roles[i].streams && !l.taken[i] { l.streamed[i] = true } } }
+    put_resource(mut l, line)
+    put_record(mut l, line, message, at)
+    let (place, new) = l.places.place(l.resource)
+    if new { l.groups.push(LineGroup { resource: l.resource.clone(), scope: std.bytes.Bytes.new() }); l.size += l.resource.len() + 24 }
+    put_bytes(mut l.groups[place].scope, 2, l.record)
+    l.size += l.record.len() + 6
+    l.records += 1
+    if l.size > l.limit { fail too_much(l.limit) }
+    true
+}
+
+priv fn put_resource(mut l: LineLogs, line: Line) {
+    l.resource.clear()
+    let (best, at, given) = (NO_RANK, 0u64, NO_RANK)
+    for i in 0..line.cells.len() { if l.roles[i].service < best && !l.taken[i] { best = l.roles[i].service; at = i } }
+    for i in 0..l.wants.extra.len() { let r = rank_in(std.bytes.of_str(l.wants.extra[i].0), SERVICE_FIELDS); if r < NO_RANK && r <= best { best = r; given = i } }
+    if given != NO_RANK { put_attribute(mut l.resource, 1, b"service.name", std.bytes.of_str(l.wants.extra[given].1)) }
+    else if best == NO_RANK { put_attribute(mut l.resource, 1, b"service.name", b"unknown_service") }
+    else {
+        put_attribute(mut l.resource, 1, b"service.name", line_value(line, at))
+        if best == 0 { l.taken[at] = true; l.streamed[at] = false }
+    }
+    for i in 0..line.cells.len() { if l.streamed[i] { put_cell_attribute(mut l.resource, 1, line_name(line, i), line_value(line, i), line.cells[i].kind) } }
+    for (name, value) in l.wants.extra { if name != "service.name" && l.wants.stream.contains(name) { put_attribute(mut l.resource, 1, std.bytes.of_str(name), std.bytes.of_str(value)) } }
+}
+
+priv fn put_record(mut l: LineLogs, line: Line, message: Option<u64>, at: i64) {
+    l.record.clear()
+    put_fixed(mut l.record, 1, if at > 0 { at.to_u64() } else { 0 })
+    let graded = best_cell(l, line) { r => r.level }
+    if graded is .Some(i) {
+        let v = line_value(line, i)
+        let named = severity_of(v)
+        let number = if named == 0 { pino_level(v, line.cells[i].kind) } else { named }
+        if number > 0 { put_number(mut l.record, 2, number) }
+        put_bytes(mut l.record, 3, v)
+    } else if message is .Some(i) {
+        let v = level_in(line_value(line, i))
+        if v.len > 0 { put_number(mut l.record, 2, severity_of(v)); put_bytes(mut l.record, 3, v) }
+    }
+    if message is .Some(i) {
+        let v = line_value(line, i)
+        if listed_name(b"_msg", l.wants.decolor) { put_text_body(mut l.record, uncolored(v)) } else { put_text_body(mut l.record, v) }
+    }
+    for i in 0..line.cells.len() {
+        if l.taken[i] || l.streamed[i] { continue }
+        let (name, value, id) = (line_name(line, i), line_value(line, i), l.roles[i].id)
+        if id > 0 && value.len == (if id == 9 { 32u64 } else { 16u64 }) && id_of(value) is .Some(raw) {
+            put_bytes(mut l.record, id, raw)
+            if name[name.len - 3] == '_' { continue }
+        }
+        if l.roles[i].decolor { put_attribute(mut l.record, 6, name, uncolored(value)) } else { put_cell_attribute(mut l.record, 6, name, value, line.cells[i].kind) }
+    }
+    for (name, value) in l.wants.extra { if name != "service.name" && !l.wants.stream.contains(name) { put_attribute(mut l.record, 6, std.bytes.of_str(name), std.bytes.of_str(value)) } }
+}
+
+priv fn put_text_body(mut out: std.bytes.Bytes, v: [u8]) {
+    put_key(mut out, 5, LENGTH)
+    put_varint(mut out, 1 + varint_len(v.len) + v.len)
+    put_bytes(mut out, 1, v)
+}
+
+priv fn uncolored(value: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    acore.put_uncolored(mut out, value)
+    out.into_vec()
+}
+
+priv fn done_lines(move l: LineLogs) -> std.bytes.Bytes fails { Refused } {
+    let out = std.bytes.Bytes.with_capacity(l.size)
+    for g in l.groups { put_group(mut out, g.resource, g.scope) }
+    if out.len() > l.limit { fail too_much(l.limit) }
+    out
+}
+
+priv struct Written { priv body: std.bytes.Bytes, priv records: u64, priv reply: str }
+
+priv fn json_quoted(s: str) -> str { let out = std.bytes.Bytes.new(); std.json.push_str(mut out, s); std.text.from_utf8_lossy(out) }
+
+priv fn from_json_lines(m: [u8], wants: LineWants, limit: u64, now: i64) -> Written fails { Refused } {
+    let (l, r) = (LineLogs.new(wants, limit, now), LineReader.new())
+    let (at, n, skipped, why): (u64, u64, u64, str) = (0, 0, 0, "")
+    while at < m.len {
+        let end = std.bytes.find_byte(m, at, m.len, '\n')
+        let line = m[at..end].trim_ascii()
+        at = end + 1
+        n += 1
+        if line.len == 0 { continue }
+        let good = read_line(mut r, line, wants)
+        if good && add_line(mut l, r.line)? { continue }
+        skipped += 1
+        if why == "" { why = "line $n: ${if good { "the time is not understood" } else { "not a JSON object" }}" }
+    }
+    if l.records == 0 && skipped > 0 { fail Refused { status: 400, message: why } }
+    let records = l.records
+    Written { body: done_lines(move l)?, records, reply: if skipped == 0 { "{}" } else { "{\"skipped\":$skipped,\"first\":${json_quoted(why)}}" } }
+}
+
+priv fn from_elastic(m: [u8], wants: LineWants, limit: u64, now: i64) -> Written fails { Refused } {
+    let (l, r) = (LineLogs.new(wants, limit, now), LineReader.new())
+    let (at, n, failed, items): (u64, u64, bool, str) = (0, 0, false, "")
+    let action = ""
+    while at < m.len {
+        let end = std.bytes.find_byte(m, at, m.len, '\n')
+        let line = m[at..end].trim_ascii()
+        at = end + 1
+        n += 1
+        if action == "" {
+            if line.len == 0 { continue }
+            action = elastic_action(line)
+            if action == "" { fail Refused { status: 400, message: "line $n: `create` or `index` is expected" } }
+            if at >= m.len { fail Refused { status: 400, message: "the log after line $n is missing" } }
+            continue
+        }
+        let good = line.len == 0 || read_line(mut r, line, wants)
+        let stored = good && (line.len == 0 || add_line(mut l, r.line)?)
+        if items != "" { items.push(",") }
+        items.push(if stored { "{\"$action\":{\"status\":201}}" } else { "{\"$action\":{\"status\":400,\"error\":{\"type\":\"document_parsing_exception\",\"reason\":\"line $n: ${if good { "the time is not understood" } else { "not a JSON object" }}\"}}}" })
+        if !stored { failed = true }
+        action = ""
+    }
+    let records = l.records
+    Written { body: done_lines(move l)?, records, reply: "{\"took\":0,\"errors\":$failed,\"items\":[$items]}" }
+}
+
+priv fn elastic_action(line: [u8]) -> str {
+    let p = std.json.Pull.new(line)
+    try {
+        if !(p.peek_kind()? is .Object) { return "" }
+        p.enter_object()?
+        let .Some(key) = p.next_field_key()? else { return "" }
+        if key.eq(b"create") { "create" } else if key.eq(b"index") { "index" } else { "" }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+priv const ELASTIC: str = "/insert/elasticsearch"
+
+priv fn elastic_answer(path: [u8]) -> Option<str> {
+    let rest = std.text.from_utf8_lossy(path[ELASTIC.len()..path.len])
+    if rest == "" || rest == "/" { return .Some("{\"version\":{\"number\":\"8.9.0\"}}") }
+    if rest == "/_license" { return .Some("{\"license\":{\"uid\":\"cbff45e7-c553-41f7-ae4f-9205eabd80xx\",\"type\":\"oss\",\"status\":\"active\",\"expiry_date_in_millis\":4000000000000}}") }
+    for start in ["/_ilm/policy", "/_index_template", "/_ingest", "/_nodes", "/_rollup", "/logstash", "/_logstash"] { if rest.starts_with(start) { return .Some("{}") } }
+    .None
+}
+
+priv const LINE_WANTS: [(str, str); 7] = [("_time_field", "vl-time-field"), ("_msg_field", "vl-msg-field"), ("_stream_fields", "vl-stream-fields"), ("ignore_fields", "vl-ignore-fields"), ("decolorize_fields", "vl-decolorize-fields"), ("extra_fields", "vl-extra-fields"), ("preserve_json_keys", "vl-preserve-json-keys")]
+
+priv fn parts_of(text: str) -> Vec<str> { [p.trim().clone() for p in text.split(",") if p.trim() != ""] }
+
+priv fn line_wants(rx: [u8], head: http.RequestHead) -> LineWants fails { Refused } {
+    let given = try { http.parse_query_pairs(http.query_text(rx, head))? } catch { _ => fail Refused { status: 400, message: "the query of the address is not understood" } }
+    for (name, _) in given {
+        let known = false
+        for (n, _) in LINE_WANTS { if name == n { known = true } }
+        if !known { fail Refused { status: 400, message: "the parameter `$name` is not supported" } }
+    }
+    for name in ["accountid", "projectid"] { let v = header_value(rx, head, name); if v.len > 0 && !v.eq(b"0") { fail Refused { status: 400, message: "there are no tenants" } } }
+    let all: Vec<Vec<str>> = []
+    for (name, header) in LINE_WANTS {
+        let some: Vec<str> = []
+        for (n, value) in given { if n == name { for p in parts_of(value) { some.push(p.clone()) } } }
+        if some.is_empty() { some = parts_of(std.text.from_utf8_lossy(header_value(rx, head, header))) }
+        all.push(some)
+    }
+    let w = LineWants { message: all[1].clone(), stream: all[2].clone(), ignore: all[3].clone(), decolor: all[4].clone(), whole: all[6].clone() }
+    if !all[0].is_empty() { w.time = all[0].clone() }
+    for e in all[5] {
+        let at: u64 = try { e.find("=")? } catch { _ => 0 }
+        if at == 0 || at + 1 == e.len() { fail Refused { status: 400, message: "`$e` in `extra_fields` is not like name=value" } }
+        w.extra.push((e[0..at].clone(), e[at + 1..e.len()].clone()))
+    }
+    w
+}

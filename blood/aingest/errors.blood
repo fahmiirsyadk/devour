@@ -2,7 +2,7 @@
 namespace aingest
 
 /// What an application can say itself about the group of an error (K2).
-priv const GIVEN: [str; 2] = ["devour.fingerprint", "maple.fingerprint"]
+priv const GIVEN: str = "devour.fingerprint"
 
 pub fn read_errors(signal: acore.Signal, encoding: acore.Encoding, body: [u8]) -> Vec<acore.ErrorSeen> fails { Invalid } {
     let out = Failures {}
@@ -115,7 +115,7 @@ priv fn Said.hear(mut s: Said, a: Attribute) {
         "error.type" => if s.kind == "" { s.kind = a.value.text.clone() },
         "exception.message" => s.message = a.value.text.clone(),
         "error.message" => if s.message == "" { s.message = a.value.text.clone() },
-        _ => for name in GIVEN { if a.key == name { s.given = a.value.text.clone() } },
+        _ => if a.key == GIVEN { s.given = a.value.text.clone() },
     }
 }
 

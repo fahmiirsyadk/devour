@@ -1,6 +1,6 @@
 namespace checks
 
-priv const READING: [str; 13] = ["services", "service shop", "deploys", "logs", "patterns", "count", "spans", "export --day 2026-12-28", "metrics", "profiles", "errors", "uptime", "slo"]
+priv const READING: [str; 14] = ["services", "service shop", "deploys", "logs", "patterns", "count", "query *", "spans", "export --day 2026-12-28", "metrics", "profiles", "errors", "uptime", "slo"]
 
 priv fn words_of(text: str) -> Vec<str> { [w.clone() for w in text.split_whitespace()] }
 

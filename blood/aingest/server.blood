@@ -46,7 +46,7 @@ pub fn Stopper.stop(s: Stopper) {
     for w in s.wakers { w.wake() }
 }
 
-priv fn Stopper.is_asked(s: Stopper) -> bool {
+fn Stopper.is_asked(s: Stopper) -> bool {
     std.sync.Shared.with(s.asked, { a => a.load(std.sync.Ordering.Acquire) })
 }
 

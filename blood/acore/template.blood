@@ -77,19 +77,25 @@ pub fn SlotTest.ranges(t: SlotTest, most: u64) -> Option<Vec<(u64, u64)>> {
     .Some(out)
 }
 
-pub fn ways_in(key: [u8], needle: [u8]) -> TextWays {
+pub fn ways_in(key: [u8], needle: [u8]) -> TextWays { phrase_ways(key, needle, false, false, false) }
+
+priv fn fits_of(starts: bool, ends: bool) -> Fits { if starts && ends { .Equals } else if starts { .Begins } else if ends { .Ends } else { .Holds } }
+
+pub fn phrase_ways(key: [u8], needle: [u8], starts: bool, ends: bool, anchored: bool) -> TextWays {
     if needle.len == 0 { return .Always }
     let out: Vec<Vec<SlotTest>> = []
     let slot: u64 = 0
     for start in 0..key.len {
+        if anchored && start > 0 { break }
         let (p, q, at) = (start, 0u64, slot)
         let tests: Vec<SlotTest> = []
         let good = true
+        if key[start] == SLOT { slot += 1 }
+        if starts && !anchored && joins_before(key, start) { continue }
         if key[start] == SLOT {
-            slot += 1
             q = digits_from(needle, 0)
             if q == 0 { continue }
-            if slot_test(at, if q == needle.len { .Holds } else { .Ends }, needle[0..q]) is .Some(t) { tests.push(t) } else { continue }
+            if slot_test(at, if q == needle.len { fits_of(starts || anchored, ends) } else if starts || anchored { .Equals } else { .Ends }, needle[0..q]) is .Some(t) { tests.push(t) } else { continue }
             p += 1
             at += 1
         }
@@ -98,7 +104,7 @@ pub fn ways_in(key: [u8], needle: [u8]) -> TextWays {
             if key[p] == SLOT {
                 let end = digits_from(needle, q)
                 if end == q { good = false; break }
-                if slot_test(at, if end == needle.len { .Begins } else { .Equals }, needle[q..end]) is .Some(t) { tests.push(t) } else { good = false; break }
+                if slot_test(at, if end == needle.len && !ends { .Begins } else { .Equals }, needle[q..end]) is .Some(t) { tests.push(t) } else { good = false; break }
                 at += 1
                 q = end
             } else {
@@ -107,7 +113,7 @@ pub fn ways_in(key: [u8], needle: [u8]) -> TextWays {
             }
             p += 1
         }
-        if !good { continue }
+        if !good || (ends && joins_after(key, p)) { continue }
         if tests.is_empty() { return .Always }
         out.push(tests)
     }

@@ -1,0 +1,46 @@
+namespace acore
+
+priv fn keeps(query: str, message: str) -> bool fails { BadQuery } {
+    let row = QueryRow.new()
+    row.put(std.bytes.of_str("service.name"), std.bytes.of_str("shop"))
+    row.mark_stream()
+    row.put(std.bytes.of_str("_time"), std.bytes.of_str("2026-12-24T07:30:15.5Z"))
+    row.put(std.bytes.of_str("_msg"), std.bytes.of_str(message))
+    row.put(std.bytes.of_str("took"), std.bytes.of_str("1.5s"))
+    row.put(std.bytes.of_str("size"), std.bytes.of_str("300"))
+    row.put(std.bytes.of_str("ip"), std.bytes.of_str("10.1.2.3"))
+    row.put(std.bytes.of_str("tags"), std.bytes.of_str("[\"prod\",7,null]"))
+    let p = QueryParse.new(query, 1_798_100_000_000_000_000)?
+    let f = p.filter()?
+    if p.at + 1 != p.all.len() { fail refuse("something is left: ${p.shown()}") }
+    f.holds(row, mut QueryScratch.new())
+}
+
+test "Y5: each filter keeps what the documentation of LogsQL says" {
+    let wrong = ""
+    for (query, message, want) in [
+        ("error", "an error happened", true), ("error", "ERROR", false), ("error", "multiple errors occurred", false), ("err*", "cannot open file: error occurred", true), ("err*", "fooerror", false),
+        ("*err*", "fooerror", true), ("\"ssh: login fail\"", "ERROR: ssh: login fail for user", true), ("\"ssh: login fail\"", "ssh: login failed", false), ("\"ssh: login fail\"*", "ssh: login failed", true),
+        ("i(error)", "An ErRoR occurred", true), ("i(error)", "FooError", false), ("i(err*)", "ERRORS", true), ("=\"a b\"", "a b", true), ("=\"a b\"", "a b c", false), ("=\"a b\"*", "a b c", true),
+        ("in(x, \"a b\")", "a b", true), ("contains_all(foo, \"bar baz\")", "bar baz foo", true), ("contains_any(foo, qux)", "bar baz", false), ("seq(error, \"open file\")", "some error: cannot open file /x", true),
+        ("seq(error, \"open file\")", "cannot open file: error", false), ("~\"err|warn\"", "2 warnings", true), ("~\"(?i)(err|warn)\"", "ERROR", true), ("~\"^a.+z$\"", "abcz", true), ("~\"^a.+z$\"", "xabcz", false),
+        ("foo or bar baz", "foo", true), ("foo or bar baz", "bar", false), ("(foo or bar) baz", "foo", false), ("!foo", "bar", true), ("-foo and bar", "bar", true), ("not (foo or bar)", "bar", false),
+        ("took:>1s", "", true), ("took:range(1.5s, 2s)", "", false), ("took:range[1.5s, 2s)", "", true), ("size:<300", "", false), ("size:<=300", "", true), ("size:>=0.29KB", "", true), ("size:>\"abc\"", "", false),
+        ("ip:ipv4_range(\"10.0.0.0/8\")", "", true), ("ip:ipv4_range(10.1.2.4, 10.1.2.9)", "", false), ("missing:\"\"", "", true), ("missing:*", "", false), ("size:*", "", true), ("*", "", true), ("!*", "x", false),
+        ("*:shop", "", true), ("serv*:shop", "", true), ("serv*:pay", "", false), ("{service.name=shop}", "", true), ("{service.name=~\"s.*\"} error", "error", true), ("{size=300}", "", false), ("{service.name in (pay, shop)}", "", true),
+        ("{service.name!=shop or service.name=shop}", "", true), ("tags:json_array_contains_any(prod)", "", true), ("tags:json_array_contains_any(7)", "", true), ("tags:json_array_contains_any(pro)", "", false),
+        ("size:len_range(3, 3)", "", true), ("size:string_range(2, 4)", "", true), ("size:eq_field(took)", "", false), ("size:le_field(size)", "", true), ("size:lt_field(size)", "", false), ("contains_common_case(\"MyError\")", "a myError b", true),
+        ("_time:2026-12-24", "", true), ("_time:2026-12", "", true), ("_time:2026-12-24T07:30", "", true), ("_time:[2026-12-24T07, 2026-12-24T07]", "", true), ("_time:[2026-12-24T06, 2026-12-24T07)", "", false), ("_time:2026-12-24T09:30+02:00", "", true),
+        ("_time:>2026-12-25", "", false), ("_time:day_range[07:00, 07:30)", "", false), ("_time:day_range[07:00, 08:00]", "", true), ("_time:week_range[Mon, Fri]", "", true), ("_time:week_range[Sat, Sun]", "", false), ("size:(300 or 400)", "", true),
+    ] {
+        let got = keeps(query, message)?
+        if got != want { wrong.push("$query on `$message` gave $got\n") }
+    }
+    assert wrong == ""
+}
+
+test "Y1: what is not supported or not clear is refused with its name" {
+    for query in ["", "a |", "(a", "a)", "x:value_type(string)", "~\"(\"", "~\"a**\"", "x:range(1", "_time:5x", "\"a\"b", "_stream_id:1", "{a}", "x:len_range(1)", "~\"\\\\p{L}\""] {
+        assert (try keeps(query, "x")).is_err()
+    }
+}

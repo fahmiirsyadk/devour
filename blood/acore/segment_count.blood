@@ -12,15 +12,17 @@ pub struct CountPlan {
     pub sum: Option<str> = .None,
 }
 
-priv enum Source { Nothing, Codes { place: ColumnPlace, values: Vec<Option<Vec<u8>>>, counts: Vec<u64> }, Whole(WholeColumn), Text(TextColumn) }
+pub enum Source { Nothing, Codes { place: ColumnPlace, values: Vec<Option<Vec<u8>>>, counts: Vec<u64> }, Whole(WholeColumn), Text(TextColumn) }
 
-priv enum Sieve {
+pub enum Sieve {
     Codes { place: ColumnPlace, counts: Vec<u64>, good: [bool; 256] },
     Between { place: ColumnPlace, width: u64, low: u64, high: u64, outside: bool },
     Text { place: ColumnPlace, always: [bool; 256], some: Vec<(u8, Vec<Vec<SlotTest>>)>, slots: Vec<WholeColumn>, outside: bool },
+    Each { text: TextColumn, is: Test },
+    EachWhole { of: WholeColumn, is: Test },
 }
 
-pub struct SegmentWork { priv steps: Vec<Sieve>, priv by: Vec<Source>, priv sum: Option<Source>, priv nothing: bool, priv rows: u64, priv from: u64, priv to: u64, priv values_of: Option<TextColumn> }
+pub struct SegmentWork { priv steps: Vec<Sieve>, priv by: Vec<Source>, priv sum: Option<Source>, priv nothing: bool, priv rows: u64, priv from: u64, priv to: u64, priv values_of: Option<TextColumn>, priv tree: Vec<Picked> }
 
 priv fn source_of(c: CodeColumn, rows: u64) -> Source {
     let known: u64 = 0
@@ -30,7 +32,7 @@ priv fn source_of(c: CodeColumn, rows: u64) -> Source {
     .Codes { place: c.place, values, counts }
 }
 
-priv fn Segment.source(s: Segment, name: str, fields: bool) -> Option<Source> {
+fn Segment.source(s: Segment, name: str, fields: bool) -> Option<Source> {
     if fields {
         if name == "severity" { return .Some(source_of(s.levels, s.rows)) }
         let part: Option<u64> = match name { "service" => .Some(0), "environment" => .Some(1), "version" => .Some(2), _ => .None }
@@ -129,7 +131,7 @@ priv fn text_step(t: TextColumn, needle: [u8]) -> Kept {
 pub enum Prepared { Unknown, Work(SegmentWork) }
 
 pub fn Segment.prepare(s: Segment, plan: CountPlan, from: u64, to: u64) -> Prepared {
-    let w = SegmentWork { steps: [], by: [], sum: .None, nothing: from >= to, rows: s.rows, from, to, values_of: .None }
+    let w = SegmentWork { steps: [], by: [], sum: .None, nothing: from >= to, rows: s.rows, from, to, values_of: .None, tree: [] }
     let kept: Vec<Kept> = []
     if plan.severity > 0 {
         let good: [bool; 256] = [false; 256]
@@ -179,13 +181,13 @@ pub fn Segment.prepare(s: Segment, plan: CountPlan, from: u64, to: u64) -> Prepa
 }
 
 priv fn number_groups_of(t: TextColumn) -> Option<Vec<Option<NumberGroups>>> {
-    let (out, highest): (Vec<Option<NumberGroups>>, Vec<u64>) = ([], [])
+    let (out, ranges): (Vec<Option<NumberGroups>>, Vec<(u64, u64)>) = ([], [])
     let cells: u64 = 0
     for v in t.templates.values {
-        highest.clear()
-        for b in v { if b == SLOT { highest.push(t.slots[highest.len()].high.to_u64()) } }
-        if highest.is_empty() { out.push(.None); continue }
-        let g = NumberGroups.fitting(v, highest)?
+        ranges.clear()
+        for b in v { if b == SLOT { let x = t.slots[ranges.len()].clone(); ranges.push((x.low.to_u64(), x.high.to_u64())) } }
+        if ranges.is_empty() { out.push(.None); continue }
+        let g = NumberGroups.fitting(v, ranges)?
         cells += g.counts.len()
         if cells > 262_144 { return .None }
         out.push(.Some(g))
@@ -207,9 +209,8 @@ priv fn SegmentWork.gather_values(w: SegmentWork, t: TextColumn, d: ColumnData, 
         let (at, steps) = (Vec.filled<u32>(words_for(w.rows) * LANES, 0u32), g.steps())
         for i in 0..steps.len() {
             let x = t.slots[i].clone()
-            let (base, step) = (x.low.to_u64(), steps[i])
-            if x.place.len == 0 { for r in 0..at.len() { at[r] += (base * step).to_u32() }; continue }
-            add_scaled(mut at, own, d.bytes[d.at(x.place) ?? { return false }].view_of(), x.width, base, step)
+            if x.place.len == 0 { continue }
+            add_scaled(mut at, own, d.bytes[d.at(x.place) ?? { return false }].view_of(), x.width, 0, steps[i])
         }
         for m in 0..own.len() {
             let left = own[m]
@@ -225,14 +226,20 @@ priv fn SegmentWork.gather_values(w: SegmentWork, t: TextColumn, d: ColumnData, 
     true
 }
 
-priv fn Source.place(s: Source) -> Option<ColumnPlace> { match s { .Nothing => .None, .Codes { place, .. } => .Some(place), .Whole(w) => .Some(w.place), .Text(t) => .Some(t.templates.place) } }
+fn Source.place(s: Source) -> Option<ColumnPlace> { match s { .Nothing => .None, .Codes { place, .. } => .Some(place), .Whole(w) => .Some(w.place), .Text(t) => .Some(t.templates.place) } }
 
-priv fn Sieve.place(s: Sieve) -> ColumnPlace { match s { .Codes { place, .. } => place, .Between { place, .. } => place, .Text { place, .. } => place } }
+fn Sieve.place(s: Sieve) -> ColumnPlace { match s { .Codes { place, .. } => place, .Between { place, .. } => place, .Text { place, .. } => place, .Each { text, .. } => text.templates.place, .EachWhole { of, .. } => of.place } }
 
-priv fn SegmentWork.is_whole(w: SegmentWork) -> bool { w.from == 0 && w.to == w.rows }
+fn Sieve.add_places(s: Sieve, mut add: Vec<ColumnPlace>) {
+    add.push(s.place())
+    if s is .Each { text, .. } { for x in text.slots { add.push(x.place) } }
+    if s is .Text { some, slots, .. } { for (_, ways) in some { for tests in ways { for t in tests { add.push(slots[t.slot].place) } } } }
+}
+
+fn SegmentWork.is_whole(w: SegmentWork) -> bool { w.from == 0 && w.to == w.rows }
 
 priv fn SegmentWork.one_column(w: SegmentWork) -> Option<Vec<u64>> {
-    if !w.is_whole() { return .None }
+    if !w.is_whole() || !w.tree.is_empty() { return .None }
     let known: Option<(ColumnPlace, Vec<u64>)> = .None
     let all: Vec<Source> = [b.clone() for b in w.by]
     if w.sum is .Some(x) { all.push(x.clone()) }
@@ -257,8 +264,9 @@ priv fn SegmentWork.one_column(w: SegmentWork) -> Option<Vec<u64>> {
 pub fn SegmentWork.places(w: SegmentWork) -> Vec<ColumnPlace> {
     let out: Vec<ColumnPlace> = []
     if w.nothing || (w.values_of.is_none() && (w.one_column().is_some() || w.is_plain_sum())) { return out }
-    let add = [x.place() for x in w.steps]
-    for s in w.steps { if s is .Text { some, slots, .. } { for (_, ways) in some { for tests in ways { for t in tests { add.push(slots[t.slot].place) } } } } }
+    let add: Vec<ColumnPlace> = []
+    for s in w.steps { s.add_places(mut add) }
+    for t in w.tree { t.add_places(mut add) }
     for b in w.by { if b.place() is .Some(p) { add.push(p) } }
     if w.values_of is .Some(t) { add.push(t.templates.place); for x in t.slots { add.push(x.place) } }
     if w.sum is .Some(x) && x.place() is .Some(p) { add.push(p) }
@@ -266,11 +274,11 @@ pub fn SegmentWork.places(w: SegmentWork) -> Vec<ColumnPlace> {
     out
 }
 
-priv fn SegmentWork.is_plain_sum(w: SegmentWork) -> bool { w.is_whole() && w.steps.is_empty() && w.by.is_empty() && w.sum is .Some(x) && x is .Whole(_) }
+priv fn SegmentWork.is_plain_sum(w: SegmentWork) -> bool { w.is_whole() && w.steps.is_empty() && w.tree.is_empty() && w.by.is_empty() && w.sum is .Some(x) && x is .Whole(_) }
 
 pub struct ColumnData { pub places: Vec<ColumnPlace>, pub bytes: Vec<std.bytes.Bytes> }
 
-priv fn ColumnData.at(d: ColumnData, place: ColumnPlace) -> Option<u64> {
+fn ColumnData.at(d: ColumnData, place: ColumnPlace) -> Option<u64> {
     for i in 0..d.places.len() { if d.places[i] == place { return .Some(i) } }
     .None
 }
@@ -324,27 +332,33 @@ priv fn keep_slot(mut mask: [u32], data: [u8], c: WholeColumn, t: SlotTest) {
     }
 }
 
-priv fn SegmentWork.mask(w: SegmentWork, d: ColumnData) -> Option<Vec<u32>> {
+fn SegmentWork.mask(w: SegmentWork, d: ColumnData) -> Option<Vec<u32>> {
     let mask = mask_rows(w.rows, w.from, w.to)
-    for s in w.steps {
-        let ones: Vec<u8> = if s.place().len == 0 { Vec.filled<u8>(words_for(w.rows) * LANES, 1u8) } else { [] }
-        let data = if ones.is_empty() { d.bytes[d.at(s.place())?].view_of() } else { ones.view_of() }
-        match s {
-            .Codes { good, .. } => keep_codes(mut mask, data, good)
-            .Between { width, low, high, outside, .. } => {
-                if !outside { keep_between(mut mask, data, width, low, high); continue }
-                let inside = mask.clone()
-                keep_between(mut inside, data, width, low, high)
-                for i in 0..mask.len() { mask[i] = mask[i] & ~inside[i] }
-            }
-            .Text { always, some, slots, outside, .. } => {
-                let inside = mask.clone()
-                if !text_mask(mut inside, data, always, some, slots, d) { return .None }
-                for i in 0..mask.len() { mask[i] = if outside { mask[i] & ~inside[i] } else { inside[i] } }
-            }
-        }
-    }
+    for s in w.steps { if !s.sift(mut mask, d, w.rows) { return .None } }
+    for t in w.tree { if !t.sift(mut mask, d, w.rows) { return .None } }
     .Some(mask)
+}
+
+fn Sieve.sift(s: Sieve, mut mask: Vec<u32>, d: ColumnData, rows: u64) -> bool {
+    let ones: Vec<u8> = if s.place().len == 0 { Vec.filled<u8>(words_for(rows) * LANES, 1u8) } else { [] }
+    let data = if ones.is_empty() { d.bytes[d.at(s.place()) ?? { return false }].view_of() } else { ones.view_of() }
+    match s {
+        .Codes { good, .. } => keep_codes(mut mask, data, good)
+        .Between { width, low, high, outside, .. } => {
+            if !outside { keep_between(mut mask, data, width, low, high); return true }
+            let inside = mask.clone()
+            keep_between(mut inside, data, width, low, high)
+            for i in 0..mask.len() { mask[i] = mask[i] & ~inside[i] }
+        }
+        .Text { always, some, slots, outside, .. } => {
+            let inside = mask.clone()
+            if !text_mask(mut inside, data, always, some, slots, d) { return false }
+            for i in 0..mask.len() { mask[i] = if outside { mask[i] & ~inside[i] } else { inside[i] } }
+        }
+        .Each { text, is } => return is.sift_texts(text, mut mask, data, d)
+        .EachWhole { of, is } => is.sift_wholes(of, mut mask, data)
+    }
+    true
 }
 
 pub struct GroupList { priv rows: CountRows, priv counts: Vec<u64>, priv sums: Vec<Sum>, priv wide: Vec<NumberGroups> }

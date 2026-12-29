@@ -10,6 +10,9 @@
 <tr><td>OTLP over gRPC</td><td><code>127.0.0.1:4317</code></td><td>the OTLP gRPC services</td></tr>
 <tr><td>Prometheus remote write</td><td><code>http://127.0.0.1:4318</code></td><td><code>/api/v1/write</code></td></tr>
 <tr><td>Loki push</td><td><code>http://127.0.0.1:4318</code></td><td><code>/loki/api/v1/push</code></td></tr>
+<tr><td>JSON lines</td><td><code>http://127.0.0.1:4318</code></td><td><code>/insert/jsonline</code></td></tr>
+<tr><td>Elasticsearch bulk</td><td><code>http://127.0.0.1:4318</code></td><td><code>/insert/elasticsearch/_bulk</code></td></tr>
+<tr><td>Syslog</td><td>your choice, with <code>--syslog</code></td><td>UDP and TCP</td></tr>
 <tr><td>Sentry SDKs</td><td><code>http://127.0.0.1:4318</code></td><td><code>/api/&lt;project&gt;/envelope/</code></td></tr>
 </tbody>
 </table>
@@ -60,6 +63,16 @@ service:
   -H "Content-Type: application/json" \
   --data "{\"streams\":[{\"stream\":{\"service_name\":\"worker\",\"level\":\"error\"},\"values\":[[\"$(date +%s%N)\",\"loki line from worker\"]]}]}"</pre>
 <p>The server answers <code>204 No Content</code>. Read the log back with <code>devour logs --service worker</code>. It shows the line as <code>ERROR</code>. Verified end-to-end with Grafana Alloy 1.23.</p>
+
+<h3 id="send-lines">JSON lines and Elasticsearch bulk</h3>
+<p>Send one JSON object on each line. The parameters say which field is the message, which is the time, and which name the stream:</p>
+<pre>curl "http://127.0.0.1:4318/insert/jsonline?_msg_field=message&amp;_stream_fields=host" \
+  --data-binary '{"message":"line from a script","level":"error","host":"web1","service":"worker"}'</pre>
+<p>Filebeat, Logstash and Fluentd use the address <code>http://127.0.0.1:4318/insert/elasticsearch</code>, with <code>_msg_field=message</code> and <code>_time_field=@timestamp</code>.</p>
+
+<h3 id="send-syslog">Syslog: rsyslog, syslog-ng and routers</h3>
+<pre>devour serve --syslog 0.0.0.0:514 --syslog-from 10.0.0.0/8 --syslog-offset 7h</pre>
+<p>Devour listens on UDP and TCP. Syslog has no key, so name the networks that may send. The offset is the zone of times that do not say it. Tested with <code>logger</code> of util-linux.</p>
 
 <h3 id="send-sentry">Sentry SDKs</h3>
 <p>Change only the DSN. The project can be any number:</p>

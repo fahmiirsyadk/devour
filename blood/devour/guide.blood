@@ -51,6 +51,8 @@ An application without the SDK needs it first: see https://opentelemetry.io/docs
 
 - Prometheus: `remote_write` to http://127.0.0.1:4318/api/v1/write
 - Alloy, Promtail, Fluent Bit: Loki push to http://127.0.0.1:4318/loki/api/v1/push
+- Vector, Filebeat, scripts: JSON lines to http://127.0.0.1:4318/insert/jsonline, or Elasticsearch bulk to http://127.0.0.1:4318/insert/elasticsearch
+- rsyslog, syslog-ng, routers: add `--syslog 127.0.0.1:514` to `devour serve`
 - Sentry SDKs: change only the DSN, to http://devour@127.0.0.1:4318/1. For web pages also start the server with `--browser-origin https://shop.example`
 - This machine: add `--host-metrics 15` to `devour serve`
 

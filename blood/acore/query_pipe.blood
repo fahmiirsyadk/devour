@@ -1,0 +1,413 @@
+namespace acore
+
+@derive(Copy, std.Eq)
+priv enum StatKind { First, Last, FieldMin, FieldMax, RowAny, RowMin, RowMax, Histogram, JsonValues, Count, CountEmpty, CountUniq, Sum, SumLen, Avg, Min, Max, Median, Quantile, Stddev, Any, Values, UniqValues, Rate, RateSum }
+
+priv const STATS: [(str, StatKind); 24] = [
+    ("field_min", .FieldMin), ("field_max", .FieldMax), ("row_any", .RowAny), ("row_min", .RowMin), ("row_max", .RowMax), ("histogram", .Histogram), ("json_values", .JsonValues),
+    ("count", .Count), ("count_empty", .CountEmpty), ("count_uniq", .CountUniq), ("count_uniq_hash", .CountUniq), ("sum", .Sum), ("sum_len", .SumLen), ("avg", .Avg), ("min", .Min), ("max", .Max),
+    ("median", .Median), ("quantile", .Quantile), ("stddev", .Stddev), ("any", .Any), ("values", .Values), ("uniq_values", .UniqValues), ("rate", .Rate), ("rate_sum", .RateSum),
+]
+
+pub struct QueryStat { priv kind: StatKind, priv fields: Vec<Vec<u8>>, priv many: Vec<bool>, priv phi: f64, priv limit: u64, priv only: Vec<QueryFilter>, priv into: Vec<u8>, priv source: Vec<u8>, priv order: Vec<SortKey> }
+
+pub struct Bucket { priv name: Vec<u8>, priv size: Option<f64>, priv shift: f64, priv word: str }
+
+pub struct SortKey { priv name: Vec<u8>, priv down: bool }
+
+pub enum QueryPipe {
+    Fields(Vec<str>), Delete(Vec<str>), Copy(Vec<(str, str)>), Rename(Vec<(str, str)>), Keep(QueryFilter), Limit(u64), Offset(u64), NoEmpty,
+    Length { name: Vec<u8>, into: Vec<u8> }, Sort { by: Vec<SortKey>, down: bool, offset: u64, limit: u64, rank: Vec<u8>, apart: Vec<Vec<u8>> },
+    Uniq { by: Vec<Vec<u8>>, hits: Vec<u8>, limit: u64 }, Top { by: Vec<Vec<u8>>, hits: Vec<u8>, rank: Vec<u8>, limit: u64 }, Names, Stats { by: Vec<Bucket>, all: Vec<QueryStat> },
+    Change { only: Vec<QueryFilter>, how: Edit }, Unroll { only: Vec<QueryFilter>, fields: Vec<Vec<u8>> },
+    Running { total: bool, by: Vec<Vec<u8>>, all: Vec<QueryStat> }, Join { by: Vec<Vec<u8>>, sub: Option<u64>, rows: Vec<QueryRow>, inner: bool, prefix: str }, Union { sub: Option<u64>, rows: Vec<QueryRow> },
+    Facets { limit: u64, most: u64, longest: u64, every: bool }, Sequence(u64), Sample(u64),
+}
+
+priv const PIPES_NEVER: [str; 3] = ["block_stats", "blocks_count", "query_stats"]
+
+pub struct Query { priv filter: QueryFilter, priv pipes: Vec<QueryPipe>, priv subs: Vec<Query>, priv around: Option<Around>, priv ranges: Vec<(i64, i64)> }
+
+pub struct Around { pub before: u64, pub after: u64, pub window: i64 }
+
+pub fn Query.parse(text: str, now: i64) -> Query fails { BadQuery } {
+    let p = QueryParse.new(text, now)?
+    let q = p.query()?
+    if p.at + 1 < p.all.len() { fail refuse("${p.shown()} is too much") }
+    q
+}
+
+fn QueryParse.query(mut p: QueryParse) -> Query fails { BadQuery } {
+    p.deeper()?
+    let (outer, global) = (std.mem.take(mut p.subs), p.global.clone())
+    let later = p.options()?
+    let filter = p.filter()?
+    if !p.global.is_empty() { let all = p.global.clone(); all.push(filter); filter = .Both(all) }
+    if later != 0 { filter = filter.moved(later) }
+    let q = Query { filter, pipes: [], subs: [], around: .None, ranges: [] }
+    if later != 0 { q.pipes.push(.Change { only: [], how: .AddTime { by: later, at: copy_of(TIME) } }) }
+    while p.take("|") {
+        if p.is("stream_context") {
+            if !q.pipes.is_empty() { fail refuse("`stream_context` must be the first pipe") }
+            if q.around.is_some() { fail refuse("`stream_context` is there twice") }
+            q.around = .Some(p.around()?)
+        } else { p.pipe(mut q.pipes)? }
+        if !p.is_end() { fail refuse("`|` or the end is expected, not ${p.shown()}") }
+        if q.pipes.len() > 64 { fail refuse("there are more than 64 pipes") }
+    }
+    let _ = p.take(";")
+    q.subs = std.mem.replace(mut p.subs, outer)
+    if q.subs.len() > 16 { fail refuse("there are more than 16 queries inside one") }
+    p.global = global
+    p.depth -= 1
+    q
+}
+
+fn QueryParse.pairs(mut p: QueryParse, what: str) -> Vec<(str, str)> fails { BadQuery } {
+    let out: Vec<(str, str)> = []
+    while true {
+        let from = p.field_or_many()?
+        let _ = p.take("as")
+        let to = p.field_or_many()?
+        if from.ends_with("*") != to.ends_with("*") { fail refuse("$what needs `*` at the end of both names or of none: `$from`, `$to`") }
+        out.push((from, to))
+        if !p.take(",") { break }
+    }
+    out
+}
+
+priv fn bytes_of(all: Vec<str>) -> Vec<Vec<u8>> { [std.bytes.of_str(n) for n in all] }
+
+priv fn free_name(name: str, by: Vec<str>) -> str {
+    let out = name.clone()
+    while by.contains(out) { out.push("s") }
+    out
+}
+
+fn QueryParse.rank(mut p: QueryParse) -> str fails { BadQuery } {
+    let named = p.take("as")
+    if p.is("limit") || p.is_end() || (!named && p.is_any(["offset", "partition", "hits"])) { if named { fail refuse("the name of the rank is missing") }; return "rank" }
+    p.field()?
+}
+
+fn QueryParse.pipe(mut p: QueryParse, mut out: Vec<QueryPipe>) fails { BadQuery } {
+    let t = p.all[p.at].clone()
+    let what = if t.quoted { "" } else { t.low.clone() }
+    match what {
+        "fields" | "keep" => { p.next(); let all = if p.is("(") { p.fields_in(what)? } else { p.fields_listed()? }; if !all.contains("*") { out.push(.Fields(all)) } }
+        "delete" | "del" | "rm" | "drop" => { p.next(); out.push(.Delete(if p.is("(") { p.fields_in(what)? } else { p.fields_listed()? })) }
+        "copy" | "cp" => { p.next(); out.push(.Copy(p.pairs(what)?)) }
+        "rename" | "mv" => { p.next(); out.push(.Rename(p.pairs(what)?)) }
+        "filter" | "where" => { p.next(); out.push(.Keep(p.filter()?)) }
+        "limit" | "head" => { p.next(); out.push(.Limit(if p.is_end() { 10 } else { p.count(what)? })) }
+        "offset" | "skip" => { p.next(); out.push(.Offset(p.count(what)?)) }
+        "drop_empty_fields" => { p.next(); out.push(.NoEmpty) }
+        "len" => {
+            p.next()
+            let name = if p.take("(") { let n = p.field()?; p.need(")", "the field of `len`")?; n } else { p.field()? }
+            let _ = p.take("as")
+            let into = if p.is_end() { "_msg" } else { p.field()? }
+            out.push(.Length { name: std.bytes.of_str(name), into: std.bytes.of_str(into) })
+        }
+        "sort" | "order" => { p.next(); p.sort(mut out)? }
+        "first" | "last" => { p.next(); p.ends(what == "last", mut out)? }
+        "uniq" => { p.next(); p.uniq(mut out)? }
+        "top" => { p.next(); p.top(mut out)? }
+        "field_names" => {
+            p.next()
+            let some = if p.take("filter") { p.word()? } else { "" }
+            let named = p.take("as")
+            let into = if named || !p.is_end() { p.field()? } else { "name" }
+            out.push(.Names)
+            keep_part("name", some, mut out)
+            if into != "name" { out.push(.Rename([("name", into)])) }
+        }
+        "field_values" => {
+            p.next()
+            let name = if p.take("(") { let n = p.field()?; p.need(")", "the field of `field_values`")?; n } else { p.field()? }
+            if p.take("filter") { keep_part(name, p.word()?, mut out) }
+            let limit = if p.take("limit") { p.count("limit")? } else { 0 }
+            out.push(.Uniq { by: [std.bytes.of_str(name)], hits: std.bytes.of_str(free_name("hits", [name])), limit })
+        }
+        "stats" => { p.next(); p.stats(mut out)? }
+        "unroll" => {
+            p.next()
+            let only: Vec<QueryFilter> = []
+            p.condition(mut only)?
+            let _ = p.take("by")
+            let fields = only_whole(if p.is("(") { p.fields_in(what)? } else { p.fields_listed()? }, what)?
+            if fields.is_empty() { fail refuse("`unroll` needs fields") }
+            out.push(.Unroll { only, fields: bytes_of(fields) })
+        }
+        _ => {
+            let only: Vec<QueryFilter> = []
+            if p.edit(what, mut only)? is .Some(how) { out.push(.Change { only, how }); return }
+            if p.more_pipes(what, mut out)? { return }
+            for w in PIPES_NEVER { if what == w { fail refuse("the pipe `$what` is about storage details, and is not supported") } }
+            for (name, _) in STATS { if what == name { p.stats(mut out)?; return } }
+            if what == "by" || what == "(" { p.stats(mut out)?; return }
+            if !t.quoted && is_word_text(t.text) && what != "not" && !p.is_field_filter() { fail refuse("there is no pipe `${t.text}`; write `filter` before it if it is a filter") }
+            out.push(.Keep(p.filter()?))
+        }
+    }
+}
+
+fn QueryParse.is_field_filter(p: QueryParse) -> bool {
+    let ahead = p.clone()
+    if (try ahead.word_until([":"])).is_err() { return false }
+    ahead.is(":")
+}
+
+fn QueryParse.sort_keys(mut p: QueryParse) -> Vec<SortKey> fails { BadQuery } {
+    let by: Vec<SortKey> = []
+    if !p.take("by") && !p.is("(") { return by }
+    p.need("(", "`by`")?
+    while !p.take(")") {
+        let name = p.field()?
+        let down = p.take("desc")
+        if !down { let _ = p.take("asc") }
+        by.push(SortKey { name: std.bytes.of_str(name), down })
+        if !p.is(")") { p.need(",", "a field to sort by")? }
+    }
+    by
+}
+
+fn QueryParse.sort_rest(mut p: QueryParse, by: Vec<SortKey>, down: bool, first: u64, mut out: Vec<QueryPipe>) fails { BadQuery } {
+    let (offset, limit, rank, apart): (u64, u64, str, Vec<str>) = (0, first, "", [])
+    while true {
+        if p.take("offset") { offset = p.count("offset")? }
+        else if p.take("limit") { limit = p.count("limit")? }
+        else if p.take("rank") { rank = p.rank()? }
+        else if p.take("partition") { let _ = p.take("by"); apart = only_whole(p.fields_in("`partition by`")?, "`partition by`")? }
+        else { break }
+    }
+    if !apart.is_empty() && limit == 0 { fail refuse("`partition by` needs a `limit`") }
+    if by.is_empty() { fail refuse("`sort` without fields is not supported; write by (...)") }
+    out.push(.Sort { by: by.clone(), down, offset, limit, rank: std.bytes.of_str(rank), apart: bytes_of(apart) })
+}
+
+fn QueryParse.sort(mut p: QueryParse, mut out: Vec<QueryPipe>) fails { BadQuery } {
+    let by = p.sort_keys()?
+    let down = p.take("desc")
+    if !down { let _ = p.take("asc") }
+    p.sort_rest(by, down, 0, mut out)?
+}
+
+fn QueryParse.ends(mut p: QueryParse, down: bool, mut out: Vec<QueryPipe>) fails { BadQuery } {
+    let n = if !p.is_any(["by", "(", "partition", "rank"]) && !p.is_end() { p.count("the number of rows")? } else { 1 }
+    let by = p.sort_keys()?
+    p.sort_rest(by, down, n, mut out)?
+}
+
+fn QueryParse.by_names(mut p: QueryParse, what: str, stops: [str]) -> Vec<str> fails { BadQuery } {
+    let need = p.take("by")
+    let all: Vec<str> = if p.is("(") { p.fields_in(what)? } else if !p.is_any(stops) && !p.is_end() { p.fields_listed()? } else { if need { fail refuse("the fields after `by` are missing") }; [] }
+    if all.is_empty() { fail refuse("`$what` needs fields: `$what by (...)`") }
+    only_whole(all, what)?
+}
+
+priv fn keep_part(name: str, text: str, mut out: Vec<QueryPipe>) { if text != "" { out.push(.Keep(.Field { name: std.bytes.of_str(name), many: false, is: .Part(std.bytes.of_str(text)) })) } }
+
+fn QueryParse.uniq(mut p: QueryParse, mut out: Vec<QueryPipe>) fails { BadQuery } {
+    let by = p.by_names("uniq", ["filter", "with", "hits", "limit"])?
+    if p.take("filter") {
+        if by.len() != 1 { fail refuse("`filter` in `uniq` needs one field in `by`") }
+        keep_part(by[0], p.word()?, mut out)
+    }
+    let with = p.take("with")
+    let hits = p.take("hits")
+    if with && !hits { fail refuse("`hits` is missing after `with`") }
+    let limit = if p.take("limit") { p.count("limit")? } else { 0 }
+    out.push(.Uniq { hits: std.bytes.of_str(if hits { free_name("hits", by) } else { "" }), by: bytes_of(by), limit })
+}
+
+fn QueryParse.top(mut p: QueryParse, mut out: Vec<QueryPipe>) fails { BadQuery } {
+    let limit = 10u64
+    if !p.all[p.at].quoted && !p.all[p.at].text.is_empty() && is_digit(p.all[p.at].text.byte(0)) { limit = p.count("top")? }
+    if limit == 0 { fail refuse("`top` needs a number of at least 1") }
+    let by = p.by_names("top", ["hits", "rank"])?
+    let (hits, rank) = ("hits", "")
+    while true {
+        if p.take("hits") { let _ = p.take("as"); hits = p.word()? } else if p.take("rank") { rank = free_name(p.rank()?, by) } else { break }
+    }
+    out.push(.Top { hits: std.bytes.of_str(free_name(hits, by)), rank: std.bytes.of_str(rank), by: bytes_of(by), limit })
+}
+
+priv const BUCKET_WORDS: [(str, f64); 8] = [("nanosecond", 1.0), ("microsecond", 1e3), ("millisecond", 1e6), ("second", 1e9), ("minute", 60e9), ("hour", 3_600e9), ("day", 86_400e9), ("week", 604_800e9)]
+
+priv fn bucket_size(s: str) -> Option<f64> {
+    for (word, n) in BUCKET_WORDS { if s == word { return .Some(n) } }
+    let b = std.bytes.of_str(s)
+    if b.len() > 1 && b[0] == '/' {
+        let bits = try { std.num.parse_u64(s[1..s.len()])? } catch { _ => return .None }
+        return if bits > 32 { .None } else { .Some((1u64 << (32 - bits)).to_f64()) }
+    }
+    let n = parse_real(b) ?? parse_span(b) ?? parse_size(b)?
+    if n > 0.0 && n < 9e18 { .Some(n) } else { .None }
+}
+
+fn QueryParse.buckets(mut p: QueryParse) -> Vec<Bucket> fails { BadQuery } {
+    let by: Vec<Bucket> = []
+    if !p.take("by") && !p.is("(") { return by }
+    p.need("(", "`by`")?
+    while !p.take(")") {
+        let text = p.word_until([":"])?
+        let b = Bucket { name: std.bytes.of_str(if text == "" { "_msg" } else { text }), size: .None, shift: 0.0, word: "" }
+        if p.take(":") {
+            let slash = p.take("/")
+            let s = p.word()?
+            if slash { s = "/$s" }
+            b.word = s.clone()
+            if s == "month" || s == "year" { b.size = .Some(1.0) } else {
+                b.size = bucket_size(s)
+                if b.size.is_none() { fail refuse("`$s` is not a size for groups, such as 5m, 10KB, 100 or /24") }
+            }
+            if p.take("offset") {
+                let o = p.word()?
+                let x = std.bytes.of_str(o)
+                let some: Option<f64> = if parse_real(x) is .Some(n) { .Some(n) } else if parse_span(x) is .Some(n) { .Some(n) } else { parse_size(x) }
+                let .Some(shift) = some else { fail refuse("`$o` is not an offset") }
+                b.shift = shift
+            }
+        }
+        by.push(b)
+        if !p.is(")") { p.need(",", "a field of `by`")? }
+    }
+    by
+}
+
+fn QueryParse.stat(mut p: QueryParse, mut all: Vec<QueryStat>) fails { BadQuery } {
+    let name = p.all[p.at].low.clone()
+    let kind: Option<StatKind> = .None
+    if !p.all[p.at].quoted { for (n, k) in STATS { if name == n { kind = .Some(k) } } }
+    let .Some(k) = kind else { fail refuse("there is no function ${p.shown()} for `stats`") }
+    p.next()
+    let fields = p.fields_in(name)?
+    let s = QueryStat { kind: k, fields: [], many: [], phi: 0.5, limit: 0, only: [], into: [], source: [], order: [] }
+    let shown = if fields.is_empty() { "*" } else { std.text.join(fields, ", ") }
+    if k == .Quantile {
+        let phi: Option<f64> = if fields.is_empty() { .None } else { parse_real(std.bytes.of_str(fields[0])) }
+        let .Some(n) = phi else { fail refuse("`quantile` needs a number from 0 to 1 first: quantile(0.95, field)") }
+        if n > 1.0 || n < 0.0 { fail refuse("`quantile` needs a number from 0 to 1 first") }
+        s.phi = n
+        fields = [fields[i].clone() for i in 1..fields.len()]
+    }
+    if k == .RowMin || k == .RowMax || k == .FieldMin || k == .FieldMax {
+        if fields.is_empty() || fields[0].ends_with("*") || (s.is_field() && fields.len() != 2) { fail refuse("`$name` needs the field to compare first${if s.is_field() { ", and then one other field" } else { "" }}") }
+        s.source = std.bytes.of_str(fields[0])
+        fields = [fields[i].clone() for i in 1..fields.len()]
+    }
+    if k == .Histogram && fields.len() != 1 { fail refuse("`histogram` needs one field") }
+    if k == .JsonValues {
+        if p.is("sort") || p.is("order") { p.next(); s.order = p.sort_keys()? }
+        if p.is("limit") { p.next(); s.limit = p.count("limit")? }
+    }
+    if k == .Rate && !fields.is_empty() { fail refuse("`rate` takes no fields") }
+    if k == .CountUniq || k == .Any { let _ = only_whole(fields, name)?; if fields.is_empty() || (k == .Any && fields.len() != 1) { fail refuse("`$name` needs a field") } }
+    if fields.is_empty() { fields = ["*"] }
+    if fields.contains("*") { fields = ["*"] }
+    for f in fields { let many = f.ends_with("*"); s.many.push(many); s.fields.push(std.bytes.of_str(f[0..if many { f.len() - 1 } else { f.len() }])) }
+    if p.is("limit") && (k == .CountUniq || k == .Values || k == .UniqValues) { p.next(); s.limit = p.count("limit")? }
+    if p.take("switch") { p.cases(s, mut all)?; return }
+    if p.take("if") {
+        p.need("(", "`if`")?
+        s.only.push(p.filter()?)
+        p.need(")", "the filter of `if`")?
+        if p.is(",") || p.is_end() { fail refuse("give the result of `$name(...) if (...)` a name: `as errors`") }
+    }
+    if p.is(",") || p.is_end() { s.into = std.bytes.of_str("$name($shown)${if s.limit > 0 { " limit ${s.limit}" } else { "" }}") } else { let _ = p.take("as"); s.into = std.bytes.of_str(p.field()?) }
+    all.push(s)
+}
+
+fn QueryParse.stats(mut p: QueryParse, mut out: Vec<QueryPipe>) fails { BadQuery } {
+    let by = p.buckets()?
+    let all: Vec<QueryStat> = []
+    p.stat(mut all)?
+    while p.take(",") { p.stat(mut all)? }
+    for i in 0..all.len() {
+        for b in by { if b.name == all[i].into { fail refuse("`${std.text.from_utf8_lossy(b.name)}` is both a group and a result") } }
+        for k in 0..i { if all[k].into == all[i].into { fail refuse("two results are named `${std.text.from_utf8_lossy(all[i].into)}`") } }
+    }
+    out.push(.Stats { by, all })
+}
+
+fn QueryStat.is_field(s: QueryStat) -> bool { s.kind == .FieldMin || s.kind == .FieldMax }
+
+fn QueryStat.reads(s: QueryStat, mut out: Vec<str>) {
+    for i in 0..s.fields.len() { want(mut out, s.fields[i], s.many[i]) }
+    if !s.source.is_empty() { want(mut out, s.source, false) }
+    for k in s.order { want(mut out, k.name, false) }
+}
+
+priv fn want(mut out: Vec<str>, name: [u8], many: bool) { add_name(mut out, name, many) }
+
+pub fn Query.needs(q: Query, filter_too: bool = true) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    if filter_too { q.filter.fields(mut out) }
+    q.needs_from(0, out)
+}
+
+fn Query.needs_from(q: Query, first: u64, given: Vec<str>) -> Option<Vec<str>> {
+    let out = given.clone()
+    for i in first..q.pipes.len() {
+        match q.pipes[i] {
+            .Fields(all) => { for n in all { if !out.contains(n) { out.push(n.clone()) } }; return .Some(out) }
+            .Keep(f) => f.fields(mut out)
+            .Limit(_) | .Offset(_) | .NoEmpty | .Delete(_) => ()
+            .Copy(pairs) | .Rename(pairs) => for (from, _) in pairs { if !out.contains(from) { out.push(from.clone()) } }
+            .Length { name, .. } => want(mut out, name, false)
+            .Sort { by, apart, .. } => { for k in by { want(mut out, k.name, false) }; for n in apart { want(mut out, n, false) } }
+            .Change { only, how } => { for f in only { f.fields(mut out) }; how.reads(mut out) }
+            .Unroll { only, fields } => { for f in only { f.fields(mut out) }; for n in fields { want(mut out, n, false) } }
+            .Running { by, all, .. } => { want(mut out, TIME, false); for n in by { want(mut out, n, false) }; for s in all { s.reads(mut out) } }
+            .Join { by, .. } => for n in by { want(mut out, n, false) }
+            .Union { .. } => ()
+            .Facets { .. } => return .None
+            .Sequence(_) => return .Some(out)
+            .Sample(_) => { want(mut out, TIME, false); want(mut out, MSG, false) }
+            .Uniq { by, .. } | .Top { by, .. } => { for n in by { want(mut out, n, false) }; return .Some(out) }
+            .Stats { by, all } => {
+                for b in by { want(mut out, b.name, false) }
+                for s in all {
+                    for f in s.only { f.fields(mut out) }
+                    if (s.kind == .Count && s.many[0] && s.fields[0].is_empty()) || s.kind == .Rate { continue }
+                    s.reads(mut out)
+                }
+                return .Some(out)
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+pub fn Query.filter_names(q: Query) -> Vec<str> { let out: Vec<str> = []; q.filter.fields(mut out); out }
+
+pub fn Query.names(q: Query) -> Vec<str> {
+    let out: Vec<str> = []
+    q.filter.fields(mut out)
+    for p in q.pipes {
+        match p {
+            .Fields(all) | .Delete(all) => for n in all { if !out.contains(n) { out.push(n.clone()) } }
+            .Copy(pairs) | .Rename(pairs) => for (from, _) in pairs { if !out.contains(from) { out.push(from.clone()) } }
+            .Keep(f) => f.fields(mut out)
+            .Length { name, .. } => want(mut out, name, false)
+            .Change { only, how } => { for f in only { f.fields(mut out) }; how.reads(mut out) }
+            .Unroll { only, fields } => { for f in only { f.fields(mut out) }; for n in fields { want(mut out, n, false) } }
+            .Running { by, all, .. } => { for n in by { want(mut out, n, false) }; for s in all { s.reads(mut out) } }
+            .Join { by, .. } => for n in by { want(mut out, n, false) }
+            .Sort { by, apart, .. } => { for k in by { want(mut out, k.name, false) }; for n in apart { want(mut out, n, false) } }
+            .Uniq { by, .. } | .Top { by, .. } => for n in by { want(mut out, n, false) }
+            .Stats { by, all } => {
+                for b in by { want(mut out, b.name, false) }
+                for s in all { for f in s.only { f.fields(mut out) }; s.reads(mut out) }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+pub fn Query.span(q: Query) -> (i64, i64) { q.filter.span() }
+
+pub fn Query.needles(q: Query) -> Vec<Vec<u8>> { let out: Vec<Vec<u8>> = []; q.filter.needles(mut out); out }

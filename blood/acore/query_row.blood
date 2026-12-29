@@ -1,0 +1,106 @@
+namespace acore
+
+@derive(Copy)
+priv struct Cell { priv name_from: u64, priv name_to: u64, priv from: u64, priv to: u64 }
+
+pub struct QueryRow { priv text: std.bytes.Bytes, priv cells: Vec<Cell>, priv own: u64 }
+
+pub fn QueryRow.new() -> QueryRow { QueryRow { text: std.bytes.Bytes.new(), cells: [], own: 0 } }
+
+pub fn QueryRow.clear(mut r: QueryRow) { r.text.clear(); r.cells.clear(); r.own = 0 }
+
+pub fn QueryRow.len(r: QueryRow) -> u64 { r.cells.len() }
+
+pub fn QueryRow.size(r: QueryRow) -> u64 { r.text.len() + r.cells.len() * 32 + 64 }
+
+pub fn QueryRow.name(r: QueryRow, i: u64) -> [u8] { let c = r.cells[i]; r.text.view_of()[c.name_from..c.name_to] }
+
+pub fn QueryRow.value(r: QueryRow, i: u64) -> [u8] { let c = r.cells[i]; r.text.view_of()[c.from..c.to] }
+
+pub fn QueryRow.place(r: QueryRow, name: [u8]) -> Option<u64> {
+    for i in 0..r.cells.len() {
+        let c = r.cells[i]
+        if c.name_to - c.name_from == name.len && (name.len == 0 || r.text.view_of()[c.name_to - 1] == name[name.len - 1]) && r.text.view_of()[c.name_from..c.name_to].eq(name) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn QueryRow.get(r: QueryRow, name: [u8]) -> [u8] { if r.place(name) is .Some(i) { r.value(i) } else { r.text.view_of()[0..0] } }
+
+pub fn QueryRow.put(mut r: QueryRow, name: [u8], value: [u8]) {
+    let a = r.text.len()
+    r.text.push_bytes(name)
+    let b = r.text.len()
+    r.text.push_bytes(value)
+    let c = Cell { name_from: a, name_to: b, from: b, to: r.text.len() }
+    if r.place(name) is .Some(i) { r.cells[i] = c } else { r.cells.push(c) }
+}
+
+pub fn QueryRow.append(mut r: QueryRow, name: [u8], value: [u8]) {
+    let a = r.text.len()
+    r.text.push_bytes(name)
+    let b = r.text.len()
+    r.text.push_bytes(value)
+    r.cells.push(Cell { name_from: a, name_to: b, from: b, to: r.text.len() })
+}
+
+pub fn QueryRow.add(mut r: QueryRow, name: [u8], value: [u8]) { if value.len > 0 && r.place(name).is_none() { r.put(name, value) } }
+
+pub fn QueryRow.drop(mut r: QueryRow, i: u64) {
+    let left: Vec<Cell> = []
+    for k in 0..r.cells.len() { if k != i { left.push(r.cells[k]) } }
+    r.cells = left
+}
+
+pub fn QueryRow.put_json(r: QueryRow, mut out: std.bytes.Bytes) {
+    let first = true
+    out.push_byte('{')
+    for i in 0..r.cells.len() {
+        let c = r.cells[i]
+        if c.from == c.to { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, std.text.from_utf8_lossy(r.name(i)))
+        out.push_byte(':')
+        std.json.push_str(mut out, std.text.from_utf8_lossy(r.value(i)))
+    }
+    out.push_byte('}')
+}
+
+pub fn QueryRow.mark_stream(mut r: QueryRow) { r.own = r.cells.len() }
+
+pub fn QueryRow.put_first(mut r: QueryRow, name: [u8], value: [u8]) {
+    r.put(name, value)
+    let at = r.cells.len() - 1
+    if r.place(name) != .Some(at) { return }
+    let c = r.cells[at]
+    while at > r.own { r.cells[at] = r.cells[at - 1]; at -= 1 }
+    r.cells[at] = c
+    r.own += 1
+}
+
+pub fn QueryRow.is_blank(r: QueryRow) -> bool { for i in 0..r.len() { if r.value(i).len > 0 { return false } }; true }
+
+pub fn QueryRow.stream_value(r: QueryRow, name: [u8]) -> [u8] { if r.place(name) is .Some(i) && i < r.own { r.value(i) } else { r.text.view_of()[0..0] } }
+
+pub fn QueryRow.copy_from(mut r: QueryRow, base: QueryRow) {
+    r.clear()
+    r.text.push_bytes(base.text)
+    for c in base.cells { r.cells.push(c) }
+    r.own = base.own
+}
+
+pub fn QueryRow.put_stream(mut r: QueryRow, from: QueryRow) {
+    let order: Vec<u64> = [i for i in 0..from.own]
+    order.sort_by { a, b => std.bytes.cmp(from.name(a), from.name(b)) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for k in 0..order.len() {
+        if k > 0 { out.push_byte(',') }
+        out.push_bytes(from.name(order[k]))
+        out.push_byte('=')
+        std.json.push_str(mut out, std.text.from_utf8_lossy(from.value(order[k])))
+    }
+    out.push_byte('}')
+    r.put(b"_stream", out)
+}

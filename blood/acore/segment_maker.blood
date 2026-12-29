@@ -112,10 +112,17 @@ pub struct SegmentMaker {
     priv key: std.bytes.Bytes,
     priv numbers: Vec<u64>,
     priv digits: std.bytes.Bytes,
+    priv others: Vec<Vec<u8>>,
+    priv more_others: bool,
+    priv grades: [Option<(u64, Vec<u8>)>; 7],
+    priv mixed: [bool; 7],
+    priv first_ns: i64,
+    priv last_ns: i64,
+    priv untimed: bool,
 }
 
 pub fn SegmentMaker.new(after: i64) -> SegmentMaker {
-    SegmentMaker { after, seen: after, batches: [], last_mark: 0, rows: 0, levels: Coder.new(), level_codes: [0; 6], origins: Coder.new(), origins_lost: false, columns: [], more: false, guess: 0, body: TextMaker.new(), text_lost: false, key: std.bytes.Bytes.new(), numbers: [], digits: std.bytes.Bytes.new() }
+    SegmentMaker { after, seen: after, batches: [], last_mark: 0, rows: 0, levels: Coder.new(), level_codes: [0; 6], origins: Coder.new(), origins_lost: false, columns: [], more: false, guess: 0, body: TextMaker.new(), text_lost: false, key: std.bytes.Bytes.new(), numbers: [], digits: std.bytes.Bytes.new(), others: [], more_others: false, grades: [.None, .None, .None, .None, .None, .None, .None], mixed: [false; 7], first_ns: std.i64.MAX, last_ns: std.i64.MIN, untimed: false }
 }
 
 pub fn SegmentMaker.rows(m: SegmentMaker) -> u64 { m.rows }
@@ -241,8 +248,49 @@ pub fn SegmentMaker.text(mut m: SegmentMaker, text: [u8]) {
     m.body = TextMaker.new()
 }
 
+pub fn SegmentMaker.time(mut m: SegmentMaker, ns: u64) {
+    if ns == 0 { m.untimed = true; return }
+    let t = if ns > std.i64.MAX.to_u64() { std.i64.MAX } else { ns.to_i64() }
+    if t < m.first_ns { m.first_ns = t }
+    if t > m.last_ns { m.last_ns = t }
+}
+
+pub fn SegmentMaker.other(mut m: SegmentMaker, name: [u8]) {
+    for n in m.others { if n.view_of().eq(name) { return } }
+    if m.others.len() == MAX_OTHERS || name.len > MAX_VALUE_BYTES { m.more_others = true; return }
+    m.others.push(std.slice.to_vec(name))
+}
+
+pub fn SegmentMaker.grade(mut m: SegmentMaker, severity: u64, text: [u8]) {
+    let kind = level_kind(severity)
+    if m.mixed[kind] { return }
+    if m.grades[kind] is .Some((n, known)) { if n != severity || !known.view_of().eq(text) { m.mixed[kind] = true }; return }
+    if text.len > MAX_VALUE_BYTES { m.mixed[kind] = true; return }
+    m.grades[kind] = .Some((severity, std.slice.to_vec(text)))
+}
+
+pub fn SegmentMaker.lose_text(mut m: SegmentMaker) { m.text_lost = true; m.body = TextMaker.new() }
+
+priv fn SegmentMaker.graded(m: SegmentMaker) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for k in 0u64..7 {
+        if m.mixed[k] { continue }
+        if m.grades[k] is .Some((n, text)) {
+            let grade: Vec<u8> = []
+            put(mut grade, n)
+            for b in text { grade.push(b) }
+            out.push((if k == 6 { [] } else { std.bytes.of_str(LEVEL_NAMES[k]) }, grade))
+        }
+    }
+    out
+}
+
 pub fn SegmentMaker.end_batch(mut m: SegmentMaker, id: i64, received_at: Millis, rows: u64, mark: u64) {
-    m.batches.push(SegmentBatch { id, received_at, rows })
+    if m.untimed || m.first_ns > m.last_ns { m.time(std.num.max(received_at.ms, 1) * 1_000_000) }
+    m.batches.push(SegmentBatch { id, received_at, rows, first_ns: m.first_ns, last_ns: m.last_ns })
+    m.first_ns = std.i64.MAX
+    m.last_ns = std.i64.MIN
+    m.untimed = false
     m.seen = id
     m.last_mark = mark
 }
@@ -316,6 +364,6 @@ pub fn SegmentMaker.parts(m: SegmentMaker, first: u64 = 0) -> (Vec<u8>, Vec<u8>)
         made.push(NamedColumn { name: c.name.clone(), column })
     }
     let text: Option<TextColumn> = if m.text_lost { .None } else { .Some(m.body.column(x, mut data)) }
-    let whole = Segment { after: if first == 0 { m.after } else { m.batches[first - 1].id }, batches: std.slice.to_vec(m.batches.view_of()[first..]), last_mark: m.last_mark, rows: x.rows, levels, origins, columns: made, more_columns: m.more, text }
+    let whole = Segment { after: if first == 0 { m.after } else { m.batches[first - 1].id }, batches: std.slice.to_vec(m.batches.view_of()[first..]), last_mark: m.last_mark, rows: x.rows, levels, origins, columns: made, more_columns: m.more, text, others: m.others.clone(), more_others: m.more_others, grades: m.graded() }
     (whole.head(data), data)
 }

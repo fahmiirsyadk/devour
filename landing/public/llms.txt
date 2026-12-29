@@ -43,6 +43,9 @@ devour mcp            # Read-only MCP server over stdio (or --port for Streamabl
 - OTLP gRPC: `127.0.0.1:4317`
 - Prometheus remote write 1.0: `POST /api/v1/write` (Protobuf + Snappy)
 - Loki push: `POST /loki/api/v1/push` (JSON or Protobuf + Snappy)
+- JSON lines: `POST /insert/jsonline?_msg_field=message&_time_field=time&_stream_fields=host`
+- Elasticsearch bulk: `POST /insert/elasticsearch/_bulk` (same parameters)
+- Syslog over UDP and TCP: `--syslog <host:port>`; from other machines also `--syslog-from <networks>`; `--syslog-offset 7h` for times without a zone
 - Sentry SDKs: DSN `http://<key>@<host>:4318/<any number>` (errors, logs, traces, metrics, sessions, feedback, and check-ins as heartbeats; gzip or Brotli)
 - Web pages: allow their site with `--browser-origin https://shop.example`; source maps go into `<data-dir>/source-maps`
 - Cron heartbeat: `POST /heartbeat/<id>` and `POST /heartbeat/<id>/fail`
@@ -92,7 +95,7 @@ Listens on `127.0.0.1:4319` (`--threads 1..=8`, default 4; optional `--api-key-h
 ## MCP Server (`devour mcp`)
 
 Read-only Model Context Protocol server over stdio or Streamable HTTP (`--port <p>` -> `POST /mcp`).
-16 tools: `list_services`, `get_service`, `list_errors`, `list_error_groups`, `get_error_group` (with the stack trace), `search_logs`, `list_log_patterns`, `count_logs`, `search_traces`, `get_trace` (with `critical_path`), `list_metrics`, `get_metric`, `get_profiles`, `list_deploys`, `uptime_status`, `list_incidents`.
+17 tools: `list_services`, `get_service`, `list_errors`, `list_error_groups`, `get_error_group` (with the stack trace), `search_logs`, `list_log_patterns`, `count_logs`, `query_logs` (LogsQL), `search_traces`, `get_trace` (with `critical_path`), `list_metrics`, `get_metric`, `get_profiles`, `list_deploys`, `uptime_status`, `list_incidents`.
 
 ## Uptime, Alerts & Quiet Hours (`uptime.json`)
 

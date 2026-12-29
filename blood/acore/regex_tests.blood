@@ -1,0 +1,117 @@
+namespace acore
+
+priv enum Shape { Letter(u8), Dot, Class { of: Vec<u8>, outside: bool }, Then(Vec<Shape>), Or(Vec<Shape>), Times { of: Vec<Shape>, least: u64, most: u64 }, Start, Finish }
+
+priv fn made_shape(mut r: std.rand.Rng, depth: u64) -> Shape {
+    match r.below(if depth == 0 { 5 } else { 9 }) {
+        0 | 1 => .Letter('a' + r.below(3).to_u8())
+        2 => .Dot
+        3 => .Class { of: ['a' + r.below(3).to_u8(), 'b'], outside: r.below(2) == 0 }
+        4 => if r.below(3) == 0 { .Start } else if r.below(2) == 0 { .Finish } else { .Letter('b') }
+        5 | 6 => .Then([made_shape(mut r, depth - 1) for _ in 0..1 + r.below(3)])
+        7 => .Or([made_shape(mut r, depth - 1) for _ in 0..2 + r.below(2)])
+        _ => { let least = r.below(3); .Times { of: [made_shape(mut r, depth - 1)], least, most: if r.below(2) == 0 { 99 } else { least + r.below(3) } } }
+    }
+}
+
+priv fn written(s: Shape) -> str {
+    match s {
+        .Letter(b) => std.text.from_utf8_lossy([b])
+        .Dot => "."
+        .Class { of, outside } => "[${if outside { "^" } else { "" }}${std.text.from_utf8_lossy(of)}]"
+        .Then(all) => { let out = ""; for x in all { out.push(written(x)) }; "(?:$out)" }
+        .Or(all) => "(${std.text.join([written(x) for x in all], "|")})"
+        .Times { of, least, most } => "(?:${written(of[0])})${if most == 99 { if least == 0 { "*" } else if least == 1 { "+" } else { "{$least,}" } } else if least == 0 && most == 1 { "?" } else { "{$least,$most}" }}"
+        .Start => "^"
+        .Finish => "$$"
+    }
+}
+
+priv fn ends_of(s: Shape, t: [u8], from: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match s {
+        .Letter(b) => for i in from { if i < t.len && t[i] == b { out.push(i + 1) } }
+        .Dot => for i in from { if i < t.len { out.push(i + 1) } }
+        .Class { of, outside } => for i in from { if i < t.len && of.contains(t[i]) != outside { out.push(i + 1) } }
+        .Then(all) => { let now = from.clone(); for x in all { now = ends_of(x, t, now) }; return now }
+        .Or(all) => for x in all { for e in ends_of(x, t, from) { if !out.contains(e) { out.push(e) } } }
+        .Times { of, least, most } => {
+            let now = from.clone()
+            for n in 0..least + t.len + 2 {
+                if n >= least { for e in now { if !out.contains(e) { out.push(e) } } }
+                if n >= most { break }
+                now = ends_of(of[0], t, now)
+            }
+        }
+        .Start => for i in from { if i == 0 { out.push(i) } }
+        .Finish => for i in from { if i == t.len { out.push(i) } }
+    }
+    let once: Vec<u64> = []
+    for e in out { if !once.contains(e) { once.push(e) } }
+    once
+}
+
+test "Y6 R5 R6: a regular expression finds what trying every way finds" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (run, yes, no, wrong) = (RegexRun.new(), 0u64, 0u64, 0u64)
+    for _ in 0..150 {
+        let shape = made_shape(mut r, 3)
+        let regex = Regex.new(written(shape))?
+        for _ in 0..12 {
+            let t: Vec<u8> = ['a' + r.below(4).to_u8() for _ in 0..r.below(9)]
+            let want = !ends_of(shape, t, [i for i in 0..t.len() + 1]).is_empty()
+            assert regex.is_in(t, mut run) == want
+            if want { yes += 1 } else { no += 1 }
+            if ends_of(shape, t, [0]).is_empty() == want { wrong += 1 }
+        }
+    }
+    assert yes > 100 && no > 100 && wrong > 0
+}
+
+test "Y6: a pattern that takes others forever takes time in proportion" {
+    let text = Vec.filled<u8>(4_000, 'a')
+    for p in ["(a*)*b", "(a|aa)+$$b", "(a|a?)+c", "(?:a{1,20}){1,20}b"] { assert !Regex.new(p)?.is_in(text, mut RegexRun.new()) }
+    for p in ["((a{1,100}){1,100}){1,100}", "(a{0,1000}){0,1000}"] { assert (try Regex.new(p)).is_err() }
+}
+
+test "Y5: times go in and out unchanged, and the calendar is right" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..400 {
+        let ns = (r.below(9_000_000_000) * 1_000_000_000 + [0u64, 1, 500_000_000, 123_456_789][r.below(4)]).to_i64() - 3_000_000_000_000_000_000
+        let out = std.bytes.Bytes.new()
+        put_time(mut out, ns)
+        assert exact_time(out) == .Some(ns)
+        if ns >= 0 { assert std.text.from_utf8_lossy(out.view_of()[0..10]) == Day { n: (ns / 86_400_000_000_000).to_u32() }.iso() }
+    }
+    for bad in ["2026-02-30", "2026-13-01", "2026-1-1", "2026-01-01T25", "20260101", "2026-01-01T00:00:00.", "2026-01-01x"] { assert parse_time(std.bytes.of_str(bad)).is_none() }
+}
+
+test "Y5: values are ordered as numbers, sizes, durations, times, or text" {
+    for (a, b) in [("2", "10"), ("-5", "3"), ("1.5", "1.25e1"), ("20ms", "1.5s"), ("3m", "1h5m"), ("512", "1KiB"), ("1MB", "1MiB"), ("v1.2", "v1.10"), ("a2b", "a10b"), ("", "a"), ("2026-01-02T03:04:05Z", "2026-01-02T03:04:05.5Z"), ("a", "b")] {
+        let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
+        assert is_before(x, y) && !is_before(y, x) && !is_before(x, x)
+    }
+    let reals: [(f64, str); 6] = [(0.1, "0.1"), (2.5e20, "250000000000000000000"), (1e-7, "0.0000001"), (-1234.5, "-1234.5"), (3.0, "3"), (1.5, "1.5")]
+    for (v, want) in reals { assert real_text(v) == want }
+}
+
+test "Y10 R5 R6: what a regular expression captures begins and ends where trying every way allows" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (find, some, all) = (RegexFind.new(), 0u64, 0u64)
+    for _ in 0..150 {
+        let shape = made_shape(mut r, 3)
+        let regex = Regex.new(written(shape))?
+        for _ in 0..10 {
+            let t: Vec<u8> = ['a' + r.below(4).to_u8() for _ in 0..r.below(9)]
+            let first: Option<u64> = .None
+            for i in 0..t.len() + 1 { if !ends_of(shape, t, [i]).is_empty() { first = .Some(i); break } }
+            let m = regex.find(t, 0, mut find)
+            let shown = "${written(shape)} on ${std.text.from_utf8_lossy(t)}"
+            assert "$shown ${m.is_some()}" == "$shown ${first.is_some()}"
+            if m is .Some(x) && first is .Some(i) { some += 1; assert "$shown ${x[0]} ${ends_of(shape, t, [i]).contains(x[1])} ${x[1]}" == "$shown $i true ${x[1]}" }
+            let last = 0u64
+            for x in regex.find_all(t, 0, mut find) { all += 1; assert "$shown ${x[0]} ${x[1]} after $last ${x[0] >= last && x[1] >= x[0] && ends_of(shape, t, [x[0]]).contains(x[1])}" == "$shown ${x[0]} ${x[1]} after $last true"; last = x[1] }
+        }
+    }
+    assert some > 300 && all > some
+}

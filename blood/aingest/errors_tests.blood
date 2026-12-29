@@ -5,7 +5,7 @@ test "K1: the kind and the message of an error, from what there is" {
 {"name":"ok","status":{}},{"name":"fine","status":{"code":1}},
 {"name":"charge","traceId":"0af7651916cd43dd8448eb211c80319c","status":{"code":2,"message":"status"},"events":[{"name":"note"},{"name":"exception","attributes":[{"key":"exception.type","value":{"stringValue":"BankTimeout"}},{"key":"exception.message","value":{"stringValue":"no answer"}}]},{"name":"exception","attributes":[{"key":"exception.type","value":{"stringValue":"Second"}}]}]},
 {"name":"GET /x","status":{"code":2,"message":"status"},"attributes":[{"key":"error.type","value":{"stringValue":"500"}}]},
-{"name":"plain","status":{"code":2},"attributes":[{"key":"maple.fingerprint","value":{"stringValue":"mine"}}]}]}]}]}"#
+{"name":"plain","status":{"code":2},"attributes":[{"key":"devour.fingerprint","value":{"stringValue":"mine"}}]}]}]}]}"#
     let got = read_errors(.Traces, .Json, std.bytes.of_str(spans))?
     assert [ "${e.service}|${e.source}|${e.kind}|${e.message}|${e.given}" for e in got ] == ["pay|span|BankTimeout|no answer|", "pay|span|500|status|", "pay|span|plain||mine"]
     assert got[0].trace_id == "0af7651916cd43dd8448eb211c80319c"

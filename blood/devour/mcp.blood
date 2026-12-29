@@ -71,12 +71,13 @@ priv const TYPE_ARG: (str, str, str, str) = ("type", "--type", "string", "Only t
 priv const SORT_ARG: (str, str, str, str) = ("sort", "--sort", "string", "Order by self (flat, default) or total (cumulative)")
 priv const SPAN_ARG: (str, str, str, str) = ("span_id", "--span", "string", "Only samples linked to this span, 16 hexadecimal digits")
 priv const BY_ARG: (str, str, str, str) = ("by", "--by", "string", "A group for each value of these attributes, at most 4, such as status,method; service, environment, version and severity are those of the log itself")
+priv const QUERY_ARG: (str, str, str, str) = ("query", "--query", "string", "In LogsQL: a filter, then pipes, such as: service:shop _time:1h error | stats by (http.route) count() as n | sort by (n desc)")
 priv const TOTAL_ARG: (str, str, str, str) = ("sum", "--sum", "string", "Also add up this attribute, with its smallest, largest and average")
 
 priv fn make_arg(spec: (str, str, str, str)) -> Arg { Arg { name: spec.0.clone(), option: spec.1.clone(), kind: spec.2.clone(), about: spec.3.clone() } }
 
 priv fn make_args(ids: [u8]) -> Vec<Arg> {
-    [if id == 15 { make_arg(NAME_ARG) } else if id == 16 { make_arg(GROUP_ARG) } else if id == 17 { make_arg(SUM_ARG) } else if id == 18 { make_arg(TYPE_ARG) } else if id == 19 { make_arg(SORT_ARG) } else if id == 20 { make_arg(SPAN_ARG) } else if id == 21 { make_arg(BY_ARG) } else if id == 22 { make_arg(TOTAL_ARG) } else { make_arg(ARGS[id.to_u64()]) } for id in ids]
+    [if id == 15 { make_arg(NAME_ARG) } else if id == 16 { make_arg(GROUP_ARG) } else if id == 17 { make_arg(SUM_ARG) } else if id == 18 { make_arg(TYPE_ARG) } else if id == 19 { make_arg(SORT_ARG) } else if id == 20 { make_arg(SPAN_ARG) } else if id == 21 { make_arg(BY_ARG) } else if id == 22 { make_arg(TOTAL_ARG) } else if id == 23 { make_arg(QUERY_ARG) } else { make_arg(ARGS[id.to_u64()]) } for id in ids]
 }
 
 priv fn make_tool(name: str, title: str, about: str, ids: [u8], required: str = "") -> Tool {
@@ -94,6 +95,7 @@ priv fn tools() -> Vec<Tool> {
         make_tool("search_logs", "Search logs", "Searches stored logs and returns the newest that match, in order of time.", [0, 1, 8, 9, 7, 3, 2, 4, 5, 6]),
         make_tool("list_log_patterns", "Log patterns", "Clusters similar logs into normalized patterns, most frequent first, by default of the last hour.", [0, 1, 9, 4, 5, 6]),
         make_tool("count_logs", "Count logs", "Counts the logs that match, by default of the last hour, in groups by attributes, and adds up a number that they have. Use it for how many and how much, in place of reading them all.", [21, 22, 3, 0, 1, 8, 9, 7, 2, 4, 5, 6]),
+        make_tool("query_logs", "Query logs", "Searches, transforms and counts logs with LogsQL, the language of VictoriaLogs. A log has _msg, _time, severity_text, trace_id and its attributes. What is not supported is refused with its name. With stopped_early the rows hold only from since_ms on.", [23, 2, 4, 5, 6], "query"),
         make_tool("search_traces", "Search spans", "Searches the spans of all traces and returns the newest that match, in order of time. Use get_trace for a whole trace.", [0, 1, 10, 11, 12, 2, 4, 5, 6]),
         make_tool("get_trace", "One trace", "The spans and the logs of one trace, in order of time. A parent_id names the span that started another.", [7, 2, 4, 5, 6], "trace_id"),
         make_tool("list_metrics", "Metrics now", "The newest value of every metric series that reported in the last hour, by name. per_second is how fast a growing sum grows; p95_at_most and the like are upper bounds from a histogram, and exemplar names a trace.", [0, 1, 13, 17, 2, 4, 5, 14]),
@@ -342,6 +344,24 @@ priv fn counted(m: Mcp, tool: Tool, options: Vec<str>) -> Vec<u8> needs { std.sy
     try { counted_document(o, asked, mut open)?.into_vec() } catch { e => fail BadOption { message: "cannot read the stored data: ${e.message()}" } }
 }
 
+priv fn queried(m: Mcp, tool: Tool, options: Vec<str>) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadOption } {
+    let (rest, text): (Vec<str>, str) = ([], "")
+    for i in 0..options.len() / 2 { if options[i * 2] == "--query" { text = options[i * 2 + 1].clone() } else { rest.push(options[i * 2].clone()); rest.push(options[i * 2 + 1].clone()) } }
+    let o = try { parse_read(rest, .Logs, wall_now())? } catch { e => fail BadOption { message: in_words(tool, e.message) } }
+    if !rest.contains("--limit") { o.limit = 20 }
+    if o.limit > MAX_LIMIT { fail BadOption { message: "limit ${o.limit} is outside 1..=$MAX_LIMIT" } }
+    if missing(m.data_dir) is .Some(path) { fail BadOption { message: no_data(path) } }
+    o.data_dir = m.data_dir.clone()
+    o.until = .Some(std.sys.Clock.now() + m.search_ms * 1_000_000)
+    o.max_bytes = MAX_LIST
+    let open = OpenDays.new(false)
+    defer open.release()
+    try { query_document(text, o, true, mut open)?.into_vec() } catch {
+        BadOption { message } => fail BadOption { message },
+        e => fail BadOption { message: "cannot read the stored data: ${e.message()}" },
+    }
+}
+
 priv fn call(m: Mcp, tool: Tool, given: std.json.Value) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadOption } {
     let options = options_of(tool, given)?
     if tool.name == "get_error_group" { return error_group(m, options)? }
@@ -355,6 +375,7 @@ priv fn call(m: Mcp, tool: Tool, given: std.json.Value) -> Vec<u8> needs { std.s
         return try { profiles_document(o)?.0.into_vec() } catch { e => fail BadOption { message: "cannot read the stored data: ${e.message()}" } }
     }
     if tool.name == "count_logs" { return counted(m, tool, options)? }
+    if tool.name == "query_logs" { return queried(m, tool, options)? }
     let what: What = match tool.name { "search_logs" | "list_log_patterns" => .Logs, "list_metrics" | "get_metric" => .Metrics, "list_services" | "get_service" | "list_deploys" => .Services, _ => .Spans }
     let o = try { parse_read(options, what, wall_now())? } catch { e => fail BadOption { message: in_words(tool, e.message) } }
     o.data_dir = m.data_dir.clone()

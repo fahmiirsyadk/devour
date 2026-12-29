@@ -1,0 +1,202 @@
+namespace aingest
+
+priv const AT: i64 = 1_800_000_000_000_000_000
+
+priv fn stored_rows(body: [u8]) -> Vec<str> {
+    let q = acore.Query.parse("* | delete _stream", 0) ?? { return ["no query"] }
+    let (run, out) = (acore.QueryRun.new(q, 1), std.bytes.Bytes.new())
+    let scan = QueryScan.new(q)
+    try { scan.run(.Protobuf, body, acore.Millis { ms: 1 }, mut run)? } catch { e => return [e.message()] }
+    run.finish() ?? ()
+    run.take_out(mut out)
+    [l.clone() for l in std.text.from_utf8_lossy(out).split("\n") if l != ""]
+}
+
+test "H31 H32 H35: a line becomes the log that its fields and the parameters say" {
+    let wrong = ""
+    let zero = "\"severity_number\":\"0\",\"severity_text\":\"Unspecified\""
+    let now = "\"_time\":\"2027-01-15T08:00:00Z\""
+    for (wants, line, want) in [
+        (LineWants {}, "{\"_msg\":\"a\",\"_time\":\"2026-12-29T01:02:03Z\",\"x\":{\"y\":[1, \"b\"],\"z\":null},\"n\":-5,\"e\":\"\"}", "{\"service.name\":\"unknown_service\",\"_msg\":\"a\",\"x.y\":\"[1,\\\"b\\\"]\",\"n\":\"-5\",$zero,\"_time\":\"2026-12-29T01:02:03Z\"}"),
+        (LineWants {}, "{\"_msg\":\"level=error x\",\"_time\":\"0\"}", "{\"service.name\":\"unknown_service\",\"_msg\":\"level=error x\",\"severity_number\":\"17\",\"severity_text\":\"error\",$now}"),
+        (LineWants {}, "{\"level\":40,\"app\":\"shop\",\"trace.id\":\"0123456789abcdef0123456789abcdef\"}", "{\"service.name\":\"shop\",\"level\":\"40\",\"app\":\"shop\",\"trace.id\":\"0123456789abcdef0123456789abcdef\",\"trace_id\":\"0123456789abcdef0123456789abcdef\",\"severity_number\":\"13\",\"severity_text\":\"40\",$now}"),
+        (LineWants { time: ["t", "u"], message: ["no", "m"] }, "{\"m\":\"b\",\"u\":1800000001,\"service\":{\"name\":\"pay\"}}", "{\"service.name\":\"pay\",\"_msg\":\"b\",$zero,\"_time\":\"2027-01-15T08:00:01Z\"}"),
+        (LineWants { stream: ["host"], ignore: ["s*"], extra: [("k", "v"), ("host", "h2")] }, "{\"host\":\"h1\",\"s1\":1,\"r\":2.50}", "{\"service.name\":\"unknown_service\",\"host\":\"h2\",\"r\":\"2.50\",\"k\":\"v\",$zero,$now}"),
+        (LineWants { whole: ["a.b"], decolor: ["c"] }, "{\"a\":{\"b\":{\"c\": 1}},\"c\":\"\\u001b[31mred\\u001b[0m\"}", "{\"service.name\":\"unknown_service\",\"a.b\":\"{\\\"c\\\":1}\",\"c\":\"red\",$zero,$now}"),
+    ] {
+        let got = stored_rows(from_json_lines(std.bytes.of_str(line), wants, 100_000, AT)?.body)
+        if got.len() != 1 || got[0] != want { wrong.push("$line\n  gave ${std.text.join(got, "\n")}\n  not  $want\n") }
+    }
+    assert wrong == ""
+}
+
+test "H31 H33: bad lines are named, and the others are stored" {
+    let some = from_json_lines(b"{\"a\":1}\n\nnope\n{\"_time\":\"soon\"}\n[1]\n{\"b\":2}", LineWants {}, 100_000, AT)?
+    assert some.records == 2 && some.reply == "{\"skipped\":3,\"first\":\"line 3: not a JSON object\"}"
+    assert (try from_json_lines(b"x\ny", LineWants {}, 100_000, AT)) is .Err(r) && r.status == 400
+    assert from_json_lines(b"\n\n", LineWants {}, 100_000, AT)?.records == 0
+    let bulk = from_elastic(b"{\"index\":{}}\n{\"a\":1}\n{\"create\":{\"_index\":\"i\"}}\n{\"a\":\n\n{\"create\":{}}\n{\"a\":2}\n", LineWants {}, 100_000, AT)?
+    assert bulk.records == 2
+    assert bulk.reply == "{\"took\":0,\"errors\":true,\"items\":[{\"index\":{\"status\":201}},{\"create\":{\"status\":400,\"error\":{\"type\":\"document_parsing_exception\",\"reason\":\"line 4: not a JSON object\"}}},{\"create\":{\"status\":201}}]}"
+    for bad in ["{\"delete\":{}}\n", "{\"index\":{}}", "{\"a\":1}\n{\"a\":1}\n"] { assert (try from_elastic(std.bytes.of_str(bad), LineWants {}, 100_000, AT)) is .Err(r) && r.status == 400 }
+    assert (try from_json_lines(b"{\"a\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}", LineWants {}, 60, AT)) is .Err(r) && r.status == 413
+}
+
+priv fn made_object(mut r: std.rand.Rng, prefix: str, depth: u64, mut leaves: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..1 + r.below(4) {
+        let key = "k$i${["", ".x", " ", "é"][r.below(4)]}"
+        let name = "$prefix$key"
+        let value = match r.below(if depth < 4 { 6 } else { 5 }) {
+            0 => { let n = r.below(1_000_000).to_i64() - 500_000; leaves.push((name, "$n")); "$n" }
+            1 => { leaves.push((name, "true")); "true" }
+            2 => "null"
+            3 => { let s = ["a \"q\"", "\\ é", "x\ny"][r.below(3)].clone(); leaves.push((name, s.clone())); json_quoted(s) }
+            4 => { leaves.push((name, "[1,{\"a\":\"b c\"}]")); "[ 1, {\"a\": \"b c\"} ]" }
+            _ => made_object(mut r, "$name.", depth + 1, mut leaves)
+        }
+        parts.push("${json_quoted(key)}:$value")
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+test "H31 R5 R6 R7 R9: every value of made objects comes back under its full name" (seed: u64) {
+    let (r, planted) = (std.rand.seeded(seed), 0u64)
+    for _ in 0..40 {
+        let (lines, wants): (Vec<str>, Vec<Vec<(str, str)>>) = ([], [])
+        for i in 0..1 + r.below(12) { let leaves: Vec<(str, str)> = [("id", "$i")]; let o = made_object(mut r, "", 0, mut leaves); lines.push("{\"id\":\"$i\",${o[1..o.len()]}"); wants.push(leaves) }
+        let made = from_json_lines(std.bytes.of_str(std.text.join(lines, "\n")), LineWants {}, 1_000_000, AT)?
+        assert made.records == lines.len()
+        let rows = stored_rows(made.body)
+        assert rows.len() == lines.len()
+        for i in 0..rows.len() {
+            let row = std.json.decode<std.json.Value>(rows[i])?
+            for (name, value) in wants[i] { assert "$name ${if (try row.get(name)) is .Ok(x) && x is .Str { value: got } { got } else { "?" }}" == "$name $value" }
+            for (name, _) in wants[i] { if name.contains(".") && (try row.get(name.replace(".", "_"))).is_err() { planted += 1 } }
+        }
+    }
+    assert planted > 20
+}
+
+test "H31 H33 H34 H3 R9: whatever bytes come, what is stored is OTLP" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let bits = ["{", "}", "\"", ":", ",", "[", "]", "a", "\\", "\\u00e9", "\n", "1", "-", ".5", "null", "\"_time\":", "\"_stream\":\"{a=\\\"1\\\"}\"", "\"a\":1", "{\"create\":{}}\n", "<34>", " "]
+    let config = SyslogConfig.new(std.sys.SocketAddr.localhost(0), "", 0)?
+    for _ in 0..800 {
+        let text = std.bytes.Bytes.new()
+        for _ in 0..r.below(24) { if r.below(12) == 0 { text.push_byte(r.below(256).to_u8()) } else { text.push_str(bits[r.below(bits.len)]) } }
+        for made in [try from_json_lines(text, LineWants {}, 100_000, AT), try from_elastic(text, LineWants {}, 100_000, AT)] {
+            if made is .Ok(m) && m.records > 0 { let _ = check_and_note(.Logs, .Protobuf, m.body, mut Spots.new(false))? }
+        }
+        let g = SyslogGathered.new()
+        gather_syslog(mut g, text, config, 1_000_000, 1, AT)
+        close_gathered(mut g)
+        assert g.lost == 0
+        for (m, _) in g.waiting { let _ = check_and_note(.Logs, .Protobuf, m, mut Spots.new(false))? }
+    }
+}
+
+test "H31 H32 H33 H4 H5 H8 over HTTP: keys, parameters, compression and answers" {
+    let open = test_config(4096)?
+    let closed = ServerConfig.new(std.sys.SocketAddr.localhost(0), .Some(KeyHash.of(b"key")), 4096, 4, 100)?
+    let (line, bulk) = (std.bytes.of_str("{\"_msg\":\"password=hunter2\"}"), std.bytes.of_str("{\"create\":{}}\n{\"m\":\"x\"}\n"))
+    let taken = std.sync.Mutex.new(Taken {})
+    provide { Fake(taken), At42 } {
+        for (keyed, method, path, headers, body, want, stored) in [
+            (false, "POST", "/insert/jsonline", "", line.clone(), "200", true), (false, "POST", "/insert/jsonline?_msg_field=m,n&_stream_fields=a", "content-type: text/plain\r\n", line.clone(), "200", true), (false, "POST", "/insert/jsonline?_msg=m", "", line.clone(), "400", false),
+            (false, "POST", "/insert/jsonline?extra_fields=a", "", line.clone(), "400", false), (false, "POST", "/insert/jsonline", "accountid: 7\r\n", line.clone(), "400", false), (false, "POST", "/insert/jsonline", "accountid: 0\r\nvl-msg-field: m\r\n", line.clone(), "200", true),
+            (false, "POST", "/insert/jsonline", "content-encoding: gzip\r\n", std.compress.gzip.compress(line), "200", true), (false, "POST", "/insert/jsonline", "content-encoding: zstd\r\n", line.clone(), "415", false), (false, "GET", "/insert/jsonline", "", [], "405", false),
+            (false, "POST", "/insert/jsonline", "origin: https://x.example\r\n", line.clone(), "403", false), (false, "POST", "/insert/elasticsearch/_bulk", "", bulk.clone(), "200", true), (false, "GET", "/insert/elasticsearch", "", [], "200", false),
+            (false, "HEAD", "/insert/elasticsearch/", "", [], "200", false), (false, "PUT", "/insert/elasticsearch/_index_template/logs", "", line.clone(), "200", false), (false, "GET", "/insert/elasticsearch/_cat", "", [], "404", false),
+            (true, "POST", "/insert/jsonline", "", line.clone(), "401", false), (true, "GET", "/insert/elasticsearch", "", [], "401", false), (true, "POST", "/insert/elasticsearch/_bulk", "authorization: ApiKey dXNlcjprZXk=\r\n", bulk.clone(), "200", true),
+        ] {
+            let config = if keyed { closed.clone() } else { open.clone() }
+            let (peer, before) = (open_peer(config, 0), taken.with { mut t => t.batches.len() })
+            feed(mut peer, config, std.bytes.of_str("$method $path HTTP/1.1\r\nhost: x\r\n${headers}content-length: ${body.len()}\r\n\r\n"), 1)
+            if peer.conn.tx.is_empty() { feed(mut peer, config, body, 1) }
+            assert "$method $path $headers ${sent_text(peer)}".contains("HTTP/1.1 $want ")
+            assert "$path ${taken.with { mut t => t.batches.len() } - before}" == "$path ${if stored { 1u64 } else { 0u64 }}"
+        }
+        let whole = "POST /insert/jsonline HTTP/1.1\r\nhost: x\r\ncontent-length: 7\r\n\r\n{\"a\":1}"
+        for cut in 0..whole.len() {
+            let (peer, before) = (open_peer(open, 0), taken.with { mut t => t.batches.len() })
+            feed(mut peer, open, whole[0..cut], 1)
+            assert peer.conn.tx.is_empty() && taken.with { mut t => t.batches.len() } == before
+            feed(mut peer, open, whole[cut..whole.len()], 2)
+            assert starts(peer, "HTTP/1.1 200 ")
+        }
+        taken.with { mut t => t.reply = .Backpressure }
+        let peer = open_peer(open, 0)
+        feed(mut peer, open, whole, 1)
+        assert starts(peer, "HTTP/1.1 429 ")
+    }
+    assert read_logs(.Protobuf, std.sync.Mutex.into_inner(move taken).batches[0].body, Filter {})?[0].body.text == "password=*******"
+}
+
+priv fn messages_in(parts: Vec<Vec<u8>>) -> Vec<str> {
+    let (held, out): (std.bytes.Bytes, Vec<str>) = (std.bytes.Bytes.new(), [])
+    for i in 0..parts.len() {
+        held.push_bytes(parts[i])
+        let (found, used, good) = frames(held, i + 1 == parts.len())
+        if !good { out.push("too long"); return out }
+        for (a, b) in found { out.push(std.text.from_utf8_lossy(held.view_of()[a..b])) }
+        let left = held.view_of()[used..held.len()].to_vec()
+        held.clear()
+        held.push_bytes(left)
+    }
+    out
+}
+
+test "H34 R5 R7 R10: messages on TCP come out whole, wherever the stream is cut" (seed: u64) {
+    let (r, planted) = (std.rand.seeded(seed), 0u64)
+    for _ in 0..60 {
+        let (all, want): (std.bytes.Bytes, Vec<str>) = (std.bytes.Bytes.new(), [])
+        let n = 1 + r.below(8)
+        for i in 0..n {
+            let counted = r.below(2) == 0
+            let text = "<${r.below(192)}>${["Dec 29 01:02:03 h a: ", "1 - h a - - - ", ""][r.below(3)]}m$i${if counted && r.below(2) == 0 { "\nsecond" } else { "" }}"
+            want.push(text.clone())
+            all.push_str(if counted { "${text.len()} $text" } else if i + 1 == n && r.below(2) == 0 { text } else { "$text\n" })
+        }
+        let whole = all.view_of().to_vec()
+        assert messages_in([whole.clone()]) == want
+        for cut in 0..whole.len() { assert messages_in([whole.view_of()[0..cut].to_vec(), whole.view_of()[cut..whole.len()].to_vec(), []]) == want }
+        let cut = whole.len() / 2
+        if n > 1 { let halves = messages_in([whole.view_of()[0..cut].to_vec()]); for x in messages_in([whole.view_of()[cut..whole.len()].to_vec()]) { halves.push(x.clone()) }; if halves != want { planted += 1 } }
+    }
+    assert planted > 10
+    assert messages_in([std.bytes.of_str("300000 <1>x"), []]) == ["too long"] && messages_in([std.bytes.of_str("0 <1>x"), []]) == ["too long"]
+}
+
+test "H34 L4 R16: syslog waits while the queue is full, and is stored once when it is not" {
+    let (server, config) = (test_config(65_536)?, SyslogConfig.new(std.sys.SocketAddr.localhost(0), "", 25_200_000_000_000)?)
+    let taken = std.sync.Mutex.new(Taken { reply: .Backpressure })
+    provide { Fake(taken), At42 } {
+        let g = SyslogGathered.new()
+        for i in 0..400 { gather_syslog(mut g, std.bytes.of_str("<13>Dec 29 18:00:00 h app[7]: message $i"), config, 65_536, 1, AT) }
+        assert !g.waiting.is_empty()
+        close_gathered(mut g)
+        let parts = g.waiting.len()
+        for _ in 0..5 { offer_gathered(mut g, server); assert g.waiting.len() == parts }
+        taken.with { mut t => { t.reply = .Accepted; t.batches = [] } }
+        offer_gathered(mut g, server)
+        assert g.waiting.is_empty() && g.lost == 0 && g.messages == 400
+        let rows: Vec<str> = []
+        let kept = taken.with { mut t => t.batches.clone() }
+        for b in kept { for row in stored_rows(b.body) { rows.push(row.clone()) } }
+        assert rows.len() == 400
+        for i in 0..400 { assert rows[i].contains("\"_msg\":\"message $i\"") && rows[i].contains("\"_time\":\"2026-12-29T11:00:00Z\"") && rows[i].contains("\"proc_id\":\"7\"") }
+        gather_syslog(mut g, Vec.filled<u8>(70_000, 'x'), config, 65_536, 1, AT)
+        assert g.lost == 1
+    }
+    let _ = std.sync.Mutex.into_inner(move taken)
+}
+
+test "C21: who may send syslog must be clear" {
+    for (listen, networks, good) in [("127.0.0.1:514", "", true), ("0.0.0.0:514", "", false), ("0.0.0.0:514", "10.0.0.0/8, 192.168.1.7", true), ("0.0.0.0:514", "10.0.0.0/33", false), ("0.0.0.0:514", "10.0.0/8", false), ("[::]:514", "10.0.0.0/8", false), ("[::1]:514", "", true)] {
+        assert "$listen $networks ${(try SyslogConfig.new(std.sys.SocketAddr.parse(listen)?, networks, 0)).is_ok()}" == "$listen $networks $good"
+    }
+    let c = SyslogConfig.new(std.sys.SocketAddr.parse("0.0.0.0:514")?, "10.1.0.0/16,192.168.1.7", 0)?
+    for (ip, good) in [("10.1.2.3", true), ("10.2.2.3", false), ("192.168.1.7", true), ("192.168.1.8", false)] { assert c.takes(std.sys.Ipv4Addr.parse(ip)?.bits()) == good }
+    assert (try SyslogConfig.new(std.sys.SocketAddr.localhost(514), "", 90_000_000_000_000)).is_err()
+}

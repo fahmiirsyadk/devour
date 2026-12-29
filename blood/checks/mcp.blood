@@ -2,7 +2,7 @@
 namespace checks
 
 priv const META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
-priv const TOOLS: [str; 16] = ["list_errors", "list_error_groups", "get_error_group", "list_services", "get_service", "search_logs", "list_log_patterns", "count_logs", "search_traces", "get_trace", "list_metrics", "get_metric", "get_profiles", "list_deploys", "uptime_status", "list_incidents"]
+priv const TOOLS: [str; 17] = ["list_errors", "list_error_groups", "get_error_group", "list_services", "get_service", "search_logs", "list_log_patterns", "count_logs", "query_logs", "search_traces", "get_trace", "list_metrics", "get_metric", "get_profiles", "list_deploys", "uptime_status", "list_incidents"]
 const T1: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 priv const T2: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 priv const GOOD: str = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{$META}}"
@@ -283,7 +283,7 @@ priv fn touches_nothing(program: str, folder: str) needs { http.Client, std.sys.
     let before = state_of(folder)?
     let c = Agent.start(program, folder, false)?
     { errdefer c.kill()
-    for t in TOOLS { let _ = c.call(t, if t == "get_trace" { "{\"trace_id\":\"$T1\"}" } else if t == "get_metric" { "{\"name\":\"x\"}" } else { "{}" })? }
+    for t in TOOLS { let _ = c.call(t, if t == "get_trace" { "{\"trace_id\":\"$T1\"}" } else if t == "get_metric" { "{\"name\":\"x\"}" } else if t == "query_logs" { "{\"query\":\"*\"}" } else { "{}" })? }
     let inherited = [std.sys.Fs.read_link("/proc/self/fd/${e.name}") ?? "" for e in std.sys.Fs.list("/proc/self/fd") ?? []]
     let folder_of_files = "/proc/${c.child.pid()}/fd"
     for e in std.sys.Fs.list(folder_of_files) ?? [] {

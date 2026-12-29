@@ -93,6 +93,13 @@ priv fn serve_more(helpers: aingest.Helpers, queue: IngestQueue, watch: Watch) -
     served.is_ok()
 }
 
+priv fn hear_syslog(ear: Option<aingest.SyslogEar>, stopper: aingest.Stopper, queue: IngestQueue, watch: Watch) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let .Some(e) = ear else { return true }
+    let done = try { provide { Queued(queue, watch) } { e.run(stopper, DRAIN_MS)? } } catch { x => { std.sys.Stdio.eprintln("devour serve: syslog: ${io_text(x)}"); return false } }
+    say("syslog: ${done.messages} messages${if done.lost > 0 { ", lost ${done.lost}" } else { "" }}${if done.refused > 0 { ", refused ${done.refused} from other networks" } else { "" }}${if done.broken > 0 { ", closed ${done.broken} connections with too long messages" } else { "" }}")
+    done.lost == 0
+}
+
 priv fn check_uptime(watch: Watch, settings: Option<Settings>, data_dir: str, opened: std.sync.Channel<Option<str>>, queue: IngestQueue, pages: Pages) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(s) = settings else { let _ = opened.try_send(.None); watch.finish(); return }
     watch.keep_watching(s, data_dir, opened, queue, pages)
@@ -116,6 +123,7 @@ priv fn run(options: Options, settings: Option<Settings>) -> u8 needs { http.Cli
     // Before the other tasks start: they inherit how signals are handled.
     let server = try { aingest.Server.bind(options.server)? } catch { e => fail Failed { message: "listen: ${io_text(e)}${if e.kind is .Other { code } && code == std.os.EADDRINUSE { ". Run `devour doctor` to see whether that is Devour, or choose another address with --listen" } else { "" }}" } }
     let addresses = server.addresses()
+    let ear: Option<aingest.SyslogEar> = if options.syslog is .Some(c) { .Some(try { aingest.SyslogEar.bind(c, options.server)? } catch { e => { server.close(); fail Failed { message: "syslog: ${io_text(e)}" } } }) } else { .None }
     scope {
         let writing = fork { write_all(writer, queue, options.data_dir, options.retention_days, opened) }
         let pages = Pages { limit: options.server.max_body(), hide: options.server.masks(), secret_names: options.server.secret_names() }
@@ -132,6 +140,7 @@ priv fn run(options: Options, settings: Option<Settings>) -> u8 needs { http.Cli
         if problem is .Some(message) {
             std.sys.Stdio.eprintln("devour serve: $message")
             server.close()
+            if ear is .Some(s) { s.close() }
             watch.stop()
             // A writer that did not start has ended already.
             if writer_runs { let _ = writer.shutdown(queue, FLUSH_MS) }
@@ -141,17 +150,21 @@ priv fn run(options: Options, settings: Option<Settings>) -> u8 needs { http.Cli
             say(if options.retention_days is .Some(n) { "keeping $n days that have data, deleting older ones" } else { "keeping all data (see --retention-days)" })
             if uptime is .Some(c) && !c.sources.is_empty() { say("fetching metrics from ${c.sources.len()} targets") }
             if uptime is .Some(c) { say("watching ${c.targets.len()} checks and ${c.alerts.len()} alerts${if c.destinations.is_empty() { ", without a webhook" } else { "" }}") }
+            if ear is .Some(s) { say("listening for syslog on UDP and TCP at ${s.address().text()}") }
             let helpers = server.helpers()
+            let stopper = server.stopper()
             let good = scope {
                 let a = fork { serve_more(helpers, queue, watch) }
                 let b = fork { serve_more(helpers, queue, watch) }
                 let c = fork { serve_more(helpers, queue, watch) }
+                let d = fork { hear_syslog(ear, stopper, queue, watch) }
                 let served = provide { Queued(queue, watch) } { try server.run(DRAIN_MS) }
                 if served is .Err(e) { std.sys.Stdio.eprintln("devour serve: ${io_text(e)}") }
-                let (a, b, c) = (a.join_ok(), b.join_ok(), c.join_ok())
-                served.is_ok() && a && b && c
+                let (a, b, c, d) = (a.join_ok(), b.join_ok(), c.join_ok(), d.join_ok())
+                served.is_ok() && a && b && c && d
             }
             helpers.release()
+            stopper.release()
             say("stopping")
             watch.stop()
             let flushed = writer.shutdown(queue, FLUSH_MS)
@@ -221,6 +234,7 @@ COMMANDS:
   logs      show stored logs (see `devour logs --help`)
   patterns  cluster similar logs into patterns (see `devour patterns --help`)
   count     count logs in groups, and add up numbers (see `devour count --help`)
+  query     search, transform and count logs with LogsQL (see `devour query --help`)
   spans     show stored spans (see `devour spans --help`)
   export    stream one day of logs/spans as NDJSON (see `devour export --help`)
   metrics   show stored metrics (see `devour metrics --help`)
@@ -268,6 +282,7 @@ pub fn main() -> u8 {
             "logs" => read_command(.Logs, args.view_of()[1..], json),
             "patterns" => patterns_command(args.view_of()[1..], json),
             "count" => count_command(args.view_of()[1..], json),
+            "query" => query_command(args.view_of()[1..]),
             "spans" => read_command(.Spans, args.view_of()[1..], json),
             "export" => export_command(args.view_of()[1..]),
             "metrics" => read_command(.Metrics, args.view_of()[1..], json),

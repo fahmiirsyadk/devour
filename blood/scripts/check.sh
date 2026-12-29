@@ -41,7 +41,7 @@ together() {
         cat "$tmp/${names[$i]}.log"
     done
 }
-together cli count ingest errors alerts uptime reach notices
+together cli count query ingest errors alerts uptime reach notices
 together storage power mcp web update
 # These measure times, so they run with little beside them.
 together server search

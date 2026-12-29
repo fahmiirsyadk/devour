@@ -256,3 +256,16 @@ pub fn LogCount.into_groups(move t: LogCount) -> (Vec<CountGroup>, u64) {
     let out = [CountGroup { values: values_of(t.mark_of(b).view_of()), count: b.count, sum: if b.wide.is_none() && b.at < t.sums.len() { t.sums[b.at].clone() } else { Sum {} } } for b in best]
     (out, t.kinds())
 }
+
+pub fn LogCount.each(t: LogCount, visit: (Vec<Option<str>>, u64, Sum) -> ()) {
+    for i in 0..t.all.len() { if t.all[i].count > 0 { visit(values_of(t.mark(i)), t.all[i].count, if i < t.sums.len() { t.sums[i].clone() } else { Sum {} }) } }
+    let mark = std.bytes.Bytes.new()
+    for w in t.wide {
+        for i in 0..w.counts.len() {
+            if w.counts[i] == 0 { continue }
+            mark.clear()
+            w.put_mark(i, mut mark)
+            visit(values_of(mark.view_of()), w.counts[i], Sum {})
+        }
+    }
+}

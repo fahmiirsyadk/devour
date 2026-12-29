@@ -13,6 +13,8 @@ written.
 - **Alerts (`W12`, `W13`, `N10`, `U14`):** percentiles, one metric divided by another, quiet hours for one destination, and new rules without a restart.
 - **All events and links of a span (`D2`),** and metrics in `devour export` (`D20`).
 - **Counting logs (`D25`, `D26`):** `devour count` in groups by attribute, with sums, and `--where` with `!=`, `>=`, `<=`, `>` and `<`.
+- **Queries in LogsQL (`Y1`–`Y14`):** `devour query`, `GET /api/query` and MCP `query_logs` speak the language of VictoriaLogs, and are answered from the columns where these tell it.
+- **More senders (`H31`–`H35`):** JSON lines, Elasticsearch bulk and syslog.
 - **A closed day is whole in its `.db` (`S18`):** also when `devour web` had it open. Before, its data stayed in the `-wal` file, and a copy of the `.db` alone was empty.
 - **Logs by column (`S14`–`S17`):** `serve` also keeps the logs of today and yesterday by column, so that counts read only what is asked for.
 - **Live updates that hold nothing up (`B9`):** `GET /api/events` waits without a thread, so other requests are answered meanwhile.
@@ -43,6 +45,13 @@ written.
 - **Public status & live events API (`B8`, `B9`):** `GET /api/status` and long-poll `GET /api/events`.
 - **Recurring UTC quiet hours (`N10`):** `"quiet_hours"` in `uptime.json`.
 - **macOS arm64 release target:** Apple Silicon binary in `release/build.sh` and `install.sh`.
+
+## 0. Logs
+
+In this order:
+
+1. journald, Datadog and Splunk as senders;
+2. retention by disk space, alerts on a query, live tailing of a query.
 
 ## 1. Finding the cause
 

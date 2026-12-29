@@ -174,7 +174,7 @@ same state machine as a check, so I1 to I5, U7, N1 to N4 and E5 hold for alerts 
   - The message is `exception.message`, else the status message, else the text of the log.
 - **K2** Messages are compared by their first line, at most 300 characters. Words that hold a digit or `@`, and
   quoted text, count as equal; codes such as `E1001` or `ORA-942` stay different. An application can choose the
-  group itself with the attribute `devour.fingerprint` or `maple.fingerprint`.
+  group itself with the attribute `devour.fingerprint`.
 - **K3** Each batch is counted exactly once, also after `kill -9`: counts and position are stored in one
   transaction in `errors.db`. The same error in one trace in one batch counts once. A batch stored late, on the
   day before the newest one, is counted too. Batches without a note (S11) and damaged ones are skipped. The
@@ -316,7 +316,7 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
 - **S16** An attribute has a column in a segment if it has at most 255 different values of at most 256 bytes there, or only
   whole numbers, or at most 255 templates: `/product/7700` is a template and the number 7700. The text of a log is kept as
   templates too. At most 32 attributes have a column, and at most 24 columns of numbers are kept.
-  - Groups by one attribute kept as templates are counted as numbers, while these are below 131,072. Several of them, or
+  - Groups by one attribute kept as templates are counted as numbers, while they span at most 131,072 in a segment. Several of them, or
     their sums, and what a header does not tell, are counted from the batches.
 - **S17** Making it holds one segment in memory. It covers today and the day before; older days stay as they are. Whoever reads
   keeps at most 128 KiB of headers for each open day, and reads the others again when they are needed (D5). Batches without
@@ -324,6 +324,10 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
 - **S18** Before a partition is closed, at midnight and at the end of the program, its log is moved into the file. So a closed
   day is whole in its `.db`, also while others have it open. When a reader is in the way for longer than a second, the log
   stays beside it, and nothing is lost.
+
+- **S19** For queries (Y9) a header also has the first and last time of the logs of each batch, the one number and name of each
+  severity, and up to 64 names of fields that the columns do not tell: attributes of the resource, and those within a map. A
+  field that has such a name, or may have one that did not fit, is read from the batches.
 
 ### Retention (`devour serve --retention-days`)
 
@@ -459,6 +463,32 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   a transaction. Sample weights use positive nanosecond deltas between consecutive samples on the same thread
   (`cpu` / `nanoseconds`), or `1` per sample (`samples` / `count`) when timestamps are absent. At most
   10,000 frames, 10,000 stacks and 50,000 samples are read from one item.
+- **H31** JSON lines at `POST /insert/jsonline`: one object on each line, and each a log.
+  - The names of nested objects are joined with `.`. An array is kept as its text, and `null` and empty text are left out.
+  - The time is read from `_time` (RFC 3339, or Unix time in seconds to nanoseconds). Without one, or with `0`, it is now.
+  - A line that is not an object, or whose time is unclear, is skipped. The answer is 200 with `skipped` and the first reason,
+    or 400 when no line could be read.
+- **H32** Query parameters, or the headers in brackets, say what the fields mean, each a list with commas:
+  `_msg_field` (`VL-Msg-Field`), `_time_field` (`VL-Time-Field`), `_stream_fields` (`VL-Stream-Fields`), `ignore_fields`
+  (`VL-Ignore-Fields`), `decolorize_fields` (`VL-Decolorize-Fields`), `extra_fields` (`VL-Extra-Fields`, `name=value`) and
+  `preserve_json_keys` (`VL-Preserve-JSON-Keys`).
+  - The fields of the stream become attributes of the resource, the others attributes of the log. Without `_stream_fields` a
+    field `_stream` names them.
+  - Another parameter is 400, as is `debug` or a tenant other than 0: neither is there.
+- **H33** Elasticsearch bulk at `POST /insert/elasticsearch/_bulk`, with H32. Each `create` or `index` has its own status in the
+  answer: 201, or 400 with the reason. Another command is 400 for all, and nothing is stored.
+  - What shippers ask first is answered as by Elasticsearch 8.9: `GET /insert/elasticsearch`, `_license`, and `{}` for
+    `_ilm/policy`, `_index_template`, `_ingest`, `_nodes`, `_rollup` and `logstash`.
+- **H34** `--syslog` (C21) listens for syslog on UDP and TCP: RFC 3164 and 5424, CEF and `@cee:`, read as in Y13. On TCP a message
+  ends at a line break or has its length in front (RFC 6587), and has at most 256 KiB.
+  - `hostname`, `app_name`, `proc_id` and the device of CEF are the stream. `message` is the text, and `timestamp` the time.
+  - Messages are gathered for at most a second, then stored as one batch. Syslog has no answer: what is lost while the queue
+    is full or in a crash is not sent again. On TCP the sender waits instead.
+- **H35** Of a log from H31, H33 or H34, `service.name` is the first of `service.name`, `service_name`, `service`, `app`, `application`,
+  `app_name`, `kubernetes.container.name` and `container_name`, else `unknown_service`.
+  - The level is `level`, `log.level`, `detected_level` or `severity`, else as in H14. The numbers 10 to 60 of pino are levels too.
+  - A valid `trace_id` or `trace.id` is its trace, and `span_id` or `span.id` its span. H4 to H8, G1 and `gzip` hold as elsewhere, and any
+    media type is taken.
 
 C19 sets the most memory that ingest uses for telemetry, and `serve` prints it at the start. Three bodies (C7) for each
 server thread, two for the writer and 16 KiB for each connection are set aside. The queue (Q5) and arriving bodies (H18)
@@ -622,6 +652,52 @@ share the rest, the latter at most half of it.
   - A log is in the step in which it was *received* (D11), so the steps of a group add up to its count.
   - At most 240 steps. More are refused, and the message names the shortest duration that fits.
 
+### Queries (`devour query`)
+
+- **Y1** `devour query '<query>'` reads logs with LogsQL, the language of VictoriaLogs: a filter, then pipes. What is supported
+  means the same as in VictoriaLogs 1.57.0, except for what [docs/LOGSQL.md](docs/LOGSQL.md) names. Anything else is refused with its name, never ignored or guessed.
+- **Y2** Fields have the names that VictoriaLogs gives to OpenTelemetry logs: `_msg`, `_time`, `trace_id`, `span_id`,
+  `event_name`, `severity_number`, `severity_text`, `scope.name`, `scope.version`, and the attributes of the resource and the
+  log by their own names. A missing field is empty text.
+- **Y3** `service`, `environment`, `version` and `severity` are those of D26, unless the log has such an attribute itself.
+- **Y4** `_time` is the time of the log (D11 is when it was received). Times without a zone are UTC. `--since` and `--until`
+  choose by receipt as elsewhere, and bound what is read. A filter `_time` skips what was received more than an hour before it
+  begins, so a log whose sender's clock is further ahead can be missed.
+- **Y5** Filters: words, phrases, prefixes, parts, exact values, lists, any case, sequences, regular expressions, comparisons,
+  ranges of numbers, text, lengths, IPv4 and IPv6 addresses, patterns such as `<N>` and `<UUID>`, comparisons of two fields, times, days and hours, and streams, joined
+  with `and`, `or`, `not` and brackets.
+- **Y6** A regular expression takes time in proportion to its size times the text, whatever it is. Its program has at most
+  2,000 steps.
+- **Y7** The answer is one JSON object for each row (NDJSON), with empty fields left out. Without `sort` the order is that of
+  reading: the newest batch first.
+- **Y8** What a query holds at once (rows to sort, groups, values) is at most 64 MiB, or 16 MiB over HTTP and MCP. One that needs more is refused, and the
+  message names the pipe. Over HTTP and MCP (`GET /api/query`, `query_logs`) the answer has `rows`, `more`, and `stopped_early`
+  with the time `since_ms` from which it holds. No part of an answer is shown as if it were all (D3, X7).
+
+- **Y9** A query is answered from the columns (S14) where these tell it, with the same rows. That is so for `stats`, `uniq`,
+  `top` and `field_values` when their fields have few values or are numbers, and the filter fits the columns.
+  - When a query changes logs before it counts them (Y10), only the fields that it needs are made again from the columns.
+  - A pattern that no template tells is tried on the text that the columns give back.
+  - For `sort` with `limit` by a whole number, the columns first tell which values can be among the first.
+  - Batches with logs on both sides of a limit of `_time`, or of a step of it, are read themselves.
+  - A query for rows uses the columns to leave out batches without a match, and reads the others.
+
+- **Y10** Pipes that change each log: `extract`, `extract_regexp`, `format`, `math`, `replace`, `replace_regexp`, `unpack_json`,
+  `unpack_logfmt`, `unpack_words`, `split`, `unroll`, `pack_json`, `pack_logfmt`, `collapse_nums`, `decolorize`, `coalesce`,
+  `hash`, `json_array_len`, `json_array_concat` and `time_add`, where LogsQL has it with `if (...)`.
+  - What cannot be taken apart, such as text that is no JSON, gives empty fields and never an error.
+  - `now()` is the time at which the query began. `rand()` is a hash of that time, the time of the log and its message.
+
+- **Y11** A query inside another one (`in(...)`, `contains_any(...)`, `contains_all(...)`, `join`, `union`) is answered first, within
+  the same `--since` and `--until`. When it does not finish in time, the whole query is refused.
+- **Y12** `stream_context` finds the logs before and after each match in the same stream, within one hour or `time_window`. It takes
+  at most 100 streams and 1,000 matches in each. It looks close to the matches first, and further away only for those that still
+  need logs.
+- **Y13** `running_stats`, `total_stats`, `facets`, `generate_sequence` (at most 10,000,000), `set_stream_fields`, `unpack_syslog`
+  and `sample` are as in LogsQL. `sample` chooses by a hash of the time and message, so the same query gives the same rows.
+- **Y14** `options(...)` takes `global_filter` and `time_offset`. `concurrency`, `parallel_readers` and `allow_partial_response` change
+  nothing. What is about storage details is refused: `block_stats`, `blocks_count`, `query_stats`, `value_type` and `_stream_id`.
+
 ## 6. What "accurate" means
 
 - Times come from the source, not from when data was received. That is stored separately.
@@ -763,7 +839,7 @@ For processing data elsewhere, or for your own frontend.
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`,
   and `Cache-Control: no-store`.
 - **B4** The API is `GET
-  /api/{services,service,deploys,errors,patterns,count,lens,story,logs,spans,series,profiles,uptime,status,state,events}`.
+  /api/{services,service,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,status,state,events}`.
   - `logs`, `spans`, `service`, `deploys`, `errors`, `count`, `profiles` and `uptime` equal `--json` (D1 to D6, D14 to D16, D24, D26, K1).
   - Telemetry and errors accept `env` (D14), `/api/service` requires `service`, and `/api/errors` accepts
     `all=yes|no`, or `id`, alone or with `since`, for one group (K8). A wrong, unknown or repeated parameter gets 400 with a reason; only `where` may repeat (D25).
@@ -836,7 +912,7 @@ version has no logins, changes nothing in Devour, and has no query language.
 ### MCP (`devour mcp`)
 
 The tools are `list_errors`, `list_error_groups`, `list_services`, `get_service`, `search_logs`,
-`list_log_patterns`, `count_logs`, `search_traces`, `get_trace`, `list_metrics`, `get_metric`, `get_profiles`, `list_deploys`,
+`list_log_patterns`, `count_logs`, `query_logs`, `search_traces`, `get_trace`, `list_metrics`, `get_metric`, `get_profiles`, `list_deploys`,
 `uptime_status` and `list_incidents`.
 
 - **M1** A separate program that the client starts, over stdin and stdout, or over Streamable HTTP (`POST /mcp`
@@ -920,6 +996,9 @@ Invalid settings are refused at the start, with a message that says what to chan
   - `webhook` is a shorter way to write one `json`, `slack` or `discord` destination.
 - **C20** `--browser-origin` may be given up to 16 times: scheme, host and port, in small letters, never `*`.
   `--browser-key-hash` needs it and `--ingest-key-hash`, and must be another key.
+- **C21** `--syslog <address>` may be given once. On an address other than loopback, `--syslog-from <networks>` must name who may
+  send, such as `10.0.0.0/8,192.168.1.7`: syslog has no key, and UDP can claim any sender. `--syslog-offset <duration>` is the
+  zone of times without one, such as `7h`. Only IPv4 outside loopback, and at most 256 connections.
 - **C19** `--memory` is 16 MiB to 64 GiB. The default is 64 MiB, or more if other settings need it. It must hold what is
   set aside, one arriving body, and twice the largest batch in the queue; else `serve` does not start and says how much
   is needed.
@@ -995,6 +1074,9 @@ and longer requests. F1 and F3 are not built yet (batch-level tail-aware samplin
 - **L10** The dashboard shows new data at most 3 seconds after it can be read, while its tab is visible and no search takes
   longer. A request without an answer for 10 seconds, or 20 for one that waits, is cancelled and said (X7). It tries
   again after 1 second, then twice as long each time, at most 30, also when `devour web` was started again.
+
+- **L11** A syslog message is offered to the queue at most a second after its last byte came. With 256 connections, the one that was
+  silent longest is closed for a new one.
 
 ## 13. Events in the environment
 

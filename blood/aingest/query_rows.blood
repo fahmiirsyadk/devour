@@ -1,0 +1,197 @@
+namespace aingest
+
+pub struct QueryScan {
+    priv every: bool, priv exact: Vec<Vec<u8>>, priv starts: Vec<Vec<u8>>, priv own: Vec<str>, priv needles: Vec<Vec<u8>>,
+    priv base: acore.QueryRow, priv row: acore.QueryRow, priv name: std.bytes.Bytes, priv light: Vec<QueryScan>, priv bare: bool,
+}
+
+priv const OWN_FIELDS: [str; 4] = ["service", "environment", "version", "severity"]
+
+pub fn QueryScan.new(q: acore.Query) -> QueryScan {
+    let s = QueryScan { every: true, exact: [], starts: [], own: [], needles: [], base: acore.QueryRow.new(), row: acore.QueryRow.new(), name: std.bytes.Bytes.new(), light: [], bare: false }
+    if q.needs() is .Some(names) {
+        s.every = false
+        for n in names { if n == "*" { s.every = true } else if n.ends_with("*") { s.starts.push(std.bytes.of_str(n[0..n.len() - 1])) } else { s.exact.push(std.bytes.of_str(n)) } }
+    }
+    let named = q.names()
+    for n in OWN_FIELDS { if named.contains(n) { s.own.push(n.clone()) } }
+    s.bare = !s.every && s.exact.is_empty() && s.starts.is_empty()
+    for n in q.needles() { if is_plain_text(n) { s.needles.push(n.clone()) } }
+    let first = q.filter_names()
+    if !first.is_empty() && !(q.needs() is .Some(all) && all.len() == first.len()) {
+        let l = QueryScan { every: false, exact: [], starts: [], own: [], needles: [], base: acore.QueryRow.new(), row: acore.QueryRow.new(), name: std.bytes.Bytes.new(), light: [], bare: false }
+        for n in first {
+            if n.ends_with("*") { return s }
+            l.exact.push(std.bytes.of_str(n))
+            for o in OWN_FIELDS { if o == n { l.own.push(n.clone()) } }
+        }
+        s.light.push(l)
+    }
+    s
+}
+
+priv fn is_plain_text(needle: [u8]) -> bool {
+    for b in needle { if b < 0x20 || b == '"' || b == '\\' || b == '[' || b == ']' || b == '{' || b == '}' || b == ':' || b == ',' { return false } }
+    must_appear_raw(std.text.from_utf8_lossy(needle), true)
+}
+
+priv fn QueryScan.wants(s: QueryScan, name: [u8]) -> bool {
+    if s.every { return true }
+    for n in s.exact { if n.view_of().eq(name) { return true } }
+    for n in s.starts { if name.len >= n.len() && name[0..n.len()].eq(n) { return true } }
+    false
+}
+
+priv fn QueryScan.may_want(s: QueryScan, name: [u8]) -> bool {
+    if s.every { return true }
+    let n = name.len
+    for x in s.exact { if x.len() >= n && (x.len() == n || x[n] == '.') && x.view_of()[0..n].eq(name) { return true } }
+    for x in s.starts {
+        let k = std.num.min(x.len(), n)
+        if x.view_of()[0..k].eq(name[0..k]) { return true }
+    }
+    false
+}
+
+pub fn QueryScan.run(mut s: QueryScan, encoding: acore.Encoding, body: [u8], received: acore.Millis, mut to: acore.QueryRun) fails { Invalid } {
+    if encoding is .Protobuf { for n in s.needles { if std.bytes.find(body, 0, body.len, n) == body.len { return } } }
+    match encoding {
+        .Json => { let m = to_protobuf(.Logs, body)?.into_vec(); s.groups(m, received, mut to)? }
+        .Protobuf => s.groups(body, received, mut to)?
+    }
+}
+
+priv fn QueryScan.groups(mut s: QueryScan, m: [u8], received: acore.Millis, mut to: acore.QueryRun) fails { Invalid } {
+    try { s.scan(m, received, mut to)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } }
+}
+
+priv fn QueryScan.scan(mut s: QueryScan, m: [u8], received: acore.Millis, mut to: acore.QueryRun) fails { Why } {
+    let at: u64 = 0
+    while next_part(m, mut at, m.len)? is .Some(group) {
+        if group.number != 1 || group.wire != LENGTH { continue }
+        let from: Origin = if s.own.is_empty() { Origin {} } else { group_origin(m, group)? }
+        let labels = acore.QueryRow.new()
+        let inner = group.from
+        while next_part(m, mut inner, group.to)? is .Some(p) {
+            if p.number != 1 || p.wire != LENGTH { continue }
+            let pairs = p.from
+            while next_part(m, mut pairs, p.to)? is .Some(pair) { if pair.number == 1 && pair.wire == LENGTH { s.pair(m, pair, b"", mut labels, true, MAX_DEPTH)? } }
+        }
+        labels.mark_stream()
+        inner = group.from
+        while next_part(m, mut inner, group.to)? is .Some(scope) {
+            if scope.number != 2 || scope.wire != LENGTH { continue }
+            s.begin(m, scope, labels, from)?
+            if !s.light.is_empty() { s.light[0].begin(m, scope, labels, from)? }
+            let record = scope.from
+            while next_part(m, mut record, scope.to)? is .Some(r) {
+                if r.number != 2 || r.wire != LENGTH { continue }
+                if !s.light.is_empty() {
+                    s.light[0].log(m, r, labels, received)?
+                    if !to.fits(s.light[0].row) { continue }
+                    s.log(m, r, labels, received)?
+                    to.push_fit(s.row)
+                } else { s.log(m, r, labels, received)?; to.push(s.row) }
+                if to.is_done() { return }
+            }
+        }
+    }
+}
+
+priv fn QueryScan.begin(mut s: QueryScan, m: [u8], scope: Part, labels: acore.QueryRow, from: Origin) fails { Why } {
+    s.base.clear()
+    for i in 0..labels.len() { if s.wants(labels.name(i)) { s.base.put(labels.name(i), labels.value(i)) } }
+    s.base.mark_stream()
+    if s.wants(b"_stream") { s.base.put_stream(labels) }
+    for n in s.own {
+        let v = match n { "service" => from.service.clone(), "environment" => from.environment.clone(), "version" => from.version.clone(), _ => continue }
+        if labels.place(std.bytes.of_str(n)).is_none() { s.base.add(std.bytes.of_str(n), std.bytes.of_str(v)) }
+    }
+    let at = scope.from
+    while next_part(m, mut at, scope.to)? is .Some(p) {
+        if p.number != 1 || p.wire != LENGTH { continue }
+        let (name, version) = ("unknown", "unknown")
+        let inner = p.from
+        while next_part(m, mut inner, p.to)? is .Some(f) {
+            if f.number == 1 { name = text_of(m, f)? }
+            if f.number == 2 { version = text_of(m, f)? }
+            if f.number == 3 && f.wire == LENGTH { let base = s.base.clone(); s.pair(m, f, b"scope.attributes", mut base, false, MAX_DEPTH)?; s.base = base }
+        }
+        if s.wants(b"scope.name") { s.base.put(b"scope.name", std.bytes.of_str(name)) }
+        if s.wants(b"scope.version") { s.base.put(b"scope.version", std.bytes.of_str(version)) }
+    }
+}
+
+priv fn QueryScan.pair(mut s: QueryScan, m: [u8], pair: Part, prefix: [u8], mut row: acore.QueryRow, every: bool, depth: u32) fails { Why } {
+    let (from, to, whole) = short_pair(m, pair) ?? long_pair(m, pair)?
+    if prefix.len == 0 && !every && !s.may_want(m[from..to]) { return }
+    if prefix.len == 0 { s.put(m, m[from..to], whole, mut row, every, depth)?; return }
+    let name = std.bytes.Bytes.new()
+    name.push_bytes(prefix)
+    name.push_byte('.')
+    name.push_bytes(m[from..to])
+    s.put(m, name, whole, mut row, every, depth)?
+}
+
+priv fn QueryScan.put(mut s: QueryScan, m: [u8], name: [u8], value: Part, mut row: acore.QueryRow, every: bool, depth: u32) fails { Why } {
+    let .Some(p) = last_part(m, value)? else { return }
+    if p.number == 6 {
+        let at = p.from
+        while next_part(m, mut at, p.to)? is .Some(inner) { if inner.number == 1 && inner.wire == LENGTH { s.pair(m, inner, name, mut row, every, deeper(depth)?)? } }
+        return
+    }
+    if !every && !s.wants(name) { return }
+    s.name.clear()
+    match p.number {
+        1 | 5 => ()
+        2 => s.name.push_str(if p.value == 0 { "false" } else { "true" })
+        3 => s.name.push_i64(whole_of(p.value))
+        4 => s.name.push_str(acore.real_text(std.f64.from_bits(p.value)))
+        _ => s.name.push_str(any_value(m, value)?.text)
+    }
+    if p.number == 1 { row.put(name, m[p.from..p.to]) } else if p.number == 5 { put_json(m, value, mut s.name, depth)?; row.put(name, s.name) } else { row.put(name, s.name) }
+}
+
+priv fn QueryScan.log(mut s: QueryScan, m: [u8], record: Part, labels: acore.QueryRow, received: acore.Millis) fails { Why } {
+    if s.bare { return }
+    let row = std.mem.replace(mut s.row, acore.QueryRow.new())
+    row.copy_from(s.base)
+    let (time, seen, level): (u64, u64, u64) = (0, 0, 0)
+    let (text, event, trace, span): (Option<Part>, Option<Part>, Option<Part>, Option<Part>) = (.None, .None, .None, .None)
+    let at = record.from
+    while next_part(m, mut at, record.to)? is .Some(p) {
+        match p.number {
+            1 => time = p.value
+            2 => level = p.value
+            3 => text = .Some(p)
+            5 => if last_part(m, p)? is .Some(kind) && kind.number == 6 {
+                let inner = kind.from
+                while next_part(m, mut inner, kind.to)? is .Some(pair) { if pair.number == 1 && pair.wire == LENGTH { s.pair(m, pair, b"", mut row, false, MAX_DEPTH)? } }
+            } else if s.wants(b"_msg") { s.put(m, b"_msg", p, mut row, false, MAX_DEPTH)? }
+            6 => if p.wire == LENGTH { s.pair(m, p, b"", mut row, false, MAX_DEPTH)? }
+            9 => trace = .Some(p)
+            10 => span = .Some(p)
+            11 => seen = p.value
+            12 => event = .Some(p)
+            _ => ()
+        }
+    }
+    if event is .Some(p) && p.to > p.from {
+        if s.wants(b"event_name") { row.put_first(b"event_name", m[p.from..p.to]) }
+        if s.wants(b"_stream") { let all = labels.clone(); all.put(b"event_name", m[p.from..p.to]); all.mark_stream(); row.put_stream(all) }
+    }
+    if trace is .Some(p) && s.wants(b"trace_id") { row.put(b"trace_id", std.bytes.of_str(std.enc.hex_str(m[p.from..p.to]))) }
+    if span is .Some(p) && s.wants(b"span_id") { row.put(b"span_id", std.bytes.of_str(std.enc.hex_str(m[p.from..p.to]))) }
+    if s.wants(b"severity_number") { row.put(b"severity_number", std.bytes.of_str("$level")) }
+    if s.wants(b"severity_text") {
+        if text is .Some(p) && p.to > p.from { row.put(b"severity_text", m[p.from..p.to]) } else { row.put(b"severity_text", std.bytes.of_str(acore.level_title(level))) }
+    }
+    if s.own.contains("severity") && level > 0 { row.add(b"severity", std.bytes.of_str(LEVEL_WORDS[acore.level_kind(level)])) }
+    if s.wants(b"_time") {
+        let ns = if time != 0 { time } else if seen != 0 { seen } else { received.ms * 1_000_000 }
+        s.name.clear()
+        acore.put_time(mut s.name, if ns > std.i64.MAX.to_u64() { std.i64.MAX } else { ns.to_i64() })
+        row.put(b"_time", s.name)
+    }
+    s.row = row
+}

@@ -12,7 +12,7 @@ OPTIONS:
   --api-key-hash <hex>   require Authorization: Bearer <key> (SHA-256 hex from `devour key`)
   --cors-origin <origin> allow one exact http(s):// origin for custom frontends (requires --api-key-hash)
 
-Endpoints: GET /api/{services,service,deploys,errors,patterns,count,lens,story,logs,spans,series,profiles,uptime,status,state,events}
+Endpoints: GET /api/{services,service,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,status,state,events}
 
 It can be used while `devour serve` runs. It listens on 127.0.0.1 only and has no login:
 whoever can use this computer can read everything. From another computer, use SSH or a
@@ -192,6 +192,7 @@ priv fn web_document(what: str, query: str, data_dir: str, trace_cache: TraceCac
             .Some(if without_data(data_dir)? { std.bytes.Bytes.from_vec(std.bytes.of_str("{\"patterns\":[],\"total_logs\":0,\"other_count\":0,\"more\":false,\"unreadable_batches\":0}")) } else { patterns_document(o)? })
         }
         "count" => .Some(web_count(query, data_dir, mut open)?)
+        "query" => .Some(web_query(query, data_dir, mut open)?)
         "spans" => {
             let o = web_options(query, .Spans, data_dir, true)?
             .Some(if trace_of(o.filter) is .Some(hash) {
@@ -280,6 +281,24 @@ priv fn web_count(query: str, data_dir: str, mut open: OpenDays) -> std.bytes.By
     if o.limit > acore.MAX_COUNT_GROUPS { fail BadOption { message: "limit ${o.limit} is outside 1..=${acore.MAX_COUNT_GROUPS}" } }
     if !(std.sys.Fs.exists(data_dir) ?? true) { return count_document(Counted {}, asked, o.limit, o.max_bytes) }
     counted_document(o, asked, mut open)?
+}
+
+priv fn web_query(query: str, data_dir: str, mut open: OpenDays) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadOption, astore.StoreError } {
+    let (rest, text): (str, Option<str>) = ("", .None)
+    for part in query.split("&") {
+        if !part.starts_with("query=") {
+            for key in ["service=", "env=", "contains=", "trace=", "where=", "severity="] { if part.starts_with(key) { fail BadOption { message: "unknown parameter ${key[0..key.len() - 1]}; write it in the query" } } }
+            if rest != "" { rest.push("&") }
+            rest.push(part)
+            continue
+        }
+        if text.is_some() { fail BadOption { message: "query is given twice" } }
+        let pairs = try { http.parse_query_pairs(part)? } catch { _ => fail BadOption { message: "damaged parameters" } }
+        for (_, value) in pairs { text = .Some(value.clone()) }
+    }
+    let .Some(q) = text else { fail BadOption { message: "query is missing, such as query=_time:1h error" } }
+    let o = web_options(rest, .Logs, data_dir, true)?
+    query_document(q, o, !without_data(data_dir)?, mut open)?
 }
 
 /// JSON for `/api/profiles`, with the same rules as `devour profiles --json` (B4, D24).

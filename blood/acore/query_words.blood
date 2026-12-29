@@ -1,0 +1,84 @@
+namespace acore
+
+pub fn is_word_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+priv const NOT_WORDS: [(u32, u32); 24] = [
+    (0x80, 0xa9), (0xab, 0xb4), (0xb6, 0xb9), (0xbb, 0xbf), (0xd7, 0xd7), (0xf7, 0xf7), (0x300, 0x36f), (0x2000, 0x2070),
+    (0x2072, 0x207e), (0x2080, 0x208f), (0x20a0, 0x2101), (0x2190, 0x2bff), (0x3000, 0x3004), (0x3007, 0x3030), (0x3099, 0x309c), (0x30fb, 0x30fb),
+    (0xd800, 0xf8ff), (0xfe00, 0xfe6f), (0xff00, 0xff0f), (0xff1a, 0xff20), (0xff3b, 0xff40), (0xff5b, 0xff65), (0xfff0, 0xffff), (0x1f000, 0x1faff),
+]
+
+pub fn is_word_rune(c: u32) -> bool {
+    if c < 0x80 { return is_word_byte(c.to_u8()) }
+    for (from, to) in NOT_WORDS { if c >= from && c <= to { return false } }
+    true
+}
+
+pub fn rune_at(s: [u8], at: u64) -> (u32, u64) {
+    let b = s[at].to_u32()
+    if b < 0x80 { return (b, 1) }
+    let (n, first): (u64, u32) = if b >= 0xf0 && b < 0xf8 { (4, b & 7) } else if b >= 0xe0 { (3, b & 15) } else if b >= 0xc2 { (2, b & 31) } else { return (0xfffd, 1) }
+    if b >= 0xf8 || at + n > s.len { return (0xfffd, 1) }
+    let c = first
+    for i in 1..n {
+        let x = s[at + i].to_u32()
+        if x & 0xc0 != 0x80 { return (0xfffd, 1) }
+        c = (c << 6) | (x & 63)
+    }
+    (c, n)
+}
+
+priv fn rune_before(s: [u8], at: u64) -> u32 {
+    let from = at - 1
+    while from > 0 && at - from < 4 && s[from] & 0xc0 == 0x80 { from -= 1 }
+    let (c, n) = rune_at(s, from)
+    if from + n == at { c } else { 0xfffd }
+}
+
+priv fn joins_before(s: [u8], at: u64) -> bool {
+    if at == 0 { return false }
+    if s[at - 1] < 0x80 { return is_word_byte(s[at - 1]) }
+    let c = rune_before(s, at)
+    c == 0xfffd || is_word_rune(c)
+}
+
+priv fn joins_after(s: [u8], at: u64) -> bool {
+    if at >= s.len { return false }
+    if s[at] < 0x80 { return is_word_byte(s[at]) }
+    let (c, _) = rune_at(s, at)
+    c == 0xfffd || is_word_rune(c)
+}
+
+pub struct Phrase { priv bytes: Vec<u8>, priv starts: bool, priv ends: bool }
+
+pub fn Phrase.new(text: str, prefix: bool = false) -> Phrase {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let starts = n > 0 && is_word_rune(rune_at(bytes, 0).0)
+    let ends = n > 0 && !prefix && is_word_rune(rune_before(bytes, n))
+    Phrase { bytes, starts, ends }
+}
+
+pub fn Phrase.find(p: Phrase, s: [u8], from: u64) -> Option<u64> {
+    let (n, at) = (p.bytes.len(), from)
+    while at + n <= s.len {
+        let i = std.bytes.find(s, at, s.len, p.bytes)
+        if i >= s.len { return .None }
+        if !(p.starts && joins_before(s, i)) && !(p.ends && joins_after(s, i + n)) { return .Some(i) }
+        at = i + 1
+    }
+    .None
+}
+
+pub fn Phrase.is_empty(p: Phrase) -> bool { p.bytes.is_empty() }
+
+pub fn Phrase.is_in(p: Phrase, s: [u8]) -> bool { if p.bytes.is_empty() { s.len == 0 } else { p.find(s, 0).is_some() } }
+
+pub fn Phrase.begins_in(p: Phrase, s: [u8]) -> bool { if p.bytes.is_empty() { s.len > 0 } else { p.find(s, 0).is_some() } }
+
+pub fn lower_bytes(s: [u8], mut into: std.bytes.Bytes) {
+    into.clear()
+    let plain = true
+    for b in s { if b >= 0x80 { plain = false; break } }
+    if plain { for b in s { into.push_byte(std.text.ascii_lower(b)) } } else { into.push_str(std.text.lower(std.text.from_utf8_lossy(s))) }
+}

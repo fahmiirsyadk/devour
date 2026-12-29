@@ -1,0 +1,885 @@
+namespace acore
+
+pub const QUERY_HELD: u64 = 67_108_864
+pub const QUERY_HELD_SHARED: u64 = 16_777_216
+
+pub struct QueryTooLarge { pub pipe: str }
+
+priv struct Tallied { priv n: u64 = 0, priv a: f64 = 0.0, priv b: f64 = 0.0, priv text: Vec<u8> = [], priv list: Vec<Vec<u8>> = [], priv table: Vec<KeyTable> = [], priv times: Vec<u64> = [], priv rows: Vec<QueryRow> = [] }
+
+priv struct Stage { priv pipe: QueryPipe, priv left: u64, priv key: std.bytes.Bytes, priv table: KeyTable, priv counts: Vec<u64>, priv tallies: Vec<Tallied>, priv rows: Vec<QueryRow> }
+
+pub struct QueryRun { priv filter: QueryFilter, priv stages: Vec<Stage>, priv x: QueryScratch, priv held: u64, priv seconds: f64, priv out: std.bytes.Bytes, priv rows_out: u64, priv seed: u64, priv too_large: Option<str>, priv may_hold: u64, priv most_out: u64, priv cut: bool, priv part: bool, priv kept: Vec<QueryRow>, priv find: RegexFind, priv own: QueryRow, priv spare: QueryRow }
+
+pub fn QueryRun.new(q: Query, seed: u64, may_hold: u64 = QUERY_HELD, most_out: u64 = std.u64.MAX) -> QueryRun {
+    let (stages, held): (Vec<Stage>, u64) = ([], 0)
+    for p in q.pipes {
+        let left: u64 = match p { .Limit(n) | .Offset(n) => n, _ => 0 }
+        let s = Stage { pipe: p.clone(), left, key: std.bytes.Bytes.new(), table: KeyTable.new(seed), counts: [], tallies: [], rows: [] }
+        if p is .Join { by, rows, inner, prefix, .. } {
+            held += s.gather_joined(by, rows, prefix)
+            s.pipe = .Join { by: by.clone(), sub: .None, rows: [], inner, prefix: "" }
+        }
+        stages.push(s)
+    }
+    let (from, to) = q.filter.span()
+    let seconds = if from == std.i64.MIN || to == std.i64.MAX || to < from { 0.0 } else { to.saturating_sub(from).saturating_add(1).to_f64() / NS_SECOND }
+    QueryRun { filter: q.filter.clone(), stages, x: QueryScratch.new(), held, seconds, out: std.bytes.Bytes.new(), rows_out: 0, seed, too_large: .None, may_hold, most_out, cut: false, part: false, kept: [], find: RegexFind.new(), own: QueryRow.new(), spare: QueryRow.new() }
+}
+
+priv fn Stage.gather_joined(mut s: Stage, by: Vec<Vec<u8>>, rows: Vec<QueryRow>, prefix: str) -> u64 {
+    let (groups, bytes): (Vec<Vec<QueryRow>>, u64) = ([], 0)
+    for row in rows {
+        put_key(mut s.key, row, by)
+        let (at, new) = s.table.place(s.key)
+        if new { groups.push([]) }
+        let left = QueryRow.new()
+        for i in 0..row.len() {
+            let own = false
+            for n in by { if n.view_of().eq(row.name(i)) { own = true } }
+            if !own { left.put(std.bytes.of_str("$prefix${std.text.from_utf8_lossy(row.name(i))}"), row.value(i)) }
+        }
+        bytes += left.size()
+        groups[at].push(left)
+    }
+    s.counts.push(0)
+    for g in groups { for row in g { s.rows.push(row.clone()) }; s.counts.push(s.rows.len()) }
+    bytes + s.table.size()
+}
+
+pub fn QueryRun.new_kept(q: Query, seed: u64, may_hold: u64) -> QueryRun { let r = QueryRun.new(q, seed, may_hold); r.part = true; r }
+
+pub fn QueryRun.take_kept(mut r: QueryRun) -> Vec<QueryRow> {
+    for row in r.kept { r.held -= row.size() }
+    std.mem.replace(mut r.kept, [])
+}
+
+pub fn QueryRun.keeps(r: QueryRun) -> bool { r.part }
+
+pub fn QueryRun.is_done(r: QueryRun) -> bool { r.is_full(0) }
+
+priv fn QueryRun.is_full(r: QueryRun, first: u64) -> bool {
+    if r.too_large.is_some() || r.cut { return true }
+    for i in first..r.stages.len() {
+        match r.stages[i].pipe {
+            .Limit(_) => if r.stages[i].left == 0 { return true }
+            .Sequence(_) => return true
+            _ => if gathers(r.stages[i].pipe) { return false }
+        }
+    }
+    false
+}
+
+pub fn QueryRun.rows(r: QueryRun) -> u64 { r.rows_out }
+
+pub fn QueryRun.take_out(mut r: QueryRun, mut into: std.bytes.Bytes) { into.push_bytes(r.out); r.out.clear() }
+
+pub fn QueryRun.was_cut(r: QueryRun) -> bool { r.cut }
+
+pub fn QueryRun.out_len(r: QueryRun) -> u64 { if r.part { r.held } else { r.out.len() } }
+
+priv fn copy_of(v: [u8]) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_bytes(v); b.into_vec() }
+
+priv fn name_of(p: QueryPipe) -> str {
+    match p { .Sort { .. } => "sort", .Uniq { .. } => "uniq", .Top { .. } => "top", .Names => "field_names", .Stats { .. } => "stats", .Running { total, .. } => if total { "total_stats" } else { "running_stats" }, .Facets { .. } => "facets", _ => "" }
+}
+
+priv fn renamed(row: QueryRow, pairs: Vec<(str, str)>, keep: bool, mut out: QueryRow) {
+    out.clear()
+    let found: Vec<(str, Vec<u8>)> = []
+    let gone: Vec<bool> = [false for _ in 0..row.len()]
+    for (from, to) in pairs {
+        if from.ends_with("*") {
+            let (a, b) = (from[0..from.len() - 1].clone(), to[0..to.len() - 1].clone())
+            for i in 0..row.len() {
+                let name = std.text.from_utf8_lossy(row.name(i))
+                if name.starts_with(a) { gone[i] = true; found.push(("$b${name[a.len()..name.len()]}", copy_of(row.value(i)))) }
+            }
+        } else {
+            let at = row.place(std.bytes.of_str(from))
+            if at is .Some(i) { gone[i] = true }
+            found.push((to.clone(), if at is .Some(i) { copy_of(row.value(i)) } else { [] }))
+        }
+    }
+    for i in 0..row.len() { if keep || !gone[i] { out.put(row.name(i), row.value(i)) } }
+    for (name, value) in found { out.put(std.bytes.of_str(name), value) }
+}
+
+priv fn is_among(name: [u8], all: Vec<str>) -> bool {
+    for n in all {
+        let b = std.bytes.of_str(n)
+        if b.len() > 0 && b[b.len() - 1] == '*' { if starts(name, b.view_of()[0..b.len() - 1]) { return true } } else if name.eq(b) { return true }
+    }
+    false
+}
+
+priv fn chosen(row: QueryRow, all: Vec<str>, those: bool, mut out: QueryRow) {
+    out.clear()
+    if !those { for i in 0..row.len() { if !is_among(row.name(i), all) { out.put(row.name(i), row.value(i)) } }; return }
+    for n in all {
+        let b = std.bytes.of_str(n)
+        if n.ends_with("*") { for i in 0..row.len() { if starts(row.name(i), b.view_of()[0..b.len() - 1]) { out.put(row.name(i), row.value(i)) } } } else if row.place(b) is .Some(i) { out.put(b, row.value(i)) }
+    }
+}
+
+pub fn QueryRun.fits(mut r: QueryRun, row: QueryRow) -> bool { r.filter.holds(row, mut r.x) }
+
+pub fn QueryRun.push_fit(mut r: QueryRun, row: QueryRow) { r.push_from(0, row) }
+
+pub fn QueryRun.push(mut r: QueryRun, row: QueryRow) { if r.filter.holds(row, mut r.x) { r.push_from(0, row) } }
+
+priv fn QueryRun.push_from(mut r: QueryRun, first: u64, given: QueryRow) {
+    let start = first
+    while start < r.stages.len() {
+        match r.stages[start].pipe {
+            .Keep(f) => if !f.holds(given, mut r.x) { return }
+            .Limit(_) => { if r.stages[start].left == 0 { return }; r.stages[start].left -= 1 }
+            .Offset(_) => if r.stages[start].left > 0 { r.stages[start].left -= 1; return }
+            .NoEmpty | .Union { .. } => ()
+            .Sample(n) => if !is_sampled(given, n) { return }
+            .Sequence(_) => return
+            .Sort { .. } | .Uniq { .. } | .Top { .. } | .Names | .Stats { .. } | .Running { .. } | .Facets { .. } => { r.take_in(start, given); return }
+            _ => break
+        }
+        start += 1
+    }
+    if start == r.stages.len() { r.show(given); return }
+    let (row, spare) = (std.mem.replace(mut r.own, QueryRow.new()), std.mem.replace(mut r.spare, QueryRow.new()))
+    row.copy_from(given)
+    r.push_changed(start, mut row, mut spare)
+    r.own = row
+    r.spare = spare
+}
+
+priv fn QueryRun.push_changed(mut r: QueryRun, start: u64, mut row: QueryRow, mut spare: QueryRow) {
+    let many: Vec<QueryRow> = []
+    for i in start..r.stages.len() {
+        match r.stages[i].pipe {
+            .Fields(all) => { chosen(row, all, true, mut spare); std.mem.swap(mut row, mut spare) }
+            .Delete(all) => { chosen(row, all, false, mut spare); std.mem.swap(mut row, mut spare) }
+            .Copy(pairs) => { renamed(row, pairs, true, mut spare); std.mem.swap(mut row, mut spare) }
+            .Rename(pairs) => { renamed(row, pairs, false, mut spare); std.mem.swap(mut row, mut spare) }
+            .Keep(f) => if !f.holds(row, mut r.x) { return }
+            .Limit(_) => { if r.stages[i].left == 0 { return }; r.stages[i].left -= 1 }
+            .Offset(_) => if r.stages[i].left > 0 { r.stages[i].left -= 1; return }
+            .NoEmpty | .Union { .. } => ()
+            .Sample(n) => if !is_sampled(row, n) { return }
+            .Sequence(_) => return
+            .Join { by, inner, .. } => {
+                put_key(mut r.stages[i].key, row, by)
+                let .Some(at) = r.stages[i].table.find(r.stages[i].key) else { if inner { return }; continue }
+                for k in r.stages[i].counts[at]..r.stages[i].counts[at + 1] {
+                    let one = row.clone()
+                    for j in 0..r.stages[i].rows[k].len() { let name = copy_of(r.stages[i].rows[k].name(j)); if row.get(name).len == 0 { one.put(name, copy_of(r.stages[i].rows[k].value(j))) } }
+                    many.push(one)
+                }
+            }
+            .Change { only, how } => if only.is_empty() || only[0].holds(row, mut r.x) { how.apply(mut row, mut r.find) }
+            .Unroll { only, fields } => {
+                if !only.is_empty() && !only[0].holds(row, mut r.x) { continue }
+                let (lists, most): (Vec<Vec<Vec<u8>>>, u64) = ([], 1)
+                for f in fields { let l = list_items(row.get(f)); most = std.num.max(most, l.len()); lists.push(l) }
+                for k in 0..most {
+                    let one = row.clone()
+                    for j in 0..fields.len() { let v: Vec<u8> = if k < lists[j].len() { lists[j][k].clone() } else { [] }; one.put(fields[j], v) }
+                    many.push(one)
+                }
+            }
+            .Length { name, into } => { let n = std.bytes.of_str("${row.get(name).len}"); row.put(into, n) }
+            _ => { r.take_in(i, row); return }
+        }
+        if !many.is_empty() {
+            for one in many { if r.is_done() { return }; r.push_from(i + 1, one) }
+            return
+        }
+    }
+    r.show(row)
+}
+
+priv fn QueryRun.show(mut r: QueryRun, row: QueryRow) {
+    if r.part { r.hold_rows(row.size()); r.kept.push(row.clone()); return }
+    if row.is_blank() { return }
+    if r.cut || r.out.len() >= r.most_out { r.cut = true; return }
+    row.put_json(mut r.out)
+    r.out.push_byte('\n')
+    r.rows_out += 1
+}
+
+priv fn QueryRun.hold(mut r: QueryRun, i: u64, bytes: u64) {
+    r.held += bytes
+    if r.held > r.may_hold && r.too_large.is_none() { r.too_large = .Some(name_of(r.stages[i].pipe)) }
+}
+
+priv fn QueryRun.hold_rows(mut r: QueryRun, bytes: u64) {
+    r.held += bytes
+    if r.held > r.may_hold && r.too_large.is_none() { r.too_large = .Some("the rows of one part") }
+}
+
+priv fn row_mark(row: QueryRow, seed: u64) -> u64 {
+    let (key, time, text) = (std.bytes.Bytes.new(), row.get(TIME), row.get(MSG))
+    key.push_u64_le(seed)
+    if time.len > 0 || text.len > 0 { put_key_part(mut key, time); put_key_part(mut key, text) } else { for i in 0..row.len() { put_key_part(mut key, row.name(i)); put_key_part(mut key, row.value(i)) } }
+    xxh64(key)
+}
+
+priv fn is_sampled(row: QueryRow, one_in: u64) -> bool { row_mark(row, 0) % one_in == 0 }
+
+priv fn gathers(p: QueryPipe) -> bool { match p { .Sort { .. } | .Uniq { .. } | .Top { .. } | .Names | .Stats { .. } | .Running { .. } | .Facets { .. } => true, _ => false } }
+
+priv const MOST_JOINED: u64 = 256
+
+priv fn QueryRun.split_at(r: QueryRun) -> u64 {
+    for i in 0..r.stages.len() { if gathers(r.stages[i].pipe) || match r.stages[i].pipe { .Limit(_) | .Offset(_) => true, .Join { .. } => r.stages[i].rows.len() > MOST_JOINED, _ => false } { return i } }
+    r.stages.len()
+}
+
+pub fn QueryRun.new_part(r: QueryRun) -> QueryRun {
+    let k = r.split_at()
+    let stages: Vec<Stage> = []
+    for i in 0..k { stages.push(if r.stages[i].pipe is .Join { .. } { r.stages[i].clone() } else { empty_stage(r.stages[i].pipe, r.seed) }) }
+    if k < r.stages.len() && gathers(r.stages[k].pipe) { stages.push(empty_stage(r.stages[k].pipe, r.seed)) }
+    QueryRun { filter: r.filter.clone(), stages, x: QueryScratch.new(), held: 0, seconds: r.seconds, out: std.bytes.Bytes.new(), rows_out: 0, seed: r.seed, too_large: .None, may_hold: r.may_hold, most_out: std.u64.MAX, cut: false, part: true, kept: [], find: RegexFind.new(), own: QueryRow.new(), spare: QueryRow.new() }
+}
+
+priv fn empty_stage(p: QueryPipe, seed: u64) -> Stage { Stage { pipe: p.clone(), left: 0, key: std.bytes.Bytes.new(), table: KeyTable.new(seed), counts: [], tallies: [], rows: [] } }
+
+pub fn QueryRun.absorb(mut r: QueryRun, part: QueryRun) {
+    if part.too_large is .Some(why) { if r.too_large.is_none() { r.too_large = .Some(why.clone()) }; return }
+    let k = r.split_at()
+    if k == r.stages.len() || !gathers(r.stages[k].pipe) {
+        for row in part.kept { if r.is_done() { return }; r.push_from(k, row) }
+        return
+    }
+    let (before, from) = (r.stages[k].table.size(), part.stages[k].clone())
+    if from.pipe is .Sort { .. } || from.pipe is .Running { .. } { for row in from.rows { r.take_in(k, row) }; return }
+    if from.pipe is .Facets { most, .. } {
+        r.stages[k].left += from.left
+        let more = 0u64
+        for i in 0..from.table.len() {
+            let (at, new) = r.stages[k].table.place(from.table.key(i))
+            if new { r.stages[k].tallies.push(Tallied {}) }
+            if from.tallies[i].n > 0 { more += 64; r.stages[k].tallies[at] = Tallied { n: 1 }; continue }
+            if from.tallies[i].table.is_empty() { continue }
+            for j in 0..from.tallies[i].table[0].len() { more += r.stages[k].tallies[at].facet(from.tallies[i].table[0].key(j), from.tallies[i].times[j], most, r.seed) }
+        }
+        r.hold(k, more)
+        return
+    }
+    let more = 0u64
+    let width = if from.pipe is .Stats { all, .. } { all.len() } else { 0 }
+    for i in 0..from.table.len() {
+        let (at, new) = r.stages[k].table.place(from.table.key(i))
+        if width == 0 {
+            if new { r.stages[k].counts.push(0) }
+            r.stages[k].counts[at] += from.counts[i]
+            continue
+        }
+        if new { for _ in 0..width { r.stages[k].tallies.push(Tallied {}) }; more += width * 128 }
+        if from.pipe is .Stats { all, .. } { for f in 0..width { more += r.stages[k].tallies[at * width + f].join(from.tallies[i * width + f], all[f], r.seed) } }
+    }
+    r.hold(k, more + r.stages[k].table.size() - before)
+}
+
+priv fn Tallied.facet(mut t: Tallied, v: [u8], times: u64, most: u64, seed: u64) -> u64 {
+    if t.n > 0 || v.len == 0 { return 0 }
+    let more = t.seen(v, times, seed)
+    if t.times.len() > most { t.table = []; t.times = []; t.n = 1 }
+    more
+}
+
+priv fn Tallied.join(mut t: Tallied, o: Tallied, s: QueryStat, seed: u64) -> u64 {
+    match s.kind {
+        .RowAny => { if t.list.is_empty() { t.list = o.list.clone(); return o.size() }; 0 }
+        .FieldMin | .FieldMax | .RowMin | .RowMax => { if !o.text.is_empty() && t.is_better(s, o.text) { t.text = o.text.clone(); t.list = o.list.clone(); return o.size() }; 0 }
+        .JsonValues => {
+            let more = 0u64
+            for i in 0..o.list.len() {
+                if s.order.is_empty() && s.limit > 0 && t.list.len() >= s.limit { break }
+                more += o.list[i].len() + 32
+                t.list.push(o.list[i].clone())
+                if !s.order.is_empty() { more += o.rows[i].size(); t.rows.push(o.rows[i].clone()) }
+            }
+            t.keep_first(s, false)
+            more
+        }
+        .Min | .Max => { if o.n > 0 { return t.value(s, o.text, seed) }; 0 }
+        .Any => { if t.text.is_empty() { t.text = o.text.clone() }; 0 }
+        .Median | .Quantile | .Histogram => {
+            let more = 0u64
+            if !o.table.is_empty() { for i in 0..o.table[0].len() { more += t.seen(o.table[0].key(i), o.times[i], seed) } }
+            more
+        }
+        .Values => {
+            let more = 0u64
+            for v in o.list { if s.limit > 0 && t.list.len() >= s.limit { break }; more += v.len() + 32; t.list.push(v.clone()) }
+            more
+        }
+        .CountUniq | .UniqValues => {
+            if o.table.is_empty() { return 0 }
+            if t.table.is_empty() { t.table.push(KeyTable.new(seed)) }
+            let before = t.table[0].size()
+            for i in 0..o.table[0].len() { if s.kind == .CountUniq && s.limit > 0 && t.table[0].len() >= s.limit { break }; let _ = t.table[0].place(o.table[0].key(i)) }
+            t.table[0].size() - before
+        }
+        .Stddev => {
+            if o.n == 0 { return 0 }
+            let (a, b) = (t.n.to_f64(), o.n.to_f64())
+            let gap = o.a - t.a
+            t.b += o.b + gap * gap * a * b / (a + b)
+            t.a += gap * b / (a + b)
+            t.n += o.n
+            0
+        }
+        _ => { t.n += o.n; t.a += o.a; 0 }
+    }
+}
+
+priv fn Tallied.size(t: Tallied) -> u64 { let n = t.text.len(); for v in t.list { n += v.len() + 32 }; n }
+
+priv fn Tallied.is_better(t: Tallied, s: QueryStat, v: [u8]) -> bool { t.text.is_empty() || (if s.kind == .FieldMin || s.kind == .RowMin { is_before(v, t.text) } else { is_before(t.text, v) }) }
+
+priv fn Tallied.keep_first(mut t: Tallied, s: QueryStat, whole: bool) {
+    if s.order.is_empty() || (!whole && (s.limit == 0 || t.list.len() < s.limit.saturating_mul(2).saturating_add(64))) { return }
+    let order: Vec<u64> = [i for i in 0..t.list.len()]
+    order.sort_by { a, b => row_order(t.rows[a], t.rows[b], s.order, false) }
+    if s.limit > 0 && order.len() > s.limit { order.truncate(s.limit) }
+    let (list, rows): (Vec<Vec<u8>>, Vec<QueryRow>) = ([t.list[i].clone() for i in order], [t.rows[i].clone() for i in order])
+    t.list = list
+    t.rows = rows
+    if s.limit > 0 && t.list.len() == s.limit { t.n = 1 }
+}
+
+priv fn json_of(row: QueryRow, s: QueryStat) -> Vec<u8> {
+    let (some, order): (QueryRow, Vec<u64>) = (QueryRow.new(), [i for i in 0..row.len()])
+    order.sort_by { a, b => std.bytes.cmp(row.name(a), row.name(b)) }
+    for i in order { if s.takes(row.name(i)) { some.append(row.name(i), row.value(i)) } }
+    if some.is_blank() { return [] }
+    let out = std.bytes.Bytes.new()
+    some.put_json(mut out)
+    out.into_vec()
+}
+
+fn QueryStat.takes(s: QueryStat, name: [u8]) -> bool {
+    for i in 0..s.fields.len() { if if s.many[i] { starts(name, s.fields[i]) } else { s.fields[i].view_of().eq(name) } { return true } }
+    false
+}
+
+priv fn put_key(mut key: std.bytes.Bytes, row: QueryRow, by: Vec<Vec<u8>>) {
+    key.clear()
+    for n in by { put_key_part(mut key, row.get(n)) }
+}
+
+priv fn row_order(a: QueryRow, b: QueryRow, by: Vec<SortKey>, down: bool) -> Ordering {
+    for k in by {
+        let (x, y) = (a.get(k.name), b.get(k.name))
+        if x.eq(y) { continue }
+        let turned = down != k.down
+        if is_before(x, y) { return if turned { .Greater } else { .Less } }
+        if is_before(y, x) { return if turned { .Less } else { .Greater } }
+    }
+    .Equal
+}
+
+priv fn QueryRun.take_in(mut r: QueryRun, i: u64, row: QueryRow) {
+    let before = r.stages[i].table.size()
+    match r.stages[i].pipe {
+        .Running { .. } => { r.hold(i, row.size()); r.stages[i].rows.push(row.clone()) }
+        .Facets { most, longest, .. } => {
+            r.stages[i].left += 1
+            let more = 0u64
+            for k in 0..row.len() {
+                let v = row.value(k)
+                if v.len == 0 { continue }
+                let known = k < r.stages[i].counts.len() && r.stages[i].table.key(r.stages[i].counts[k]).eq(row.name(k))
+                let (at, new) = if known { (r.stages[i].counts[k], false) } else { r.stages[i].table.place(row.name(k)) }
+                if new { r.stages[i].tallies.push(Tallied {}); more += 128 }
+                if !known { while r.stages[i].counts.len() <= k { r.stages[i].counts.push(0) }; r.stages[i].counts[k] = at }
+                if v.len > longest { r.stages[i].tallies[at] = Tallied { n: 1 }; continue }
+                more += r.stages[i].tallies[at].facet(v, 1, most, r.seed)
+            }
+            r.hold(i, more)
+        }
+        .Sort { by, down, offset, limit, apart, .. } => {
+            let bounded = limit > 0 && apart.is_empty()
+            let most = offset.saturating_add(limit)
+            if bounded && r.stages[i].left > 0 && r.stages[i].rows.len() >= most && !(row_order(row, r.stages[i].rows[most - 1], by, down) is .Less) { return }
+            r.hold(i, row.size())
+            r.stages[i].rows.push(row.clone())
+            if bounded {
+                if r.stages[i].rows.len() >= most.saturating_mul(2).saturating_add(64) {
+                    r.stages[i].rows.sort_by { a, b => row_order(a, b, by, down) }
+                    for k in most..r.stages[i].rows.len() { r.held -= r.stages[i].rows[k].size() }
+                    r.stages[i].rows.truncate(most)
+                    r.stages[i].left = 1
+                }
+            }
+        }
+        .Uniq { by, .. } | .Top { by, .. } => {
+            put_key(mut r.stages[i].key, row, by)
+            let (at, new) = r.stages[i].table.place(r.stages[i].key)
+            if new { r.stages[i].counts.push(0) }
+            r.stages[i].counts[at] += 1
+            r.hold(i, r.stages[i].table.size() - before)
+        }
+        .Names => {
+            for k in 0..row.len() {
+                if row.value(k).len == 0 { continue }
+                let (at, new) = r.stages[i].table.place(row.name(k))
+                if new { r.stages[i].counts.push(0) }
+                r.stages[i].counts[at] += 1
+            }
+            r.hold(i, r.stages[i].table.size() - before)
+        }
+        .Stats { by, all } => {
+            r.stages[i].key.clear()
+            for b in by { put_bucket(mut r.stages[i].key, row.get(b.name), b) }
+            let (at, new) = r.stages[i].table.place(r.stages[i].key)
+            if new { for _ in all { r.stages[i].tallies.push(Tallied {}) } }
+            let more = r.stages[i].table.size() - before + (if new { all.len() * 128 } else { 0 })
+            for k in 0..all.len() {
+                if !all[k].only.is_empty() && !all[k].only[0].holds(row, mut r.x) { continue }
+                more += r.stages[i].tallies[at * all.len() + k].add(all[k], row, r.seed)
+            }
+            r.hold(i, more)
+        }
+        _ => ()
+    }
+}
+
+priv fn put_bucket(mut key: std.bytes.Bytes, v: [u8], b: Bucket) {
+    let .Some(size) = b.size else { put_key_part(mut key, v); return }
+    if v.len == 0 || !(is_digit(v[0]) || v[0] == '-') { put_key_part(mut key, v); return }
+    let out = std.bytes.Bytes.new()
+    let whole_size = std.num.max(size.to_i64(), 1)
+    if whole_in(v) is .Some(n) { out.push_i64(floor_to(n, whole_size, b.shift.to_i64())) }
+    else if parse_real(v) is .Some(n) {
+        let p10 = 1.0
+        while (size * p10).floor() != size * p10 && p10 < 1e12 { p10 *= 10.0 }
+        let scaled = ((n + b.shift) * p10).floor().to_i64()
+        out.push_str(real_text((scaled - scaled % (size * p10).to_i64()).to_f64() / p10 - b.shift))
+    }
+    else if exact_time(v) is .Some(t) {
+        let shift = b.shift.to_i64() + (if b.word == "week" { 3 * DAY_NS } else { 0 })
+        if b.word == "month" || b.word == "year" {
+            let days = floor_to(t + shift, DAY_NS, 0) / DAY_NS
+            let (y, m, _) = date_of(days)
+            put_time(mut out, days_from(y, if b.word == "year" { 1 } else { m }, 1) * DAY_NS - shift)
+        } else { put_time(mut out, floor_to(t, whole_size, shift)) }
+    }
+    else if parse_ipv4(v) is .Some(ip) { out.push_str(ipv4_text(floor_to(ip.to_i64(), whole_size, b.shift.to_i64()).to_u32())) }
+    else { out.push_bytes(v) }
+    put_key_part(mut key, out)
+}
+
+priv fn floor_to(n: i64, size: i64, shift: i64) -> i64 { let m = n + shift; m - (((m % size) + size) % size) - shift }
+
+priv fn Tallied.number(mut t: Tallied, s: QueryStat, v: [u8], times: u64) {
+    let .Some(n) = query_number(v) else { return }
+    t.n += times
+    let w = times.to_f64()
+    match s.kind {
+        .Stddev => { let mean = t.a + (n - t.a) * w / t.n.to_f64(); t.b += w * (n - t.a) * (n - mean); t.a = mean }
+        _ => t.a += n * w
+    }
+}
+
+priv fn Tallied.seen(mut t: Tallied, v: [u8], times: u64, seed: u64) -> u64 {
+    if t.table.is_empty() { t.table.push(KeyTable.new(seed)) }
+    let before = t.table[0].size()
+    let (at, new) = t.table[0].place(v)
+    if new { t.times.push(0) }
+    t.times[at] += times
+    t.table[0].size() - before + (if new { 8 } else { 0 })
+}
+
+priv fn Tallied.value(mut t: Tallied, s: QueryStat, v: [u8], seed: u64, times: u64 = 1) -> u64 {
+    match s.kind {
+        .Sum | .Avg | .Stddev | .RateSum => { t.number(s, v, times); 0 }
+        .SumLen => { t.n += v.len * times; 0 }
+        .Min | .Max => {
+            if t.n == 0 || (if s.kind == .Min { is_before(v, t.text) } else { is_before(t.text, v) }) { t.text = copy_of(v) }
+            t.n = 1
+            0
+        }
+        .Any => { if t.text.is_empty() { t.text = copy_of(v) }; v.len }
+        .Median | .Quantile => t.seen(v, times, seed)
+        .Histogram => { let .Some(n) = query_number(v) else { return 0 }; let .Some(k) = histogram_place(n) else { return 0 }; t.seen([(k >> 8).to_u8(), (k & 255).to_u8()], times, seed) }
+        .Values => {
+            if v.len == 0 || (s.limit > 0 && t.list.len() >= s.limit) { return 0 }
+            t.list.push(copy_of(v))
+            v.len + 32
+        }
+        .UniqValues => {
+            if v.len == 0 { return 0 }
+            if t.table.is_empty() { t.table.push(KeyTable.new(seed)) }
+            let before = t.table[0].size()
+            let _ = t.table[0].place(v)
+            t.table[0].size() - before
+        }
+        _ => 0
+    }
+}
+
+priv fn Tallied.add(mut t: Tallied, s: QueryStat, row: QueryRow, seed: u64, times: u64 = 1) -> u64 {
+    match s.kind {
+        .Rate => { t.n += times; return 0 }
+        .RowAny => { if !t.list.is_empty() { return 0 }; let v = json_of(row, s); if v.is_empty() { return 0 }; t.list.push(v); return t.size() }
+        .FieldMin | .FieldMax | .RowMin | .RowMax => {
+            let v = row.get(s.source)
+            if v.len == 0 || !t.is_better(s, v) { return 0 }
+            t.text = copy_of(v)
+            let one: Vec<u8> = if s.is_field() { copy_of(row.get(s.fields[0])) } else { json_of(row, s) }
+            t.list = [one]
+            return t.size()
+        }
+        .JsonValues => {
+            if s.order.is_empty() && s.limit > 0 && t.list.len() >= s.limit { return 0 }
+            if t.n > 0 && !(row_order(row, t.rows[s.limit - 1], s.order, false) is .Less) { return 0 }
+            let v = json_of(row, s)
+            if v.is_empty() { v = std.bytes.of_str("{}") }
+            let more = v.len() + 32
+            t.list.push(v)
+            if !s.order.is_empty() {
+                let key = QueryRow.new()
+                for k in s.order { key.put(k.name, row.get(k.name)) }
+                more += key.size()
+                t.rows.push(key)
+                t.keep_first(s, false)
+            }
+            return more
+        }
+        _ => ()
+    }
+    if s.kind == .Count || s.kind == .CountEmpty {
+        let any = s.many[0] && s.fields[0].is_empty() && s.kind == .Count
+        if !any { for i in 0..s.fields.len() { if s.many[i] { for k in 0..row.len() { if starts(row.name(k), s.fields[i]) && row.value(k).len > 0 { any = true; break } } } else if row.get(s.fields[i]).len > 0 { any = true }; if any { break } } }
+        if any == (s.kind == .Count) { t.n += times }
+        return 0
+    }
+    if s.kind == .CountUniq {
+        let (key, some) = (std.bytes.Bytes.new(), false)
+        for f in s.fields { let v = row.get(f); if v.len > 0 { some = true }; put_key_part(mut key, v) }
+        if !some { return 0 }
+        if t.table.is_empty() { t.table.push(KeyTable.new(seed)) }
+        if s.limit > 0 && t.table[0].len() >= s.limit { return 0 }
+        let before = t.table[0].size()
+        let _ = t.table[0].place(key)
+        return t.table[0].size() - before
+    }
+    let more = 0u64
+    for i in 0..s.fields.len() {
+        if !s.many[i] { more += t.value(s, row.get(s.fields[i]), seed, times); continue }
+        for k in 0..row.len() { if starts(row.name(k), s.fields[i]) { more += t.value(s, row.value(k), seed, times) } }
+    }
+    more
+}
+
+priv fn json_texts(all: Vec<Vec<u8>>, limit: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..all.len() {
+        if limit > 0 && i == limit { break }
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, std.text.from_utf8_lossy(all[i]))
+    }
+    out.push_byte(']')
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn value_order(a: [u8], b: [u8]) -> Ordering { if is_before(a, b) { .Less } else if is_before(b, a) { .Greater } else { .Equal } }
+
+priv const HISTOGRAM_BUCKETS: u64 = 486
+
+fn histogram_place(v: f64) -> Option<u64> {
+    if v.is_nan() || v < 0.0 { return .None }
+    if v == 0.0 { return .Some(0) }
+    let at = (v.log10() + 9.0) * 18.0
+    if at < 0.0 { return .Some(0) }
+    if at >= HISTOGRAM_BUCKETS.to_f64() { return .Some(HISTOGRAM_BUCKETS + 1) }
+    let k = at.to_u64()
+    if k > 0 && k.to_f64() == at { k -= 1 }
+    .Some(k + 1)
+}
+
+priv fn edge_text(k: u64) -> str {
+    let (e, x) = ((k / 18).to_i64() - 9, 10.0f64.pow((k % 18).to_f64() / 18.0))
+    let n = (x * 1_000.0 + 0.5).floor().to_u64()
+    let part = "${n % 1_000}"
+    while part.len() < 3 { part = "0$part" }
+    "${n / 1_000}.${part}e${if e < 0 { "-" } else { "+" }}${if e.abs() < 10 { "0" } else { "" }}${e.abs()}"
+}
+
+fn histogram_range(k: u64) -> str { if k == 0 { "0...${edge_text(0)}" } else if k > HISTOGRAM_BUCKETS { "${edge_text(HISTOGRAM_BUCKETS)}...+Inf" } else { "${edge_text(k - 1)}...${edge_text(k)}" } }
+
+priv fn Tallied.done(given: Tallied, s: QueryStat, seconds: f64) -> str {
+    let (t, none) = (given.clone(), std.f64.NAN)
+    match s.kind {
+        .First | .Last => ""
+        .FieldMin | .FieldMax => if t.list.is_empty() { "" } else { std.text.from_utf8_lossy(t.list[0]) }
+        .RowAny | .RowMin | .RowMax => if t.list.is_empty() || t.list[0].is_empty() { "{}" } else { std.text.from_utf8_lossy(t.list[0]) }
+        .JsonValues => {
+            t.keep_first(s, true)
+            let out = std.bytes.Bytes.new()
+            out.push_byte('[')
+            for i in 0..t.list.len() { if s.limit > 0 && i == s.limit { break }; if i > 0 { out.push_byte(',') }; out.push_bytes(t.list[i]) }
+            out.push_byte(']')
+            std.text.from_utf8_lossy(out)
+        }
+        .Histogram => {
+            let all: Vec<(str, u64)> = []
+            if !t.table.is_empty() { for i in 0..t.times.len() { let k = t.table[0].key(i); all.push((histogram_range((k[0].to_u64() << 8) | k[1].to_u64()), t.times[i])) } }
+            all.sort_by { a, b => if is_before_naturally(std.bytes.of_str(a.0), std.bytes.of_str(b.0)) { .Less } else { .Greater } }
+            let out = "["
+            for i in 0..all.len() { if i > 0 { out.push(",") }; out.push("{\"vmrange\":\"${all[i].0}\",\"hits\":${all[i].1}}") }
+            out.push("]")
+            out
+        }
+        .Count | .CountEmpty | .SumLen => "${t.n}"
+        .CountUniq => "${if t.table.is_empty() { 0 } else { t.table[0].len() }}"
+        .Sum => real_text(if t.n == 0 { none } else { t.a })
+        .Avg => real_text(if t.n == 0 { none } else { t.a / t.n.to_f64() })
+        .Stddev => real_text(if t.n == 0 { none } else { (t.b / t.n.to_f64()).sqrt() })
+        .Rate => real_text(if seconds > 0.0 { t.n.to_f64() / seconds } else { t.n.to_f64() })
+        .RateSum => real_text(if t.n == 0 { none } else if seconds > 0.0 { t.a / seconds } else { t.a })
+        .Min | .Max | .Any => std.text.from_utf8_lossy(t.text)
+        .Median | .Quantile => {
+            if t.table.is_empty() { return "" }
+            let (order, rows): (Vec<u64>, u64) = ([], 0)
+            for i in 0..t.times.len() { order.push(i); rows += t.times[i] }
+            order.sort_by { a, b => value_order(t.table[0].key(a), t.table[0].key(b)) }
+            let left = std.num.min((s.phi * rows.to_f64()).to_u64(), rows - 1)
+            for i in order { if left < t.times[i] { return std.text.from_utf8_lossy(t.table[0].key(i)) }; left -= t.times[i] }
+            ""
+        }
+        .Values => json_texts(t.list, s.limit)
+        .UniqValues => {
+            let all: Vec<Vec<u8>> = []
+            if !t.table.is_empty() { for i in 0..t.table[0].len() { all.push(copy_of(t.table[0].key(i))) } }
+            all.sort_by { a, b => value_order(a, b) }
+            json_texts(all, s.limit)
+        }
+    }
+}
+
+pub fn QueryRun.finish(mut r: QueryRun) fails { QueryTooLarge } {
+    for i in 0..r.stages.len() {
+        if r.too_large is .Some(pipe) { fail QueryTooLarge { pipe: pipe.clone() } }
+        let s = std.mem.replace(mut r.stages[i], Stage { pipe: r.stages[i].pipe.clone(), left: r.stages[i].left, key: std.bytes.Bytes.new(), table: KeyTable.new(r.seed), counts: [], tallies: [], rows: [] })
+        match s.pipe {
+            .Sort { by, down, offset, limit, rank, apart } => {
+                s.rows.sort_by { a, b => row_order(a, b, by, down) }
+                let (groups, seen, key) = (KeyTable.new(r.seed), Vec.new<u64>(), std.bytes.Bytes.new())
+                for row in s.rows {
+                    put_key(mut key, row, apart)
+                    let (at, new) = groups.place(key)
+                    if new { seen.push(0) }
+                    seen[at] += 1
+                    if seen[at] <= offset || (limit > 0 && seen[at] - offset > limit) { continue }
+                    let one = row.clone()
+                    if !rank.is_empty() { one.put(rank, std.bytes.of_str("${seen[at]}")) }
+                    r.push_from(i + 1, one)
+                }
+            }
+            .Running { total, by, all } => r.finish_running(i, s.rows, total, by, all)
+            .Union { rows, .. } => for row in rows { if r.is_full(i + 1) { break }; r.push_from(i + 1, row) }
+            .Sequence(n) => for k in 0..n {
+                if r.is_full(i + 1) { break }
+                let row = QueryRow.new()
+                row.put(MSG, std.bytes.of_str("$k"))
+                r.push_from(i + 1, row)
+            }
+            .Facets { limit, every, .. } => {
+                let names: Vec<u64> = [k for k in 0..s.table.len()]
+                names.sort_by { a, b => std.bytes.cmp(s.table.key(a), s.table.key(b)) }
+                for k in names {
+                    let t = s.tallies[k].clone()
+                    if t.n > 0 || t.times.is_empty() || (t.times.len() == 1 && t.times[0] == s.left && !every) { continue }
+                    let order: Vec<u64> = [j for j in 0..t.times.len()]
+                    order.sort_by { a, b => if t.times[a] != t.times[b] { if t.times[a] > t.times[b] { .Less } else { .Greater } } else { std.bytes.cmp(t.table[0].key(a), t.table[0].key(b)) } }
+                    for j in 0..std.num.min(limit, order.len()) {
+                        let row = QueryRow.new()
+                        row.put(b"field_name", s.table.key(k))
+                        row.put(b"field_value", t.table[0].key(order[j]))
+                        row.put(b"hits", std.bytes.of_str("${t.times[order[j]]}"))
+                        r.push_from(i + 1, row)
+                    }
+                }
+            }
+            .Uniq { by, hits, limit } => {
+                let cut = limit > 0 && s.counts.len() > limit
+                for k in 0..s.counts.len() {
+                    if cut && k == limit { break }
+                    let row = keyed_row(s.table.key(k), by)
+                    if !hits.is_empty() { row.put(hits, std.bytes.of_str(if cut { "0" } else { "${s.counts[k]}" })) }
+                    r.push_from(i + 1, row)
+                }
+            }
+            .Top { by, hits, rank, limit } => {
+                let order: Vec<(u64, u64)> = [(s.counts[k], k) for k in 0..s.counts.len()]
+                order.sort_by { a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else { let skip: u64 = if by.len() == 1 { 4 } else { 0 }; std.bytes.cmp(copy_of(s.table.key(a.1)).view_of()[skip..s.table.key(a.1).len], copy_of(s.table.key(b.1)).view_of()[skip..s.table.key(b.1).len]) } }
+                for n in 0..std.num.min(limit, order.len()) {
+                    let row = keyed_row(s.table.key(order[n].1), by)
+                    row.put(hits, std.bytes.of_str("${order[n].0}"))
+                    if !rank.is_empty() { row.put(rank, std.bytes.of_str("${n + 1}")) }
+                    r.push_from(i + 1, row)
+                }
+            }
+            .Names => {
+                for k in 0..s.counts.len() {
+                    let row = QueryRow.new()
+                    row.put(b"name", s.table.key(k))
+                    row.put(b"hits", std.bytes.of_str("${s.counts[k]}"))
+                    r.push_from(i + 1, row)
+                }
+            }
+            .Stats { by, all } => {
+                if by.is_empty() && s.tallies.is_empty() { let _ = s.table.place(b""); for _ in all { s.tallies.push(Tallied {}) } }
+                let names = [b.name.clone() for b in by]
+                let seconds = r.seconds
+                for b in by { if b.size is .Some(n) && std.text.from_utf8_lossy(b.name) == "_time" && b.word != "month" && b.word != "year" { seconds = n / NS_SECOND } }
+                for g in 0..s.table.len() {
+                    let row = keyed_row(s.table.key(g), names)
+                    for k in 0..all.len() { row.put(all[k].into, std.bytes.of_str(s.tallies[g * all.len() + k].done(all[k], seconds))) }
+                    r.push_from(i + 1, row)
+                }
+            }
+            _ => ()
+        }
+    }
+    if r.too_large is .Some(pipe) { fail QueryTooLarge { pipe: pipe.clone() } }
+}
+
+priv struct Flow { priv n: u64 = 0, priv sum: f64 = 0.0, priv some: bool = false, priv text: Vec<u8> = [], priv last: Vec<Vec<u8>> = [] }
+
+priv fn Flow.add(mut f: Flow, s: QueryStat, row: QueryRow) {
+    if s.kind == .First || s.kind == .Last {
+        let v = copy_of(row.get(s.fields[0]))
+        if s.kind == .First { if f.n == s.limit { f.text = v } } else if f.last.len() <= s.limit { f.last.push(v) } else { f.last[f.n % (s.limit + 1)] = v }
+        f.n += 1
+        return
+    }
+    let (alone, any) = (s.fields.len() == 1 && !s.many[0], false)
+    for i in 0..(if alone { 1u64 } else { row.len() }) {
+        if !alone && !s.takes(row.name(i)) { continue }
+        let v = if alone { row.get(s.fields[0]) } else { row.value(i) }
+        match s.kind {
+            .Count => if v.len > 0 { any = true }
+            .Sum => if parse_real(v) is .Some(x) { f.sum += x; f.some = true }
+            _ => if !f.some || (if s.kind == .Min { is_before(v, f.text) } else { is_before(f.text, v) }) { f.text = copy_of(v); f.some = true }
+        }
+    }
+    if any { f.n += 1 }
+}
+
+priv fn Flow.value(f: Flow, s: QueryStat) -> Vec<u8> {
+    match s.kind {
+        .Count => std.bytes.of_str("${f.n}")
+        .Sum => std.bytes.of_str(real_text(if f.some { f.sum } else { std.f64.NAN }))
+        .Last => if f.n <= s.limit { [] } else { f.last[(f.n - 1 - s.limit) % (s.limit + 1)].clone() }
+        _ => f.text.clone()
+    }
+}
+
+priv fn part_order(a: [u8], b: [u8]) -> Ordering { if a.len != b.len { if a.len < b.len { .Less } else { .Greater } } else { std.bytes.cmp(a, b) } }
+
+priv fn QueryRun.finish_running(mut r: QueryRun, i: u64, rows: Vec<QueryRow>, total: bool, by: Vec<Vec<u8>>, all: Vec<QueryStat>) {
+    let order: Vec<u64> = [k for k in 0..rows.len()]
+    order.sort_by { a, b => {
+        for n in by { let o = part_order(rows[a].get(n), rows[b].get(n)); if !(o is .Equal) { return o } }
+        std.bytes.cmp(rows[a].get(TIME), rows[b].get(TIME))
+    } }
+    let from = 0u64
+    while from < order.len() {
+        let to = from + 1
+        while to < order.len() {
+            let same = true
+            for n in by { if !rows[order[to]].get(n).eq(rows[order[from]].get(n)) { same = false } }
+            if !same { break }
+            to += 1
+        }
+        let flows: Vec<Flow> = [Flow {} for _ in all]
+        if total { for k in from..to { for j in 0..all.len() { flows[j].add(all[j], rows[order[k]]) } } }
+        for k in from..to {
+            if r.is_full(i + 1) { return }
+            let one = rows[order[k]].clone()
+            for j in 0..all.len() { if !total { flows[j].add(all[j], rows[order[k]]) }; one.put(all[j].into, flows[j].value(all[j])) }
+            r.push_from(i + 1, one)
+        }
+        from = to
+    }
+}
+
+priv fn keyed_row(key: [u8], by: Vec<Vec<u8>>) -> QueryRow {
+    let (row, parts) = (QueryRow.new(), key_parts(key))
+    for i in 0..by.len() { row.put(by[i], key[parts[i].0..parts[i].1]) }
+    row
+}
+
+pub fn QueryRun.push_group(mut r: QueryRun, row: QueryRow, times: u64, measure: Option<([u8], Sum)>, first: bool) {
+    let i = 0u64
+    while i < r.stages.len() && r.stages[i].pipe is .Keep(_) { i += 1 }
+    let before = r.stages[i].table.size()
+    match r.stages[i].pipe {
+        .Uniq { by, .. } | .Top { by, .. } => {
+            put_key(mut r.stages[i].key, row, by)
+            let (at, new) = r.stages[i].table.place(r.stages[i].key)
+            if new { r.stages[i].counts.push(0) }
+            r.stages[i].counts[at] += times
+            r.hold(i, r.stages[i].table.size() - before)
+        }
+        .Stats { by, all } => {
+            r.stages[i].key.clear()
+            for b in by { put_bucket(mut r.stages[i].key, row.get(b.name), b) }
+            let (at, new) = r.stages[i].table.place(r.stages[i].key)
+            if new { for _ in all { r.stages[i].tallies.push(Tallied {}) } }
+            let more = r.stages[i].table.size() - before + (if new { all.len() * 128 } else { 0 })
+            for k in 0..all.len() {
+                if !all[k].only.is_empty() && !all[k].only[0].holds(row, mut r.x) { continue }
+                let own = at * all.len() + k
+                if !all[k].is_measure() { if first { more += r.stages[i].tallies[own].add(all[k], row, r.seed, times) }; continue }
+                for f in all[k].fields {
+                    if measure is .Some((name, sum)) && f.view_of().eq(name) { r.stages[i].tallies[own].add_sum(all[k], sum, times, r.seed) }
+                    else if first && row.place(f).is_some() { more += r.stages[i].tallies[own].value(all[k], row.get(f), r.seed, times) }
+                }
+            }
+            r.hold(i, more)
+        }
+        _ => ()
+    }
+}
+
+fn QueryStat.is_measure(s: QueryStat) -> bool { match s.kind { .Sum | .Avg | .Min | .Max | .RateSum => true, _ => false } }
+
+priv fn Tallied.add_sum(mut t: Tallied, s: QueryStat, sum: Sum, times: u64, seed: u64) {
+    match s.kind {
+        .Min | .Max => {
+            if sum.numbers() < times { let _ = t.value(s, b"", seed) }
+            let edge = if s.kind == .Min { sum.least() } else { sum.most() }
+            if edge is .Some(n) && n.whole() is .Some(w) { let _ = t.value(s, std.bytes.of_str("$w"), seed) }
+        }
+        _ => { t.n += sum.numbers(); t.a += sum.total().real() }
+    }
+}
+
+pub fn QueryRun.time_floor(r: QueryRun) -> Option<i64> {
+    let k = 0u64
+    while k < r.stages.len() {
+        match r.stages[k].pipe {
+            .Keep(_) | .NoEmpty | .Fields(_) => ()
+            .Change { how, .. } => if how.may_write(TIME) { return .None }
+            .Length { into, .. } => if into.view_of().eq(TIME) { return .None }
+            _ => break
+        }
+        k += 1
+    }
+    if k == r.stages.len() { return .None }
+    if r.stages[k].pipe is .Sort { by, down, offset, limit, apart, .. } && by.len() == 1 && by[0].name.view_of().eq(TIME) && down != by[0].down && limit > 0 && apart.is_empty() {
+        let most = offset.saturating_add(limit)
+        if r.stages[k].rows.len() < most { return .None }
+        let times: Vec<i64> = []
+        for row in r.stages[k].rows { times.push(exact_time(row.get(TIME))?) }
+        times.sort()
+        return .Some(times[times.len() - most])
+    }
+    .None
+}

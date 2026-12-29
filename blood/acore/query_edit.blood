@@ -1,0 +1,740 @@
+namespace acore
+
+pub struct Piece { priv before: Vec<u8>, priv field: Vec<u8>, priv how: str }
+
+pub enum MathOp { Power, Times, Over, Rest, Plus, Minus, And, Xor, Or, Default, Abs, Exp, Ln, Max, Min, Round, Ceil, Floor, Negative }
+
+pub enum MathPart { Number(f64), Random(u64), Field(Vec<u8>), Call { op: MathOp, of: Vec<MathPart> } }
+
+pub struct Keeping { priv old: bool, priv filled: bool }
+
+pub enum Edit {
+    Extract { by: Vec<Piece>, from: Vec<u8>, keep: Keeping }, Matches { by: Regex, from: Vec<u8>, keep: Keeping }, Format { by: Vec<Piece>, into: Vec<u8>, keep: Keeping },
+    Math(Vec<(MathPart, Vec<u8>)>), Replace { old: Vec<u8>, new: Vec<u8>, at: Vec<u8>, limit: u64 }, ReplaceLike { by: Regex, new: Vec<u8>, at: Vec<u8>, limit: u64 },
+    Json { from: Vec<u8>, fields: Vec<str>, whole: Vec<str>, prefix: str, keep: Keeping }, Logfmt { from: Vec<u8>, fields: Vec<str>, prefix: str, keep: Keeping },
+    Words { from: Vec<u8>, into: Vec<u8>, once: bool }, Split { by: Vec<u8>, from: Vec<u8>, into: Vec<u8> }, Collapse { at: Vec<u8>, pretty: bool }, Decolor(Vec<u8>),
+    Coalesce { from: Vec<str>, other: Vec<u8>, into: Vec<u8> }, Hash { name: Vec<u8>, into: Vec<u8> }, ListLen { name: Vec<u8>, into: Vec<u8> }, ListJoin { by: Vec<u8>, from: Vec<u8>, into: Vec<u8> },
+    Pack { fields: Vec<str>, logfmt: bool, into: Vec<u8> }, AddTime { by: i64, at: Vec<u8> },
+    SetStream(Vec<str>), Syslog { from: Vec<u8>, zone: i64, prefix: str, keep: Keeping, now: i64 },
+}
+
+priv const MSG: [u8; 4] = ['_', 'm', 's', 'g']
+
+priv fn msg() -> Vec<u8> { copy_of(MSG) }
+
+priv fn unescaped(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let (b, at) = (std.bytes.of_str(s), 0u64)
+    while at < b.len() {
+        let end = if b[at] == '&' { std.bytes.find_byte(b, at, std.num.min(b.len(), at + 12), ';') } else { b.len() }
+        if b[at] != '&' || end >= std.num.min(b.len(), at + 12) { out.push_byte(b[at]); at += 1; continue }
+        let name = s[at + 1..end].clone()
+        let c: Option<u32> = match name {
+            "lt" => .Some(0x3c)
+            "gt" => .Some(0x3e)
+            "amp" => .Some(0x26)
+            "quot" => .Some(0x22)
+            "apos" => .Some(0x27)
+            "nbsp" => .Some(0xa0)
+            _ => if !name.starts_with("#") { .None } else if name.starts_with("#x") || name.starts_with("#X") {
+                let n = 0u32
+                for i in 2..name.len() { n = n * 16 + (hex_digit(name.byte(i).to_u32()) ?? 0) }
+                .Some(n)
+            } else { try { .Some(std.num.parse_u64(name[1..name.len()])?.to_u32()) } catch { _ => .None } }
+        }
+        if c is .Some(x) && x > 0 && x <= 0x10ffff { put_rune(mut out, x); at = end + 1 } else { out.push_byte('&'); at += 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn pieces_of(text: str) -> Vec<Piece> fails { BadQuery } {
+    let (out, left): (Vec<Piece>, str) = ([], text.clone())
+    while left != "" {
+        let from = try { left.find("<")? } catch { _ => { let rest = left.clone(); out.push(Piece { before: std.bytes.of_str(unescaped(rest)), field: [], how: "" }); break } }
+        let to = try { left.find_from(">", from)? } catch { _ => fail refuse("`>` is missing in the pattern `$text`") }
+        let name = left[from + 1..to].clone()
+        let how = ""
+        if name == "_" || name == "*" { name = "" }
+        let colon: Option<u64> = try { .Some(name.find(":")?) } catch { _ => .None }
+        if colon is .Some(k) { how = name[0..k].trim().clone(); name = name[k + 1..name.len()].clone() }
+        let field = name.trim().clone()
+        if field.ends_with("*") { fail refuse("`$field` is not allowed in the pattern `$text`") }
+        let head = left[0..from].clone()
+        let before = std.bytes.of_str(unescaped(head))
+        out.push(Piece { before, field: std.bytes.of_str(field), how })
+        left = left[to + 1..left.len()].clone()
+    }
+    out
+}
+
+fn QueryParse.name_or_msg(mut p: QueryParse, word: str) -> Vec<u8> fails { BadQuery } { if p.take(word) { std.bytes.of_str(p.field()?) } else { msg() } }
+
+fn QueryParse.keeping(mut p: QueryParse) -> Keeping {
+    let old = p.take("keep_original_fields")
+    Keeping { old, filled: !old && p.take("skip_empty_results") }
+}
+
+fn QueryParse.condition(mut p: QueryParse, mut only: Vec<QueryFilter>) fails { BadQuery } {
+    if !p.take("if") { return }
+    p.need("(", "`if`")?
+    if p.take(")") { return }
+    only.push(p.filter()?)
+    p.need(")", "the filter of `if`")?
+}
+
+fn QueryParse.one_field(mut p: QueryParse, what: str) -> Vec<u8> fails { BadQuery } {
+    let open = p.take("(")
+    let name = p.field()?
+    if open { p.need(")", "the field of `$what`")? }
+    std.bytes.of_str(name)
+}
+
+fn QueryParse.into(mut p: QueryParse) -> Vec<u8> fails { BadQuery } { let _ = p.take("as"); if p.is_end() { msg() } else { std.bytes.of_str(p.field()?) } }
+
+priv const WAYS: [str; 17] = ["", "base64decode", "base64encode", "duration", "duration_seconds", "hexdecode", "hexencode", "hexnumdecode", "hexnumencode", "ipv4", "lc", "time", "q", "uc", "urldecode", "urlencode", "plain"]
+
+priv fn is_way(s: str) -> bool { for w in WAYS { if w == s { return true } }; false }
+
+fn QueryParse.edit(mut p: QueryParse, what: str, mut only: Vec<QueryFilter>) -> Option<Edit> fails { BadQuery } {
+    match what {
+        "extract" => {
+            p.next()
+            p.condition(mut only)?
+            let text = p.word()?
+            let by = pieces_of(text)?
+            let some = false
+            for i in 0..by.len() { if !by[i].field.is_empty() { some = true }; if i > 0 && by[i].before.is_empty() { fail refuse("two fields follow each other without a text between them in `$text`") } }
+            if !some { fail refuse("the pattern `$text` names no field, such as <ip>") }
+            let from = p.name_or_msg("from")?
+            .Some(.Extract { by, from, keep: p.keeping() })
+        }
+        "extract_regexp" => {
+            p.next()
+            p.condition(mut only)?
+            let text = p.word()?
+            let by = regex_of(text)?
+            let some = false
+            for n in by.names { if n != "" { some = true } }
+            if !some { fail refuse("the regular expression `$text` names no field, such as (?P<ip>...)") }
+            let from = p.name_or_msg("from")?
+            .Some(.Matches { by, from, keep: p.keeping() })
+        }
+        "format" => {
+            p.next()
+            p.condition(mut only)?
+            let by = pieces_of(p.word()?)?
+            for x in by { if !is_way(x.how) { fail refuse("`${x.how}:` is not known in `format`") } }
+            let into = p.name_or_msg("as")?
+            .Some(.Format { by, into, keep: p.keeping() })
+        }
+        "math" | "eval" => {
+            p.next()
+            let all: Vec<(MathPart, Vec<u8>)> = []
+            while true {
+                let from = p.at
+                let (part, _, _) = p.sum()?
+                let name = ""
+                if p.is(",") || p.is_end() { for i in from..p.at { if i > from && p.all[i].spaced { name.push(" ") }; name.push(p.all[i].raw) } } else { let _ = p.take("as"); name = p.field()? }
+                all.push((part, std.bytes.of_str(name)))
+                if !p.take(",") { break }
+            }
+            .Some(.Math(all))
+        }
+        "replace" | "replace_regexp" => {
+            p.next()
+            p.condition(mut only)?
+            p.need("(", "`$what`")?
+            let old = p.word()?
+            p.need(",", "what to replace")?
+            let new = std.bytes.of_str(p.word()?)
+            p.need(")", "the new text")?
+            let at = p.name_or_msg("at")?
+            let limit = if p.take("limit") { p.count("limit")? } else { 0 }
+            .Some(if what == "replace" { .Replace { old: std.bytes.of_str(old), new, at, limit } } else { .ReplaceLike { by: regex_of(old)?, new, at, limit } })
+        }
+        "unpack_json" | "unpack_logfmt" => {
+            p.next()
+            p.condition(mut only)?
+            let from = msg()
+            if !p.is_any(["fields", "preserve_keys", "result_prefix", "keep_original_fields", "skip_empty_results"]) && !p.is_end() { let _ = p.take("from"); from = std.bytes.of_str(p.field()?) }
+            let (fields, whole, prefix): (Vec<str>, Vec<str>, str) = ([], [], "")
+            if p.take("fields") { fields = p.fields_in("`fields`")? }
+            if fields.is_empty() { fields = ["*"] }
+            if what == "unpack_json" && p.take("preserve_keys") { whole = p.fields_in("`preserve_keys`")? }
+            if p.take("result_prefix") { prefix = p.word()? }
+            let keep = p.keeping()
+            .Some(if what == "unpack_json" { .Json { from, fields, whole, prefix, keep } } else { .Logfmt { from, fields, prefix, keep } })
+        }
+        "unpack_words" => {
+            p.next()
+            let from = msg()
+            if !p.is_any(["drop_duplicates", "as"]) && !p.is_end() { let _ = p.take("from"); from = std.bytes.of_str(p.field()?) }
+            let into = from.clone()
+            if !p.is("drop_duplicates") && !p.is_end() { let _ = p.take("as"); into = std.bytes.of_str(p.field()?) }
+            .Some(.Words { from, into, once: p.take("drop_duplicates") })
+        }
+        "split" => {
+            p.next()
+            if p.is_any(["as", "from"]) { fail refuse("`split` needs the text between the parts first") }
+            let by = std.bytes.of_str(p.word()?)
+            let from = msg()
+            if !p.is("as") && !p.is_end() { let _ = p.take("from"); from = std.bytes.of_str(p.field()?) }
+            let into = from.clone()
+            if !p.is_end() { let _ = p.take("as"); into = std.bytes.of_str(p.field()?) }
+            .Some(.Split { by, from, into })
+        }
+        "collapse_nums" => { p.next(); p.condition(mut only)?; let at = p.name_or_msg("at")?; .Some(.Collapse { at, pretty: p.take("prettify") }) }
+        "decolorize" => { p.next(); .Some(.Decolor(if p.is_end() { msg() } else { std.bytes.of_str(p.field()?) })) }
+        "coalesce" => {
+            p.next()
+            let from = p.fields_in("`coalesce`")?
+            if from.is_empty() { fail refuse("`coalesce` needs fields") }
+            let other: Vec<u8> = if p.take("default") { std.bytes.of_str(p.word()?) } else { [] }
+            .Some(.Coalesce { from, other, into: p.name_or_msg("as")? })
+        }
+        "hash" => { p.next(); let name = p.one_field(what)?; .Some(.Hash { name, into: p.into()? }) }
+        "json_array_len" => { p.next(); let name = p.one_field(what)?; .Some(.ListLen { name, into: p.into()? }) }
+        "json_array_concat" => {
+            p.next()
+            let (by, from): (Vec<u8>, Vec<u8>) = ([], msg())
+            if !p.is_end() && !p.is_any(["from", "as"]) { by = std.bytes.of_str(p.word()?) }
+            if !p.is_end() && !p.is("as") { let _ = p.take("from"); from = std.bytes.of_str(p.field()?) }
+            let into = from.clone()
+            if !p.is_end() { let _ = p.take("as"); into = std.bytes.of_str(p.field()?) }
+            .Some(.ListJoin { by, from, into })
+        }
+        "pack_json" | "pack_logfmt" => {
+            p.next()
+            let fields: Vec<str> = if p.take("fields") { p.fields_in("`fields`")? } else { [] }
+            if fields.is_empty() || fields.contains("*") { fields = ["*"] }
+            .Some(.Pack { fields, logfmt: what == "pack_logfmt", into: p.into()? })
+        }
+        "time_add" => { p.next(); let by = p.span_of()?; .Some(.AddTime { by, at: if p.take("at") { std.bytes.of_str(p.field()?) } else { std.bytes.of_str("_time") } }) }
+        _ => .None
+    }
+}
+
+priv const MATH_STOPS: [str; 3] = ["+", "-", "/"]
+
+fn QueryParse.math_op(p: QueryParse) -> Option<(MathOp, u64)> {
+    if p.all[p.at].quoted { return .None }
+    match p.all[p.at].text {
+        "^" => .Some((.Power, 1))
+        "*" => .Some((.Times, 2))
+        "/" => .Some((.Over, 2))
+        "%" => .Some((.Rest, 2))
+        "+" => .Some((.Plus, 3))
+        "-" => .Some((.Minus, 3))
+        "&" => .Some((.And, 4))
+        "xor" => .Some((.Xor, 5))
+        "or" => .Some((.Or, 6))
+        "default" => .Some((.Default, 10))
+        _ => .None
+    }
+}
+
+priv fn hang(left: MathPart, rank: u64, op: MathOp, own: u64, right: MathPart, ranks: Vec<u64>, depth: u64) -> MathPart {
+    if rank > own && left is .Call { op: other, of } && of.len() == 2 {
+        let next = if depth + 1 < ranks.len() { ranks[depth + 1] } else { 0 }
+        return .Call { op: other.clone(), of: [of[0].clone(), hang(of[1], next, op, own, right, ranks, depth + 1)] }
+    }
+    .Call { op: op.clone(), of: [left.clone(), right.clone()] }
+}
+
+fn QueryParse.sum(mut p: QueryParse) -> (MathPart, u64, u64) fails { BadQuery } {
+    p.deeper()?
+    let left = p.math_part()?
+    let ranks: Vec<u64> = []
+    while p.math_op() is .Some((op, own)) {
+        p.next()
+        let right = p.math_part()?
+        let depth = 0u64
+        while depth < ranks.len() && ranks[depth] > own { depth += 1 }
+        left = hang(left, if ranks.is_empty() { 0 } else { ranks[0] }, op, own, right, ranks, 0)
+        let kept: Vec<u64> = [ranks[i] for i in 0..depth]
+        kept.push(own)
+        ranks = kept
+    }
+    p.depth -= 1
+    (left, 0, 0)
+}
+
+fn QueryParse.math_part(mut p: QueryParse) -> MathPart fails { BadQuery } {
+    if p.take("(") { let (x, _, _) = p.sum()?; p.need(")", "the calculation")?; return x }
+    if !p.all[p.at].quoted {
+        let what = p.all[p.at].low.clone()
+        let op: Option<(MathOp, u64, u64)> = match what {
+            "abs" => .Some((.Abs, 1, 1)), "exp" => .Some((.Exp, 1, 1)), "ln" => .Some((.Ln, 1, 1)), "max" => .Some((.Max, 2, 64)), "min" => .Some((.Min, 2, 64)),
+            "round" => .Some((.Round, 1, 2)), "ceil" => .Some((.Ceil, 1, 1)), "floor" => .Some((.Floor, 1, 1)), _ => .None
+        }
+        if op is .Some((o, least, most)) {
+            p.next()
+            p.need("(", "`$what`")?
+            let of: Vec<MathPart> = []
+            while !p.take(")") { let (x, _, _) = p.sum()?; of.push(x); if !p.is(")") { p.need(",", "a number of `$what`")? } }
+            if of.len() < least || of.len() > most { fail refuse("`$what` has ${of.len()} numbers, which is not how many it takes") }
+            return .Call { op: o, of }
+        }
+        if what == "now" { p.next(); p.need("(", "`now`")?; p.need(")", "`now(`")?; return .Number(p.now.to_f64()) }
+        if what == "rand" { p.next(); p.need("(", "`rand`")?; p.need(")", "`rand(`")?; return .Random(xxh64(std.bytes.of_str("${p.now}")) ^ (p.at << 48)) }
+        if p.take("-") { return .Call { op: .Negative, of: [p.math_part()?] } }
+        if p.take("+") { return p.math_part()? }
+    }
+    let first = p.all[p.at].text.clone()
+    let bare = if first.starts_with("-") || first.starts_with("+") { first[1..first.len()].clone() } else { first.clone() }
+    if bare != "" && (is_digit(bare.byte(0)) || std.text.lower(bare) == "inf" || (bare.len() > 1 && bare.byte(0) == '.' && is_digit(bare.byte(1)))) {
+        let s = p.word_until(MATH_STOPS)?
+        if compared_number(std.bytes.of_str(s)) is .Some(n) { return .Number(n) }
+        fail refuse("`$s` is not a number")
+    }
+    let name = p.word_until(MATH_STOPS)?
+    .Field(std.bytes.of_str(if name == "" { "_msg" } else { name }))
+}
+
+fn MathPart.fields(m: MathPart, mut out: Vec<str>) { match m { .Number(_) => (), .Random(_) => { want(mut out, TIME, false); want(mut out, MSG, false) }, .Field(f) => want(mut out, f, false), .Call { of, .. } => for x in of { x.fields(mut out) } } }
+
+fn Edit.reads(e: Edit, mut out: Vec<str>) {
+    match e {
+        .Extract { by, from, keep } => { want(mut out, from, false); if keep.old || keep.filled { for x in by { if !x.field.is_empty() { want(mut out, x.field, false) } } } }
+        .Matches { by, from, keep } => { want(mut out, from, false); if keep.old || keep.filled { for n in by.names { if n != "" { want(mut out, std.bytes.of_str(n), false) } } } }
+        .Format { by, into, keep } => { for x in by { if !x.field.is_empty() { want(mut out, x.field, false) } }; if keep.old || keep.filled { want(mut out, into, false) } }
+        .Math(all) => for (m, _) in all { m.fields(mut out) }
+        .Replace { at, .. } | .ReplaceLike { at, .. } | .Collapse { at, .. } | .Decolor(at) | .AddTime { at, .. } => want(mut out, at, false)
+        .SetStream(all) => for n in all { if !out.contains(n) { out.push(n.clone()) } }
+        .Syslog { from, .. } | .Json { from, .. } | .Logfmt { from, .. } | .Words { from, .. } | .Split { from, .. } | .ListJoin { from, .. } => want(mut out, from, false)
+        .Coalesce { from, .. } => for n in from { if !out.contains(n) { out.push(n.clone()) } }
+        .Hash { name, .. } | .ListLen { name, .. } => want(mut out, name, false)
+        .Pack { fields, .. } => for n in fields { if !out.contains(n) { out.push(n.clone()) } }
+    }
+}
+
+fn Edit.may_write(e: Edit, name: [u8]) -> bool {
+    match e {
+        .Extract { by, .. } => { for x in by { if x.field.view_of().eq(name) { return true } }; false }
+        .Matches { by, .. } => { for n in by.names { if std.bytes.of_str(n).view_of().eq(name) { return true } }; false }
+        .Math(all) => { for (_, into) in all { if into.view_of().eq(name) { return true } }; false }
+        .Json { .. } | .Logfmt { .. } | .Syslog { .. } => true
+        .SetStream(_) => name.eq(b"_stream")
+        .Replace { at, .. } | .ReplaceLike { at, .. } | .Collapse { at, .. } | .Decolor(at) | .AddTime { at, .. } => at.view_of().eq(name)
+        .Format { into, .. } | .Words { into, .. } | .Split { into, .. } | .Coalesce { into, .. } | .Hash { into, .. } | .ListLen { into, .. } | .ListJoin { into, .. } | .Pack { into, .. } => into.view_of().eq(name)
+    }
+}
+
+fn MathPart.value(m: MathPart, row: QueryRow) -> f64 {
+    let none = std.f64.NAN
+    match m {
+        .Number(n) => n
+        .Random(seed) => (row_mark(row, seed) >> 11).to_f64() / 9_007_199_254_740_992.0
+        .Field(f) => compared_number(row.get(f)) ?? none
+        .Call { op, of } => {
+            let a = of[0].value(row)
+            let b = if of.len() > 1 { of[1].value(row) } else { none }
+            match op {
+                .Power => std.f64.pow(a, b)
+                .Times => a * b
+                .Over => a / b
+                .Rest => rest_of(a, b)
+                .Plus => a + b
+                .Minus => a - b
+                .And | .Xor | .Or => {
+                    if a != a || b != b { return none }
+                    let (x, y) = (bits_in(a), bits_in(b))
+                    (match op { .And => x & y, .Xor => x ^ y, _ => x | y }).to_f64()
+                }
+                .Default => if a != a { b } else { a }
+                .Abs => a.abs()
+                .Exp => std.f64.exp(a)
+                .Ln => if a < 0.0 { none } else { std.f64.ln(a) }
+                .Max | .Min => {
+                    let best = none
+                    for x in of { let v = x.value(row); if best != best || (if op is .Max { v > best } else { v < best }) { best = v } }
+                    best
+                }
+                .Round => if of.len() == 1 { std.f64.round(a) } else { round_to(a, b) }
+                .Ceil => a.ceil()
+                .Floor => a.floor()
+                .Negative => -a
+            }
+        }
+    }
+}
+
+priv fn bits_in(v: f64) -> u64 { if v >= 1.8446744073709552e19 || v < -9.2e18 { 0 } else if v < 0.0 { ~(-(v.trunc())).to_u64().wrapping_sub(1) } else { v.to_u64() } }
+
+priv fn rest_of(a: f64, b: f64) -> f64 {
+    if a != a || b != b || b == 0.0 || a == std.f64.INFINITY || a == -std.f64.INFINITY { return std.f64.NAN }
+    if b == std.f64.INFINITY || b == -std.f64.INFINITY { return a }
+    a % b
+}
+
+priv fn round_to(a: f64, near: f64) -> f64 {
+    if a != a || near != near || near == 0.0 { return std.f64.NAN }
+    let (size, p10): (f64, f64) = (near.abs(), 1.0)
+    while (size * p10).floor() != size * p10 && p10 < 1e15 { p10 *= 10.0 }
+    if p10 == 1.0 { while size * p10 >= 10.0 && (size * p10 / 10.0).floor() == size * p10 / 10.0 { p10 /= 10.0 } }
+    let half = a + (if a < 0.0 { -0.5 } else { 0.5 }) * near.abs()
+    ((half - rest_of(half, near)) * p10).trunc() / p10
+}
+
+fn QueryRow.keep(mut row: QueryRow, name: [u8], value: [u8], keep: Keeping) {
+    if (keep.old || (keep.filled && value.len == 0)) && row.get(name).len > 0 { return }
+    row.put(name, value)
+}
+
+priv fn text_after(s: [u8], at: u64, mark: [u8]) -> Option<u64> { if mark.len == 0 { return .Some(at) }; let i = std.bytes.find(s, at, s.len, mark); if i >= s.len { .None } else { .Some(i) } }
+
+priv fn extracted(by: Vec<Piece>, s: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [[] for _ in by]
+    let at = text_after(s, 0, by[0].before) ?? { return out }
+    at += by[0].before.len()
+    for i in 0..by.len() {
+        let next: Vec<u8> = if i + 1 < by.len() { by[i + 1].before.clone() } else { [] }
+        if by[i].how != "plain" && at < s.len && (s[at] == '"' || s[at] == '\'' || s[at] == '`') && quoted_end(s, at) is .Some((text, end)) {
+            out[i] = std.bytes.of_str(text)
+            at = end
+            if !starts(s[at..s.len], next) { return out }
+            at += next.len()
+            continue
+        }
+        if next.is_empty() { out[i] = copy_of(s[at..s.len]); return out }
+        let end = text_after(s, at, next) ?? { return out }
+        out[i] = copy_of(s[at..end])
+        at = end + next.len()
+    }
+    out
+}
+
+priv const HEX: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+
+pub fn put_span(mut out: std.bytes.Bytes, given: i64) {
+    if given == 0 { out.push_byte('0'); return }
+    let n = given
+    if n < 0 { out.push_byte('-'); n = if n == std.i64.MIN { std.i64.MAX } else { -n } }
+    let long = n >= 1_000_000_000
+    let units: [(str, i64); 4] = [("w", 604_800_000_000_000), ("d", DAY_NS), ("h", 3_600_000_000_000), ("m", 60_000_000_000)]
+    for (name, size) in units { if n >= size { out.push_i64(n / size); out.push_str(name); n = n % size } }
+    if long { if n >= 1_000_000_000 { out.push_str(real_text(n.to_f64() / NS_SECOND)); out.push_byte('s'); return } }
+    let small: [(str, i64); 3] = [("ms", 1_000_000), ("µs", 1_000), ("ns", 1)]
+    for (name, size) in small { if n >= size { out.push_i64(n / size); out.push_str(name); n = n % size } }
+}
+
+pub fn unix_time(s: [u8]) -> Option<i64> {
+    let dot = std.bytes.find_byte(s, 0, s.len, '.')
+    let n = whole_in(s[0..dot])?
+    let (size, digits): (i64, u64) = if n <= 9_223_372_036 && n >= -9_223_372_036 { (1_000_000_000, 9) } else if n <= 9_223_372_036_854 && n >= -9_223_372_036_854 { (1_000_000, 6) } else if n <= 9_223_372_036_854_775 && n >= -9_223_372_036_854_775 { (1_000, 3) } else { (1, 0) }
+    let out = n * size
+    if dot == s.len { return .Some(out) }
+    if digits_from(s, dot + 1) != s.len { return .None }
+    let (part, scale): (i64, i64) = (0, size)
+    for i in dot + 1..std.num.min(s.len, dot + 1 + digits) { scale = scale / 10; part += (s[i] - '0').to_i64() * scale }
+    .Some(if s[0] == '-' { out - part } else { out + part })
+}
+
+priv fn put_formatted(mut out: std.bytes.Bytes, how: str, v: [u8]) {
+    match how {
+        "base64decode" => {
+            let room = Vec.filled<u8>(v.len + 4, 0u8)
+            let n: Option<u64> = try { .Some(std.enc.base64_decode_into(v, .Standard, mut room)?) } catch { _ => .None }
+            if n is .Some(k) { out.push_bytes(room.view_of()[0..k]) } else { out.push_bytes(v) }
+        }
+        "base64encode" => { let room = Vec.filled<u8>(std.enc.base64_encoded_len(v.len, .Standard), 0u8); let _ = std.enc.base64_encode_into(v, .Standard, mut room); out.push_bytes(room) }
+        "duration" => if whole_in(v) is .Some(n) { put_span(mut out, n) } else { out.push_bytes(v) }
+        "duration_seconds" => if parse_span(v) is .Some(n) { out.push_str(real_text(n / NS_SECOND)) } else { out.push_bytes(v) }
+        "hexencode" => for b in v { out.push_byte(HEX[(b >> 4).to_u64()]); out.push_byte(HEX[(b & 15).to_u64()]) }
+        "hexdecode" => {
+            let at = 0u64
+            while at + 1 < v.len {
+                if hex_digit(v[at].to_u32()) is .Some(a) && hex_digit(v[at + 1].to_u32()) is .Some(b) { out.push_byte((a * 16 + b).to_u8()) } else { out.push_bytes(v[at..at + 2]) }
+                at += 2
+            }
+            out.push_bytes(v[at..v.len])
+        }
+        "hexnumdecode" => {
+            let (n, good) = (0u64, v.len <= 16)
+            if good { for b in v { if hex_digit(b.to_u32()) is .Some(d) { n = (n << 4) | d.to_u64() } else { good = false; break } } }
+            if good { out.push_u64(n) } else { out.push_bytes(v) }
+        }
+        "hexnumencode" => if whole_in(v) is .Some(n) && n >= 0 { for k in 0u64..16 { out.push_byte(HEX[(n.to_u64() >> (60 - 4 * k).to_u32()) & 15]) } } else { out.push_bytes(v) }
+        "ipv4" => if whole_in(v) is .Some(n) && n >= 0 && n <= 0xffff_ffff { out.push_str(ipv4_text(n.to_u32())) } else { out.push_bytes(v) }
+        "lc" => out.push_str(std.text.lower(std.text.from_utf8_lossy(v)))
+        "uc" => out.push_str(std.text.upper(std.text.from_utf8_lossy(v)))
+        "time" => if unix_time(v) is .Some(ns) { put_time(mut out, ns) } else { out.push_bytes(v) }
+        "q" => std.json.push_str(mut out, std.text.from_utf8_lossy(v))
+        "urldecode" => {
+            let at = 0u64
+            while at < v.len {
+                if v[at] == '+' { out.push_byte(' '); at += 1; continue }
+                if v[at] == '%' && at + 2 < v.len + 0 && hex_digit(v[at + 1].to_u32()) is .Some(a) && hex_digit(v[at + 2].to_u32()) is .Some(b) { out.push_byte((a * 16 + b).to_u8()); at += 3; continue }
+                out.push_byte(v[at])
+                at += 1
+            }
+        }
+        "urlencode" => for b in v {
+            if (is_word_byte(b)) || b == '-' || b == '.' { out.push_byte(b) } else if b == ' ' { out.push_byte('+') } else { out.push_byte('%'); out.push_byte(HEX[(b >> 4).to_u64()]); out.push_byte(HEX[(b & 15).to_u64()]) }
+        }
+        _ => out.push_bytes(v)
+    }
+}
+
+priv fn trimmed_json(s: [u8]) -> [u8] {
+    let (from, to) = (0u64, s.len)
+    while from < to && (s[from] == ' ' || (s[from] >= 9 && s[from] <= 13 && s[from] != 11 && s[from] != 12)) { from += 1 }
+    while to > from && (s[to - 1] == ' ' || (s[to - 1] >= 9 && s[to - 1] <= 13 && s[to - 1] != 11 && s[to - 1] != 12)) { to -= 1 }
+    s[from..to]
+}
+
+priv fn json_in(s: [u8], open: u8) -> Option<std.json.Value> {
+    let own = trimmed_json(s)
+    if own.len == 0 || own[0] != open { return .None }
+    try { .Some(std.json.decode_value_bytes(own, 64)?) } catch { _ => .None }
+}
+
+priv fn json_text(v: std.json.Value) -> Vec<u8> { match v { .Str { value } => std.bytes.of_str(value), _ => std.bytes.of_str(std.text.show(v)) } }
+
+priv fn flat_json(v: std.json.Value, prefix: str, whole: Vec<str>, mut out: Vec<(str, Vec<u8>)>) {
+    let .Object { keys, values } = v else { return }
+    for i in 0..keys.len() {
+        let name = "$prefix${keys[i]}"
+        match values[i] {
+            .Null => ()
+            .Object { .. } => if whole.contains(name) { out.push((name, json_text(values[i]))) } else { flat_json(values[i], "$name.", whole, mut out) }
+            _ => out.push((if name == "" { "_msg" } else { name }, json_text(values[i])))
+        }
+    }
+}
+
+priv fn flat_logfmt(s: [u8]) -> Vec<(str, Vec<u8>)> {
+    let (out, at): (Vec<(str, Vec<u8>)>, u64) = ([], 0)
+    while true {
+        let end = std.bytes.find_byte2(s, at, s.len, '=', ' ')
+        let name = std.text.from_utf8_lossy(s[at..end]).trim().clone()
+        if end >= s.len { if name != "" { out.push((name, [])) }; return out }
+        at = end + 1
+        if s[end] == ' ' { if name != "" { out.push((name, [])) }; continue }
+        if at < s.len && (s[at] == '"' || s[at] == '\'' || s[at] == '`') && quoted_end(s, at) is .Some((text, to)) {
+            if name != "" || text != "" { out.push((name, std.bytes.of_str(text))) }
+            if to >= s.len || s[to] != ' ' { return out }
+            at = to + 1
+            continue
+        }
+        let to = std.bytes.find_byte(s, at, s.len, ' ')
+        if name != "" || to > at { out.push((name, copy_of(s[at..to]))) }
+        if to >= s.len { return out }
+        at = to + 1
+    }
+    out
+}
+
+fn QueryRow.unpack(mut row: QueryRow, found: Vec<(str, Vec<u8>)>, fields: Vec<str>, prefix: str, keep: Keeping) {
+    for (name, value) in found { if is_among(std.bytes.of_str(name), fields) { row.keep(std.bytes.of_str("$prefix$name"), value, keep) } }
+    for f in fields {
+        if f.ends_with("*") { continue }
+        let there = false
+        for (name, _) in found { if name == f { there = true; break } }
+        if !there { row.keep(std.bytes.of_str("$prefix$f"), b"", keep) }
+    }
+}
+
+priv fn words_in_text(s: [u8], once: bool) -> Vec<Vec<u8>> {
+    let (out, at): (Vec<Vec<u8>>, u64) = ([], 0)
+    while at < s.len {
+        let from = at
+        while at < s.len { let (c, n) = rune_at(s, at); if c == 0xfffd || !is_word_rune(c) { break }; at += n }
+        if at > from { let w = copy_of(s[from..at]); if !once || !out.contains(w) { out.push(w) } } else { at += rune_at(s, at).1 }
+    }
+    out
+}
+
+priv fn split_by(s: [u8], by: [u8]) -> Vec<Vec<u8>> {
+    let (out, at): (Vec<Vec<u8>>, u64) = ([], 0)
+    if by.len == 0 { while at < s.len { let n = rune_at(s, at).1; out.push(copy_of(s[at..at + n])); at += n }; return out }
+    while at < s.len {
+        let end = text_after(s, at, by) ?? { out.push(copy_of(s[at..s.len])); return out }
+        out.push(copy_of(s[at..end]))
+        at = end + by.len
+    }
+    out.push([])
+    out
+}
+
+fn list_items(s: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if json_in(s, '[') is .Some(v) && v is .List { items } { for x in items.view_of() { out.push(json_text(x)) } }
+    out
+}
+
+priv fn is_hex_byte(b: u8) -> bool { hex_digit(b.to_u32()).is_some() }
+
+priv fn is_one_byte(b: u8, all: str) -> bool { for i in 0..all.len() { if all.byte(i) == b { return true } }; false }
+
+fn put_collapsed(mut out: std.bytes.Bytes, s: [u8]) {
+    let at = 0u64
+    while at < s.len {
+        let from = at
+        while from < s.len && !(is_hex_byte(s[from]) && (from == 0 || !is_word_byte(s[from - 1]) || is_one_byte(s[from - 1], "_TXxvshm"))) { from += 1 }
+        out.push_bytes(s[at..from])
+        if from == s.len { return }
+        let (end, letters) = (from, false)
+        while end < s.len && is_hex_byte(s[end]) { if !is_digit(s[end]) { letters = true }; end += 1 }
+        let alone = end == s.len || !is_word_byte(s[end]) || is_one_byte(s[end], "_TZsmhun")
+        if alone && (!letters || (end - from >= 4 && (end - from) % 2 == 0)) { out.push_str("<N>") } else { out.push_bytes(s[from..end]) }
+        at = end
+    }
+}
+
+priv fn swapped(s: str, old: str, new: str, tails: [str]) -> str {
+    let (out, left) = ("", s.clone())
+    while true {
+        let i = try { left.find(old)? } catch { _ => { out.push(left); return out } }
+        out.push(left[0..i])
+        out.push(new)
+        left = left[i + old.len()..left.len()].clone()
+        for t in tails { if left.starts_with(t) { left = left[t.len()..left.len()].clone(); break } }
+    }
+    out
+}
+
+priv fn prettier(s: str) -> str {
+    let none: [str; 0] = []
+    let out = swapped(s, "<N>-<N>-<N>-<N>-<N>", "<UUID>", none)
+    out = swapped(out, "<N>.<N>.<N>.<N>", "<IP4>", none)
+    out = swapped(out, "<N>:<N>:<N>", "<TIME>", [".<N>", ",<N>"])
+    out = swapped(out, "<N>-<N>-<N>", "<DATE>", none)
+    out = swapped(out, "<N>/<N>/<N>", "<DATE>", none)
+    out = swapped(out, "<DATE>T<TIME>", "<DATETIME>", ["Z", "-<N>:<N>", "+<N>:<N>"])
+    swapped(out, "<DATE> <TIME>", "<DATETIME>", ["Z", "-<N>:<N>", "+<N>:<N>"])
+}
+
+pub fn put_uncolored(mut out: std.bytes.Bytes, s: [u8]) {
+    let at = 0u64
+    while at < s.len {
+        if s[at] != 0x1b || at + 1 >= s.len || s[at + 1] != '[' { out.push_byte(s[at]); at += 1; continue }
+        at += 2
+        while at < s.len && s[at] >= 0x30 && s[at] <= 0x3f { at += 1 }
+        while at < s.len && s[at] >= 0x20 && s[at] <= 0x2f { at += 1 }
+        if at < s.len && s[at] >= 0x30 && s[at] <= 0x7e { at += 1 }
+    }
+}
+
+priv const P1: u64 = 0x9E37_79B1_85EB_CA87
+priv const P2: u64 = 0xC2B2_AE3D_27D4_EB4F
+priv const P3: u64 = 0x1656_67B1_9E37_79F9
+priv const P4: u64 = 0x85EB_CA77_C2B2_AE63
+priv const P5: u64 = 0x27D4_EB2F_1656_67C5
+
+priv fn turned(x: u64, by: u32) -> u64 { (x << by) | (x >> (64 - by)) }
+
+@overflow(wrap)
+priv fn round_of(acc: u64, x: u64) -> u64 { turned(acc + x * P2, 31) * P1 }
+
+@overflow(wrap)
+pub fn xxh64(s: [u8]) -> u64 {
+    let (h, at): (u64, u64) = (P5, 0)
+    if s.len >= 32 {
+        let (a, b, c, d) = (P1 + P2, P2, 0u64, 0u64 - P1)
+        while at + 32 <= s.len {
+            a = round_of(a, wide_at(s[at..at + 8], 8, 0))
+            b = round_of(b, wide_at(s[at + 8..at + 16], 8, 0))
+            c = round_of(c, wide_at(s[at + 16..at + 24], 8, 0))
+            d = round_of(d, wide_at(s[at + 24..at + 32], 8, 0))
+            at += 32
+        }
+        h = turned(a, 1) + turned(b, 7) + turned(c, 12) + turned(d, 18)
+        for v in [a, b, c, d] { h = (h ^ round_of(0, v)) * P1 + P4 }
+    }
+    h = h + s.len
+    while at + 8 <= s.len { h = turned(h ^ round_of(0, wide_at(s[at..at + 8], 8, 0)), 27) * P1 + P4; at += 8 }
+    if at + 4 <= s.len { h = turned(h ^ (wide_at(s[at..at + 4], 4, 0) * P1), 23) * P2 + P3; at += 4 }
+    while at < s.len { h = turned(h ^ (s[at].to_u64() * P5), 11) * P1; at += 1 }
+    h = (h ^ (h >> 33)) * P2
+    h = (h ^ (h >> 29)) * P3
+    h ^ (h >> 32)
+}
+
+fn QueryRow.pack(row: QueryRow, fields: Vec<str>, logfmt: bool) -> std.bytes.Bytes {
+    let (some, out) = (QueryRow.new(), std.bytes.Bytes.new())
+    chosen(row, fields, true, mut some)
+    if !logfmt { some.put_json(mut out); return out }
+    for i in 0..some.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_bytes(some.name(i))
+        out.push_byte('=')
+        let plain = true
+        for b in some.value(i) { if b <= 0x20 || b == '"' || b == '\\' { plain = false; break } }
+        if plain { out.push_bytes(some.value(i)) } else { std.json.push_str(mut out, std.text.from_utf8_lossy(some.value(i))) }
+    }
+    out
+}
+
+fn Edit.apply(e: Edit, mut row: QueryRow, mut find: RegexFind) {
+    let out = std.bytes.Bytes.new()
+    match e {
+        .Extract { by, from, keep } => { let all = extracted(by, row.get(from)); for i in 0..by.len() { if !by[i].field.is_empty() { row.keep(by[i].field, all[i], keep) } } }
+        .Matches { by, from, keep } => {
+            let s = copy_of(row.get(from))
+            let m = by.find(s, 0, mut find)
+            for i in 0..by.names.len() {
+                if by.names[i] == "" { continue }
+                let (a, b) = if m is .Some(x) && x[i * 2 + 2] != NO_MARK { (x[i * 2 + 2], x[i * 2 + 3]) } else { (0u64, 0u64) }
+                row.keep(std.bytes.of_str(by.names[i]), s.view_of()[a..b], keep)
+            }
+        }
+        .Format { by, into, keep } => { for x in by { out.push_bytes(x.before); if !x.field.is_empty() { put_formatted(mut out, x.how, row.get(x.field)) } }; row.keep(into, out, keep) }
+        .Math(all) => for (m, into) in all { let v = real_text(m.value(row)); row.put(into, std.bytes.of_str(v)) }
+        .Replace { old, new, at, limit } => {
+            let (s, i, done) = (copy_of(row.get(at)), 0u64, 0u64)
+            if s.is_empty() || old.is_empty() { return }
+            while limit == 0 || done < limit { let k = std.bytes.find(s, i, s.len(), old); if k >= s.len() { break }; out.push_bytes(s.view_of()[i..k]); out.push_bytes(new); i = k + old.len(); done += 1 }
+            out.push_bytes(s.view_of()[i..s.len()])
+            row.put(at, out)
+        }
+        .ReplaceLike { by, new, at, limit } => {
+            let (s, i) = (copy_of(row.get(at)), 0u64)
+            if s.is_empty() { return }
+            for m in by.find_all(s, limit, mut find) { out.push_bytes(s.view_of()[i..m[0]]); by.expand(new, s, m, mut out); i = m[1] }
+            out.push_bytes(s.view_of()[i..s.len()])
+            row.put(at, out)
+        }
+        .Json { from, fields, whole, prefix, keep } => {
+            let own = trimmed_json(row.get(from))
+            if own.len == 0 || own[0] != '{' { return }
+            let found: Vec<(str, Vec<u8>)> = []
+            if json_in(row.get(from), '{') is .Some(v) { flat_json(v, "", whole, mut found) }
+            row.unpack(found, fields, prefix, keep)
+        }
+        .Logfmt { from, fields, prefix, keep } => { let found = flat_logfmt(row.get(from)); row.unpack(found, fields, prefix, keep) }
+        .Words { from, into, once } => { let text = json_texts(words_in_text(row.get(from), once), 0); row.put(into, std.bytes.of_str(text)) }
+        .Split { by, from, into } => { let text = json_texts(split_by(row.get(from), by), 0); row.put(into, std.bytes.of_str(text)) }
+        .Collapse { at, pretty } => { put_collapsed(mut out, row.get(at)); if pretty { let text = prettier(std.text.from_utf8_lossy(out)); row.put(at, std.bytes.of_str(text)) } else { row.put(at, out) } }
+        .Decolor(at) => { put_uncolored(mut out, row.get(at)); row.put(at, out) }
+        .Coalesce { from, other, into } => {
+            let got: Vec<u8> = []
+            for n in from {
+                if n.ends_with("*") { for i in 0..row.len() { if got.is_empty() && is_among(row.name(i), [n.clone()]) { got = copy_of(row.value(i)) } } } else { got = copy_of(row.get(std.bytes.of_str(n))) }
+                if !got.is_empty() { break }
+            }
+            row.put(into, if got.is_empty() { other } else { got })
+        }
+        .Hash { name, into } => { let n = xxh64(row.get(name)) & 0x1f_ffff_ffff_ffff; row.put(into, std.bytes.of_str("$n")) }
+        .ListLen { name, into } => { let n = list_items(row.get(name)).len(); row.put(into, std.bytes.of_str("$n")) }
+        .ListJoin { by, from, into } => { let all = list_items(row.get(from)); for i in 0..all.len() { if i > 0 { out.push_bytes(by) }; out.push_bytes(all[i]) }; row.put(into, out) }
+        .Pack { fields, logfmt, into } => { let text = row.pack(fields, logfmt); row.put(into, text) }
+        .SetStream(all) => {
+            let order: Vec<u64> = [i for i in 0..row.len()]
+            order.sort_by { a, b => std.bytes.cmp(row.name(a), row.name(b)) }
+            out.push_byte('{')
+            for i in order {
+                if row.value(i).len == 0 || !is_among(row.name(i), all) { continue }
+                if out.len() > 1 { out.push_byte(',') }
+                out.push_bytes(row.name(i))
+                out.push_byte('=')
+                std.json.push_str(mut out, std.text.from_utf8_lossy(row.value(i)))
+            }
+            out.push_byte('}')
+            row.put(b"_stream", out)
+        }
+        .Syslog { from, zone, prefix, keep, now } => for (name, value) in read_syslog(copy_of(row.get(from)), zone, now) { row.keep(std.bytes.of_str("$prefix$name"), value, keep) }
+        .AddTime { by, at } => if exact_time(row.get(at)) is .Some(t) { put_time(mut out, t.saturating_add(by)); row.put(at, out) }
+    }
+}
