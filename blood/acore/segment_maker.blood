@@ -358,11 +358,15 @@ pub fn SegmentMaker.finish(m: SegmentMaker) -> Vec<u8> {
 }
 
 pub fn SegmentMaker.parts(m: SegmentMaker, first: u64 = 0) -> (Vec<u8>, Vec<u8>) {
+    let packer = Packer.new()
+    m.parts_with(mut packer, first)
+}
+
+pub fn SegmentMaker.parts_with(m: SegmentMaker, mut packer: Packer, first: u64 = 0) -> (Vec<u8>, Vec<u8>) {
     let x = Slice { from: 0, rows: m.rows }
     for k in 0..first { x.from += m.batches[k].rows }
     x.rows = m.rows - x.from
     let (data, made): (Vec<u8>, Vec<NamedColumn>) = ([], [])
-    let packer = Packer.new()
     let levels = code_column(m.levels, x, mut data, mut packer)
     let origins: Option<CodeColumn> = if m.origins_lost { .None } else { .Some(code_column(m.origins, x, mut data, mut packer)) }
     for c in m.columns {

@@ -6,9 +6,9 @@ priv const SEAL_ROUND_NS: u64 = 200_000_000
 priv const SEAL_AGAIN_NS: u64 = 60_000_000_000
 priv const SEGMENT_BATCHES: u64 = 8_192
 
-pub struct Sealer { priv day: Option<acore.Day>, priv maker: acore.SegmentMaker, priv at: i64, priv written: u64, priv written_batches: u64, priv looked: str, priv again_at: u64 }
+pub struct Sealer { priv day: Option<acore.Day>, priv maker: acore.SegmentMaker, priv packer: acore.Packer, priv at: i64, priv written: u64, priv written_batches: u64, priv looked: str, priv again_at: u64 }
 
-pub fn Sealer.new() -> Sealer { Sealer { day: .None, maker: acore.SegmentMaker.new(0), at: 0, written: 0, written_batches: 0, looked: "", again_at: 0 } }
+pub fn Sealer.new() -> Sealer { Sealer { day: .None, maker: acore.SegmentMaker.new(0), packer: acore.Packer.new(), at: 0, written: 0, written_batches: 0, looked: "", again_at: 0 } }
 
 fn Watch.seal_logs(w: Watch, data_dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let (s, more, trouble, before) = (Sealer.new(), false, false, 0i64)
@@ -82,7 +82,7 @@ priv fn Sealer.write(mut s: Sealer, data_dir: str, day: acore.Day, mut reader: a
     if s.maker.rows() == s.written && !(whole && s.written_batches > 0) { return }
     let .Some(own) = reader.mark_of(s.maker.last())? else { return }
     s.maker.mark_last(own)
-    let (head, data) = s.maker.parts(if whole { 0 } else { s.written_batches })
+    let (head, data) = s.maker.parts_with(mut s.packer, if whole { 0 } else { s.written_batches })
     let .Some(f) = move astore.ColumnsFile.open(data_dir, day, true)? else { return }
     defer f.close()
     if f.last() is .Some((id, mark)) && reader.mark_of(id)? != .Some(mark) { f.forget() }
