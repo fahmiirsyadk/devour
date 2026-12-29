@@ -71,7 +71,7 @@ priv fn named_in(line: str) -> Vec<str> {
     [ "$s ${line[from..to]}" for s in ["pay", "shop"] if services.starts_with(s) || services.contains(", $s") ]
 }
 
-priv fn do_key(mut t: devour.Tui, dir: str, key: u32, now: acore.Millis) needs { std.sys.Fs, std.sys.Clock } {
+priv fn do_key(mut t: devour.Tui, dir: str, key: u32, now: acore.Millis) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     match t.on_key(key, false) {
         .Mark => t.mark(dir, now)
         .Unmark => t.unmark(dir)
@@ -81,7 +81,7 @@ priv fn do_key(mut t: devour.Tui, dir: str, key: u32, now: acore.Millis) needs {
 }
 
 test "K5 K7 T26: whatever keys come, only what the foot named is marked, and undo gives it back, unless somebody else marked it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let (marks, undone, refused, back) = (0u64, 0u64, 0u64, 0u64)
         for seed in 0u64..4 {
             let r = std.rand.seeded(seed)
@@ -139,7 +139,7 @@ test "K5 K7 T26: whatever keys come, only what the foot named is marked, and und
 }
 
 test "T25 T26: a marked line goes, the one after it is chosen, and with the filter Done it can be opened again" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("devour-marks")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path().clone()
@@ -176,7 +176,7 @@ test "T25 T26: a marked line goes, the one after it is chosen, and with the filt
 }
 
 test "R15 T26: a store that cannot be written is said, nothing changes, and undo can be tried again" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("devour-marks")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path().clone()

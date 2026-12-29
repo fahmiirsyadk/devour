@@ -34,7 +34,7 @@ priv fn some_sent(mut r: std.rand.Rng, batches: u64, old: u64, middle: u64 = NOO
     (out, all)
 }
 
-priv fn read_list(dir: str, spans: bool) -> devour.Tui needs { std.sys.Fs, std.sys.Clock } {
+priv fn read_list(dir: str, spans: bool) -> devour.Tui needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let t = devour.Tui.new(140, 40)
     if spans { press(mut t, "2") }
     let looked = devour.Looked {}
@@ -43,7 +43,7 @@ priv fn read_list(dir: str, spans: bool) -> devour.Tui needs { std.sys.Fs, std.s
 }
 
 test "T22 T23: what is around an entry, and how often it came, is what a look at everything that was sent says" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let (full, edge, some, none, spans, plain, noted, crossed, resumed) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
         for seed in 0u64..10 {
             let tmp = std.r#test.TempDir.with_prefix("devour-near")?
@@ -100,7 +100,7 @@ priv fn said(o: devour.Often) -> (u64, u64, bool) { (o.count, o.within_ms, o.sto
 priv fn kind_of(text: str) -> u64 { if text.starts_with("order") { 0 } else if text.starts_with("bank") { 1 } else if text == "payment failed" { 2 } else { 3 } }
 
 test "T24: without time left the readings end at once, and do not give a part as the whole" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("devour-near")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let r = std.rand.seeded(3)
@@ -122,7 +122,7 @@ priv fn one_error(at: u64, service: str) -> acore.Batch {
 }
 
 test "T24: many batches of which none fits do not hide what comes after them, and the time is looked at between them" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("devour-near")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let all: Vec<acore.Batch> = [one_error(NOON, "pay")]

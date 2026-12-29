@@ -63,6 +63,7 @@ fn Tui.filters(t: Tui) -> Vec<str> {
         else if t.profile_trace is .Some(tid) { out.push("trace ${tid[0..std.num.min(8, tid.len())]}") }
     }
     if t.view == .Errors && t.done { out.push("with done ones") }
+    if t.view == .Logs && t.query != "" { out.push(":${plain(t.query)}") }
     if t.view != .Metrics && t.view != .Errors && t.view != .Profiles && t.attribute is .Some((k, v)) { out.push("${plain(k)}=${plain(v)}") }
     out
 }

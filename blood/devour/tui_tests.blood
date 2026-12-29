@@ -196,3 +196,77 @@ test "T27: profiles view renders CPU functions, toggles sort, and jumps from a t
     assert t.on_key(terminal.KEY_ESCAPE, false) is .Reload
     assert t.profile_trace.is_none() && t.profile_span.is_none()
 }
+
+test "T28: typing a LogsQL query with :, showing it in filters, and clearing with Esc" {
+    let t = devour.Tui.new(120, 34)
+    assert t.view == .Logs
+    press(mut t, ":service:shop")
+    assert screen(mut t, 120, 34)[33].contains(":service:shop")
+    let _ = t.on_key(terminal.KEY_BACKSPACE, false)
+    assert screen(mut t, 120, 34)[33].contains(":service:sho")
+    press(mut t, "p")
+    assert t.on_key(terminal.KEY_ENTER, false) is .Reload
+    assert t.query == "service:shop"
+    // Active query appears in filter summary on both wide and narrow screens.
+    assert has(screen(mut t, 120, 34), ":service:shop")
+    assert has(screen(mut t, 80, 24), ":service:shop")
+    // Typing another query and pressing Esc cancels without changing the active query.
+    press(mut t, ":other")
+    assert t.on_key(terminal.KEY_ESCAPE, false) is .Nothing
+    assert t.query == "service:shop"
+    // Esc on the list clears the active LogsQL query.
+    assert t.on_key(terminal.KEY_ESCAPE, false) is .Reload
+    assert t.query == ""
+}
+
+test "T28 T3 T5: LogsQL query in TUI filters live logs, handles stats, errors, and escape sequences" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-tui-logsql")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let day_ms: u64 = 20_500 * 86_400_000
+        let b1: [acore.Batch; 1] = [acore.Batch {
+            received_at: acore.Millis { ms: day_ms + 1_000 },
+            signal: .Logs,
+            encoding: .Json,
+            body: std.bytes.of_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"shop\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"${(day_ms + 1_000) * 1_000_000}\",\"severityNumber\":17,\"severityText\":\"ERROR\",\"body\":{\"stringValue\":\"checkout failed\\u001b[31m\"},\"attributes\":[{\"key\":\"status\",\"value\":{\"intValue\":\"502\"}}]},{\"timeUnixNano\":\"${(day_ms + 2_000) * 1_000_000}\",\"severityNumber\":9,\"severityText\":\"INFO\",\"body\":{\"stringValue\":\"health ok\"},\"attributes\":[{\"key\":\"status\",\"value\":{\"intValue\":\"200\"}}]}]}]}]}"),
+        }]
+        store.write(mut b1)?
+
+        let t = devour.Tui.new(120, 34)
+        t.query = "service:shop status:>=500"
+        let looked = devour.Looked {}
+        assert devour.refresh(mut t, tmp.path(), mut looked, true)
+        assert t.problem == "" && t.rows.len() == 1
+        assert t.rows[0].bad && t.rows[0].service == "shop"
+        // T5: escape sequences stripped from message.
+        assert t.rows[0].text.contains("checkout failed") && !t.rows[0].text.contains("\u{1b}")
+
+        // Live refresh picks up newly arriving matching log (T3).
+        let b2: [acore.Batch; 1] = [acore.Batch {
+            received_at: acore.Millis { ms: day_ms + 3_000 },
+            signal: .Logs,
+            encoding: .Json,
+            body: std.bytes.of_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"shop\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"${(day_ms + 3_000) * 1_000_000}\",\"severityNumber\":17,\"severityText\":\"ERROR\",\"body\":{\"stringValue\":\"payment timeout\"},\"attributes\":[{\"key\":\"status\",\"value\":{\"intValue\":\"504\"}}]}]}]}]}"),
+        }]
+        store.write(mut b2)?
+        assert devour.refresh(mut t, tmp.path(), mut looked, false)
+        assert t.rows.len() == 2
+        // Newest at bottom (T2).
+        assert t.rows[0].text.contains("checkout failed") && t.rows[1].text.contains("payment timeout")
+
+        // Aggregated LogsQL stats query renders key=value summary rows.
+        t.query = "* | stats by (service) count() as n"
+        assert devour.refresh(mut t, tmp.path(), mut looked, true)
+        assert t.problem == "" && t.rows.len() == 1
+        assert t.rows[0].service == "shop" && t.rows[0].text.contains("n=3")
+
+        // Invalid LogsQL query shows error without crashing.
+        t.query = "| invalid_pipe_xyz"
+        assert devour.refresh(mut t, tmp.path(), mut looked, true)
+        assert t.problem != "" && t.rows.is_empty()
+        let s = screen(mut t, 120, 34)
+        assert s[33].contains("cannot read:")
+    }
+}

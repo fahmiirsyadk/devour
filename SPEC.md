@@ -856,6 +856,11 @@ For people and agents who have only the program, without its website.
 - **T27** View `7` (`profiles`) shows the functions consuming the most CPU (D24) with `%self` and `%total`
   bars, `s`/`v`/`t`/`/` filters, and `o` to toggle `self` vs `total` ordering. On a span in the trace view,
   `p` switches to the profiles view filtered to that span's trace and span ID (Esc clears the span filter).
+- **T28** In the logs view, `:` opens a LogsQL query prompt (Y1–Y14) and `--query <query>` starts `devour tui`
+  with one active. While a LogsQL query is active, the logs view runs it (using `.columns` where available, Y9)
+  within the TUI search timeout (T4), shows up to 500 matching rows (newest at the bottom for timestamped log
+  rows), and refreshes live as new logs arrive (T3). An invalid or too-large query shows its error on screen
+  without crashing. `Esc` clears the query, and the active query is shown in the filter summary.
 
 ### HTTP JSON API (`devour web`)
 

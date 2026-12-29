@@ -10,6 +10,7 @@ USAGE: devour tui [options]
 
 OPTIONS:
   --data-dir <directory> default devour-data
+  --query <logsql>       start the logs view with a LogsQL query (T28)
   --no-mouse             leave the mouse to the terminal
 
 KEYS:
@@ -24,7 +25,7 @@ KEYS:
   Enter        everything about the entry; Enter again: its whole trace.
                For a metric, its chart, and then a trace of it; for a service, its
                operations and calls
-  /            search in the text    Esc  back
+  /            search in the text    :  LogsQL query (logs view)    Esc  back
   s v t l e    one filter without opening them all: the service, the next
                environment, how far back, the least level, only errors
   n  p         in an entry: the next one, and the previous one
@@ -126,6 +127,10 @@ pub struct Tui {
     pub search: str = "",
     /// The search while it is typed.
     pub typing: Option<str> = .None,
+    /// Active LogsQL query in the logs view (T28).
+    pub query: str = "",
+    /// The LogsQL query while it is typed (T28).
+    pub typing_query: Option<str> = .None,
     pub rows: Vec<Row> = [],
     pub cursor: u64 = 0,
     priv top: u64 = 0,
@@ -263,6 +268,10 @@ pub fn Tui.on_key(mut t: Tui, code: u32, ctrl: bool) -> Act {
         let now = text.clone()
         return t.typed(now, code)
     }
+    if t.typing_query is .Some(text) {
+        let now = text.clone()
+        return t.typed_query(now, code)
+    }
     if t.mark_key(code) is .Some(act) { return act }
     if t.help { t.help = false; return .Nothing }
     if is_key(code, 'q') { return .Quit }
@@ -271,6 +280,7 @@ pub fn Tui.on_key(mut t: Tui, code: u32, ctrl: bool) -> Act {
     if code == terminal.KEY_ESCAPE || code == terminal.KEY_BACKSPACE || code == terminal.KEY_LEFT {
         if !t.pages.is_empty() { let _ = try t.pages.pop(); return .Nothing }
         if code == terminal.KEY_ESCAPE && t.view == .Profiles && (t.profile_span.is_some() || t.profile_trace.is_some()) { t.profile_span = .None; t.profile_trace = .None; return .Reload }
+        if code == terminal.KEY_ESCAPE && t.view == .Logs && t.query != "" { t.query = ""; return .Reload }
         if code == terminal.KEY_ESCAPE && t.search != "" { t.search = ""; return .Reload }
         if code == terminal.KEY_ESCAPE && t.attribute.is_some() { t.attribute = .None; return .Reload }
         if code == terminal.KEY_ESCAPE && t.environment.is_some() { t.environment = .None; t.count_at = 0; return .Reload }
@@ -315,6 +325,7 @@ pub fn Tui.on_key(mut t: Tui, code: u32, ctrl: bool) -> Act {
     if is_key(code, 'a') && t.view == .Metrics { t.added_up = !t.added_up; return .Reload }
     if is_key(code, 'o') && t.view == .Profiles { t.profile_sort = if t.profile_sort is .SelfFirst { .TotalFirst } else { .SelfFirst }; return .Reload }
     if is_key(code, '/') { t.typing = .Some(t.search.clone()); return .Nothing }
+    if is_key(code, ':') && t.view == .Logs { t.typing_query = .Some(t.query.clone()); return .Nothing }
     if is_key(code, 'e') && t.view != .Metrics && t.view != .Errors && t.view != .Profiles { t.errors = !t.errors; t.level = if t.errors { 17 } else { 0 }; return .Reload }
     .Nothing
 }
@@ -336,6 +347,26 @@ priv fn Tui.typed(mut t: Tui, text: str, code: u32) -> Act {
         std.text.push_char(mut next, std.text.Char(code))
     }
     t.typing = .Some(next)
+    .Nothing
+}
+
+priv fn Tui.typed_query(mut t: Tui, text: str, code: u32) -> Act {
+    if code == terminal.KEY_ESCAPE { t.typing_query = .None; return .Nothing }
+    if code == terminal.KEY_ENTER {
+        t.typing_query = .None
+        if t.query == text { return .Nothing }
+        t.query = text.clone()
+        return .Reload
+    }
+    let next = text.clone()
+    if code == terminal.KEY_BACKSPACE {
+        let chars = [c for c in text.chars()]
+        next = ""
+        for i in 0..chars.len().saturating_sub(1) { std.text.push_char(mut next, chars[i]) }
+    } else if code >= 0x20 && code < 0xe000 && code != 0x7f && next.len() < 400 {
+        std.text.push_char(mut next, std.text.Char(code))
+    }
+    t.typing_query = .Some(next)
     .Nothing
 }
 
@@ -489,6 +520,11 @@ priv fn Tui.paint_foot(t: Tui, mut g: terminal.Grid) {
     let y = g.rows - 1
     if t.typing is .Some(text) {
         let x = put_to(mut g, 1, y, g.cols - 1, "/$text", style(.Bold, false))
+        terminal.set_cursor(mut g, std.num.min(x, g.cols - 1), y, true)
+        return
+    }
+    if t.typing_query is .Some(text) {
+        let x = put_to(mut g, 1, y, g.cols - 1, ":$text", style(.Bold, false))
         terminal.set_cursor(mut g, std.num.min(x, g.cols - 1), y, true)
         return
     }
@@ -981,8 +1017,78 @@ priv fn read_options(data_dir: str, limit: u64) -> ReadOptions needs { std.sys.C
     o
 }
 
-priv fn load_list(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
-    if stored_or_none(data_dir)?.is_empty() { t.show_rows([]); t.show_metrics([]); t.services = .None; t.profiles = .None; t.more = false; t.stopped = false; return }
+pub fn query_row_to_tui(r: acore.QueryRow) -> Row {
+    let time_raw = std.text.from_utf8_lossy(r.get(b"_time"))
+    let at_ns: u64 = if acore.exact_time(r.get(b"_time")) is .Some(ns) && ns > 0 { ns.to_u64() } else { 0 }
+    let time = if at_ns > 0 { clock_text(at_ns) } else { plain(time_raw) }
+    let sev_text = std.text.from_utf8_lossy(r.get(b"severity_text"))
+    let sev_word = std.text.from_utf8_lossy(r.get(b"severity"))
+    let sev_num = std.text.from_utf8_lossy(r.get(b"severity_number"))
+    let mark = if sev_text != "" { plain(sev_text) } else if sev_word != "" { plain(sev_word).upper() } else { "" }
+    let level: u64 = sev_num.parse_u64() ?? 0
+    let bad = level >= 17 || mark == "ERROR" || mark == "FATAL"
+    let service = plain(std.text.from_utf8_lossy(r.get(b"service")))
+    let trace_id = plain(std.text.from_utf8_lossy(r.get(b"trace_id")))
+    let msg_raw = std.text.from_utf8_lossy(r.get(b"_msg"))
+    let msg = plain(msg_raw)
+    let fields: Vec<(str, str)> = []
+    let attributes: Vec<(str, str)> = []
+    let summary = ""
+    for i in 0..r.len() {
+        let k = plain(std.text.from_utf8_lossy(r.name(i)))
+        let v = plain(std.text.from_utf8_lossy(r.value(i)))
+        if v == "" { continue }
+        fields.push((k.clone(), v.clone()))
+        if k != "_time" && k != "_msg" && k != "service" && k != "severity" && k != "severity_text" && k != "severity_number" && k != "trace_id" && k != "span_id" {
+            attributes.push((k.clone(), v.clone()))
+        }
+        if msg == "" && k != "_time" && k != "service" && k != "severity" && k != "severity_text" && k != "severity_number" {
+            if summary != "" { summary.push("  ") }
+            summary.push("$k=$v")
+        }
+    }
+    let text = if msg != "" { msg } else { summary }
+    let what = if mark != "" && service != "" { "$mark in $service" } else if service != "" { service.clone() } else { "query row" }
+    Row {
+        time, mark, bad, service, text, trace_id, fields, attributes,
+        whole: if msg_raw.contains("\n") { msg_raw } else { "" },
+        what, at_ns,
+    }
+}
+
+priv fn load_logsql_rows(mut t: Tui, o: ReadOptions) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
+    let asked = match (try query_asked(t.query, o)) {
+        .Ok(a) => a
+        .Err(e) => { t.show_rows([]); t.more = false; t.stopped = false; return plain(e.why) }
+    }
+    let open = OpenDays.new(false)
+    defer open.release()
+    let ready = try { query_ready(asked.query, o, mut open, acore.QUERY_HELD_SHARED)? } catch {
+        QueryRefused { why } => { t.show_rows([]); t.more = false; t.stopped = false; return plain(why) }
+        e => fail e
+    }
+    let run = acore.QueryRun.new_kept(ready.asked.query, std.sys.Clock.now(), acore.QUERY_HELD_SHARED)
+    let found = ready.run(mut run, mut open) { _, _ => () }?
+    match (try run.finish()) {
+        .Ok(_) => ()
+        .Err(e) => { t.show_rows([]); t.more = false; t.stopped = false; return plain("`${e.pipe}` needs more than ${acore.QUERY_HELD_SHARED / 1_048_576} MiB") }
+    }
+    let kept = run.take_kept()
+    let more = kept.len() > LIST_MAX
+    if more { kept.truncate(LIST_MAX) }
+    let rows: Vec<Row> = [query_row_to_tui(row) for row in kept]
+    if rows.len() >= 2 && rows[0].at_ns > 0 && rows[0].at_ns > rows[rows.len() - 1].at_ns {
+        let rev: Vec<Row> = [rows[rows.len() - 1 - k].clone() for k in 0..rows.len()]
+        rows = rev
+    }
+    t.more = more
+    t.stopped = found.stopped
+    t.show_rows(move rows)
+    ""
+}
+
+priv fn load_list(mut t: Tui, data_dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
+    if stored_or_none(data_dir)?.is_empty() { t.show_rows([]); t.show_metrics([]); t.services = .None; t.profiles = .None; t.more = false; t.stopped = false; return "" }
     let o = read_options(data_dir, LIST_MAX)
     if t.turn_environment {
         let all: Vec<str> = []
@@ -990,14 +1096,14 @@ priv fn load_list(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock }
         t.next_environment(all)
     }
     o.filter.environment = t.environment.clone()
-    if t.view == .Services { o.since = t.since_range(); let s = find_services_with_times(o)?; t.stopped = s.stopped; t.more = false; t.show_services(s); load_detail(mut t, o)?; return }
+    if t.view == .Services { o.since = t.since_range(); let s = find_services_with_times(o)?; t.stopped = s.stopped; t.more = false; t.show_services(s); load_detail(mut t, o)?; return "" }
     if t.search != "" { o.filter.contains = .Some(t.search.clone()); o.filter.search_attributes = true }
     if t.layout().wide { load_beside(mut t, o)? }
     o.filter.service = t.service.clone()
     o.since = t.since_range()
     if t.view == .Errors {
         load_errors(mut t, data_dir, o.since ?? acore.Millis { ms: wall_now().ms.saturating_sub(86_400_000) })?
-        return
+        return ""
     }
     if t.view == .Profiles {
         let po = ProfileOptions {
@@ -1020,7 +1126,7 @@ priv fn load_list(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock }
         t.cursor = std.num.min(t.cursor, res.summary.functions.len().saturating_sub(1))
         t.profiles = .Some(res.summary)
         t.waiting = false
-        return
+        return ""
     }
     if t.view != .Metrics && t.attribute is .Some((key, value)) { o.filter.conditions = [acore.Condition.equals(key, value)] }
     if t.view == .Metrics {
@@ -1029,6 +1135,8 @@ priv fn load_list(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock }
         t.more = found.more
         t.stopped = found.stopped
         t.show_metrics(if t.added_up { sum_series(found.entries, []) } else { found.entries })
+    } else if t.view == .Logs && t.query != "" {
+        return load_logsql_rows(mut t, o)?
     } else if t.view == .Logs {
         o.filter.severity = t.level
         let found = find_logs(o)?
@@ -1042,6 +1150,7 @@ priv fn load_list(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock }
         t.stopped = found.stopped
         t.show_rows([span_row(e) for e in found.entries])
     }
+    ""
 }
 
 priv fn load_trace(data_dir: str, id: str, within: u64) -> Trace needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
@@ -1090,20 +1199,19 @@ priv fn load_uptime(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock
 
 /// Looks for new data. `force` reads the list again also when nothing came. Gives whether
 /// the screen changed.
-pub fn refresh(mut t: Tui, data_dir: str, mut looked: Looked, force: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn refresh(mut t: Tui, data_dir: str, mut looked: Looked, force: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let had_problem = t.problem != ""
     try {
         if t.view == .Uptime { load_uptime(mut t, data_dir)?; t.problem = ""; return true }
         // The time moves on also when nothing comes.
         let came = t.view == .Services || t.view == .Errors || anything_new(data_dir, match t.view { .Logs => .Logs, .Metrics => .Metrics, .Profiles => .Profiles, _ => .Traces }, mut looked)?
-        t.problem = ""
         if !came && !force && !(t.waiting && t.follows()) { return had_problem }
         if !force && !t.follows() {
             let told = t.waiting
             t.waiting = true
             return !told || had_problem
         }
-        load_list(mut t, data_dir)?
+        t.problem = load_list(mut t, data_dir)?
         true
     } catch { e => {
         // What came may not have been shown, so look at all again.
@@ -1124,7 +1232,7 @@ priv fn wants_drawing() -> bool needs { std.sys.Env } {
     (std.sys.Env.var("TERM") ?? "") != "dumb"
 }
 
-priv fn tui_session(data_dir: str, mouse: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn tui_session(data_dir: str, mouse: bool, initial_query: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let refused = "devour tui needs a terminal. Use `devour logs`, `devour spans` or `devour uptime` instead."
     if !wants_drawing() { std.sys.Stdio.eprintln(refused); return 2 }
     let caps = terminal.caps_from_env()
@@ -1137,6 +1245,7 @@ priv fn tui_session(data_dir: str, mouse: bool) -> u8 needs { std.sys.Fs, std.sy
     let size = host.size()
     let (cols, rows) = (std.num.max(size.ws_col.to_u64(), 1), std.num.max(size.ws_row.to_u64(), 1))
     let t = Tui.new(cols, rows)
+    t.query = initial_query.clone()
     t.still = (std.sys.Env.var("NO_MOTION") ?? "") != "" || (std.sys.Env.var("REDUCE_MOTION") ?? "") != ""
     t.intro = !t.still && cols >= LEAST_COLS && rows >= LEAST_ROWS
     let begin = std.sys.Clock.now()
@@ -1232,13 +1341,23 @@ priv fn tui_session(data_dir: str, mouse: bool) -> u8 needs { std.sys.Fs, std.sy
     if code == 0 && closed != 0 { 1 } else { code }
 }
 
-priv fn tui_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn tui_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let mouse = true
     let data_dir = "devour-data"
+    let initial_query = ""
     let i: u64 = 0
     while i < args.len {
         if args[i] == "--help" { say(TUI_HELP.trim_end()); return 0 }
         if args[i] == "--no-mouse" { mouse = false; i += 1; continue }
+        if args[i] == "--query" {
+            if i + 1 == args.len {
+                std.sys.Stdio.eprintln("devour tui: --query needs a value\nRun `devour tui --help`.")
+                return 2
+            }
+            initial_query = args[i + 1].clone()
+            i += 2
+            continue
+        }
         if args[i] != "--data-dir" || i + 1 == args.len {
             std.sys.Stdio.eprintln("devour tui: ${if args[i] == "--data-dir" { "--data-dir needs a value" } else { "unknown option ${args[i]}" }}\nRun `devour tui --help`.")
             return 2
@@ -1246,5 +1365,5 @@ priv fn tui_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
         data_dir = args[i + 1].clone()
         i += 2
     }
-    tui_session(data_dir, mouse)
+    tui_session(data_dir, mouse, initial_query)
 }
