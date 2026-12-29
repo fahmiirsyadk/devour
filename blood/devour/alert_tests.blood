@@ -148,3 +148,44 @@ test "W3: right after a start, no logs may only mean that nobody listened" {
         }
     }
 }
+
+test "W14: query alerts judge stats values, row counts, without_data, and recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-qalert")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let t = 3 * DAY + 1_000_000
+        {
+            let store = astore.SqliteStore.open(dir)?
+            defer store.close()
+            let batches = [
+                stored(t, .Logs, one_log("shop", 17, "payment failed")),
+                stored(t + 1_000, .Logs, one_log("shop", 17, "payment failed")),
+                stored(t + 2_000, .Logs, one_log("shop", 9, "ok")),
+            ]
+            store.write(mut batches)?
+        }
+        let now = acore.Millis { ms: t + 5_000 }
+        // 1. Numeric stats query with `above` fires when count (2) > 1.
+        let a_above = alerts("{\"name\":\"q1\",\"query\":\"failed | stats count() n\",\"field\":\"n\",\"above\":1,\"within_seconds\":60}")?[0]
+        let r1 = devour.judge_query(dir, a_above, now, false)
+        assert r1 is .Some(.Some(msg)) && msg.contains("n 2 above 1")
+        // 2. When no matching logs exist, `above` is fine (without_data=false).
+        let a_fine = alerts("{\"name\":\"q2\",\"query\":\"nosuchword | stats count() n\",\"above\":1,\"within_seconds\":60}")?[0]
+        assert devour.judge_query(dir, a_fine, now, false) == .Some(.None)
+        // 3. `at_least` counts returned rows (2 matching logs >= 2 -> broken; >= 3 -> fine).
+        let a_rows_hit = alerts("{\"name\":\"q3\",\"query\":\"failed\",\"at_least\":2,\"within_seconds\":60}")?[0]
+        let r3 = devour.judge_query(dir, a_rows_hit, now, false)
+        assert r3 is .Some(.Some(msg)) && msg.contains("2 rows")
+        let a_rows_ok = alerts("{\"name\":\"q4\",\"query\":\"failed\",\"at_least\":3,\"within_seconds\":60}")?[0]
+        assert devour.judge_query(dir, a_rows_ok, now, false) == .Some(.None)
+        // 4. `below` with `alert_without_data: true` fires when query returns 0 rows.
+        let a_empty = alerts("{\"name\":\"q5\",\"query\":\"nosuchword | stats by (service) count() n\",\"below\":1,\"alert_without_data\":true,\"within_seconds\":60}")?[0]
+        let r5 = devour.judge_query(dir, a_empty, now, false)
+        assert r5 is .Some(.Some(msg)) && msg.contains("no data")
+        // 5. After the window passes, the count alert recovers.
+        assert devour.judge_query(dir, a_rows_hit, acore.Millis { ms: t + 120_000 }, false) == .Some(.None)
+        // 6. When behind, below/fine reports Unknown (None) per W3.
+        assert devour.judge_query(dir, a_rows_ok, now, true) == .None
+    }
+}

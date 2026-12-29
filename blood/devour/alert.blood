@@ -62,7 +62,7 @@ pub fn Follower.new(alerts: Vec<awatch.Alert>) -> Follower {
         match a.rule {
             .Logs { severity, contains, .. } => { filter.severity = severity; filter.contains = contains.clone() }
             .Metric { name, .. } => filter.name = .Some(name.clone())
-            .Requests { .. } | .Errors => ()
+            .Requests { .. } | .Errors | .Query { .. } => ()
         }
         judges.push(Judge { alert: a.clone(), filter, window: acore.LogWindow.new(a.within_ms), series: SeriesSet { places: Map.new<str, u64>(), part: if a.rule is .Metric { percentile, .. } { percentile } else { .None } }, under: SeriesSet { places: Map.new<str, u64>() } })
     }
@@ -282,8 +282,8 @@ pub fn Follower.judge(mut f: Follower, i: u64, now: acore.Millis, behind: bool) 
             }
             (said, false)
         }
-        // Not from here, see `judge_errors`.
-        .Errors => (.None, false)
+        // Not from here, see `judge_errors` and `judge_query`.
+        .Errors | .Query { .. } => (.None, false)
     }
 }
 
@@ -337,8 +337,70 @@ priv fn Series.over(s: Series, v: f64, limit: acore.Limit) -> str {
     shortened("${s.amount(v)} $word ${short_number(x)} (${plain(s.newest.service)}${if of == "" { "" } else { " $of" }})")
 }
 
+/// Runs a LogsQL query alert over the window (W14). `None` when the query cannot finish or read.
+pub fn judge_query(data_dir: str, a: awatch.Alert, now: acore.Millis, behind: bool) -> Option<Option<str>> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let .Query { query, field, limit, at_least, without_data } = a.rule else { return .None }
+    let parsed = acore.Query.parse(query, (now.ms * 1_000_000).to_i64()) ?? { return .None }
+    let o = ReadOptions {
+        data_dir: data_dir.clone(),
+        since: .Some(acore.Millis { ms: now.ms.saturating_sub(a.within_ms) }),
+        until: .Some(std.sys.Clock.now() + READ_NS),
+        limit: 10_000,
+    }
+    let open = OpenDays.new(false)
+    defer open.release()
+    let found = Queried {}
+    let rows_res: Option<Vec<acore.QueryRow>> = try { .Some(inner_rows(parsed, o, mut open, 16 * 1_048_576, mut found)?) } catch {
+        QueryRefused { .. } => .None
+        astore.StoreError.Io(_) | astore.StoreError.Sqlite { .. } | astore.StoreError.Random(_) | astore.StoreError.UnknownSchema { .. } | astore.StoreError.NotDurable { .. } | astore.StoreError.TooLarge { .. } | astore.StoreError.RetryMismatch { .. } => .None
+    }
+    let .Some(rows) = rows_res else { return .None }
+    let span = awatch.long(a.within_ms)
+    if at_least is .Some(need) {
+        return match acore.judge_logs(rows.len(), need, behind) {
+            .Broken => .Some(.Some("${rows.len()} rows in $span, limit $need"))
+            .Fine => .Some(.None)
+            .Unknown => .None
+        }
+    }
+    let .Some(lim) = limit else { return .None }
+    let (values, labels_of): (Vec<f64>, Vec<str>) = ([], [])
+    for row in rows {
+        let picked: Option<(str, f64)> = if field is .Some(want) {
+            let b = std.bytes.of_str(want)
+            if row.place(b) is .Some(idx) {
+                let s = std.text.from_utf8_lossy(row.value(idx))
+                if (try std.num.parse_f64(s)) is .Ok(v) && v == v { .Some((want.clone(), v)) } else { .None }
+            } else { .None }
+        } else {
+            let hit: Option<(str, f64)> = .None
+            for idx in 0..row.len() {
+                let s = std.text.from_utf8_lossy(row.value(idx))
+                if (try std.num.parse_f64(s)) is .Ok(v) && v == v {
+                    hit = .Some((std.text.from_utf8_lossy(row.name(idx)), v))
+                    break
+                }
+            }
+            hit
+        }
+        if picked is .Some((fname, v)) {
+            values.push(v)
+            labels_of.push(fname)
+        }
+    }
+    let (judged, worst) = acore.judge_values(values, lim, without_data, behind)
+    match judged {
+        .Broken => .Some(.Some(if worst is .Some(w) {
+            let (word, x) = match lim { .Above(x) => ("above", x), .Below(x) => ("below", x) }
+            shortened("${labels_of[w]} ${short_number(values[w])} $word ${short_number(x)} (last $span)")
+        } else { "no data for $span" }))
+        .Fine => .Some(.None)
+        .Unknown => .None
+    }
+}
+
 /// Judges every alert at its time, until `quit` is set.
-fn Watch.judge_all(w: Watch, config: awatch.Config, data_dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn Watch.judge_all(w: Watch, config: awatch.Config, data_dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if config.alerts.is_empty() { return }
     let f = Follower.new(config.alerts)
     let start = std.sys.Clock.now()
@@ -373,7 +435,11 @@ fn Watch.judge_all(w: Watch, config: awatch.Config, data_dir: str) needs { std.s
                 f.judges[i].told_full = true
                 std.sys.Stdio.eprintln("alerts: ${plain(config.checks[config.targets.len() + i].name())} looks at the first ${if config.alerts[i].rule is .Requests { .. } { "${acore.MAX_ALERT_SERVICES} services" } else { "${acore.MAX_ALERT_SERIES} series" }} only")
             }
-            let (said, unsure) = if config.alerts[i].rule is .Errors { (judge_errors(data_dir, config.alerts[i], wall_now()), false) } else { f.judge(i, wall_now(), behind) }
+            let (said, unsure) = match config.alerts[i].rule {
+                .Errors => (judge_errors(data_dir, config.alerts[i], wall_now()), false)
+                .Query { .. } => (judge_query(data_dir, config.alerts[i], wall_now(), behind), false)
+                _ => f.judge(i, wall_now(), behind)
+            }
             let .Some(failure) = said else { continue }
             let seen = acore.Observation { index: config.targets.len() + i, at: wall_now(), took_ms: 0, failure, unsure }
             if w.events.send(.Saw(seen)).is_err() { return }

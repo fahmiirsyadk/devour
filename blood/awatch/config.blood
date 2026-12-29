@@ -55,6 +55,8 @@ priv struct AlertJson {
     priv metric: Option<str> = .None,
     priv requests: Option<str> = .None,
     priv errors: Option<str> = .None,
+    priv query: Option<str> = .None,
+    priv field: Option<str> = .None,
     priv above: Option<f64> = .None,
     priv below: Option<f64> = .None,
     priv alert_without_data: Option<bool> = .None,
@@ -276,6 +278,8 @@ priv fn parse_alert(v: std.json.Value) -> AlertJson fails { BadConfig } {
             "metric" => a.metric = opt_str(x, k)?
             "requests" => a.requests = opt_str(x, k)?
             "errors" => a.errors = opt_str(x, k)?
+            "query" => a.query = opt_str(x, k)?
+            "field" => a.field = opt_str(x, k)?
             "above" => a.above = opt_f64(x, k)?
             "below" => a.below = opt_f64(x, k)?
             "alert_without_data" => a.alert_without_data = opt_bool(x, k)?
@@ -406,6 +410,8 @@ pub enum Rule {
     Requests { what: acore.RequestMeasure, limit: acore.Limit, at_least: u64 },
     /// W10
     Errors,
+    /// W14
+    Query { query: str, field: Option<str>, limit: Option<acore.Limit>, at_least: Option<u64>, without_data: bool },
 }
 
 /// What `requests` of an alert can be.
@@ -705,10 +711,13 @@ priv fn AlertJson.checked(a: AlertJson, every_ms: u64) -> Alert fails { BadConfi
     if within_ms < acore.MIN_WINDOW_MS || within_ms > acore.MAX_WINDOW_MS { fail a.mistake("within_seconds ${a.within_seconds} is outside 10..=3600") }
     if within_ms < every_ms { fail a.mistake("within_seconds must not be less than every_seconds, or some data is never looked at") }
     let kinds: u64 = 0
-    for there in [a.metric.is_some(), a.requests.is_some(), a.errors.is_some()] { if there { kinds += 1 } }
-    if kinds > 1 { fail a.mistake("needs only one of metric, requests and errors") }
+    for there in [a.metric.is_some(), a.requests.is_some(), a.errors.is_some(), a.query.is_some()] { if there { kinds += 1 } }
+    if kinds > 1 { fail a.mistake("needs only one of metric, requests, errors and query") }
     if a.metric.is_none() && (a.percentile.is_some() || a.divided_by.is_some()) { fail a.mistake("percentile and divided_by need a metric") }
-    let rule: Rule = if a.requests is .Some(word) { a.on_requests(word)? } else if a.errors is .Some(word) {
+    if a.query.is_none() && a.field.is_some() { fail a.mistake("field needs a query") }
+    let rule: Rule = if a.requests is .Some(word) { a.on_requests(word)? } else if a.query is .Some(query) {
+        a.on_query(query)?
+    } else if a.errors is .Some(word) {
         if word != "new" { fail a.mistake("errors can only be new") }
         if a.severity.is_some() || a.contains.is_some() || a.at_least.is_some() || a.above.is_some() || a.below.is_some() || a.alert_without_data.is_some() { fail a.mistake("errors goes only with service, within_seconds and every_seconds") }
         .Errors
@@ -747,6 +756,25 @@ priv fn AlertJson.on_requests(a: AlertJson, word: str) -> Rule fails { BadConfig
     let at_least = a.at_least ?? 10
     if at_least < 1 || at_least > 1_000_000 { fail a.mistake("at_least $at_least is outside 1..=1000000") }
     .Requests { what, limit, at_least }
+}
+
+/// W14
+priv fn AlertJson.on_query(a: AlertJson, query: str) -> Rule fails { BadConfig } {
+    if a.service.is_some() || a.environment.is_some() || a.severity.is_some() || a.contains.is_some() {
+        fail a.mistake("service, environment, severity and contains belong inside the query itself")
+    }
+    try { let _ = acore.Query.parse(query, 1_000_000_000_000i64)? } catch { e => fail a.mistake("query: ${e.why}") }
+    let has_limit = a.above.is_some() || a.below.is_some()
+    if has_limit && a.at_least.is_some() { fail a.mistake("query needs either above/below or at_least, not both") }
+    if has_limit {
+        let limit: acore.Limit = if a.above is .Some(x) && a.below.is_none() { .Above(x) } else if a.below is .Some(x) && a.above.is_none() { .Below(x) } else { fail a.mistake("query needs either above or below, not both") }
+        if a.field is .Some(f) && f == "" { fail a.mistake("field is empty") }
+        return .Query { query: query.clone(), field: a.field.clone(), limit: .Some(limit), at_least: .None, without_data: a.alert_without_data ?? false }
+    }
+    if a.field.is_some() || a.alert_without_data.is_some() { fail a.mistake("field and alert_without_data need above or below") }
+    let .Some(at_least) = a.at_least else { fail a.mistake("query needs either above, below or at_least") }
+    if at_least == 0 { fail a.mistake("at_least must be 1 or more") }
+    .Query { query: query.clone(), field: .None, limit: .None, at_least: .Some(at_least), without_data: false }
 }
 
 priv fn AlertJson.mistake(a: AlertJson, why: str) -> BadConfig { BadConfig { message: "alert ${a.name}: $why" } }

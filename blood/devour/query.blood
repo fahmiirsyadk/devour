@@ -50,7 +50,7 @@ priv fn too_large(pipe: str, held: u64) -> QueryRefused { QueryRefused { why: "`
 
 priv const UNFINISHED: str = "a query inside this one did not finish in time; choose a shorter time or a filter"
 
-priv fn inner_rows(q: acore.Query, given: ReadOptions, mut open: OpenDays, held: u64, mut found: Queried) -> Vec<acore.QueryRow> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { QueryRefused, astore.StoreError } {
+fn inner_rows(q: acore.Query, given: ReadOptions, mut open: OpenDays, held: u64, mut found: Queried) -> Vec<acore.QueryRow> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { QueryRefused, astore.StoreError } {
     let ready = query_ready(q, given, mut open, held)?
     let run = acore.QueryRun.new_kept(ready.asked.query, std.sys.Clock.now(), held)
     let own = ready.run(mut run, mut open) { _, _ => () }?

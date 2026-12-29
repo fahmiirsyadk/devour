@@ -164,6 +164,12 @@ same state machine as a check, so I1 to I5, U7, N1 to N4 and E5 hold for alerts 
   back after it was resolved, within `within_seconds`. The notice names the kind of error and the
   service, not the message (W7). Ignored groups do not count.
 - **W11** `environment` limits an alert of any kind to data of one environment (D14).
+- **W14** A query rule (`query`) runs a LogsQL query (Y1–Y14) over the last `within_seconds` (using columns where
+  they tell it, Y9, with a 2-second time limit and bounded 16 MiB memory). The query is parsed when settings are
+  loaded (C12); invalid syntax is refused. With `above` or `below`, every numeric value in the result rows (from
+  `field` if named, else the first numeric field of each row) is judged against the limit and `alert_without_data`
+  (W2, W3). With `at_least`, the number of result rows is judged as a count (W1). If the query fails, times out, or
+  cannot read a partition, the result is unknown (W3).
 
 ### Error groups (`devour errors`)
 

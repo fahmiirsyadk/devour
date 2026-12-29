@@ -178,3 +178,27 @@ test "C12: a message says where the mistake is" {
     assert problem("{\"slos\":[{\"name\":\"a\"}]}") == "slos[0]: slo needs service"
     assert problem("{\n  \"checks\": oops\n}").contains("2:13")
 }
+
+test "W14: query alerts validate syntax, limits, and conflicting fields" {
+    let ok1 = parsed(alert("\"query\":\"error | stats count() n\",\"above\":5"))?
+    assert ok1.alerts.len() == 1 && ok1.alerts[0].rule is .Query { limit: .Some(.Above(_)), at_least: .None, without_data: false, .. }
+    let ok2 = parsed(alert("\"query\":\"* | stats by (service) count() n\",\"field\":\"n\",\"below\":1,\"alert_without_data\":true"))?
+    assert ok2.alerts[0].rule is .Query { field: .Some(_), limit: .Some(.Below(_)), without_data: true, .. }
+    let ok3 = parsed(alert("\"query\":\"timeout\",\"at_least\":3"))?
+    assert ok3.alerts[0].rule is .Query { limit: .None, at_least: .Some(3), .. }
+    for (fields, part) in [
+        ("\"query\":\"| stats\",\"above\":1", "query:"),
+        ("\"query\":\"error\"", "above, below or at_least"),
+        ("\"query\":\"error\",\"above\":1,\"at_least\":1", "not both"),
+        ("\"query\":\"error\",\"above\":1,\"below\":2", "not both"),
+        ("\"query\":\"error\",\"at_least\":0", "1 or more"),
+        ("\"query\":\"error\",\"at_least\":1,\"field\":\"n\"", "above or below"),
+        ("\"query\":\"error\",\"above\":1,\"field\":\"\"", "field is empty"),
+        ("\"query\":\"error\",\"above\":1,\"service\":\"shop\"", "inside the query"),
+        ("\"query\":\"error\",\"metric\":\"m\",\"above\":1", "only one of"),
+        ("\"at_least\":1,\"field\":\"n\"", "field needs a query"),
+    ] {
+        let said = problem(alert(fields))
+        if !said.contains(part) { std.test.fail_msg("$fields: $said") }
+    }
+}
