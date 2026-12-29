@@ -201,3 +201,70 @@ test "C21: who may send syslog must be clear" {
     for (ip, good) in [("10.1.2.3", true), ("10.2.2.3", false), ("192.168.1.7", true), ("192.168.1.8", false)] { assert c.takes(std.sys.Ipv4Addr.parse(ip)?.bits()) == good }
     assert (try SyslogConfig.new(std.sys.SocketAddr.localhost(514), "", 90_000_000_000_000)).is_err()
 }
+
+test "H35 H36 H37 over HTTP: journald, Datadog, and Splunk HEC" {
+    let open = test_config(16_384)?
+    let closed = ServerConfig.new(std.sys.SocketAddr.localhost(0), .Some(KeyHash.of(b"key")), 16_384, 4, 100)?
+    // Journald entry with text fields + binary/multiline MESSAGE field (len=11: "line1\nline2")
+    let jbuf = std.bytes.Bytes.new()
+    jbuf.push_str("__REALTIME_TIMESTAMP=1798500000000000\n_SYSTEMD_UNIT=nginx.service\n_HOSTNAME=web1\nPRIORITY=3\nMESSAGE\n")
+    for b in [11u8, 0, 0, 0, 0, 0, 0, 0] { jbuf.push_byte(b) }
+    jbuf.push_str("line1\nline2\n\n__REALTIME_TIMESTAMP=1798500001000000\nSYSLOG_IDENTIFIER=cron\nPRIORITY=6\nMESSAGE=job done\n\n")
+    let jbytes = jbuf.into_vec()
+    let dd_arr = std.bytes.of_str("[{\"message\":\"checkout ok\",\"service\":\"shop\",\"status\":\"info\",\"timestamp\":1798500000000},{\"message\":\"db down\",\"service\":\"shop\",\"status\":\"error\",\"timestamp\":1798500001000}]")[..].to_vec()
+    let dd_lines = std.bytes.of_str("{\"message\":\"single line\",\"service\":\"pay\",\"status\":\"warn\"}\n")[..].to_vec()
+    let splunk_body = std.bytes.of_str("{\"time\":1798500000.5,\"host\":\"h1\",\"source\":\"api\",\"event\":\"user login\"}\n{\"time\":1798500001,\"host\":\"h1\",\"source\":\"api\",\"event\":{\"msg\":\"order placed\",\"order_id\":42},\"fields\":{\"env\":\"prod\"}}\n")[..].to_vec()
+    let taken = std.sync.Mutex.new(Taken {})
+    provide { Fake(taken), At42 } {
+        let configs = [open, closed]
+        for (keyed, path, headers, body, want, stored, reply_has) in [
+            (false, "/insert/journald", "", jbytes.clone(), "200", true, "{}"),
+            (false, "/upload", "content-encoding: gzip\r\n", std.compress.gzip.compress(jbytes), "200", true, "{}"),
+            (true, "/insert/journald", "", jbytes.clone(), "401", false, ""),
+            (true, "/insert/journald", "authorization: Bearer key\r\n", jbytes.clone(), "200", true, "{}"),
+            (false, "/insert/datadog/api/v2/logs", "", dd_arr.clone(), "200", true, "{}"),
+            (false, "/api/v2/logs", "content-encoding: gzip\r\n", std.compress.gzip.compress(dd_lines), "200", true, "{}"),
+            (true, "/v1/input", "", dd_arr.clone(), "401", false, ""),
+            (true, "/v1/input", "dd-api-key: key\r\n", dd_arr.clone(), "200", true, "{}"),
+            (false, "/services/collector/event", "", splunk_body.clone(), "200", true, "\"code\":0"),
+            (false, "/services/collector", "content-encoding: gzip\r\n", std.compress.gzip.compress(splunk_body), "200", true, "\"Success\""),
+            (true, "/services/collector/event", "", splunk_body.clone(), "401", false, ""),
+            (true, "/insert/splunk/services/collector/event", "authorization: Splunk key\r\n", splunk_body.clone(), "200", true, "\"Success\""),
+        ] {
+            let config = configs[if keyed { 1 } else { 0 }]
+            let (peer, before) = (open_peer(config, 0), taken.with { mut t => t.batches.len() })
+            feed(mut peer, config, std.bytes.of_str("POST $path HTTP/1.1\r\nhost: x\r\n${headers}content-length: ${body.len()}\r\n\r\n"), 1)
+            if peer.conn.tx.is_empty() { feed(mut peer, config, body, 1) }
+            let resp = sent_text(peer)
+            if !resp.contains("HTTP/1.1 $want ") { std.test.fail_msg("$path $headers: got $resp, want $want") }
+            if reply_has != "" { assert "$path $resp".contains(reply_has) }
+            assert "$path ${taken.with { mut t => t.batches.len() } - before}" == "$path ${if stored { 1u64 } else { 0u64 }}"
+        }
+        // Verify decoded rows from stored batches.
+        let batches = taken.with { mut t => t.batches.clone() }
+        let jrows = stored_rows(batches[0].body)
+        assert jrows.len() == 2 && jrows[0].contains("line1\\nline2") && jrows[0].contains("\"nginx.service\"") && jrows[0].contains("\"error\"")
+        assert jrows[1].contains("job done") && jrows[1].contains("\"cron\"")
+        let drows = stored_rows(batches[3].body)
+        assert drows.len() == 2 && drows[0].contains("checkout ok") && drows[1].contains("db down") && drows[1].contains("\"error\"")
+        let srows = stored_rows(batches[6].body)
+        assert srows.len() == 2 && srows[0].contains("user login") && srows[1].contains("order placed") && srows[1].contains("\"env\":\"prod\"")
+    }
+    let _ = std.sync.Mutex.into_inner(move taken)
+}
+
+test "H35 H36 H37 R9: arbitrary bytes to journald, Datadog, and Splunk never crash and store valid OTLP" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let w = LineWants {}
+    let ran: u64 = 0
+    for _ in 0u64..80 {
+        let len = r.below(96)
+        let bytes: Vec<u8> = []
+        for _ in 0..len { bytes.push(r.below(256).to_u8()) }
+        if (try from_journald(bytes, w, 65_536, AT)) is .Ok(Written { body, records, .. }) && records > 0 { check(.Logs, .Protobuf, body.view_of())? }
+        if (try from_datadog(bytes, w, 65_536, AT)) is .Ok(Written { body, records, .. }) && records > 0 { check(.Logs, .Protobuf, body.view_of())? }
+        if (try from_splunk(bytes, w, 65_536, AT)) is .Ok(Written { body, records, .. }) && records > 0 { check(.Logs, .Protobuf, body.view_of())? }
+        ran += 1
+    }
+    assert ran == 80
+}

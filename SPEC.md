@@ -493,6 +493,19 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   - Another parameter is 400, as is `debug` or a tenant other than 0: neither is there.
 - **H33** Elasticsearch bulk at `POST /insert/elasticsearch/_bulk`, with H32. Each `create` or `index` has its own status in the
   answer: 201, or 400 with the reason. Another command is 400 for all, and nothing is stored.
+- **H35** Journald at `POST /insert/journald` and `POST /upload`, in the systemd Journal Export Format (`KEY=VALUE\n`,
+  binary `KEY\n` followed by 8-byte little-endian length, bytes and `\n`, entries separated by a blank line), with
+  `gzip` or plain, H5 auth, and H32 field overrides. By default `MESSAGE` is `_msg`, `__REALTIME_TIMESTAMP`
+  (microseconds) is `_time`, `PRIORITY` (0–7) sets `severity`, and `_SYSTEMD_UNIT` / `SYSLOG_IDENTIFIER` / `_HOSTNAME`
+  identify the service and stream.
+- **H36** Datadog logs at `POST /insert/datadog/api/v2/logs`, `/api/v2/logs`, and `/v1/input` (and `/v1/input/<key>`),
+  taking a JSON array of log objects or JSON lines, with `gzip` or plain, H5 auth (`Authorization: Bearer <key>` or
+  `DD-API-KEY: <key>`), and H32 overrides. By default `message` / `msg` is `_msg`, `timestamp` / `date` is `_time`, and
+  `status` sets `level` when `level` is absent.
+- **H37** Splunk HEC at `POST /services/collector/event`, `/services/collector`, and
+  `/insert/splunk/services/collector/event`, taking one or more JSON event objects (`time`, `host`, `source`,
+  `sourcetype`, `index`, `event`, `fields`), with `gzip` or plain, H5 auth (`Authorization: Splunk <key>` or
+  `Authorization: Bearer <key>`), and H32 overrides. Answers `200 {"text":"Success","code":0}`.
   - What shippers ask first is answered as by Elasticsearch 8.9: `GET /insert/elasticsearch`, `_license`, and `{}` for
     `_ilm/policy`, `_index_template`, `_ingest`, `_nodes`, `_rollup` and `logstash`.
 - **H34** `--syslog` (C21) listens for syslog on UDP and TCP: RFC 3164 and 5424, CEF and `@cee:`, read as in Y13. On TCP a message

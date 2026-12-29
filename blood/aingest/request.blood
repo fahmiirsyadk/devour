@@ -54,6 +54,9 @@ priv enum Form {
     Lines,
     Elastic,
     ElasticInfo,
+    Journald,
+    Datadog,
+    Splunk,
     Sentry,
 }
 
@@ -194,7 +197,7 @@ priv fn read_head(mut peer: Peer, config: ServerConfig, stopping: bool, now: htt
                 }
             }
             if accepted.form is .ElasticInfo { peer.reply = elastic_answer(http.path_bytes(rx, head)) ?? "" }
-            if accepted.form is (.Lines | .Elastic) {
+            if accepted.form is (.Lines | .Elastic | .Journald | .Datadog | .Splunk) {
                 peer.wants = match (try line_wants(rx, head)) {
                     .Ok(w) => [w]
                     .Err(refused) => {
@@ -308,6 +311,23 @@ priv fn authorized(rx: [u8], head: http.RequestHead, key: Option<KeyHash>) -> bo
     has_key(header_value(rx, head, "authorization"), key)
 }
 
+priv fn has_scheme_key(auth: [u8], scheme: [u8], key: Option<KeyHash>) -> bool {
+    let .Some(want) = key else { return true }
+    if auth.len <= scheme.len || !is_word(auth[0..scheme.len], scheme) { return false }
+    KeyHash.of(auth[scheme.len..auth.len]).same(want)
+}
+
+priv fn authorized_datadog(rx: [u8], head: http.RequestHead, key: Option<KeyHash>) -> bool {
+    if authorized(rx, head, key) { return true }
+    let .Some(want) = key else { return true }
+    let dd = header_value(rx, head, "dd-api-key")
+    dd.len > 0 && KeyHash.of(dd).same(want)
+}
+
+priv fn authorized_splunk(rx: [u8], head: http.RequestHead, key: Option<KeyHash>) -> bool {
+    authorized(rx, head, key) || has_scheme_key(header_value(rx, head, "authorization"), b"splunk ", key)
+}
+
 priv fn allowed_origin(rx: [u8], head: http.RequestHead, config: ServerConfig) -> Option<u64> {
     let origin = header_value(rx, head, "origin")
     for i in 0..config.origins.len() { if origin.eq(std.bytes.of_str(config.origins[i])) { return .Some(i) } }
@@ -368,6 +388,24 @@ priv fn accept_head(rx: [u8], head: http.RequestHead, config: ServerConfig, keep
         if !authorized(rx, head, config.key) { fail Refused { status: 401, message: WRONG_KEY } }
         if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
         return Accepted { signal: .Logs, encoding: .Json, gzip: gzip_or_plain(rx, head)?, keep, form: if lines { .Lines } else if bulk { .Elastic } else { .ElasticInfo }, head: head.method is .Head }
+    }
+    if path.eq(b"/insert/journald") || path.eq(b"/upload") {
+        if !(head.method is .Post) { fail Refused { status: 405, message: "use POST" } }
+        if !authorized(rx, head, config.key) { fail Refused { status: 401, message: WRONG_KEY } }
+        if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
+        return Accepted { signal: .Logs, encoding: .Json, gzip: gzip_or_plain(rx, head)?, keep, form: .Journald }
+    }
+    if path.eq(b"/insert/datadog/api/v2/logs") || path.eq(b"/api/v2/logs") || path.eq(b"/v1/input") || path.starts_with(b"/v1/input/") {
+        if !(head.method is .Post) { fail Refused { status: 405, message: "use POST" } }
+        if !authorized_datadog(rx, head, config.key) { fail Refused { status: 401, message: WRONG_KEY } }
+        if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
+        return Accepted { signal: .Logs, encoding: .Json, gzip: gzip_or_plain(rx, head)?, keep, form: .Datadog }
+    }
+    if path.eq(b"/services/collector/event") || path.eq(b"/services/collector") || path.eq(b"/insert/splunk/services/collector/event") {
+        if !(head.method is .Post) { fail Refused { status: 405, message: "use POST" } }
+        if !authorized_splunk(rx, head, config.key) { fail Refused { status: 401, message: WRONG_KEY } }
+        if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
+        return Accepted { signal: .Logs, encoding: .Json, gzip: gzip_or_plain(rx, head)?, keep, form: .Splunk }
     }
     let form: Form = if path.eq(b"/api/v1/write") { .RemoteWrite } else if path.eq(b"/loki/api/v1/push") { .Loki } else { .Otlp }
     if form != Form.Otlp { return accept_push(rx, head, config, form, keep)? }
@@ -454,7 +492,7 @@ priv fn wall_now() -> acore.Millis needs { std.sys.Clock } {
 priv fn finish(mut peer: Peer, config: ServerConfig, request: Accepted, stopping: bool, now: http.Now) needs { Intake, std.sys.Clock } {
     let body = std.mem.replace<std.bytes.Bytes>(mut peer.body, std.bytes.Bytes.new())
     if request.form is .ElasticInfo { return answer_text(mut peer, config, true, request.head, request.keep && !stopping, now) }
-    if request.form is (.Lines | .Elastic) {
+    if request.form is (.Lines | .Elastic | .Journald | .Datadog | .Splunk) {
         match (try store_lines(mut peer, request, move body, config, stopping)) {
             .Ok(_) => answer_text(mut peer, config, request.form is .Elastic, false, request.keep && !stopping, now)
             .Err(r) => answer(mut peer, config, .Json, .Some(r), false, request.keep && !stopping, now)
@@ -475,7 +513,13 @@ priv fn store_lines(mut peer: Peer, request: Accepted, move body: std.bytes.Byte
     let content = if request.gzip { gunzip(body, config)? } else { body.into_vec() }
     let wants = std.mem.replace(mut peer.wants, [])
     let now = std.sys.Clock.wall().ns
-    let Written { body: written, records, reply } = if request.form is .Lines { from_json_lines(content, wants[0], config.max_body, now)? } else { from_elastic(content, wants[0], config.max_body, now)? }
+    let Written { body: written, records, reply } = match request.form {
+        .Lines => from_json_lines(content, wants[0], config.max_body, now)?
+        .Elastic => from_elastic(content, wants[0], config.max_body, now)?
+        .Journald => from_journald(content, wants[0], config.max_body, now)?
+        .Datadog => from_datadog(content, wants[0], config.max_body, now)?
+        _ => from_splunk(content, wants[0], config.max_body, now)?
+    }
     if records > 0 { keep(.Logs, .Protobuf, written.into_vec(), config)? }
     peer.reply = reply
 }

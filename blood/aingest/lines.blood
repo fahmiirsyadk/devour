@@ -101,8 +101,8 @@ priv fn plain_json(m: [u8]) -> Vec<u8> {
     out.into_vec()
 }
 
-priv const SERVICE_FIELDS: [str; 8] = ["service.name", "service_name", "service", "app", "application", "app_name", "kubernetes.container.name", "container_name"]
-priv const LEVEL_FIELDS: [str; 4] = ["level", "log.level", "detected_level", "severity"]
+priv const SERVICE_FIELDS: [str; 10] = ["service.name", "service_name", "service", "app", "application", "app_name", "kubernetes.container.name", "container_name", "_SYSTEMD_UNIT", "SYSLOG_IDENTIFIER"]
+priv const LEVEL_FIELDS: [str; 5] = ["level", "log.level", "detected_level", "severity", "status"]
 
 priv struct LineGroup { priv resource: std.bytes.Bytes, priv scope: std.bytes.Bytes }
 
@@ -350,4 +350,200 @@ priv fn line_wants(rx: [u8], head: http.RequestHead) -> LineWants fails { Refuse
         w.extra.push((e[0..at].clone(), e[at + 1..e.len()].clone()))
     }
     w
+}
+
+/// Maps systemd journald PRIORITY (0..7) to level text.
+priv fn journald_level(v: [u8]) -> Option<str> {
+    if v.len != 1 { return .None }
+    match v[0] {
+        '0' | '1' | '2' => .Some("fatal")
+        '3' => .Some("error")
+        '4' => .Some("warn")
+        '5' | '6' => .Some("info")
+        '7' => .Some("debug")
+        _ => .None
+    }
+}
+
+priv fn u64_le(m: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for k in 0u64..8 { n = n | (m[at + k].to_u64() << (8 * k).to_u32()) }
+    n
+}
+
+priv fn journald_key_ok(k: [u8]) -> bool {
+    if k.len == 0 || k.len > 64 { return false }
+    for b in k {
+        if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') { return false }
+    }
+    true
+}
+
+/// H35: systemd Journal Export Format (`application/vnd.fdo.journal`).
+priv fn from_journald(m: [u8], given: LineWants, limit: u64, now: i64) -> Written fails { Refused } {
+    let wants = given.clone()
+    if wants.time == ["_time"] { wants.time = ["__REALTIME_TIMESTAMP", "_time"] }
+    if wants.message.is_empty() { wants.message = ["MESSAGE", "_msg"] }
+    if wants.stream.is_empty() { wants.stream = ["_HOSTNAME", "_SYSTEMD_UNIT", "_TRANSPORT"] }
+    let l = LineLogs.new(wants, limit, now)
+    let line = Line.new()
+    let (at, entries, skipped, why): (u64, u64, u64, str) = (0, 0, 0, "")
+    while at < m.len {
+        line.text.clear()
+        line.cells.clear()
+        let has_level = false
+        let prio: Option<str> = .None
+        // Skip leading blank lines between entries.
+        while at < m.len && (m[at] == '\n' || m[at] == '\r') { at += 1 }
+        if at >= m.len { break }
+        entries += 1
+        let bad = false
+        while at < m.len {
+            if m[at] == '\n' { at += 1; break }
+            if m[at] == '\r' && at + 1 < m.len && m[at + 1] == '\n' { at += 2; break }
+            let end = std.bytes.find_byte(m, at, m.len, '\n')
+            let row = if end > at && m[end - 1] == '\r' { m[at..end - 1] } else { m[at..end] }
+            let eq = std.bytes.find_byte(row, 0, row.len, '=')
+            if eq < row.len {
+                let key = row[0..eq]
+                let val = row[eq + 1..row.len]
+                at = if end < m.len { end + 1 } else { m.len }
+                if !journald_key_ok(key) { bad = true; break }
+                if key.eq(b"PRIORITY") { prio = journald_level(val) }
+                if key.eq(b"level") || key.eq(b"severity") { has_level = true }
+                let safe = std.text.from_utf8_lossy(val)
+                put_cell(mut line, key, std.bytes.of_str(safe), .Text)
+            } else {
+                // Binary / multiline field: KEY\n + 8-byte LE length + bytes + \n
+                let key = row
+                if !journald_key_ok(key) || end + 9 > m.len { bad = true; at = m.len; break }
+                let len = u64_le(m, end + 1)
+                let start = end + 9
+                if len > m.len - start { bad = true; at = m.len; break }
+                let val = m[start..start + len]
+                at = start + len
+                if at < m.len && m[at] == '\n' { at += 1 }
+                if key.eq(b"PRIORITY") { prio = journald_level(val) }
+                if key.eq(b"level") || key.eq(b"severity") { has_level = true }
+                let safe = std.text.from_utf8_lossy(val)
+                put_cell(mut line, key, std.bytes.of_str(safe), .Text)
+            }
+        }
+        if !bad && !line.cells.is_empty() {
+            if !has_level && prio is .Some(lv) { put_cell(mut line, b"level", std.bytes.of_str(lv), .Text) }
+            if add_line(mut l, line)? { continue }
+            skipped += 1
+            if why == "" { why = "entry $entries: the time is not understood" }
+        } else {
+            skipped += 1
+            if why == "" { why = "entry $entries: malformed journald entry" }
+        }
+    }
+    if l.records == 0 && skipped > 0 { fail Refused { status: 400, message: why } }
+    let records = l.records
+    Written { body: done_lines(move l)?, records, reply: if skipped == 0 { "{}" } else { "{\"skipped\":$skipped,\"first\":${json_quoted(why)}}" } }
+}
+
+/// H36: Datadog logs (`POST /insert/datadog/api/v2/logs`, `/api/v2/logs`, `/v1/input`).
+/// Accepts a JSON array of log objects or newline-delimited JSON objects.
+priv fn from_datadog(m: [u8], given: LineWants, limit: u64, now: i64) -> Written fails { Refused } {
+    let wants = given.clone()
+    if wants.time == ["_time"] { wants.time = ["timestamp", "date", "_time"] }
+    if wants.message.is_empty() { wants.message = ["message", "msg", "_msg"] }
+    let trimmed = m.trim_ascii()
+    if trimmed.len == 0 { return Written { body: std.bytes.Bytes.new(), records: 0, reply: "{}" } }
+    if trimmed[0] != '[' { return from_json_lines(m, wants, limit, now)? }
+    let (l, r) = (LineLogs.new(wants, limit, now), LineReader.new())
+    let p = std.json.Pull.with_surrogates(trimmed, .Replace)
+    let (n, skipped, why): (u64, u64, str) = (0, 0, "")
+    let parsed_array = try {
+        p.enter_array()?
+        while p.next_elem_kind()? is .Some(_) {
+            n += 1
+            let raw = p.read_raw()?
+            let good = read_line(mut r, raw, wants)
+            if good && add_line(mut l, r.line)? { continue }
+            skipped += 1
+            if why == "" { why = "item $n: ${if good { "the time is not understood" } else { "not a JSON object" }}" }
+        }
+        p.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+        Refused { status, message } => fail Refused { status, message }
+    }
+    if !parsed_array { fail Refused { status: 400, message: "not a valid JSON array of logs" } }
+    if l.records == 0 && skipped > 0 { fail Refused { status: 400, message: why } }
+    let records = l.records
+    Written { body: done_lines(move l)?, records, reply: if skipped == 0 { "{}" } else { "{\"skipped\":$skipped,\"first\":${json_quoted(why)}}" } }
+}
+
+/// Parses one Splunk HEC event object into `r.line`.
+priv fn read_splunk_event(mut r: LineReader, raw: [u8], wants: LineWants) -> bool {
+    r.line.text.clear()
+    r.line.cells.clear()
+    r.prefix.clear()
+    let p = std.json.Pull.with_surrogates(raw, .Replace)
+    try {
+        if !(p.peek_kind()? is .Object) { return false }
+        p.enter_object()?
+        let saw_event = false
+        while p.next_field_key_bytes(mut r.scratch)? is .Some(key) {
+            if key.eq(b"event") {
+                saw_event = true
+                match p.peek_kind()? {
+                    .Null => p.read_null()?
+                    .Str => { let v = p.read_str_bytes(mut r.scratch)?; put_cell(mut r.line, b"_msg", v, .Text) }
+                    .Object => read_fields(mut r, raw, mut p, wants, 0)?
+                    .Bool => { let v = p.read_bool()?; put_cell(mut r.line, b"_msg", if v { b"true"[0..] } else { b"false"[0..] }, .Text) }
+                    .Number => { let v = p.read_raw()?; put_cell(mut r.line, b"_msg", v, .Text) }
+                    .Array => { let v = plain_json(p.read_raw()?); put_cell(mut r.line, b"_msg", v, .Text) }
+                }
+            } else if key.eq(b"fields") {
+                if p.peek_kind()? is .Object { read_fields(mut r, raw, mut p, wants, 0)? } else { p.skip_value()? }
+            } else if key.eq(b"time") {
+                match p.peek_kind()? {
+                    .Null => p.read_null()?
+                    .Str => { let v = p.read_str_bytes(mut r.scratch)?; put_cell(mut r.line, b"_time", v, .Text) }
+                    .Number => { let v = p.read_raw()?; put_cell(mut r.line, b"_time", v, .Text) }
+                    _ => p.skip_value()?
+                }
+            } else {
+                let name = std.slice.to_vec(key)
+                match p.peek_kind()? {
+                    .Null => p.read_null()?
+                    .Str => { let v = p.read_str_bytes(mut r.scratch)?; put_cell(mut r.line, name, v, .Text) }
+                    .Bool => { let v = p.read_bool()?; put_cell(mut r.line, name, if v { b"true"[0..] } else { b"false"[0..] }, .Truth) }
+                    .Number => { let v = p.read_raw()?; put_cell(mut r.line, name, v, if is_plain_whole(v) { .Whole } else { .Text }) }
+                    _ => { let v = plain_json(p.read_raw()?); put_cell(mut r.line, name, v, .Text) }
+                }
+            }
+        }
+        saw_event && p.at_end()
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// H37: Splunk HEC (`POST /services/collector/event`, `/services/collector`).
+priv fn from_splunk(m: [u8], given: LineWants, limit: u64, now: i64) -> Written fails { Refused } {
+    let wants = given.clone()
+    if wants.message.is_empty() { wants.message = ["_msg", "message", "msg"] }
+    let trimmed = m.trim_ascii()
+    if trimmed.len == 0 { fail Refused { status: 400, message: "empty Splunk HEC payload" } }
+    let (l, r) = (LineLogs.new(wants, limit, now), LineReader.new())
+    let (at, n, skipped, why): (u64, u64, u64, str) = (0, 0, 0, "")
+    while at < trimmed.len {
+        while at < trimmed.len && (trimmed[at] == ' ' || trimmed[at] == '\t' || trimmed[at] == '\r' || trimmed[at] == '\n') { at += 1 }
+        if at >= trimmed.len { break }
+        n += 1
+        let p = std.json.Pull.with_surrogates(trimmed[at..trimmed.len], .Replace)
+        let raw_opt: Option<[u8]> = if (try p.read_raw()) is .Ok(v) { .Some(v) } else { .None }
+        let .Some(raw) = raw_opt else { fail Refused { status: 400, message: "event $n: invalid JSON" } }
+        at += p.offset()
+        let good = read_splunk_event(mut r, raw, wants)
+        if good && add_line(mut l, r.line)? { continue }
+        skipped += 1
+        if why == "" { why = "event $n: ${if good { "the time is not understood" } else { "missing or invalid `event` field" }}" }
+    }
+    if l.records == 0 && skipped > 0 { fail Refused { status: 400, message: why } }
+    let records = l.records
+    Written { body: done_lines(move l)?, records, reply: "{\"text\":\"Success\",\"code\":0}" }
 }
