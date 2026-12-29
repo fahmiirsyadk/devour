@@ -295,7 +295,7 @@ pub fn Neighbours.is_empty(n: Neighbours) -> bool { n.streams.is_empty() }
 pub fn Neighbours.next(mut n: Neighbours) -> Option<Query> {
     let (now, how) = (n.window, n.how.clone())
     if now == how.window { return .None }
-    n.window = if now == 0 { std.num.min(10_000_000, how.window) } else { std.num.min(now.saturating_mul(30), how.window) }
+    n.window = if now == 0 { std.num.min(1_000_000_000, how.window) } else { std.num.min(now.saturating_mul(30), how.window) }
     let (ranges, names): (Vec<(i64, i64)>, Vec<Vec<u8>>) = ([], [])
     for k in 0..n.streams.len() {
         let (all, waits) = (std.mem.take(mut n.streams[k].all), false)

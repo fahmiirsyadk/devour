@@ -329,25 +329,61 @@ fn QueryReading.those(mut r: QueryReading, mut run: acore.QueryRun, mut x: OpenD
 }
 
 fn QueryReading.feed(mut r: QueryReading, mut run: acore.QueryRun, some: Vec<astore.Stored>, emit: (mut acore.QueryRun, mut Queried) -> ()) needs { std.tasks.Tasks } {
+    if some.is_empty() { return }
     let (own, first) = (r.scan.clone(), run.new_part())
-    let parts: Vec<Option<acore.QueryRun>> = if some.len() < 4 { [.None for _ in some] } else { std.tasks.par_map_dynamic(some, 1) { b => query_part(b, own, first) } }
+    if some.len() < 4 {
+        for i in 0..some.len() {
+            if run.is_done() { break }
+            r.out.since = .Some(some[i].received_at)
+            if run.out_len() > PRINT_AT { emit(mut run, mut r.out) }
+            let part = first.clone()
+            let good = try { r.scan.run(encoding_of_batch(some[i])?, body_of(mut r.unpacker, some[i])?, some[i].received_at, mut part)?; true } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => false }
+            if good { run.absorb(part) } else { r.out.damaged += 1 }
+        }
+        if run.out_len() > PRINT_AT { emit(mut run, mut r.out) }
+        return
+    }
+    let lanes = std.num.min(some.len(), LANES_AT_ONCE)
+    let firsts: Vec<u64> = [i for i in 0..lanes]
+    if run.is_gathering_part() {
+        let done: Vec<(acore.QueryRun, u64)> = std.tasks.par_map_dynamic(firsts, 1) { lane => feed_gather_lane(some, lane, lanes, own, first) }
+        r.out.since = .Some(some[some.len() - 1].received_at)
+        for (part, damaged) in done {
+            r.out.damaged += damaged
+            run.absorb(part)
+        }
+        if run.out_len() > PRINT_AT { emit(mut run, mut r.out) }
+        return
+    }
+    let done: Vec<Vec<Option<acore.QueryRun>>> = std.tasks.par_map_dynamic(firsts, 1) { lane => feed_row_lane(some, lane, lanes, own, first) }
     for i in 0..some.len() {
         if run.is_done() { break }
         r.out.since = .Some(some[i].received_at)
         if run.out_len() > PRINT_AT { emit(mut run, mut r.out) }
-        if parts[i] is .Some(p) { run.absorb(p); continue }
-        let part = first.clone()
-        let good = try { r.scan.run(encoding_of_batch(some[i])?, body_of(mut r.unpacker, some[i])?, some[i].received_at, mut part)?; true } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => false }
-        if good { run.absorb(part) } else { r.out.damaged += 1 }
+        if done[i % lanes][i / lanes] is .Some(p) { run.absorb(p) } else { r.out.damaged += 1 }
     }
     if run.out_len() > PRINT_AT { emit(mut run, mut r.out) }
 }
 
-priv fn query_part(b: astore.Stored, scan: aingest.QueryScan, first: acore.QueryRun) -> Option<acore.QueryRun> {
-    let .Some((encoding, packing)) = b.format else { return .None }
-    let (own, part) = (scan.clone(), first.clone())
-    try { own.run(encoding, acore.unpack(packing, b.body, SHARED_BODY)?, b.received_at, mut part)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => return .None }
-    .Some(part)
+priv fn feed_gather_lane(some: Vec<astore.Stored>, first_idx: u64, lanes: u64, scan: aingest.QueryScan, base: acore.QueryRun) -> (acore.QueryRun, u64) {
+    let (own, part, unpacker, damaged, k) = (scan.clone(), base.clone(), acore.Unpacker.new(), 0u64, first_idx)
+    while k < some.len() {
+        let good = try { own.run(encoding_of_batch(some[k])?, body_of(mut unpacker, some[k])?, some[k].received_at, mut part)?; true } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => false }
+        if !good { damaged += 1 }
+        k += lanes
+    }
+    (part, damaged)
+}
+
+priv fn feed_row_lane(some: Vec<astore.Stored>, first_idx: u64, lanes: u64, scan: aingest.QueryScan, base: acore.QueryRun) -> Vec<Option<acore.QueryRun>> {
+    let (own, unpacker, out, k) = (scan.clone(), acore.Unpacker.new(), Vec.new<Option<acore.QueryRun>>(), first_idx)
+    while k < some.len() {
+        let part = base.clone()
+        let good = try { own.run(encoding_of_batch(some[k])?, body_of(mut unpacker, some[k])?, some[k].received_at, mut part)?; true } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => false }
+        out.push(if good { .Some(part) } else { .None })
+        k += lanes
+    }
+    out
 }
 
 priv fn query_document(text: str, o: ReadOptions, there: bool, mut open: OpenDays) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadOption, astore.StoreError } {
