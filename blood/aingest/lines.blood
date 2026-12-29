@@ -303,15 +303,15 @@ priv fn from_elastic(m: [u8], wants: LineWants, limit: u64, now: i64) -> Written
     Written { body: done_lines(move l)?, records, reply: "{\"took\":0,\"errors\":$failed,\"items\":[$items]}" }
 }
 
-priv fn elastic_action(line: [u8]) -> str {
+priv fn elastic_action_try(line: [u8]) -> str fails { std.json.Bad } {
     let p = std.json.Pull.new(line)
-    try {
-        if !(p.peek_kind()? is .Object) { return "" }
-        p.enter_object()?
-        let .Some(key) = p.next_field_key()? else { return "" }
-        if key.eq(b"create") { "create" } else if key.eq(b"index") { "index" } else { "" }
-    } catch { std.json.Bad { .. } => "" }
+    if !(p.peek_kind()? is .Object) { return "" }
+    p.enter_object()?
+    let .Some(key) = p.next_field_key()? else { return "" }
+    if key.eq(b"create") { "create" } else if key.eq(b"index") { "index" } else { "" }
 }
+
+priv fn elastic_action(line: [u8]) -> str { elastic_action_try(line) ?? "" }
 
 priv const ELASTIC: str = "/insert/elasticsearch"
 
@@ -345,7 +345,7 @@ priv fn line_wants(rx: [u8], head: http.RequestHead) -> LineWants fails { Refuse
     let w = LineWants { message: all[1].clone(), stream: all[2].clone(), ignore: all[3].clone(), decolor: all[4].clone(), whole: all[6].clone() }
     if !all[0].is_empty() { w.time = all[0].clone() }
     for e in all[5] {
-        let at: u64 = try { e.find("=")? } catch { _ => 0 }
+        let at: u64 = e.find("=") ?? 0
         if at == 0 || at + 1 == e.len() { fail Refused { status: 400, message: "`$e` in `extra_fields` is not like name=value" } }
         w.extra.push((e[0..at].clone(), e[at + 1..e.len()].clone()))
     }

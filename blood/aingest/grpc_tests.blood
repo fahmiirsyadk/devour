@@ -116,8 +116,9 @@ test "H11 every answer has the code that tells a client whether to try again" {
             (true, LOGS_PATH, "x-nothing 1", good, "1:16"),
             (true, LOGS_PATH, "authorization Bearer key", good, "1:0"),
         ]
+        let configs = [config.clone(), closed]
         for (keyed, path, headers, body, want) in cases {
-            let settings = if keyed { closed.clone() } else { config.clone() }
+            let settings = configs[if keyed { 1 } else { 0 }]
             let c = caller()
             let peer = open_peer(settings, 0)
             let space = headers.find(" ") ?? 0

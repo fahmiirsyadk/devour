@@ -145,8 +145,9 @@ test "H13 H14 H15 over HTTP: keys, compression and answers" {
         (true, "/api/v1/write", "authorization: Basic dXNlcjpvdGhlcg==\r\n", write, "401"),
     ]
     provide { Fake(taken), At42 } {
+        let configs = [open, closed]
         for (keyed, path, headers, body, want) in cases {
-            let config = if keyed { closed.clone() } else { open.clone() }
+            let config = configs[if keyed { 1 } else { 0 }]
             let usual = if path == "/api/v1/write" && !headers.contains("content-type") { prom } else { "" }
             let peer = open_peer(config, 0)
             feed(mut peer, config, std.bytes.of_str("POST $path HTTP/1.1\r\nhost: x\r\n$usual${headers}content-length: ${body.len()}\r\n\r\n"), 1)

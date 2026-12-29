@@ -542,7 +542,7 @@ pub fn Regex.expand(r: Regex, with: [u8], s: [u8], m: Vec<u64>, mut out: std.byt
         if to == from || (braced && (to == with.len || with[to] != '}')) { out.push_byte('$'); at += 1; continue }
         let name = std.text.from_utf8_lossy(with[from..to])
         let k: Option<u64> = .None
-        if digits_from(with[from..to], 0) == to - from { k = try { .Some(std.num.parse_u64(name)?) } catch { _ => .None } } else { for i in 0..r.names.len() { if r.names[i] == name { k = .Some(i + 1); break } } }
+        if digits_from(with[from..to], 0) == to - from { k = try std.num.parse_u64(name) } else { for i in 0..r.names.len() { if r.names[i] == name { k = .Some(i + 1); break } } }
         if k is .Some(n) && n * 2 + 1 < m.len() && m[n * 2] != NO_MARK { out.push_bytes(s[m[n * 2]..m[n * 2 + 1]]) }
         at = to + (if braced { 1 } else { 0 })
     }

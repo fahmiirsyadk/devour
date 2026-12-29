@@ -32,7 +32,7 @@ pub fn Term.pump(mut t: Term, ms: u64) -> bool needs { pty.PtySys, std.os.Libc, 
     while true {
         let now = std.sys.Clock.now()
         let new = std.bytes.Bytes.new()
-        let got = try { t.p.read_within(mut new, std.time.nanos(end.saturating_sub(now)))? } catch { _ => 0 }
+        let got = t.p.read_within(mut new, std.time.nanos(end.saturating_sub(now))) ?? 0
         if got > 0 { t.screen.feed(new); t.raw.push_bytes(new) }
         if t.p.is_eof() { return false }
         if now >= end { return true }

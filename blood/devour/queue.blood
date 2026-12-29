@@ -28,9 +28,6 @@ priv const PACKERS: u64 = 4
 @derive(Copy)
 pub struct Room { pub queued: u64 = std.u64.MAX, pub arriving: u64 = std.u64.MAX, pub largest: u64 = 0 }
 
-/// Limited only by the number of batches.
-pub fn IngestQueue.new(capacity: u64, policy: acore.OverflowPolicy) -> IngestQueue fails { acore.CapacityOutOfRange } { IngestQueue.within(capacity, policy, Room {})? }
-
 pub fn IngestQueue.within(capacity: u64, policy: acore.OverflowPolicy, room: Room) -> IngestQueue fails { acore.CapacityOutOfRange } {
     let ring = acore.SizedRing.new(capacity, policy, room.queued, room.largest)?
     IngestQueue { state: std.sync.Mutex.new(QueueState { ring, most_arriving: room.arriving }), bell: std.sync.Channel.new<()>(1), packers: std.sync.Channel.new<acore.Packer>(PACKERS) }
@@ -47,8 +44,6 @@ pub fn IngestQueue.reserve(q: IngestQueue, bytes: u64) -> bool {
 
 /// Gives back what `reserve` gave.
 pub fn IngestQueue.give_back(q: IngestQueue, bytes: u64) { q.state.with { mut s => s.arriving = s.arriving.saturating_sub(bytes) } }
-
-pub fn IngestQueue.arriving(q: IngestQueue) -> u64 { q.state.with { mut s => s.arriving } }
 
 /// Only when no other task uses the queue any more.
 pub fn IngestQueue.release(move q: IngestQueue) {

@@ -2,7 +2,7 @@ namespace devour.tests
 
 priv const MIB: u64 = 1_048_576
 
-priv fn opened_with(words: str) -> Option<devour.Options> { let args = [w.clone() for w in words.split(" ") if w != ""]; try { .Some(devour.Options.parse(args)?) } catch { _ => .None } }
+priv fn opened_with(words: str) -> Option<devour.Options> { let args = [w.clone() for w in words.split(" ") if w != ""]; if (try devour.Options.parse(args)) is .Ok(v) { .Some(v) } else { .None } }
 
 test "C19: the parts are never more than the whole, and each is large enough" {
     let usual = opened_with("") ?? { assert false; return }
@@ -28,8 +28,8 @@ test "C19: the parts are never more than the whole, and each is large enough" {
 
 test "H18: what is arriving never goes beyond its limit, and comes back" {
     let q = devour.IngestQueue.within(4, .Reject, devour.Room { arriving: 100, queued: 1_000, largest: 10 })?
-    assert q.reserve(60) && !q.reserve(41) && q.reserve(40) && !q.reserve(1) && q.arriving() == 100
+    assert q.reserve(60) && !q.reserve(41) && q.reserve(40) && !q.reserve(1)
     q.give_back(40)
-    assert q.reserve(40) && !q.reserve(std.u64.MAX) && q.arriving() == 100
+    assert q.reserve(40) && !q.reserve(std.u64.MAX) && !q.reserve(1)
     q.release()
 }

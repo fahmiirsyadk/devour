@@ -150,8 +150,9 @@ test "H21 H5 H15 over HTTP: paths, keys, compression and pieces" {
     ]
     let good: u64 = 0
     provide { Fake(taken), At42 } {
+        let configs = [open, closed]
         for (keyed, method, path, headers, zipped, want) in cases {
-            let config = if keyed { closed.clone() } else { open.clone() }
+            let config = configs[if keyed { 1 } else { 0 }]
             let body = if zipped { packed.view_of() } else { text[..] }
             let all = std.bytes.of_str("$method $path HTTP/1.1\r\nhost: x\r\n${headers}content-length: ${body.len()}\r\n\r\n")[..].to_vec()
             all.push_bytes(body)

@@ -196,4 +196,4 @@ pub fn wall_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64
 
 pub fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
 
-pub fn number(text: str) -> Option<u64> { try { .Some(std.num.parse_u64(text)?) } catch { _ => .None } }
+pub fn number(text: str) -> Option<u64> { let v: Option<u64> = try std.num.parse_u64(text); v }

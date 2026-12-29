@@ -117,7 +117,7 @@ priv fn Sealer.seal_day(mut s: Sealer, data_dir: str, day: acore.Day, over: bool
         let .Some(b) = (if k < ahead.len() { reader.batch_by_id(ahead[k])? } else { reader.next(.Logs, s.at)? }) else { break }
         k = std.num.min(k + 1, ahead.len())
         if std.sys.Clock.now() >= until { return true }
-        let from_json: Option<Vec<u8>> = if b.format is .Some(f) && f.0 is .Json { try { .Some(aingest.wire_of_logs(body_of(mut unpacker, b)?)?) } catch { _ => .Some([0xff]) } } else { .None }
+        let from_json: Option<Vec<u8>> = if b.format is .Some(f) && f.0 is .Json { try { .Some(aingest.wire_of_logs(body_of(mut unpacker, b)?)?) } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => .Some([0xff]) } } else { .None }
         if from_json is .Some(wire) { s.take(data_dir, day, mut reader, b, wire)?; continue }
         let body: [u8] = body_of(mut unpacker, b) ?? bad.view_of()
         s.take(data_dir, day, mut reader, b, body)?
@@ -127,11 +127,11 @@ priv fn Sealer.seal_day(mut s: Sealer, data_dir: str, day: acore.Day, over: bool
 }
 
 priv fn Sealer.take(mut s: Sealer, data_dir: str, day: acore.Day, mut reader: astore.Reader, b: astore.Stored, wire: [u8]) needs { std.sys.Fs } fails { astore.StoreError } {
-    let rows: Option<u64> = try { .Some(aingest.count_records(wire)?) } catch { _ => .None }
+    let rows: Option<u64> = if (try aingest.count_records(wire)) is .Ok(v) { .Some(v) } else { .None }
     let good = rows is .Some(n) && n <= acore.SEGMENT_MOST
     if !good || s.maker.rows() + (rows ?? 0) > acore.SEGMENT_MOST { s.end_segment(data_dir, day, mut reader)? }
     s.at = b.id
-    let added: Option<u64> = if good { try { .Some(aingest.add_to_segment(wire, mut s.maker)?) } catch { _ => .None } } else { .None }
+    let added: Option<u64> = if good { if (try aingest.add_to_segment(wire, mut s.maker)) is .Ok(v) { .Some(v) } else { .None } } else { .None }
     if added.is_none() || added != rows { s.start_after(b.id); return }
     s.maker.end_batch(b.id, b.received_at, rows ?? 0, 0)
     if s.maker.rows() >= acore.SEGMENT_ROWS || s.maker.batches() >= SEGMENT_BATCHES { s.end_segment(data_dir, day, mut reader)? }

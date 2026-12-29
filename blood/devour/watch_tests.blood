@@ -24,6 +24,8 @@ priv fn hook_got() -> Vec<str> needs { http.ClientStubCtrl } {
     out
 }
 
+priv fn watch_wait(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
 /// Waits until the webhook got `n` requests.
 priv fn hook_waits(n: u64) -> bool needs { http.ClientStubCtrl, std.sys.Clock } {
     for _ in 0u64..1_000 {
@@ -49,12 +51,12 @@ test "I1 I3 N1 E5: down once, also after a restart, and recovered with the first
                 let opened = open_channel()
                 defer std.sync.Channel.release(move opened)
                 scope {
-                    let running = fork { watch.run(config, dir, opened) }
+                    let running = fork { watch.run_for(watch, config, dir, opened) }
                     if turn == 0 {
                         assert hook_waits(1)
-                        std.sys.Clock.sleep(std.time.millis(1_500)) // it stays down
+                        watch_wait(1_500) // it stays down
                     } else {
-                        std.sys.Clock.sleep(std.time.millis(1_500)) // still down after the restart
+                        watch_wait(1_500) // still down after the restart
                         answers(200, 200)
                         assert hook_waits(2)
                     }
@@ -89,7 +91,7 @@ test "N1 N2: a webhook that fails gets the same notice again, before the next on
             let opened = open_channel()
             defer std.sync.Channel.release(move opened)
             scope {
-                let running = fork { watch.run(config, dir, opened) }
+                let running = fork { watch.run_for(watch, config, dir, opened) }
                 assert hook_waits(1)
                 answers(200, 500) // it recovers while the webhook is still broken
                 assert hook_waits(2)
@@ -119,9 +121,9 @@ test "N2 E5: what was not sent is sent after a restart" {
                 defer std.sync.Channel.release(move opened)
                 let before = hook_got().len()
                 scope {
-                    let running = fork { watch.run(config, dir, opened) }
+                    let running = fork { watch.run_for(watch, config, dir, opened) }
                     assert hook_waits(before + 1)
-                    std.sys.Clock.sleep(std.time.millis(200))
+                    watch_wait(200)
                     watch.stop()
                     running.join_ok()
                 }
@@ -148,10 +150,10 @@ test "U7: a storage that fails does not stop the checks or the notices" {
             let opened = open_channel()
             defer std.sync.Channel.release(move opened)
             scope {
-                let running = fork { watch.run(config, dir, opened) }
+                let running = fork { watch.run_for(watch, config, dir, opened) }
                 let problem = opened.recv() ?? .Some("nothing came")
                 assert problem.is_none()
-                std.sys.Clock.sleep(std.time.millis(300))
+                watch_wait(300)
                 let broken = try { std.sys.Fs.remove_tree(dir)?; std.sys.write_text(dir, "not a directory")? }
                 assert broken is .Ok(_)
                 answers(503, 200)
@@ -183,9 +185,9 @@ test "U11 U12: a job that does not report is late, again and again, until it rep
             let opened = open_channel()
             defer std.sync.Channel.release(move opened)
             scope {
-                let running = fork { watch.run(config, dir, opened) }
+                let running = fork { watch.run_for(watch, config, dir, opened) }
                 assert hook_waits(1)
-                std.sys.Clock.sleep(std.time.millis(3_500)) // still nothing
+                watch_wait(3_500) // still nothing
                 assert hook_got().len() == 1 && hook_got()[0].contains("no heartbeat in time")
                 let now = acore.Millis { ms: (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
                 assert watch.beat("x", false, now) == .Unknown && watch.beat("j", false, now) == .Taken
@@ -220,7 +222,7 @@ test "L2 U7: a hanging uptime.db write is reported as stalled, holds notices, an
             let opened = open_channel()
             defer std.sync.Channel.release(move opened)
             scope {
-                let running = fork { watch.run(config, dir, opened) }
+                let running = fork { watch.run_for(watch, config, dir, opened) }
                 let problem = opened.recv() ?? .Some("nothing came")
                 assert problem.is_none()
                 let locked = try {
@@ -233,7 +235,7 @@ test "L2 U7: a hanging uptime.db write is reported as stalled, holds notices, an
                     let saw_stall = false
                     for _ in 0u64..300 {
                         if watch.stalled_ms(100).is_some() { saw_stall = true; break }
-                        std.sys.Clock.sleep(std.time.millis(10))
+                        watch_wait(10)
                     }
                     assert saw_stall
                     assert hook_got().is_empty()

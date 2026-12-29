@@ -12,9 +12,9 @@ pub struct SyslogConfig { priv listen: std.sys.SocketAddr, priv from: Vec<(u32, 
 pub fn SyslogConfig.new(listen: std.sys.SocketAddr, networks: str, offset_ns: i64) -> SyslogConfig fails { BadSetting } {
     let from: Vec<(u32, u32)> = []
     for part in parts_of(networks) {
-        let slash: Option<u64> = try { Option.Some(part.find("/")?) } catch { _ => Option<u64>.None }
+        let slash: Option<u64> = if (try part.find("/")) is .Ok(v) { .Some(v) } else { .None }
         let end = slash ?? part.len()
-        let bits: u64 = if slash is .Some(k) { try { std.num.parse_u64(part[k + 1..part.len()])? } catch { _ => 99u64 } } else { 32 }
+        let bits: u64 = if slash is .Some(k) { std.num.parse_u64(part[k + 1..part.len()]) ?? 99u64 } else { 32 }
         let ip = try { std.sys.Ipv4Addr.parse(part[0..end])? } catch { _ => fail BadSetting { message: "$part is not a network such as 10.0.0.0/8" } }
         if bits > 32 { fail BadSetting { message: "$part is not a network such as 10.0.0.0/8" } }
         let mask: u32 = if bits == 0 { 0 } else { (0xffff_ffffu64 << (32 - bits) & 0xffff_ffff).to_u32() }

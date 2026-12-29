@@ -222,7 +222,7 @@ pub fn UptimeBook.observe(mut b: UptimeBook, o: Observation) -> Option<Notice> {
     let alert = b.checks[o.index].monitor.config().is_alert()
     let up = o.failure.is_none()
     let reason = if o.failure is .Some(text) { text.clone() } else { "" }
-    let note = try { b.checks[o.index].monitor.observe(at, if up { .Up } else { .Failed })? } catch { _ => .None } // never stale, see above
+    let note = b.checks[o.index].monitor.observe(at, if up { .Up } else { .Failed }) ?? .None // never stale, see above
     // An alert has no uptime.
     if !alert { b.checks[o.index].count(at, up, o.took_ms) }
     b.checks[o.index].last = .Some(LastSeen {

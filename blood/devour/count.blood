@@ -81,7 +81,7 @@ priv const SHARED_BODY: u64 = 4_194_304
 
 priv fn rows_apart(b: astore.Stored, scan: aingest.LogScan) -> Option<acore.CountRows> {
     let .Some((encoding, packing)) = b.format else { return .None }
-    try { .Some(scan.rows_in(encoding, acore.unpack(packing, b.body, SHARED_BODY)?)?) } catch { _ => .None }
+    try { .Some(scan.rows_in(encoding, acore.unpack(packing, b.body, SHARED_BODY)?)?) } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => .None }
 }
 
 priv fn Counting.batches(mut c: Counting, mut out: Counted, mut x: OpenDay, o: ReadOptions, floor: i64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
@@ -104,7 +104,7 @@ priv fn Counting.batches(mut c: Counting, mut out: Counted, mut x: OpenDay, o: R
         for i in 0..some.len() {
             out.since = .Some(some[i].received_at)
             if apart[i] is .Some(rows) { c.logs.add(rows); continue }
-            try { c.scan.count(encoding_of_batch(some[i])?, body_of(mut c.unpacker, some[i])?, mut c.logs)? } catch { _ => out.damaged += 1 }
+            try { c.scan.count(encoding_of_batch(some[i])?, body_of(mut c.unpacker, some[i])?, mut c.logs)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => out.damaged += 1 }
         }
     }
     if read > KEPT_OPEN { x.heavy = true }
@@ -132,7 +132,7 @@ priv fn part_of_segment(s: acore.Segment, i: u64, before: i64, since: Option<aco
 priv fn count_share(f: astore.ColumnsFile, plan: acore.CountPlan, x: Share, mut into: acore.GroupList) -> bool needs { std.sys.Fs } {
     let work: Option<acore.SegmentWork> = if f.segments[x.i].kept is .Some(s) { work_of(s, plan, x) } else if f.segment(x.i) is .Some(s) { work_of(s, plan, x) } else { .None }
     let .Some(w) = work else { return false }
-    let data = try { f.data(x.i, w.places())? } catch { _ => return false }
+    let data = f.data(x.i, w.places()) ?? { return false }
     data.is_sound() && w.add_to(data, mut into)
 }
 

@@ -261,7 +261,7 @@ priv fn answer_of(f: astore.ColumnsFile, s: acore.Segment, i: u64, plan: acore.Q
     if work is .Some(w) {
         let places: Vec<acore.ColumnPlace> = []
         for p in w.passes { for (a, b, _) in whole { for y in p.work.between(a, b).places() { if !places.contains(y) { places.push(y) } } } }
-        let data = try { f.data(i, places)? } catch { _ => { out.lost = true; return out } }
+        let data = f.data(i, places) ?? { out.lost = true; return out }
         if !data.is_sound() { out.lost = true; return out }
         for (a, b, step) in whole {
             for k in 0..w.passes.len() {
@@ -272,7 +272,7 @@ priv fn answer_of(f: astore.ColumnsFile, s: acore.Segment, i: u64, plan: acore.Q
         }
     }
     if rows is .Some(w) {
-        let data = try { f.data(i, w.places())? } catch { _ => { out.lost = true; return out } }
+        let data = f.data(i, w.places()) ?? { out.lost = true; return out }
         let own = part.clone()
         let good = data.is_sound()
         for k in 0..whole.len() { let (a, b, _) = whole[whole.len() - 1 - k]; if good && !w.pour(data, a, b, mut own) { good = false } }
@@ -280,7 +280,7 @@ priv fn answer_of(f: astore.ColumnsFile, s: acore.Segment, i: u64, plan: acore.Q
         out.rows.push(own)
     }
     if out.left.len() > 0 && plan.sift(s, mut x) is .Some(w) {
-        let data = try { f.data(i, w.sieve_places())? } catch { _ => { out.lost = true; out.parts = []; return out } }
+        let data = f.data(i, w.sieve_places()) ?? { out.lost = true; out.parts = []; return out }
         if data.is_sound() && w.hits(data, s) is .Some(hits) {
             let (some, k): (Vec<(i64, i64)>, u64) = ([], 0)
             for (id, ns) in out.left { while s.batches[k].id != id { k += 1 }; if hits[k] { some.push((id, ns)) } }
@@ -335,7 +335,7 @@ fn QueryReading.feed(mut r: QueryReading, mut run: acore.QueryRun, some: Vec<ast
         if run.out_len() > PRINT_AT { emit(mut run, mut r.out) }
         if parts[i] is .Some(p) { run.absorb(p); continue }
         let part = first.clone()
-        let good = try { r.scan.run(encoding_of_batch(some[i])?, body_of(mut r.unpacker, some[i])?, some[i].received_at, mut part)?; true } catch { _ => false }
+        let good = try { r.scan.run(encoding_of_batch(some[i])?, body_of(mut r.unpacker, some[i])?, some[i].received_at, mut part)?; true } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => false }
         if good { run.absorb(part) } else { r.out.damaged += 1 }
     }
     if run.out_len() > PRINT_AT { emit(mut run, mut r.out) }
@@ -344,7 +344,7 @@ fn QueryReading.feed(mut r: QueryReading, mut run: acore.QueryRun, some: Vec<ast
 priv fn query_part(b: astore.Stored, scan: aingest.QueryScan, first: acore.QueryRun) -> Option<acore.QueryRun> {
     let .Some((encoding, packing)) = b.format else { return .None }
     let (own, part) = (scan.clone(), first.clone())
-    try { own.run(encoding, acore.unpack(packing, b.body, SHARED_BODY)?, b.received_at, mut part)? } catch { _ => return .None }
+    try { own.run(encoding, acore.unpack(packing, b.body, SHARED_BODY)?, b.received_at, mut part)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => return .None }
     .Some(part)
 }
 

@@ -229,7 +229,7 @@ priv fn fraction_ns(digits: [u8]) -> Option<u64> {
 priv fn ns_of_date(text: [u8]) -> u64 {
     let date = std.text.from_utf8_lossy(text)
     let zoned = date.len() > 19 && (date.ends_with("Z") || date.byte(date.len() - 6) == '+' || date.byte(date.len() - 6) == '-')
-    let when = try { std.time.parse_rfc3339(if zoned { date } else { "${date}Z" })? } catch { _ => return 0 }
+    let when = std.time.parse_rfc3339(if zoned { date } else { "${date}Z" }) ?? { return 0 }
     if when.ns > 0 { when.ns.to_u64() } else { 0 }
 }
 

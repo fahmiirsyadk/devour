@@ -39,26 +39,26 @@ pub fn Watch.collect_host(w: Watch, interval_s: u64, queue: IngestQueue, limit: 
 }
 
 priv fn read_proc_stat() -> Option<(u64, u64)> needs { std.sys.Fs } {
-    let raw = try { std.sys.Fs.read("/proc/stat")? } catch { _ => return .None }
+    let raw = std.sys.Fs.read("/proc/stat") ?? { return .None }
     acore.parse_proc_stat(std.text.from_utf8_lossy(raw))
 }
 
 priv fn read_proc_meminfo() -> Option<(u64, u64)> needs { std.sys.Fs } {
-    let raw = try { std.sys.Fs.read("/proc/meminfo")? } catch { _ => return .None }
+    let raw = std.sys.Fs.read("/proc/meminfo") ?? { return .None }
     acore.parse_proc_meminfo(std.text.from_utf8_lossy(raw))
 }
 
 priv fn read_proc_loadavg() -> Option<f64> needs { std.sys.Fs } {
-    let raw = try { std.sys.Fs.read("/proc/loadavg")? } catch { _ => return .None }
+    let raw = std.sys.Fs.read("/proc/loadavg") ?? { return .None }
     acore.parse_proc_loadavg(std.text.from_utf8_lossy(raw))
 }
 
 priv fn read_proc_diskstats() -> Option<(u64, u64)> needs { std.sys.Fs } {
-    let raw = try { std.sys.Fs.read("/proc/diskstats")? } catch { _ => return .None }
+    let raw = std.sys.Fs.read("/proc/diskstats") ?? { return .None }
     acore.parse_proc_diskstats(std.text.from_utf8_lossy(raw))
 }
 
 priv fn read_proc_net_dev() -> Option<(u64, u64)> needs { std.sys.Fs } {
-    let raw = try { std.sys.Fs.read("/proc/net/dev")? } catch { _ => return .None }
+    let raw = std.sys.Fs.read("/proc/net/dev") ?? { return .None }
     acore.parse_proc_net_dev(std.text.from_utf8_lossy(raw))
 }

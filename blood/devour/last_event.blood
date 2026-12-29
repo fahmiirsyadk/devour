@@ -57,7 +57,7 @@ priv fn event_of_day(data_dir: str, day: acore.Day, id: str, source: str, last: 
     for k in 0..ids.len() {
         if std.sys.Clock.now() >= until { return LastEvent { stopped: true } }
         let .Some(b) = reader.batch_by_id(ids[ids.len() - 1 - k])? else { continue }
-        let found: Option<aingest.Failure> = try { aingest.last_of_group(if logs { .Logs } else { .Traces }, encoding_of_batch(b)?, body_of(mut unpacker, b)?, id)? } catch { _ => .None }
+        let found: Option<aingest.Failure> = try { aingest.last_of_group(if logs { .Logs } else { .Traces }, encoding_of_batch(b)?, body_of(mut unpacker, b)?, id)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => .None }
         match move found {
             .Some(f) => return LastEvent { found: .Some(match move f {
                 .Log(e) => { e.stored = .Some((day, b.id)); .Log(move e) }

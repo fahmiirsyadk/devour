@@ -144,7 +144,7 @@ priv fn add_profiles_day(
         let ok = try {
             aingest.read_profiles(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter, mut agg)?
             true
-        } catch { _ => false }
+        } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => false }
         if !ok { damaged += 1 }
     }
 }

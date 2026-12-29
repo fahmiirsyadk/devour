@@ -41,7 +41,7 @@ priv fn unescaped(s: str) -> str {
                 let n = 0u32
                 for i in 2..name.len() { n = n * 16 + (hex_digit(name.byte(i).to_u32()) ?? 0) }
                 .Some(n)
-            } else { try { .Some(std.num.parse_u64(name[1..name.len()])?.to_u32()) } catch { _ => .None } }
+            } else { let n: Option<u64> = try std.num.parse_u64(name[1..name.len()]); if n is .Some(v) { .Some(v.to_u32()) } else { .None } }
         }
         if c is .Some(x) && x > 0 && x <= 0x10ffff { put_rune(mut out, x); at = end + 1 } else { out.push_byte('&'); at += 1 }
     }
@@ -51,12 +51,12 @@ priv fn unescaped(s: str) -> str {
 priv fn pieces_of(text: str) -> Vec<Piece> fails { BadQuery } {
     let (out, left): (Vec<Piece>, str) = ([], text.clone())
     while left != "" {
-        let from = try { left.find("<")? } catch { _ => { let rest = left.clone(); out.push(Piece { before: std.bytes.of_str(unescaped(rest)), field: [], how: "" }); break } }
+        let from = left.find("<") ?? { let rest = left.clone(); out.push(Piece { before: std.bytes.of_str(unescaped(rest)), field: [], how: "" }); break }
         let to = try { left.find_from(">", from)? } catch { _ => fail refuse("`>` is missing in the pattern `$text`") }
         let name = left[from + 1..to].clone()
         let how = ""
         if name == "_" || name == "*" { name = "" }
-        let colon: Option<u64> = try { .Some(name.find(":")?) } catch { _ => .None }
+        let colon: Option<u64> = if (try name.find(":")) is .Ok(v) { .Some(v) } else { .None }
         if colon is .Some(k) { how = name[0..k].trim().clone(); name = name[k + 1..name.len()].clone() }
         let field = name.trim().clone()
         if field.ends_with("*") { fail refuse("`$field` is not allowed in the pattern `$text`") }
@@ -435,7 +435,7 @@ priv fn put_formatted(mut out: std.bytes.Bytes, how: str, v: [u8]) {
     match how {
         "base64decode" => {
             let room = Vec.filled<u8>(v.len + 4, 0u8)
-            let n: Option<u64> = try { .Some(std.enc.base64_decode_into(v, .Standard, mut room)?) } catch { _ => .None }
+            let n: Option<u64> = if (try std.enc.base64_decode_into(v, .Standard, mut room)) is .Ok(v) { .Some(v) } else { .None }
             if n is .Some(k) { out.push_bytes(room.view_of()[0..k]) } else { out.push_bytes(v) }
         }
         "base64encode" => { let room = Vec.filled<u8>(std.enc.base64_encoded_len(v.len, .Standard), 0u8); let _ = std.enc.base64_encode_into(v, .Standard, mut room); out.push_bytes(room) }
@@ -487,7 +487,7 @@ priv fn trimmed_json(s: [u8]) -> [u8] {
 priv fn json_in(s: [u8], open: u8) -> Option<std.json.Value> {
     let own = trimmed_json(s)
     if own.len == 0 || own[0] != open { return .None }
-    try { .Some(std.json.decode_value_bytes(own, 64)?) } catch { _ => .None }
+    if (try std.json.decode_value_bytes(own, 64)) is .Ok(v) { .Some(v) } else { .None }
 }
 
 priv fn json_text(v: std.json.Value) -> Vec<u8> { match v { .Str { value } => std.bytes.of_str(value), _ => std.bytes.of_str(std.text.show(v)) } }
@@ -586,7 +586,7 @@ fn put_collapsed(mut out: std.bytes.Bytes, s: [u8]) {
 priv fn swapped(s: str, old: str, new: str, tails: [str]) -> str {
     let (out, left) = ("", s.clone())
     while true {
-        let i = try { left.find(old)? } catch { _ => { out.push(left); return out } }
+        let i = left.find(old) ?? { out.push(left); return out }
         out.push(left[0..i])
         out.push(new)
         left = left[i + old.len()..left.len()].clone()

@@ -60,6 +60,16 @@ priv fn next(mut seed: u64) -> u64 {
     seed
 }
 
+priv fn wait_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+priv fn wait_stored(disk: std.sync.Mutex<Disk>, want: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..200 {
+        if (disk.with { mut d => d.stored.len() }) >= want { return true }
+        wait_ms(5)
+    }
+    false
+}
+
 /// A third of the pauses are zero, so tasks also meet at the same moment.
 priv fn pause(random: u64) needs { std.sys.Clock } {
     if random % 3 != 0 { std.sys.Clock.sleep(std.time.millis((random / 3 % 40).to_i64())) }
@@ -71,7 +81,7 @@ priv struct Seen { priv closed: bool, priv flushed: devour.Flushed, priv disk: D
 priv fn play(move disk: Disk, capacity: u64, policy: acore.OverflowPolicy, each: u8, deadline_ms: u64) -> Seen needs { std.tasks.Tasks, std.sys.Clock } fails { acore.CapacityOutOfRange, acore.BatchSizeOutOfRange } {
     let writer = devour.Writer.new(3)?
     errdefer writer.release()
-    let queue = devour.IngestQueue.new(capacity, policy)?
+    let queue = devour.IngestQueue.within(capacity, policy, devour.Room {})?
     let seed = disk.seed
     let disk = std.sync.Mutex.new(move disk)
     let (flushed, accepted, closed) = scope {
@@ -150,14 +160,14 @@ test "L1: the writer sleeps until a batch comes, and stores it without a shutdow
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         let writer = devour.Writer.new(3)?
         errdefer writer.release()
-        let queue = devour.IngestQueue.new(4, .Reject)?
+        let queue = devour.IngestQueue.within(4, .Reject, devour.Room {})?
         let disk = std.sync.Mutex.new(Disk {})
         scope {
             let w = fork { write_all(writer, queue, disk) }
             for i in 1..=5u8 {
-                std.sys.Clock.sleep(std.time.millis(20))
+                wait_ms(20)
                 assert queue.offer(batch(i)) is .Accepted
-                std.sys.Clock.sleep(std.time.millis(80))
+                assert wait_stored(disk, i.to_u64())
                 assert disk.with { mut d => d.stored.len() } == i.to_u64()
             }
             let _ = writer.shutdown(queue, 1000)
@@ -173,15 +183,15 @@ test "L2 C6: a slow write shows as stalled, a failed one as retrying" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         let writer = devour.Writer.new(3)?
         errdefer writer.release()
-        let queue = devour.IngestQueue.new(4, .Reject)?
+        let queue = devour.IngestQueue.within(4, .Reject, devour.Room {})?
         let disk = std.sync.Mutex.new(Disk { slow_ms: 300, fail_next: 1 })
         scope {
             let w = fork { write_all(writer, queue, disk) }
             assert writer.health(100) is .Healthy
             let _ = queue.offer(batch(1))
-            std.sys.Clock.sleep(std.time.millis(200))
+            wait_ms(200)
             assert writer.health(100) is .Stalled { .. }
-            std.sys.Clock.sleep(std.time.millis(150))
+            wait_ms(150)
             assert writer.health(5000) == devour.Health.Retrying { failures: 1, error: "disk full" }
             let f = writer.shutdown(queue, 2000)
             assert f.stored == 1 && f.lost == 0 && f.ended
@@ -197,7 +207,7 @@ test "L2 C6: a slow write shows as stalled, a failed one as retrying" {
 test "S7: the server compresses only when the writer is behind, and the writer does the rest" {
     provide { std.sys.Clock.Live } {
         let long = Vec.filled<u8>(5_000, 7u8)
-        let queue = devour.IngestQueue.new(8, .Reject)?
+        let queue = devour.IngestQueue.within(8, .Reject, devour.Room {})?
         defer queue.release()
         let writer = devour.Writer.new(20)?
         defer writer.release()

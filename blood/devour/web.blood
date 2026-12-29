@@ -494,7 +494,7 @@ priv fn run_http_worker(app: ApiApp, cache: TraceCache, handover: std.sync.Chann
         .None
     } catch {
         std.sys.IoError { path, kind } => .Some(std.sys.IoError { path, kind })
-        _ => .None
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => .None
     }
     stop.notify_all()
     failed
@@ -521,7 +521,7 @@ priv fn serve_http_rest(app: ApiApp, cache: TraceCache, handover: std.sync.Chann
             .None
         } catch {
             std.sys.IoError { path, kind } => .Some(std.sys.IoError { path, kind })
-            _ => .None
+            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => .None
         }
         stop.notify_all()
         failed

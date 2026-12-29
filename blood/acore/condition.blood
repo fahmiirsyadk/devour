@@ -15,9 +15,9 @@ pub fn Number.parse(text: str) -> Option<Number> {
         return .None
     }
     if !digits || text.byte(0) == '+' { return .None }
-    let real = try { std.num.parse_f64(text)? } catch { _ => return .None }
+    let real = std.num.parse_f64(text) ?? { return .None }
     if real != real || real > std.f64.MAX || real < -std.f64.MAX { return .None }
-    let whole: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }
+    let whole: Option<i64> = try std.num.parse_i64(text)
     .Some(Number { whole, real })
 }
 
@@ -42,7 +42,7 @@ pub struct Condition { priv key: str, priv how: Compare, priv text: str, priv nu
 pub struct BadCondition { pub why: str }
 
 priv fn exact_whole(text: str) -> Option<i64> {
-    let n = try { std.num.parse_i64(text)? } catch { _ => return .None }
+    let n = std.num.parse_i64(text) ?? { return .None }
     if "$n" == text { .Some(n) } else { .None }
 }
 

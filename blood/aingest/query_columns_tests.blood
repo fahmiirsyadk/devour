@@ -59,7 +59,7 @@ priv fn by_columns(q: acore.Query, s: acore.Segment, bytes: [u8], at: u64, bodie
             if plan.is_outside(b) { continue }
             if plan.group(b).0 { if !work.pour(d, from - b.rows + (if i == 0 { skip } else { 0 }), from, mut part) { return .None }; continue }
             read += 1
-            try { scan.run(.Protobuf, bodies[i], b.received_at, mut part)? } catch { _ => return .None }
+            if (try scan.run(.Protobuf, bodies[i], b.received_at, mut part)) is .Err(_) { return .None }
         }
         into.absorb(part)
         return .Some(read)
@@ -75,7 +75,7 @@ priv fn by_columns(q: acore.Query, s: acore.Segment, bytes: [u8], at: u64, bodie
         let (whole, step) = plan.group(b)
         if !whole {
             read += 1
-            try { scan.run(.Protobuf, bodies[i], b.received_at, mut into)? } catch { _ => return .None }
+            if (try scan.run(.Protobuf, bodies[i], b.received_at, mut into)) is .Err(_) { return .None }
             continue
         }
         for k in 0..work.passes.len() {

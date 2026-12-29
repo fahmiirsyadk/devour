@@ -542,7 +542,7 @@ fn addresses6(all: Vec<str>) -> (Vec<u8>, Vec<u8>) fails { BadQuery } {
     let .Some(low) = parse_ipv6(first[0..cut]) else { fail refuse("`${all[0]}` is not an IPv6 address or network") }
     let high = low.clone()
     if cut == first.len() { return (low, high) }
-    let bits = try { std.num.parse_u64(std.text.from_utf8_lossy(first[cut + 1..first.len()]))? } catch { _ => 999u64 }
+    let bits = std.num.parse_u64(std.text.from_utf8_lossy(first[cut + 1..first.len()])) ?? 999u64
     if bits > 128 { fail refuse("`${all[0]}` is not an IPv6 network") }
     for k in bits..128 { let bit = (0x80u32 >> (k % 8).to_u32()).to_u8(); low[k / 8] = low[k / 8] & ~bit; high[k / 8] = high[k / 8] | bit }
     (low, high)

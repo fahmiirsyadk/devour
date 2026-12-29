@@ -113,7 +113,7 @@ pub fn Watch.beat(w: Watch, id: str, failed: bool, at: acore.Millis) -> aingest.
 /// Judges the reports of jobs, and those that are late (U11, U12).
 priv fn Watch.judge_beats(w: Watch, o: Watch, config: awatch.Config) needs { std.sys.Clock } {
     if w.ids.is_empty() { return }
-    let last = try { w.remembered.recv()? } catch { _ => return }
+    let last = w.remembered.recv() ?? { return }
     let pulses: Vec<acore.Pulse> = []
     let (now, wall) = (std.sys.Clock.now() / 1_000_000, wall_now().ms)
     for (_, i) in w.ids {
@@ -145,9 +145,7 @@ priv fn Watch.judge_beats(w: Watch, o: Watch, config: awatch.Config) needs { std
 /// Runs until `Watch.stop`. First tells `opened` whether what was stored could be
 /// read: `None`, or what is wrong. Then nothing is checked, because an incident that
 /// is open would be reported again (E5).
-pub fn Watch.run(w: Watch, config: awatch.Config, data_dir: str, opened: std.sync.Channel<Option<str>>) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { w.run_for(w, config, data_dir, opened) }
-
-fn Watch.run_for(w: Watch, o: Watch, config: awatch.Config, data_dir: str, opened: std.sync.Channel<Option<str>>) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn Watch.run_for(w: Watch, o: Watch, config: awatch.Config, data_dir: str, opened: std.sync.Channel<Option<str>>) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let recording = fork { w.record(o, config, data_dir, opened) }
         let sending = fork { w.send_all(config, 0) }
@@ -213,7 +211,7 @@ priv fn Watch.send_all(w: Watch, config: awatch.Config, i: u64) needs { http.Cli
 /// Sends one notice after the other, to whichever destination it is for.
 priv fn Watch.send_again_and_again(w: Watch, config: awatch.Config) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Clock, std.sys.Stdio } {
     loop {
-        let notice = try { w.outbox.recv()? } catch { _ => return }
+        let notice = w.outbox.recv() ?? { return }
         for d in config.destinations {
             if d.name != notice.to { continue }
             let .Some(gave_up) = w.send_one(d, notice) else { return } // stored as unsent
@@ -313,7 +311,7 @@ priv fn Watch.record(w: Watch, o: Watch, config: awatch.Config, data_dir: str, o
                 if book.next_for(d.name, wall_now()) is .Some(n) && w.outbox.try_send(n).is_ok() { busy.push(d.name.clone()) }
             }
         }
-        let first = try { w.events.recv()? } catch { _ => break }
+        let first = w.events.recv() ?? { break }
         let more: Vec<Event> = [first]
         while more.len() < TOGETHER {
             match move w.events.try_recv() { .Ok(e) => more.push(e), .Err(_) => break }

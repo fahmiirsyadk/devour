@@ -190,7 +190,7 @@ priv fn add_logs(mut found: Found<aingest.LogEntry>, o: ReadOptions, day: acore.
         if found.entries.len() >= o.limit { found.more = true; break }
         if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
         before = batch.id
-        let read = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { found.damaged += 1; continue } }
+        let read = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { found.damaged += 1; continue } }
         acore.put_in_order(mut read, acore.order_of([acore.last_first(e.at_ns()) for e in read]))
         for i in 0..read.len() { read[i].stored = .Some((day, batch.id)) }
         for e in move read { if found.entries.len() < o.limit { found.entries.push(move e) } else { found.more = true } }
@@ -252,7 +252,7 @@ priv fn filter_by_descendant(mut found: Found<aingest.SpanEntry>, o: ReadOptions
 }
 
 priv fn decode_span_batch(mut unpacker: acore.Unpacker, batch: astore.Stored, day: acore.Day, o: ReadOptions, mut found: Found<aingest.SpanEntry>) {
-    let read = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { found.damaged += 1; return } }
+    let read = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { found.damaged += 1; return } }
     acore.put_in_order(mut read, acore.order_of([acore.last_first(e.start_ns) for e in read]))
     for i in 0..read.len() { read[i].stored = .Some((day, batch.id)) }
     for e in move read { if found.entries.len() < o.limit { found.entries.push(move e) } else { found.more = true } }
@@ -375,7 +375,7 @@ pub fn plain(text: str) -> str {
             i = next
         }
     }
-    try { out.to_str()? } catch { _ => "" }
+    out.to_str() ?? ""
 }
 
 /// UTC with nanoseconds, or `-` when the sender gave no time.

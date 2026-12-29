@@ -14,8 +14,8 @@ pub struct QuietWindow {
 /// Parses `"HH:MM"` in 24-hour UTC (`00:00` to `23:59`).
 priv fn parse_hhmm(text: str) -> Option<u64> {
     if text.len() != 5 || text.byte(2) != ':' { return .None }
-    let hh = try { std.num.parse_u64(text[0..2])? } catch { _ => return .None }
-    let mm = try { std.num.parse_u64(text[3..5])? } catch { _ => return .None }
+    let hh = std.num.parse_u64(text[0..2]) ?? { return .None }
+    let mm = std.num.parse_u64(text[3..5]) ?? { return .None }
     if hh >= 24 || mm >= 60 { return .None }
     .Some(hh * 60 + mm)
 }

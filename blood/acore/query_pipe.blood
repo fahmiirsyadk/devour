@@ -239,7 +239,7 @@ priv fn bucket_size(s: str) -> Option<f64> {
     for (word, n) in BUCKET_WORDS { if s == word { return .Some(n) } }
     let b = std.bytes.of_str(s)
     if b.len() > 1 && b[0] == '/' {
-        let bits = try { std.num.parse_u64(s[1..s.len()])? } catch { _ => return .None }
+        let bits = std.num.parse_u64(s[1..s.len()]) ?? { return .None }
         return if bits > 32 { .None } else { .Some((1u64 << (32 - bits)).to_f64()) }
     }
     let n = parse_real(b) ?? parse_span(b) ?? parse_size(b)?

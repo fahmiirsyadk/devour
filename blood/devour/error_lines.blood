@@ -134,7 +134,7 @@ priv fn follow_day(data_dir: str, day: acore.Day, mut leads: Vec<Lead>, from: ac
             if std.sys.Clock.now() >= until { return false }
             at = b.id
             let here = [k for k in 0..leads.len() if (maybe >> (k % 64).to_u32()) & 1 == 1 && b.received_at.ms >= leads[k].from.ms && b.received_at.ms < leads[k].to.ms]
-            if !here.is_empty() { try { hear(signal, b, mut unpacker, mut leads, here)? } catch { _ => () } }
+            if !here.is_empty() { let _: Option<()> = try hear(signal, b, mut unpacker, mut leads, here) }
         }
     }
     true

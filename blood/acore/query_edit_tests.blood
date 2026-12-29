@@ -23,7 +23,7 @@ test "Y10: pipes change a log as the documentation of LogsQL says" {
         ("split \",\" as x", "a,b,", "{\"x\":\"[\\\"a\\\",\\\"b\\\",\\\"\\\"]\"}"), ("unpack_words as x", "a-b тест", "{\"x\":\"[\\\"a\\\",\\\"b\\\",\\\"тест\\\"]\"}"), ("format \"<duration:ns>\" as x", "", "{\"x\":\"1h1m1.5s\"}"), ("format \"<time:ts>\" as x", "", "{\"x\":\"2026-12-24T07:00:00.25Z\"}"),
         ("hash(_msg) as x", "abc", "{\"x\":\"7930733036767641\"}"), ("json_array_len(_msg) as x", "[1,2]", "{\"x\":\"2\"}"), ("coalesce (none, _msg) as x", "y", "{\"x\":\"y\"}"), ("coalesce (none) default z as x", "y", "{\"x\":\"z\"}"),
     ] {
-        let got = try { ran("* | $query | delete n, ns, ts, _msg", [("_msg", message.clone()), ("n", "3"), ("ns", "3661500000000"), ("ts", "1798095600.25")])? } catch { _ => "" }
+        let got = ran("* | $query | delete n, ns, ts, _msg", [("_msg", message.clone()), ("n", "3"), ("ns", "3661500000000"), ("ts", "1798095600.25")]) ?? ""
         if got != want { wrong.push("$query on $message: $got, not $want\n") }
     }
     for (query, message, want) in [

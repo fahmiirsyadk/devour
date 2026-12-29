@@ -96,7 +96,7 @@ test "E4: no new deletion once shutdown has begun" {
         provide { std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Test } {
             let writer = devour.Writer.new(1)?
             defer writer.release()
-            let queue = devour.IngestQueue.new(1, .Reject)?
+            let queue = devour.IngestQueue.within(1, .Reject, devour.Room {})?
             defer queue.release()
             let store = astore.SqliteStore.open("/data")?
             defer store.close()

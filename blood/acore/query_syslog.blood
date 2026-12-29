@@ -17,7 +17,7 @@ pub fn read_syslog(given: [u8], zone: i64, now: i64) -> Vec<(str, Vec<u8>)> {
     let end = std.bytes.find_byte(s, 1, s.len, '>')
     if end >= s.len { return [] }
     r.add("priority", s[1..end])
-    let n: u64 = try { std.num.parse_u64(std.text.from_utf8_lossy(s[1..end]))? } catch { _ => return r.found }
+    let n: u64 = std.num.parse_u64(std.text.from_utf8_lossy(s[1..end])) ?? { return r.found }
     r.add("facility_keyword", std.bytes.of_str(if n / 8 < 24 { FACILITIES[n / 8] } else { "unknown" }))
     r.add("level", std.bytes.of_str(SEVERITIES[n % 8]))
     r.add("facility", std.bytes.of_str("${n / 8}"))

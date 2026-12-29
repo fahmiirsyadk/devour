@@ -39,7 +39,7 @@ test "D16: a span can be a request, a call, both, or neither" {
     let alone = sent(3, "job", [("peer.service", "pay")])
     alone.parent_id = ""
     alone.end_ns = 5_000_000
-    for e in [alone, sent(1, "inside", []), sent(2, "GET /", []), sent(3, "ask", [("peer.service", "pay")])] { d.add(e) }
+    for e in [alone, sent(1, "inside", []), sent(2, "GET /", []), sent(3, "ask", [("peer.service", "pay")])] { d.add_all(e, [e.took_ns()]) }
     assert [g.name.clone() for g in d.operations.groups()] == ["job", "GET /"]
     let calls = d.calls.groups()
     assert calls.len() == 1 && calls[0].count == 2 && d.per_second(calls[0].count) == 0.2

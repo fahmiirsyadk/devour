@@ -336,7 +336,7 @@ priv fn whole_column(w: Wholes, x: Slice, slot: bool, mut data: Vec<u8>, mut pac
         low = std.num.min(low, n)
         high = std.num.max(high, n)
         numbers += 1
-        sum = if sum is .Some(s) { try { .Some(s.checked_add(n)?) } catch { _ => .None } } else { .None }
+        sum = if sum is .Some(s) { if (try s.checked_add(n)) is .Ok(v) { .Some(v) } else { .None } } else { .None }
     }
     if numbers == 0 { return .None }
     if slot && low == high { return .Some(WholeColumn { low, high, width: 1, gaps: false, numbers, sum, place: ColumnPlace { at: data.len(), len: 0, sum: checksum([]) } }) }

@@ -99,8 +99,6 @@ pub fn call_of(e: aingest.SpanEntry) -> Option<Clue> {
     .Some(Clue { kind: "service", name: e.name.clone(), contains: e.name.clone() })
 }
 
-pub fn Detail.add(mut d: Detail, e: aingest.SpanEntry) { d.add_all(e, [e.took_ns()]) }
-
 /// Spans that differ only in how long they took.
 pub fn Detail.add_all(mut d: Detail, e: aingest.SpanEntry, took: Vec<u64>) {
     if took.is_empty() { return }
@@ -149,7 +147,7 @@ priv fn Detail.read_day(mut d: Detail, o: ReadOptions, day: acore.Day) needs { s
         if is_too_old(batch, o) { break }
         if o.until is .Some(t) && std.sys.Clock.now() >= t { d.stopped = true; d.since = d.oldest; return }
         before = batch.id
-        let read = try { aingest.read_shapes(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { d.damaged += 1; continue } }
+        let read = try { aingest.read_shapes(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { d.damaged += 1; continue } }
         let took: Vec<Vec<u64>> = [Vec.new<u64>() for _ in read.all]
         for (shape, ns) in read.spans { took[shape].push(ns) }
         for i in 0..read.all.len() { d.add_all(read.all[i], took[i]) }

@@ -106,7 +106,7 @@ priv fn add_alike(mut out: Often, o: ReadOptions, pattern: str, day: acore.Day) 
     while back.next(mut reader)? is .Some(batch) {
         if is_too_old(batch, o) { break }
         out.reached.ms = std.num.min(out.reached.ms, batch.received_at.ms)
-        let read = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { out.damaged += 1; continue } }
+        let read = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { out.damaged += 1; continue } }
         for e in read { if acore.log_pattern(e.body.text) == pattern { out.count += 1 } }
     }
     out.stopped = back.late
@@ -123,11 +123,11 @@ priv struct Pool { priv all: Vec<Entry> = [], priv unpacker: acore.Unpacker, pri
 priv fn Pool.take(mut p: Pool, batch: astore.Stored, day: acore.Day, of: Origin, filter: aingest.Filter) -> (u64, u64) {
     let (later, rest) = (0u64, 0u64)
     if of.signal is .Logs {
-        let read = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut p.unpacker, batch)?, filter)? } catch { _ => { p.damaged += 1; return (0, 0) } }
+        let read = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut p.unpacker, batch)?, filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { p.damaged += 1; return (0, 0) } }
         for i in 0..read.len() { read[i].stored = .Some((day, batch.id)); if read[i].at_ns() > of.at_ns { later += 1 } else { rest += 1 } }
         for e in move read { p.all.push(.Log(move e)) }
     } else {
-        let read = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut p.unpacker, batch)?, filter)? } catch { _ => { p.damaged += 1; return (0, 0) } }
+        let read = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut p.unpacker, batch)?, filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { p.damaged += 1; return (0, 0) } }
         for i in 0..read.len() { read[i].stored = .Some((day, batch.id)); if read[i].start_ns > of.at_ns { later += 1 } else { rest += 1 } }
         for e in move read { p.all.push(.Span(move e)) }
     }

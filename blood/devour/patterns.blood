@@ -51,7 +51,7 @@ priv fn scan_patterns_day(mut book: acore.PatternBook, mut damaged: u64, mut sto
         if is_too_old(batch, o) { break }
         if o.until is .Some(t) && std.sys.Clock.now() >= t { stopped = true; break }
         before = batch.id
-        let read = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { damaged += 1; continue } }
+        let read = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { damaged += 1; continue } }
         for e in read { book.add(e.service, e.body.text, e.severity, e.at_ns()) }
     }
 }

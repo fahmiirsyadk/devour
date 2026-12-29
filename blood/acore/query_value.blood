@@ -3,7 +3,7 @@ namespace acore
 priv const NS_SECOND: f64 = 1_000_000_000.0
 
 priv fn real_of(s: [u8]) -> Option<f64> {
-    let v = try { std.num.parse_f64(std.text.from_utf8_lossy(s))? } catch { _ => return .None }
+    let v = std.num.parse_f64(std.text.from_utf8_lossy(s)) ?? { return .None }
     if v != v || v == std.f64.INFINITY || v == -std.f64.INFINITY { .None } else { .Some(v) }
 }
 
@@ -203,7 +203,8 @@ priv fn whole_in(s: [u8]) -> Option<i64> {
     let from: u64 = if s.len > 0 && s[0] == '-' { 1 } else { 0 }
     let end = digits_from(s, from)
     if end == from || end != s.len || end - from > 19 || (s[from] == '0' && end - from > 1) { return .None }
-    try { .Some(std.num.parse_i64(std.text.from_utf8_lossy(s))?) } catch { _ => .None }
+    let v: Option<i64> = try std.num.parse_i64(std.text.from_utf8_lossy(s))
+    v
 }
 
 pub fn is_before(a: [u8], b: [u8]) -> bool {
@@ -253,7 +254,7 @@ pub fn real_text(v: f64) -> str {
     let at = 0u64
     while at < text.len() && text.byte(at) != 'e' && text.byte(at) != 'E' { at += 1 }
     if at == text.len() { return if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text } }
-    let power = try { std.num.parse_i64(if text.byte(at + 1) == '+' { text[at + 2..text.len()] } else { text[at + 1..text.len()] })? } catch { _ => return text }
+    let power = std.num.parse_i64(if text.byte(at + 1) == '+' { text[at + 2..text.len()] } else { text[at + 1..text.len()] }) ?? { return text }
     let minus = text.byte(0) == '-'
     let mantissa = text[if minus { 1 } else { 0 }..at].clone()
     let digits = mantissa.replace(".", "")

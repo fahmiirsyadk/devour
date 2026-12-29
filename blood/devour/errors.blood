@@ -103,7 +103,7 @@ priv fn group_day(data_dir: str, day: acore.Day, from: Option<i64>, first: acore
 
 /// `None` when the batch is damaged.
 priv fn errors_in(signal: acore.Signal, b: astore.Stored, mut u: acore.Unpacker) -> Option<Vec<acore.ErrorSeen>> {
-    try { .Some(aingest.read_errors(signal, encoding_of_batch(b)?, body_of(mut u, b)?)?) } catch { _ => .None }
+    try { .Some(aingest.read_errors(signal, encoding_of_batch(b)?, body_of(mut u, b)?)?) } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => .None }
 }
 
 /// Whether the note of a batch speaks of errors, or cannot say.

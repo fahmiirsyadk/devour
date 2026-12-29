@@ -188,7 +188,7 @@ priv fn add_series(mut found: Found<Series>, mut places: Map<str, u64>, o: ReadO
         if o.since.is_none() && found.newest is .Some(n) && batch.received_at.ms.saturating_add(HOUR_MS) < n.ms { return true }
         if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; return true }
         before = batch.id
-        let read = try { aingest.read_points(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { found.damaged += 1; continue } }
+        let read = try { aingest.read_points(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { found.damaged += 1; continue } }
         for i in 0..read.len() {
             let e = read[read.len() - 1 - i].clone()
             let key = series_key(e)
@@ -223,7 +223,7 @@ priv fn add_points(mut found: Found<aingest.PointEntry>, o: ReadOptions, day: ac
         if found.entries.len() >= o.limit { found.more = true; break }
         if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
         before = batch.id
-        let read = try { aingest.read_points(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { _ => { found.damaged += 1; continue } }
+        let read = try { aingest.read_points(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { found.damaged += 1; continue } }
         acore.put_in_order(mut read, acore.order_of([acore.last_first(e.time_ns) for e in read]))
         for e in move read { if found.entries.len() < o.limit { found.entries.push(move e) } else { found.more = true } }
     }

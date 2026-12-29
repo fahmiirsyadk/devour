@@ -33,7 +33,7 @@ priv fn json_list_has(s: [u8], wanted: Vec<Vec<u8>>) -> bool {
     let from = 0u64
     while from < s.len && std.text.is_ascii_space(s[from]) { from += 1 }
     if from >= s.len || s[from] != '[' { return false }
-    let doc = try { std.json.decode_value_bytes(s, 64)? } catch { _ => return false }
+    let doc = std.json.decode_value_bytes(s, 64) ?? { return false }
     if doc is .List { items } {
         for v in items.view_of() {
             let text: str = match v { .Str { value } => value.clone(), .List { .. } | .Object { .. } => continue, _ => std.text.show(v) }
@@ -291,7 +291,7 @@ priv fn addresses(all: Vec<str>) -> (u32, u32) fails { BadQuery } {
     let cut = std.bytes.find_byte(first, 0, first.len(), '/')
     let .Some(a) = parse_ipv4(first[0..cut]) else { fail refuse("`${all[0]}` is not an IPv4 address or network") }
     if cut == first.len() { return (a, a) }
-    let bits = try { std.num.parse_u64(std.text.from_utf8_lossy(first[cut + 1..first.len()]))? } catch { _ => 99u64 }
+    let bits = std.num.parse_u64(std.text.from_utf8_lossy(first[cut + 1..first.len()])) ?? 99u64
     if bits > 32 { fail refuse("`${all[0]}` is not an IPv4 network") }
     let mask: u32 = if bits == 0 { 0 } else { (0xffff_ffffu64 << (32 - bits) & 0xffff_ffff).to_u32() }
     (a & mask, a | (0xffff_ffff ^ mask))
@@ -326,7 +326,7 @@ fn QueryParse.listed(mut p: QueryParse, name: str, what: str) -> QueryFilter fai
     let (all, every): (Vec<str>, bool) = ([], false)
     while !p.take(")") {
         if p.take("*") && (p.is(",") || p.is(")")) { every = true } else {
-            let one: Option<str> = try { Option.Some(p.word()?) } catch { _ => Option<str>.None }
+            let one: Option<str> = if (try p.word()) is .Ok(v) { Option.Some(v) } else { Option<str>.None }
             if one is .Some(w) && (p.is(",") || p.is(")")) { all.push(w.clone()) } else {
                 p.at = begin
                 return p.inner_filter(name, what)?

@@ -211,8 +211,8 @@ test "T18: a deploy is a line with its version, only for the service that is sho
 /// Operations `op 0` and on, and calls to `peer 0` and on, each with as many spans as given.
 priv fn some_detail(operations: Vec<u64>, calls: Vec<u64>) -> devour.Detail {
     let d = devour.Detail.new("shop", acore.Millis { ms: 0 }, acore.Millis { ms: 900_000 })
-    for i in 0..operations.len() { for k in 0..operations[i] { d.add(aingest.SpanEntry { kind: 2, name: "op $i", version: "2.4.1", environment: "live", end_ns: 1_000_000, status: if k == 0 && i == 1 { 2 } else { 0 } }) } }
-    for i in 0..calls.len() { for _ in 0..calls[i] { d.add(aingest.SpanEntry { kind: 3, parent_id: "11", name: "ask", end_ns: 1_000_000, attributes: [aingest.Attribute { key: "peer.service", value: aingest.AttributeValue { text: "peer $i", quoted: true } }] }) } }
+    for i in 0..operations.len() { for k in 0..operations[i] { d.add_all(aingest.SpanEntry { kind: 2, name: "op $i", version: "2.4.1", environment: "live", end_ns: 1_000_000, status: if k == 0 && i == 1 { 2 } else { 0 } }, [1_000_000]) } }
+    for i in 0..calls.len() { for _ in 0..calls[i] { d.add_all(aingest.SpanEntry { kind: 3, parent_id: "11", name: "ask", end_ns: 1_000_000, attributes: [aingest.Attribute { key: "peer.service", value: aingest.AttributeValue { text: "peer $i", quoted: true } }] }, [1_000_000]) } }
     d
 }
 

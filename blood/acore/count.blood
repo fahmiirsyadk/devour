@@ -10,7 +10,7 @@ pub struct Sum { priv numbers: u64 = 0, priv whole: Option<i64> = .Some(0), priv
 
 priv fn Sum.add(mut s: Sum, n: Number) {
     s.numbers += 1
-    s.whole = if s.whole is .Some(a) && n.whole is .Some(b) { try { .Some(a.checked_add(b)?) } catch { _ => .None } } else { .None }
+    s.whole = if s.whole is .Some(a) && n.whole is .Some(b) { if (try a.checked_add(b)) is .Ok(v) { .Some(v) } else { .None } } else { .None }
     s.real += n.real
     if !(s.least is .Some(l) && !n.is_below(l)) { s.least = .Some(n) }
     if !(s.most is .Some(m) && !m.is_below(n)) { s.most = .Some(n) }
@@ -19,7 +19,7 @@ priv fn Sum.add(mut s: Sum, n: Number) {
 pub fn Sum.add_times(mut s: Sum, n: Number, times: u64) {
     if times == 0 { return }
     let part = Sum { numbers: times, whole: .None, real: n.real * times.to_f64(), least: .Some(n), most: .Some(n) }
-    if n.whole is .Some(w) { part.whole = try { .Some(w.checked_mul(times.to_i64())?) } catch { _ => .None } }
+    if n.whole is .Some(w) { part.whole = if (try w.checked_mul(times.to_i64())) is .Ok(v) { .Some(v) } else { .None } }
     s.join(part)
 }
 
@@ -30,7 +30,7 @@ pub fn Sum.of_column(numbers: u64, sum: Option<i64>, low: i64, high: i64) -> Sum
 pub fn Sum.join(mut s: Sum, other: Sum) {
     if other.numbers == 0 { return }
     s.numbers += other.numbers
-    s.whole = if s.whole is .Some(a) && other.whole is .Some(b) { try { .Some(a.checked_add(b)?) } catch { _ => .None } } else { .None }
+    s.whole = if s.whole is .Some(a) && other.whole is .Some(b) { if (try a.checked_add(b)) is .Ok(v) { .Some(v) } else { .None } } else { .None }
     s.real += other.real
     if other.least is .Some(n) && !(s.least is .Some(l) && !n.is_below(l)) { s.least = .Some(n) }
     if other.most is .Some(n) && !(s.most is .Some(m) && !m.is_below(n)) { s.most = .Some(n) }

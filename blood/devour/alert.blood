@@ -158,7 +158,7 @@ priv fn Follower.read_day(mut f: Follower, data_dir: str, day: acore.Day, since:
             if std.sys.Clock.now() >= until { return true }
             let batch = reader.next(signal, after)?
             let .Some(b) = batch else { break }
-            try { f.take(b, logs, mut unpacker)? } catch { _ => f.damaged += 1 }
+            try { f.take(b, logs, mut unpacker)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => f.damaged += 1 }
             if logs { f.places[p].logs = b.id } else { f.places[p].metrics = b.id }
         }
         if logs { f.places[p].logs = std.num.max(f.places[p].logs, newest) } else { f.places[p].metrics = std.num.max(f.places[p].metrics, newest) }

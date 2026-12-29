@@ -102,6 +102,7 @@ test "H31 H32 H33 H4 H5 H8 over HTTP: keys, parameters, compression and answers"
     let (line, bulk) = (std.bytes.of_str("{\"_msg\":\"password=hunter2\"}"), std.bytes.of_str("{\"create\":{}}\n{\"m\":\"x\"}\n"))
     let taken = std.sync.Mutex.new(Taken {})
     provide { Fake(taken), At42 } {
+        let configs = [open.clone(), closed]
         for (keyed, method, path, headers, body, want, stored) in [
             (false, "POST", "/insert/jsonline", "", line.clone(), "200", true), (false, "POST", "/insert/jsonline?_msg_field=m,n&_stream_fields=a", "content-type: text/plain\r\n", line.clone(), "200", true), (false, "POST", "/insert/jsonline?_msg=m", "", line.clone(), "400", false),
             (false, "POST", "/insert/jsonline?extra_fields=a", "", line.clone(), "400", false), (false, "POST", "/insert/jsonline", "accountid: 7\r\n", line.clone(), "400", false), (false, "POST", "/insert/jsonline", "accountid: 0\r\nvl-msg-field: m\r\n", line.clone(), "200", true),
@@ -110,7 +111,7 @@ test "H31 H32 H33 H4 H5 H8 over HTTP: keys, parameters, compression and answers"
             (false, "HEAD", "/insert/elasticsearch/", "", [], "200", false), (false, "PUT", "/insert/elasticsearch/_index_template/logs", "", line.clone(), "200", false), (false, "GET", "/insert/elasticsearch/_cat", "", [], "404", false),
             (true, "POST", "/insert/jsonline", "", line.clone(), "401", false), (true, "GET", "/insert/elasticsearch", "", [], "401", false), (true, "POST", "/insert/elasticsearch/_bulk", "authorization: ApiKey dXNlcjprZXk=\r\n", bulk.clone(), "200", true),
         ] {
-            let config = if keyed { closed.clone() } else { open.clone() }
+            let config = configs[if keyed { 1 } else { 0 }]
             let (peer, before) = (open_peer(config, 0), taken.with { mut t => t.batches.len() })
             feed(mut peer, config, std.bytes.of_str("$method $path HTTP/1.1\r\nhost: x\r\n${headers}content-length: ${body.len()}\r\n\r\n"), 1)
             if peer.conn.tx.is_empty() { feed(mut peer, config, body, 1) }

@@ -71,7 +71,7 @@ priv fn export_signal(mut reader: astore.Reader, signal: acore.Signal, filter: a
         out.clear()
         match signal {
             .Logs => {
-                let entries = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, filter)? } catch { _ => { damaged += 1; continue } }
+                let entries = try { aingest.read_logs(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { damaged += 1; continue } }
                 for e in entries {
                     if tag { out.push_str("{\"signal\":\"log\","); put_log_rest(mut out, e) } else { put_log(mut out, e) }
                     out.push_byte('\n')
@@ -79,7 +79,7 @@ priv fn export_signal(mut reader: astore.Reader, signal: acore.Signal, filter: a
                 }
             }
             .Traces => {
-                let entries = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, filter)? } catch { _ => { damaged += 1; continue } }
+                let entries = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { damaged += 1; continue } }
                 for e in entries {
                     if tag { out.push_str("{\"signal\":\"span\","); put_span_rest(mut out, e) } else { put_span(mut out, e) }
                     out.push_byte('\n')
@@ -87,7 +87,7 @@ priv fn export_signal(mut reader: astore.Reader, signal: acore.Signal, filter: a
                 }
             }
             .Metrics => {
-                let entries = try { aingest.read_points(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, filter)? } catch { _ => { damaged += 1; continue } }
+                let entries = try { aingest.read_points(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { damaged += 1; continue } }
                 for e in entries {
                     let one = std.bytes.Bytes.new()
                     put_point(mut one, e, .None, .None)
