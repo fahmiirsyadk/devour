@@ -713,6 +713,14 @@ share the rest, the latter at most half of it.
   and `sample` are as in LogsQL. `sample` chooses by a hash of the time and message, so the same query gives the same rows.
 - **Y14** `options(...)` takes `global_filter` and `time_offset`. `concurrency`, `parallel_readers` and `allow_partial_response` change
   nothing. What is about storage details is refused: `block_stats`, `blocks_count`, `query_stats`, `value_type` and `_stream_id`.
+- **Y15** `devour query --follow` (or `-f`) tails newly stored log batches that match a streaming LogsQL query
+  (filters and row-by-row pipes: `fields`, `delete`, `copy`, `rename`, `filter`, `drop_empty_fields`, `len`,
+  `extract`, `extract_regexp`, `format`, `math`, `replace`, `replace_regexp`, `collapse_nums`, `unpack_*`,
+  `pack_*`, `unroll`). Queries that aggregate or reorder rows (such as `stats`, `sort`, `top`, `uniq`, `limit`,
+  `stream_context`, or subqueries), and combining `--follow` with `--day`, `--until`, or `--limit`, are refused
+  with exit code 2. With `--since`, existing matching rows since then are printed first; without it, tailing
+  begins from newly arriving batches. It polls every 250 ms, crosses UTC day boundaries, skips unreadable
+  batches, and exits cleanly with code 0 on `SIGINT` or `SIGTERM`.
 
 ## 6. What "accurate" means
 

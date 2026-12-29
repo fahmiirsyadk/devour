@@ -14,6 +14,8 @@ OPTIONS:
   --since, --until <..>  what was received from then on, or before: 15m, 2h or 7d ago, or a
                          time in UTC such as 2026-12-24T07:00
   --limit <number>       at most this many rows, by default all
+  --follow, -f           keep watching for newly stored logs matching the query (streaming
+                         queries only; stops cleanly on Ctrl-C / SIGTERM)
   --data-dir <directory> default devour-data
 
 Each row is one JSON object on a line. What is supported is in docs/LOGSQL.md, and anything
@@ -371,13 +373,77 @@ priv fn query_document(text: str, o: ReadOptions, there: bool, mut open: OpenDay
     out
 }
 
-priv fn query_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
-    let (rest, text, i): (Vec<str>, Option<str>, u64) = ([], .None, 0)
+priv const TAIL_POLL_MS: i64 = 250
+
+/// Reads any new `.Logs` batches after `cursor` (crossing UTC day rollovers), runs `query`
+/// row-by-row, and appends matching NDJSON lines to `out` (SPEC Y15).
+/// When `cursor` is `None`, initializes it to the newest stored batch without emitting older rows.
+/// Returns the number of unreadable batches skipped.
+pub fn tail_once(data_dir: str, query: acore.Query, mut cursor: Option<(acore.Day, i64)>, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let days = stored_or_none(data_dir)?
+    if days.is_empty() { return 0 }
+    if cursor is .None {
+        let newest_day = days[0]
+        match (try astore.Reader.open(data_dir, newest_day)) {
+            .Ok(r) => {
+                let reader = move r
+                defer reader.close()
+                let id = reader.newest_id()?
+                cursor = .Some((newest_day, id))
+            }
+            .Err(e) => if !disappeared(data_dir, newest_day) { fail e }
+        }
+        return 0
+    }
+    let .Some((at_day, after)) = cursor else { return 0 }
+    // Collect stored days >= at_day, oldest first.
+    let to_read: Vec<acore.Day> = []
+    for k in 0..days.len() {
+        let d = days[days.len() - 1 - k]
+        if d.n >= at_day.n { to_read.push(d) }
+    }
+    let damaged: u64 = 0
+    let unpacker = acore.Unpacker.new()
+    let scan = aingest.QueryScan.new(query)
+    for d in to_read {
+        let start_after: i64 = if d == at_day { after } else { 0 }
+        let cur_id = start_after
+        match (try astore.Reader.open(data_dir, d)) {
+            .Err(e) => if !disappeared(data_dir, d) { fail e }
+            .Ok(r) => {
+                let reader = move r
+                defer reader.close()
+                loop {
+                    let batch = reader.next(.Logs, cur_id)?
+                    let .Some(b) = batch else { break }
+                    cur_id = b.id
+                    let run = acore.QueryRun.new(query, std.sys.Clock.now())
+                    let good = try {
+                        scan.run(encoding_of_batch(b)?, body_of(mut unpacker, b)?, b.received_at, mut run)?
+                        true
+                    } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => false }
+                    if good {
+                        let _ = try run.finish()
+                        run.take_out(mut out)
+                    } else {
+                        damaged += 1
+                    }
+                }
+                cursor = .Some((d, cur_id))
+            }
+        }
+    }
+    damaged
+}
+
+priv fn query_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
+    let (rest, text, follow, i): (Vec<str>, Option<str>, bool, u64) = ([], .None, false, 0)
     while i < args.len {
         let a = args[i].clone()
         i += 1
         if a == "--help" || a == "-h" { say(QUERY_HELP.trim_end()); return 0 }
         if a == "--json" { continue }
+        if a == "--follow" || a == "-f" { follow = true; continue }
         if match a { "--day" | "--since" | "--until" | "--limit" | "--data-dir" => true, _ => false } {
             rest.push(a)
             if i < args.len { rest.push(args[i].clone()); i += 1 }
@@ -387,10 +453,54 @@ priv fn query_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         text = .Some(a)
     }
     let .Some(q) = text else { std.sys.Stdio.eprintln("devour query: the query is missing, such as '_time:1h error'\nRun `devour query --help`."); return 2 }
+    if follow && (rest.contains("--day") || rest.contains("--until") || rest.contains("--limit")) {
+        std.sys.Stdio.eprintln("devour query: --follow cannot be used with --day, --until or --limit\nRun `devour query --help`.")
+        return 2
+    }
     let o = try { parse_read(rest, .Logs, wall_now())? } catch { e => { std.sys.Stdio.eprintln("devour query: ${e.message}\nRun `devour query --help`."); return 2 } }
     let whole = if rest.contains("--limit") { "$q | limit ${o.limit}" } else { q }
     let asked = try { query_asked(whole, o)? } catch { e => { std.sys.Stdio.eprintln("devour query: ${e.why}\nRun `devour query --help`."); return 2 } }
+    if follow && !asked.query.is_streamable() {
+        std.sys.Stdio.eprintln("devour query: --follow only supports streaming queries (filters and per-row pipes, not stats/sort/top/uniq/limit/stream_context)")
+        return 2
+    }
     if no_folder("query", o.data_dir) { return 1 }
+    if follow {
+        let cursor: Option<(acore.Day, i64)> = .None
+        let buf = std.bytes.Bytes.new()
+        // Snapshot the current tail cursor before emitting --since history, so no batch is missed.
+        let _ = try tail_once(o.data_dir, asked.query, mut cursor, mut buf)
+        if rest.contains("--since") {
+            let open = OpenDays.new(false)
+            defer open.release()
+            let ready = try { query_ready(asked.query, o, mut open, acore.QUERY_HELD)? } catch {
+                QueryRefused { why } => { std.sys.Stdio.eprintln("devour query: $why"); return 1 }
+                e => { std.sys.Stdio.eprintln("devour query: ${e.message()}"); return 1 }
+            }
+            let run = acore.QueryRun.new(ready.asked.query, std.sys.Clock.now())
+            let found = try { ready.run(mut run, mut open) { r, f => print_rows(mut r, mut f) }? } catch { e => { std.sys.Stdio.eprintln("devour query: ${e.message()}"); return 1 } }
+            try { run.finish()? } catch { e => { std.sys.Stdio.eprintln("devour query: `${e.pipe}` needs more than ${acore.QUERY_HELD / 1_048_576} MiB"); return 1 } }
+            print_rows(mut run, mut found)
+            if found.unwritten { std.sys.Stdio.eprintln("devour query: cannot write the rows"); return 1 }
+        }
+        let signals = match (try std.sys.Signals.open([.Int, .Term])) {
+            .Ok(s) => s
+            .Err(e) => { std.sys.Stdio.eprintln("devour query: ${io_text(e)}"); return 1 }
+        }
+        defer { std.sys.Signals.close(move signals) ?? () }
+        loop {
+            if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { return 0 }
+            buf.clear()
+            match (try tail_once(o.data_dir, asked.query, mut cursor, mut buf)) {
+                .Ok(bad) => {
+                    if bad > 0 { std.sys.Stdio.eprintln("$bad stored batches cannot be read") }
+                    if buf.len() > 0 && (try std.sys.Stdio.write_out(buf.view_of())).is_err() { return 0 }
+                }
+                .Err(e) => std.sys.Stdio.eprintln("devour query: ${e.message()}")
+            }
+            std.sys.Clock.sleep(std.time.millis(TAIL_POLL_MS))
+        }
+    }
     let open = OpenDays.new(false)
     defer open.release()
     let ready = try { query_ready(asked.query, o, mut open, acore.QUERY_HELD)? } catch {

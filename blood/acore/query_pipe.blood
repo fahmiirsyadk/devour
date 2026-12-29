@@ -411,3 +411,16 @@ pub fn Query.names(q: Query) -> Vec<str> {
 pub fn Query.span(q: Query) -> (i64, i64) { q.filter.span() }
 
 pub fn Query.needles(q: Query) -> Vec<Vec<u8>> { let out: Vec<Vec<u8>> = []; q.filter.needles(mut out); out }
+
+/// Whether `q` can be evaluated row-by-row for live tailing (`devour query --follow`, SPEC Y15).
+pub fn Query.is_streamable(q: Query) -> bool {
+    if !q.subs.is_empty() || q.around.is_some() { return false }
+    for p in q.pipes {
+        let ok = match p {
+            .Fields(_) | .Delete(_) | .Copy(_) | .Rename(_) | .Keep(_) | .NoEmpty | .Length { .. } | .Change { .. } | .Unroll { .. } => true
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}

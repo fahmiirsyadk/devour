@@ -292,3 +292,52 @@ test "Y11 Y12 R10 R15: a query inside another that is cut, or needs too much, re
         assert all.len() > 20
     }
 }
+
+test "Y15: --follow streams new matching logs across batches and day rollover, and refuses non-streaming queries" {
+    // 1. Streamability checks.
+    for good in ["*", "error", "service:shop | fields _msg, service", "error | extract \"code=<code>\" | format \"<service>:<code>\" as out | fields out"] {
+        assert acore.Query.parse(good, 0)?.is_streamable()
+    }
+    for bad in ["* | stats count() n", "* | sort by (_time desc)", "* | top 5 by (service)", "* | uniq by (service)", "* | limit 10", "error | stream_context before 2 after 2", "n:in(* | fields n)"] {
+        assert !acore.Query.parse(bad, 0)?.is_streamable()
+    }
+    // 2. End-to-end tail_once across multiple batches and a UTC day rollover.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-tail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let day1 = 20_000u64 * DAY_MS + 1_000
+        let day2 = 20_001u64 * DAY_MS + 1_000
+        let q = acore.Query.parse("failed | fields _msg, service", 0)?
+        let cursor: Option<(acore.Day, i64)> = .None
+        let out = std.bytes.Bytes.new()
+        // Empty dir: cursor stays None, nothing emitted.
+        assert tail_once(dir, q, mut cursor, mut out)? == 0 && cursor is .None && out.len() == 0
+        let store = astore.SqliteStore.open(dir)?
+        defer store.close()
+        // Write initial batch before tail starts; first tail_once sets cursor without emitting history.
+        let b0 = [acore.Batch { received_at: acore.Millis { ms: day1 }, signal: .Logs, encoding: .Json, body: std.bytes.of_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"shop\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"${day1 * 1_000_000}\",\"severityNumber\":17,\"body\":{\"stringValue\":\"old failed\"}}]}]}]}")[..].to_vec() }]
+        store.write(mut b0)?
+        assert tail_once(dir, q, mut cursor, mut out)? == 0 && cursor.is_some() && out.len() == 0
+        // Write 2 new batches on day1 (one matching, one non-matching) + 1 damaged batch.
+        let b1 = [
+            acore.Batch { received_at: acore.Millis { ms: day1 + 1_000 }, signal: .Logs, encoding: .Json, body: std.bytes.of_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"pay\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"${(day1 + 1_000) * 1_000_000}\",\"severityNumber\":9,\"body\":{\"stringValue\":\"healthy ok\"}}]}]}]}")[..].to_vec() },
+            acore.Batch { received_at: acore.Millis { ms: day1 + 2_000 }, signal: .Logs, encoding: .Json, body: std.bytes.of_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"pay\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"${(day1 + 2_000) * 1_000_000}\",\"severityNumber\":17,\"body\":{\"stringValue\":\"card failed\"}}]}]}]}")[..].to_vec() },
+            acore.Batch { received_at: acore.Millis { ms: day1 + 3_000 }, signal: .Logs, encoding: .Json, body: std.bytes.of_str("{\"resourceLogs\":7}")[..].to_vec() },
+        ]
+        store.write(mut b1)?
+        let bad = tail_once(dir, q, mut cursor, mut out)?
+        assert bad == 1
+        let text1 = std.text.from_utf8_lossy(out.view_of())
+        assert text1.contains("card failed") && text1.contains("\"pay\"") && !text1.contains("old failed") && !text1.contains("healthy ok")
+        // Polling again with no new writes emits nothing (no duplicates).
+        out.clear()
+        assert tail_once(dir, q, mut cursor, mut out)? == 0 && out.len() == 0
+        // Write a matching batch on day2 (UTC day rollover).
+        let b2 = [acore.Batch { received_at: acore.Millis { ms: day2 }, signal: .Logs, encoding: .Json, body: std.bytes.of_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"auth\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"${day2 * 1_000_000}\",\"severityNumber\":17,\"body\":{\"stringValue\":\"login failed\"}}]}]}]}")[..].to_vec() }]
+        store.write(mut b2)?
+        assert tail_once(dir, q, mut cursor, mut out)? == 0
+        let text2 = std.text.from_utf8_lossy(out.view_of())
+        assert text2.contains("login failed") && text2.contains("\"auth\"") && !text2.contains("card failed")
+    }
+}
