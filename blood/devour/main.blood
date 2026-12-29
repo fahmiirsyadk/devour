@@ -51,14 +51,15 @@ priv fn report_health(writer: Writer, watch: Watch, limit_ms: u64, over: std.syn
 /// stays with the thread that made it, and first tells `opened` how that went:
 /// `None`, or what is wrong.
 priv fn write_all(
-    writer: Writer, queue: IngestQueue, data_dir: str, retention_days: Option<u32>, opened: std.sync.Channel<Option<str>>,
+    writer: Writer, queue: IngestQueue, data_dir: str, retention_days: Option<u32>, retention_mb: Option<u64>, opened: std.sync.Channel<Option<str>>,
 ) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let result = try astore.SqliteStore.open(data_dir)
     match move result {
         .Err(e) => { let _ = opened.try_send(.Some(e.message())) }
         .Ok(store) => {
             let _ = opened.try_send(.None)
-            let keeper = Keeper.new(retention_days)
+            let max_bytes: Option<u64> = if retention_mb is .Some(mb) { .Some(mb * 1_048_576) } else { .None }
+            let keeper = Keeper.new(retention_days, max_bytes)
             writer.busy(true)
             tell(keeper.tidy(store, writer))
             writer.busy(false)
@@ -125,7 +126,7 @@ priv fn run(options: Options, settings: Option<Settings>) -> u8 needs { http.Cli
     let addresses = server.addresses()
     let ear: Option<aingest.SyslogEar> = if options.syslog is .Some(c) { .Some(try { aingest.SyslogEar.bind(c, options.server)? } catch { e => { server.close(); fail Failed { message: "syslog: ${io_text(e)}" } } }) } else { .None }
     scope {
-        let writing = fork { write_all(writer, queue, options.data_dir, options.retention_days, opened) }
+        let writing = fork { write_all(writer, queue, options.data_dir, options.retention_days, options.retention_mb, opened) }
         let pages = Pages { limit: options.server.max_body(), hide: options.server.masks(), secret_names: options.server.secret_names() }
         let checking = fork { check_uptime(watch, settings, options.data_dir, watch_opened, queue, pages) }
         let watching = fork { report_health(writer, watch, options.write_timeout_ms, over) }
@@ -147,7 +148,12 @@ priv fn run(options: Options, settings: Option<Settings>) -> u8 needs { http.Cli
         } else {
             for a in addresses { say("listening on http://${a.text()}") }
             say("storing in ${options.data_dir}, using at most ${(options.memory + 1_048_575) / 1_048_576} MiB for telemetry in memory")
-            say(if options.retention_days is .Some(n) { "keeping $n days that have data, deleting older ones" } else { "keeping all data (see --retention-days)" })
+            say(match (options.retention_days, options.retention_mb) {
+                (.Some(n), .Some(mb)) => "keeping at most $n days that have data and $mb MiB on disk, deleting older ones"
+                (.Some(n), .None) => "keeping $n days that have data, deleting older ones"
+                (.None, .Some(mb)) => "keeping at most $mb MiB on disk, deleting older days before today"
+                (.None, .None) => "keeping all data (see --retention-days and --retention-mb)"
+            })
             if uptime is .Some(c) && !c.sources.is_empty() { say("fetching metrics from ${c.sources.len()} targets") }
             if uptime is .Some(c) { say("watching ${c.targets.len()} checks and ${c.alerts.len()} alerts${if c.destinations.is_empty() { ", without a webhook" } else { "" }}") }
             if ear is .Some(s) { say("listening for syslog on UDP and TCP at ${s.address().text()}") }

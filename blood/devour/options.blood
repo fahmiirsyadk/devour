@@ -17,6 +17,8 @@ OPTIONS:
   --data-dir <directory>      default devour-data
   --retention-days <number>   keep today and the newest days before it, this many in
                               all, and delete older ones; default: delete nothing
+  --retention-mb <MiB>        delete oldest days before today while partition files
+                              exceed this size on disk; default: no limit
   --uptime <file>             check URLs, judge alerts on logs and metrics, report trouble, and
                               fetch pages of /metrics (see `devour uptime --help`)
   --ingest-key-hash <hash>    from `devour key`; required unless on loopback
@@ -56,8 +58,10 @@ pub struct Options {
     pub data_dir: str,
     /// The settings file of the uptime checks.
     pub uptime: Option<str>,
-    /// `None`: nothing is ever deleted (R6).
+    /// `None`: nothing is deleted by day count (R6).
     pub retention_days: Option<u32>,
+    /// `None`: nothing is deleted by disk size (R9).
+    pub retention_mb: Option<u64> = .None,
     pub overflow: acore.OverflowPolicy,
     pub queue: u64,
     pub batch: u64,
@@ -117,6 +121,7 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
     let host_metrics_s: u64 = 0
     let threads: u64 = 2
     let retention: Option<u32> = .None
+    let retention_mb: Option<u64> = .None
     let uptime: Option<str> = .None
     let keep = false
     let secret_names: Vec<str> = []
@@ -144,6 +149,7 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
             "--browser-origin" => origins.push(value),
             "--uptime" => uptime = .Some(value),
             "--retention-days" => retention = .Some(number_in(name, value, 1, acore.MAX_RETENTION_DAYS.to_u64())?.to_u32()),
+            "--retention-mb" => retention_mb = .Some(number_in(name, value, 1, acore.MAX_RETENTION_MB, " MiB")?),
             "--secrets" => match value {
                 "mask" => keep = false,
                 "keep" => keep = true,
@@ -199,5 +205,5 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
     if write_ms < 100 || write_ms > 60_000 { fail BadOption { message: "write timeout $write_ms ms is outside 100..=60000" } }
     // All limits were checked above, so this cannot overflow.
     let (memory, room) = share_memory(wanted, max_body, connections, threads, ear.is_some())?
-    Options { server, syslog: ear, data_dir, uptime, retention_days: retention, overflow, queue, batch, write_timeout_ms: write_ms, host_metrics_s, memory, room }
+    Options { server, syslog: ear, data_dir, uptime, retention_days: retention, retention_mb, overflow, queue, batch, write_timeout_ms: write_ms, host_metrics_s, memory, room }
 }

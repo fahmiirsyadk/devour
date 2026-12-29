@@ -331,7 +331,7 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   severity, and up to 64 names of fields that the columns do not tell: attributes of the resource, and those within a map. A
   field that has such a name, or may have one that did not fit, is read from the batches.
 
-### Retention (`devour serve --retention-days`)
+### Retention (`devour serve --retention-days`, `--retention-mb`)
 
 - **R1** Only partitions entirely older than the window are deleted.
 - **R2** The partition of today is never deleted (`retention_days` is at least 1).
@@ -342,12 +342,20 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
 - **R5** `retention_days` counts days that hold data: today and the `retention_days` − 1 newest partitions
   before it are kept, and R1 follows. So a wrong clock (E2) deletes at most one day for each new day that begins
   to fill, and data of a server that is rarely used can stay longer. With a value of 1, R5 protects nothing.
-- **R6** Without `--retention-days` nothing is deleted, and `serve` says so at the start.
+- **R6** Without `--retention-days` and without `--retention-mb`, nothing is deleted, and `serve` says so at the start.
 - **R7** The writer task deletes, between two transactions, so a partition in use is never deleted. The files
   beside a partition are deleted and synced first, so stopping halfway leaves no log that could mix with a new
   partition, and the rest goes at the next chance, like a `-shm` file that a reader left behind.
 - **R8** A failed deletion stops neither storing nor the deletion of other days. It is reported, and tried
   again after 60 seconds at the earliest.
+- **R9** `--retention-mb <MiB>` (at least 1, at most 104,857,600) limits the total bytes on disk of day
+  partitions (each day's files as in R4). When their sum exceeds the limit, whole partitions strictly before
+  `today` are deleted, oldest first, until the remaining total is at most the limit or no partition before
+  `today` remains. Today (R2), future days (R3), and non-partition files (R4) are never deleted. When combined
+  with `--retention-days`, days expired by `--retention-days` are removed first, and `--retention-mb` applies
+  only to the remaining total.
+- **R10** With `--retention-mb`, the writer task checks disk usage at the start, when the UTC day changes, and
+  at most once every 60 seconds while writing. Failed deletions follow R8.
 
 ### Ingest servers
 

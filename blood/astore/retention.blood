@@ -4,10 +4,56 @@ namespace astore
 /// What SQLite keeps beside a database, in the order in which it goes (R7).
 priv const BESIDE: [str; 3] = ["-wal", "-shm", "-journal"]
 
+/// Which day a file in the data directory belongs to, if any (R4).
+priv fn day_of_file(name: str) -> Option<acore.Day> {
+    if parse_partition_file_name(name) is .Some(d) { return .Some(d) }
+    if parse_columns_file_name(name) is .Some(d) { return .Some(d) }
+    for end in BESIDE {
+        if (try std.text.strip_suffix(name, end)) is .Ok(stem) && parse_partition_file_name(stem) is .Some(d) {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+/// Total bytes on disk of each day's partition files (R4, R9).
+/// Directories and non-partition files are ignored. Files that disappear
+/// concurrently (e.g. a reader removing `-shm`) are skipped.
+pub fn SqliteStore.day_sizes(store: SqliteStore) -> Vec<acore.DaySize> needs { std.sys.Fs } fails { StoreError } {
+    try {
+        let out: Vec<acore.DaySize> = []
+        for e in std.sys.Fs.list(store.dir)? {
+            let .Some(day) = day_of_file(e.name) else { continue }
+            let info = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(std.path.join(store.dir, e.name)))) {
+                .Ok(x) => x
+                .Err(err) => { if err.kind is .NotFound { continue }; fail err }
+            }
+            if info.kind is .Dir { continue }
+            out.push(acore.DaySize { day, bytes: info.len })
+        }
+        out
+    } catch { e => fail StoreError.Io(e) }
+}
+
 /// The days that `retention_days` lets go, oldest first. The day that is open
 /// for writing is never among them, whatever the clock says (R7).
 pub fn SqliteStore.expired(store: SqliteStore, today: acore.Day, retention_days: u32) -> Vec<acore.Day> needs { std.sys.Fs } fails { StoreError } {
     let gone = acore.partitions_to_delete(stored_days(store.dir)?, today, retention_days)
+    let open: Option<acore.Day> = if store.part is .Some(p) { .Some(p.day) } else { .None }
+    [d for d in gone if open != .Some(d)]
+}
+
+/// The days that `retention_days` and/or `max_bytes` let go, oldest first.
+/// The day open for writing is never among them (R7, R9).
+pub fn SqliteStore.expired_by(store: SqliteStore, today: acore.Day, retention_days: Option<u32>, max_bytes: Option<u64>) -> Vec<acore.Day> needs { std.sys.Fs } fails { StoreError } {
+    if retention_days.is_none() && max_bytes.is_none() { return [] }
+    let gone = if max_bytes.is_some() {
+        acore.partitions_to_delete_all(store.day_sizes()?, today, retention_days, max_bytes)
+    } else if retention_days is .Some(days) {
+        acore.partitions_to_delete(stored_days(store.dir)?, today, days)
+    } else {
+        []
+    }
     let open: Option<acore.Day> = if store.part is .Some(p) { .Some(p.day) } else { .None }
     [d for d in gone if open != .Some(d)]
 }

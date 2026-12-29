@@ -3,6 +3,13 @@ namespace acore
 /// Largest number of days to keep (SPEC C11).
 pub const MAX_RETENTION_DAYS: u32 = 36_500
 
+/// Largest disk retention limit, in MiB (100 TiB, SPEC R9).
+pub const MAX_RETENTION_MB: u64 = 104_857_600
+
+/// Total bytes on disk for one day's partition files (SPEC R4, R9).
+@derive(Copy, std.Eq, std.Show)
+pub struct DaySize { pub day: Day, pub bytes: u64 }
+
 /// Which day partitions may be deleted, oldest first and without repeats
 /// (SPEC R1-R3, R5).
 ///
@@ -21,5 +28,52 @@ pub fn partitions_to_delete(existing: [Day], today: Day, retention_days: u32) ->
     out.dedup()
     let keep = std.num.max(retention_days, 1).to_u64() - 1
     out.truncate(out.len().saturating_sub(keep))
+    out
+}
+
+/// Which day partitions must be deleted to keep total disk usage at or below
+/// `max_bytes`, oldest first and without repeats (SPEC R2-R4, R9).
+///
+/// Duplicate entries for the same day are summed. Never deletes `today` (R2) or
+/// future days (R3), even if their own bytes exceed `max_bytes`.
+pub fn partitions_over_bytes(existing: [DaySize], today: Day, max_bytes: u64) -> Vec<Day> {
+    let sorted: Vec<DaySize> = [x for x in existing]
+    put_in_order(mut sorted, order_of([x.day.n.to_u64() for x in sorted]))
+    let merged: Vec<DaySize> = []
+    let total: u64 = 0
+    for x in sorted {
+        total = total.saturating_add(x.bytes)
+        if !merged.is_empty() && merged[merged.len() - 1].day == x.day {
+            let last = merged.len() - 1
+            merged[last].bytes = merged[last].bytes.saturating_add(x.bytes)
+        } else {
+            merged.push(x)
+        }
+    }
+    let out: Vec<Day> = []
+    for x in merged {
+        if total <= max_bytes { break }
+        if x.day.n >= today.n { break }
+        out.push(x.day)
+        total = total.saturating_sub(x.bytes)
+    }
+    out
+}
+
+/// Combined retention by days and by disk space (SPEC R1-R5, R9).
+/// Days expired by `retention_days` are removed first; `max_bytes` applies to
+/// the remaining total. Result is sorted oldest first with no repeats.
+pub fn partitions_to_delete_all(existing: [DaySize], today: Day, retention_days: Option<u32>, max_bytes: Option<u64>) -> Vec<Day> {
+    let out: Vec<Day> = if retention_days is .Some(n) {
+        partitions_to_delete([x.day for x in existing], today, n)
+    } else {
+        []
+    }
+    if max_bytes is .Some(limit) {
+        let left: Vec<DaySize> = [x for x in existing if !out.contains(x.day)]
+        for d in partitions_over_bytes(left, today, limit) { out.push(d) }
+        put_in_order(mut out, order_of([d.n.to_u64() for d in out]))
+        out.dedup()
+    }
     out
 }

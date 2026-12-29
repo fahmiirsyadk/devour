@@ -84,3 +84,108 @@ test "R5 E2: a clock that jumps ten years costs one day, not all" {
     let left = days(101, 107)
     assert acore.partitions_to_delete(left, acore.Day { n: 9_999 }, 7).is_empty()
 }
+
+/// Independent checker for R2, R3, R4, R9: verifies disk-space retention
+/// without sharing logic with `partitions_over_bytes` or `partitions_to_delete_all`.
+priv fn disk_retention_problem(
+    existing: [acore.DaySize],
+    today: acore.Day,
+    retention_days: Option<u32>,
+    max_bytes: Option<u64>,
+    gone: Vec<acore.Day>,
+) -> Option<str> {
+    // 1. Every deleted day must exist, be strictly before today, and be sorted without repeats.
+    for i in 0..gone.len() {
+        let d = gone[i]
+        let found = false
+        for x in existing { if x.day == d { found = true; break } }
+        if !found { return .Some("R4: deleted non-existent day ${d.n}") }
+        if d.n == today.n { return .Some("R2: deleted today ${d.n}") }
+        if d.n > today.n { return .Some("R3: deleted future day ${d.n}") }
+        if i > 0 && gone[i - 1].n >= d.n { return .Some("order: not strictly increasing") }
+    }
+    // 2. Days expired by retention_days must all be in `gone`.
+    let by_days: Vec<acore.Day> = if retention_days is .Some(n) {
+        acore.partitions_to_delete([x.day for x in existing], today, n)
+    } else { [] }
+    for d in by_days {
+        if !gone.contains(d) { return .Some("R5: missed day ${d.n} expired by retention_days") }
+    }
+    // 3. Remaining total bytes and minimality of deletions beyond `by_days`.
+    let remaining_bytes: u64 = 0
+    let kept_old_min: Option<u32> = .None
+    for x in existing {
+        if !gone.contains(x.day) {
+            remaining_bytes = remaining_bytes.saturating_add(x.bytes)
+            if x.day.n < today.n {
+                kept_old_min = if kept_old_min is .Some(m) { .Some(std.num.min(m, x.day.n)) } else { .Some(x.day.n) }
+            }
+        }
+    }
+    if max_bytes is .Some(limit) {
+        // If any old day was kept, remaining total must be <= limit.
+        if kept_old_min.is_some() && remaining_bytes > limit {
+            return .Some("R9: remaining $remaining_bytes > limit $limit while old days kept")
+        }
+        // Every day deleted solely for disk space must be older than every kept old day,
+        // and keeping the newest disk-deleted day back must exceed `limit`.
+        let extra_max: Option<acore.Day> = .None
+        for d in gone {
+            if !by_days.contains(d) {
+                if kept_old_min is .Some(k) && d.n > k { return .Some("R9: deleted newer day ${d.n} while keeping older $k") }
+                extra_max = if extra_max is .Some(m) { .Some(if d.n > m.n { d } else { m }) } else { .Some(d) }
+            }
+        }
+        if extra_max is .Some(last_extra) {
+            let extra_bytes: u64 = 0
+            for x in existing { if x.day == last_extra { extra_bytes = extra_bytes.saturating_add(x.bytes) } }
+            if remaining_bytes.saturating_add(extra_bytes) <= limit {
+                return .Some("R9: deleted too many days (keeping ${last_extra.n} would be <= $limit)")
+            }
+        }
+    } else {
+        // Without max_bytes, nothing beyond by_days may be deleted.
+        for d in gone { if !by_days.contains(d) { return .Some("R6: deleted ${d.n} without max_bytes") } }
+    }
+    .None
+}
+
+test "R2 R3 R4 R9 R5 R6: deterministic simulation of disk-space and combined retention" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0u64..400 {
+        let n = r.below(12)
+        let existing: Vec<acore.DaySize> = []
+        for _ in 0..n {
+            let day = acore.Day { n: r.below(15).to_u32() }
+            let bytes = [0u64, 1, 10, 50, 100, 500, 1_000][r.below(7)]
+            existing.push(acore.DaySize { day, bytes })
+        }
+        let today = acore.Day { n: r.below(16).to_u32() }
+        let ret_days: Option<u32> = if r.below(2) == 0 { .None } else { .Some((1 + r.below(6)).to_u32()) }
+        let max_b: Option<u64> = if r.below(2) == 0 { .None } else { .Some([0u64, 1, 50, 200, 1_000, 5_000][r.below(6)]) }
+        let gone = acore.partitions_to_delete_all(existing, today, ret_days, max_b)
+        assert disk_retention_problem(existing, today, ret_days, max_b, gone) == Option<str>.None
+    }
+}
+
+test "R7 non-vacuity: disk retention checker catches planted bugs" {
+    let sample = [
+        acore.DaySize { day: acore.Day { n: 10 }, bytes: 100 },
+        acore.DaySize { day: acore.Day { n: 11 }, bytes: 100 },
+        acore.DaySize { day: acore.Day { n: 12 }, bytes: 100 },
+        acore.DaySize { day: acore.Day { n: 13 }, bytes: 100 },
+    ]
+    let today = acore.Day { n: 12 }
+    // Planted bug 1: deleting today.
+    assert disk_retention_problem(sample, today, .None, .Some(150), [acore.Day { n: 10 }, acore.Day { n: 11 }, acore.Day { n: 12 }]).unwrap_or("").starts_with("R2")
+    // Planted bug 2: deleting future day.
+    assert disk_retention_problem(sample, today, .None, .Some(150), [acore.Day { n: 10 }, acore.Day { n: 11 }, acore.Day { n: 13 }]).unwrap_or("").starts_with("R3")
+    // Planted bug 3: deleting too few (still over limit 250 with 300 remaining).
+    assert disk_retention_problem(sample, today, .None, .Some(250), [acore.Day { n: 10 }]).unwrap_or("").starts_with("R9")
+    // Planted bug 4: deleting too many (keeping day 11 would be 300 <= 350).
+    assert disk_retention_problem(sample, today, .None, .Some(350), [acore.Day { n: 10 }, acore.Day { n: 11 }]).unwrap_or("").starts_with("R9")
+    // Planted bug 5: deleting newer day 11 instead of older day 10.
+    assert disk_retention_problem(sample, today, .None, .Some(300), [acore.Day { n: 11 }]).unwrap_or("").starts_with("R9")
+    // Planted bug 6: deleting when max_bytes is None and retention_days is None.
+    assert disk_retention_problem(sample, today, .None, .None, [acore.Day { n: 10 }]).unwrap_or("").starts_with("R6")
+}

@@ -33,3 +33,15 @@ test "H18: what is arriving never goes beyond its limit, and comes back" {
     assert q.reserve(40) && !q.reserve(std.u64.MAX) && !q.reserve(1)
     q.release()
 }
+
+test "R9: --retention-mb accepts valid MiB and refuses nonsensical values" {
+    let default_o = opened_with("") ?? { assert false; return }
+    assert default_o.retention_mb is .None
+    let one = opened_with("--retention-mb 1") ?? { assert false; return }
+    assert one.retention_mb == .Some(1)
+    let big = opened_with("--retention-mb 104857600 --retention-days 7") ?? { assert false; return }
+    assert big.retention_mb == .Some(104_857_600) && big.retention_days == .Some(7)
+    for bad in ["--retention-mb 0", "--retention-mb 104857601", "--retention-mb many", "--retention-mb -1"] {
+        assert opened_with(bad) is .None
+    }
+}

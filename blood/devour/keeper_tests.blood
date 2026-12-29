@@ -133,3 +133,42 @@ test "E3 L5: on a full disk, old days make room for the new one" {
         }
     }
 }
+
+test "R9 R10: disk-space retention deletes oldest days before today and re-checks after 60s" {
+    provide { std.sim.SimDisk() } {
+        provide { std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Test } {
+            let writer = devour.Writer.new(1)?
+            defer writer.release()
+            let store = astore.SqliteStore.open("/data")?
+            defer store.close()
+            // Write 4 days (days 1..=4) and a non-partition file that must never be touched (R4).
+            for day in 1u64..5 { let b = one(day); store.write(mut b)? }
+            std.sys.Fs.write("/data/notes.txt", Vec.filled<u8>(200_000, 65u8))?
+            // Measure total size of 2 days to pick a limit that keeps today (day 4) + day 3.
+            let sizes = store.day_sizes()?
+            let two_days: u64 = 0
+            for s in sizes { if s.day.n >= 3 { two_days += s.bytes } }
+            assert two_days > 0
+            to_day(4)
+            let keeper = devour.Keeper.new(.None, .Some(two_days))
+            let first = keeper.tidy(store, writer)
+            assert first.problem == Option<str>.None && first.deleted == 2
+            assert kept("/data")? == [4, 3]
+            // Non-partition file is untouched (R4).
+            assert std.sys.Fs.exists("/data/notes.txt")?
+            // Add a large .columns file on day 3 so total now exceeds `two_days`.
+            let col3 = std.path.join("/data", astore.columns_file_name(acore.Day { n: 3 }))
+            std.sys.Fs.write(col3, Vec.filled<u8>(two_days + 1_000, 1u8))?
+            // Within 60s on the same day, R10 does not re-check yet.
+            std.sys.Clock.Test.advance(std.time.millis(59_000))
+            assert keeper.tidy(store, writer).deleted == 0
+            assert kept("/data")? == [4, 3]
+            // After 60s, R10 re-checks and deletes day 3, keeping today (day 4, R2).
+            std.sys.Clock.Test.advance(std.time.millis(2_000))
+            let second = keeper.tidy(store, writer)
+            assert second.problem == Option<str>.None && second.deleted == 1
+            assert kept("/data")? == [4]
+            assert std.sys.Fs.exists("/data/notes.txt")?
+        }
+    }
+}

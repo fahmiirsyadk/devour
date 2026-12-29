@@ -6,33 +6,41 @@ priv const AGAIN_NS: u64 = 60_000_000_000
 
 /// Belongs to the writer task, the only one that opens partitions (R7).
 pub struct Keeper {
-    /// `None`: never delete anything (R6).
+    /// `None`: no day-count retention.
     priv retention_days: Option<u32>,
+    /// `None`: no disk-space retention (R9).
+    priv max_bytes: Option<u64>,
     /// The day of the last look, by the clock on the wall.
     priv looked: Option<acore.Day>,
+    /// Monotonic time of the last disk-space check (R10).
+    priv checked_at: Option<u64>,
     /// When to look again on the same day, because something went wrong.
     priv again_at: Option<u64>,
 }
 
-pub fn Keeper.new(retention_days: Option<u32>) -> Keeper {
-    Keeper { retention_days, looked: .None, again_at: .None }
+pub fn Keeper.new(retention_days: Option<u32>, max_bytes: Option<u64> = .None) -> Keeper {
+    Keeper { retention_days, max_bytes, looked: .None, checked_at: .None, again_at: .None }
 }
 
 /// Call it at the start and before every attempt to write. It does something once
-/// for each day, before that day is first written, so that a full disk can recover.
-/// Stops between two days once shutdown has begun. Returns what there is to tell.
+/// for each day (and at most every 60s when `max_bytes` is set, R10), before that
+/// day is first written, so that a full disk can recover. Stops between two days
+/// once shutdown has begun. Returns what there is to tell.
 pub fn Keeper.tidy(mut k: Keeper, store: astore.SqliteStore, writer: Writer) -> Tidied needs { std.sys.Fs, std.sys.Clock } {
     let told = Tidied { deleted: 0, last: .None, problem: .None }
-    let .Some(days) = k.retention_days else { return told }
+    if k.retention_days.is_none() && k.max_bytes.is_none() { return told }
     let ms = std.sys.Clock.wall().ns / 1_000_000
     let today = acore.day_of(acore.Millis { ms: if ms > 0 { ms.to_u64() } else { 0 } })
+    let now = std.sys.Clock.now()
     if k.looked == .Some(today) {
-        let .Some(at) = k.again_at else { return told }
-        if std.sys.Clock.now() < at { return told }
+        let retry_due = k.again_at is .Some(at) && now >= at
+        let disk_due = k.max_bytes.is_some() && (k.checked_at is .None || (k.checked_at is .Some(at) && now >= at + AGAIN_NS))
+        if !retry_due && !disk_due { return told }
     }
     k.looked = .Some(today)
+    k.checked_at = .Some(now)
     k.again_at = .None
-    let gone = try { store.expired(today, days)? } catch { e => { told.problem = .Some(e.message()); [] } }
+    let gone = try { store.expired_by(today, k.retention_days, k.max_bytes)? } catch { e => { told.problem = .Some(e.message()); [] } }
     for day in gone {
         if writer.is_closing() { break }
         match (try store.delete_day(day)) {
