@@ -72,8 +72,7 @@ pub struct Filter {
     pub trace_id: Option<str> = .None,
     /// Logs of this severity or higher.
     pub severity: u64 = 0,
-    /// Logs and spans that have an attribute with this key and this value, as text.
-    pub attribute: Option<(str, str)> = .None,
+    pub conditions: Vec<acore.Condition> = [],
     /// Spans that failed.
     pub errors: bool = false,
     /// Spans that took this long or longer.
@@ -85,11 +84,17 @@ pub struct Filter {
 
 pub fn Filter.keeps_log(f: Filter, e: LogEntry) -> bool { e.severity >= f.severity && (f.environment.is_none() || f.environment == .Some(e.environment.clone())) && f.keeps(e.service, e.body.text, e.trace_id, e.attributes) }
 
-/// Whether the attribute that is wanted is there, if one is.
 priv fn Filter.has(f: Filter, all: Vec<Attribute>) -> bool {
-    let .Some((key, value)) = f.attribute else { return true }
-    for a in all { if a.key == key && a.value.text == value { return true } }
-    false
+    for c in f.conditions {
+        let met = !c.needs_key()
+        for a in all {
+            if !c.is_about(a.key) { continue }
+            let one = c.holds(a.value.text)
+            met = if c.needs_key() { met || one } else { met && one }
+        }
+        if !met { return false }
+    }
+    true
 }
 
 priv fn Filter.keeps(f: Filter, service: str, text: str, trace_id: str, attrs: Vec<Attribute>) -> bool {
@@ -131,8 +136,8 @@ priv fn raw_batch_may_match(encoding: acore.Encoding, raw: [u8], f: Filter, logs
     if !f.search_attributes && f.contains is .Some(part) && must_appear_raw(part, logs) {
         if std.bytes.find(raw, 0, raw.len, std.bytes.of_str(part)) == raw.len { return false }
     }
-    if f.attribute is .Some((key, _)) && !key.is_empty() {
-        if std.bytes.find(raw, 0, raw.len, std.bytes.of_str(key)) == raw.len { return false }
+    for c in f.conditions {
+        if c.needs_key() && std.bytes.find(raw, 0, raw.len, std.bytes.of_str(c.key())) == raw.len { return false }
     }
     true
 }

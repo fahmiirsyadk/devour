@@ -10,6 +10,7 @@
 </thead>
 <tbody>
 <tr><td><code>telemetry-2026-12-24.db</code></td><td>The logs, spans and metrics received on that UTC day. One file for each day.</td></tr>
+<tr><td><code>telemetry-2026-12-24.columns</code></td><td>The logs of that day once more, by column, so that <code>devour count</code> is quick. It can be deleted, and need not be backed up: counting is only slower without it.</td></tr>
 <tr><td><code>uptime.db</code></td><td>The state of the checks and alerts, their incidents, and the counts per hour.</td></tr>
 <tr><td><code>errors.db</code></td><td>The error groups, and their states.</td></tr>
 </tbody>

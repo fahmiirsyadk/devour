@@ -63,8 +63,9 @@ devour mcp            # Read-only MCP server over stdio (or --port for Streamabl
 
 ## CLI Commands (all support `--json`, `--data-dir`, `--since`, `--until`, `--env`)
 
-- `devour logs [--service S] [--severity L] [--contains T] [--trace ID] [--where K=V]`
+- `devour logs [--service S] [--severity L] [--contains T] [--trace ID] [--where K=V]` (`--where` also takes `!=`, `>=`, `<=`, `>`, `<`, and may repeat)
 - `devour patterns [--service S] [--since 1h]` (clusters similar logs into `<*>` templates)
+- `devour count [--by A,B] [--sum N] [--where 'status>=400']` (counts logs in groups, adds up a number)
 - `devour spans [--service S] [--errors yes] [--slower-than-ms MS] [--trace ID] [--child T] [--child-error yes]` (`--trace --json` includes `critical_path`)
 - `devour export --day YYYY-MM-DD [--signal logs|spans|metrics|all] [--service S] [--env E]` (streams NDJSON)
 - `devour slo --uptime <uptime.json> [--json]` (availability & latency SLOs, error budget remaining, burn rate)
@@ -83,7 +84,7 @@ devour mcp            # Read-only MCP server over stdio (or --port for Streamabl
 Listens on `127.0.0.1:4319` (`--threads 1..=8`, default 4; optional `--api-key-hash` and `--cors-origin`):
 
 - `GET /api/services`, `GET /api/service?service=<name>`, `GET /api/deploys`
-- `GET /api/logs`, `GET /api/patterns`, `GET /api/spans`, `GET /api/series`, `GET /api/errors`, `GET /api/errors?id=<id>` (one group with its stack trace)
+- `GET /api/logs`, `GET /api/patterns`, `GET /api/count`, `GET /api/spans`, `GET /api/series`, `GET /api/errors`, `GET /api/errors?id=<id>` (one group with its stack trace)
 - `GET /api/lens`, `GET /api/story?from=<ms>&to=<ms>`
 - `GET /api/uptime`, `GET /api/status` (minimal public status summary, no internal URLs or logs)
 - `GET /api/state`, `GET /api/events?after=<day>/<id>&wait_ms=<0..=15000>` (long-poll live updates)
@@ -91,7 +92,7 @@ Listens on `127.0.0.1:4319` (`--threads 1..=8`, default 4; optional `--api-key-h
 ## MCP Server (`devour mcp`)
 
 Read-only Model Context Protocol server over stdio or Streamable HTTP (`--port <p>` -> `POST /mcp`).
-14 tools: `list_services`, `get_service`, `list_errors`, `list_error_groups`, `get_error_group` (with the stack trace), `search_logs`, `list_log_patterns`, `search_traces`, `get_trace` (with `critical_path`), `list_metrics`, `get_metric`, `list_deploys`, `uptime_status`, `list_incidents`.
+16 tools: `list_services`, `get_service`, `list_errors`, `list_error_groups`, `get_error_group` (with the stack trace), `search_logs`, `list_log_patterns`, `count_logs`, `search_traces`, `get_trace` (with `critical_path`), `list_metrics`, `get_metric`, `get_profiles`, `list_deploys`, `uptime_status`, `list_incidents`.
 
 ## Uptime, Alerts & Quiet Hours (`uptime.json`)
 

@@ -225,8 +225,26 @@ test "R8: an error at any step is reported, and the next attempt finishes" {
             }
             at += 1
         }
-        // One sync; a look and a removal for each of the four files, and a look at
+        // One sync; a look for its columns, a look and a removal for each of the four files, and a look at
         // the directory and its opening for the sync.
-        assert failures == (if on_sync { 1u64 } else { 10u64 })
+        assert failures == (if on_sync { 1u64 } else { 11u64 })
+    }
+}
+
+test "R4 S14: the columns of a day go with it, also when only they were left" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-old-columns")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let store = SqliteStore.open(dir)?
+        defer SqliteStore.close(move store)
+        fill(mut store, 1, 5)?
+        for n in 1u32..5 { std.sys.write_text(std.path.join(dir, columns_file_name(acore.Day { n })), "columns")? }
+        std.sys.write_text(std.path.join(dir, "telemetry-1970-1-2.columns"), "mine")?
+        for day in store.expired(acore.Day { n: 4 }, 2)? { store.delete_day(day)? }
+        assert [e.clone() for e in names(dir)? if e.ends_with(".columns")] == ["telemetry-1970-01-04.columns", "telemetry-1970-01-05.columns", "telemetry-1970-1-2.columns"]
+        std.sys.write_text(std.path.join(dir, columns_file_name(acore.Day { n: 1 })), "left")?
+        store.sweep(acore.Day { n: 4 })?
+        assert !names(dir)?.contains(columns_file_name(acore.Day { n: 1 })) && names(dir)?.contains(columns_file_name(acore.Day { n: 3 }))
     }
 }

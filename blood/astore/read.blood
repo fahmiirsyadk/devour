@@ -342,3 +342,30 @@ priv fn format_of(code: i64) -> Option<(acore.Encoding, acore.Packing)> {
         _ => .None,
     }
 }
+
+priv const MARK: str = "SELECT run, seq FROM batch WHERE id = ?1"
+
+priv const NEXT_FEW: str = "SELECT id FROM trace_filter WHERE id > ?1 AND signal = ?2 ORDER BY id LIMIT 256"
+
+pub fn Reader.next_ids(mut r: Reader, signal: acore.Signal, after: i64) -> Option<Vec<i64>> needs { std.sys.Fs } fails { StoreError } {
+    if r.empty { return .Some([]) }
+    if !r.has_rows(signal) || after < r.filtered_from { return .None }
+    let rows = try { r.db.query_params(NEXT_FEW, [.Int(after), .Int(signal_code(signal))])? } catch { e => fail StoreError.Sqlite { path: r.path.clone(), error: e } }
+    .Some([int_at(rows, i, 0) for i in 0..rows.len()])
+}
+
+pub fn Reader.mark_of(mut r: Reader, id: i64) -> Option<u64> needs { std.sys.Fs } fails { StoreError } {
+    if r.empty { return .None }
+    let rows = try { r.db.query_params(MARK, [.Int(id)])? } catch { e => fail StoreError.Sqlite { path: r.path.clone(), error: e } }
+    if rows.len() == 0 { return .None }
+    let all = std.bytes.Bytes.new()
+    if rows.cell(0, 0) is .Some(v) && v is .Blob(run) { all.push_bytes(run) }
+    all.push_str(":${whole_cell(rows, 1)}")
+    .Some(acore.checksum(all.view_of()))
+}
+
+pub fn Reader.last_of(mut r: Reader, signal: acore.Signal, before: i64) -> Option<i64> needs { std.sys.Fs } fails { StoreError } {
+    if r.empty { return .None }
+    if !r.has_rows(signal) || before <= r.filtered_from { return if r.any_previous(signal, before)? is .Some(b) { .Some(b.id) } else { .None } }
+    r.filter_id(LAST_OF, before, signal)?
+}

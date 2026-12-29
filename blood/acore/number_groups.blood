@@ -1,0 +1,89 @@
+namespace acore
+
+priv const MOST_CELLS: u64 = 1_048_576
+priv const SEGMENT_CELLS: u64 = 131_072
+
+pub struct NumberGroups { priv key: Vec<u8>, priv sizes: Vec<u64>, pub counts: Vec<u64> }
+
+pub fn NumberGroups.fitting(key: [u8], highest: Vec<u64>) -> Option<NumberGroups> {
+    let (sizes, cells): (Vec<u64>, u64) = ([], 1)
+    for h in highest {
+        if h >= SEGMENT_CELLS { return .None }
+        let size: u64 = 16
+        while size <= h { size *= 2 }
+        sizes.push(size)
+        cells *= size
+        if cells > SEGMENT_CELLS { return .None }
+    }
+    .Some(NumberGroups { key: std.slice.to_vec(key), sizes, counts: Vec.filled<u64>(cells, 0u64) })
+}
+
+pub fn NumberGroups.steps(g: NumberGroups) -> Vec<u64> {
+    let (out, step): (Vec<u64>, u64) = ([], 1)
+    for s in g.sizes { out.push(step); step *= s }
+    out
+}
+
+priv fn NumberGroups.widen(mut g: NumberGroups, sizes: Vec<u64>) -> bool {
+    let (wanted, cells, same): (Vec<u64>, u64, bool) = ([], 1, true)
+    for k in 0..g.sizes.len() {
+        wanted.push(std.num.max(g.sizes[k], sizes[k]))
+        if wanted[k] != g.sizes[k] { same = false }
+        if wanted[k] > MOST_CELLS { return false }
+        cells *= wanted[k]
+        if cells > MOST_CELLS { return false }
+    }
+    if same { return true }
+    let out = Vec.filled<u64>(cells, 0u64)
+    for i in 0..g.counts.len() {
+        if g.counts[i] == 0 { continue }
+        let (left, at, step): (u64, u64, u64) = (i, 0, 1)
+        for k in 0..g.sizes.len() { at += left % g.sizes[k] * step; left = left / g.sizes[k]; step *= wanted[k] }
+        out[at] = g.counts[i]
+    }
+    g.sizes = move wanted
+    g.counts = move out
+    true
+}
+
+pub fn NumberGroups.joins(mut g: NumberGroups, other: NumberGroups) -> bool {
+    if g.sizes.len() != other.sizes.len() || !g.key.view_of().eq(other.key.view_of()) || !g.widen(other.sizes) { return false }
+    if g.counts.len() == other.counts.len() { for i in 0..g.counts.len() { g.counts[i] = g.counts[i] + other.counts[i] }; return true }
+    let own = other.clone()
+    if !own.widen(g.sizes) { return false }
+    for i in 0..g.counts.len() { g.counts[i] = g.counts[i] + own.counts[i] }
+    true
+}
+
+pub fn NumberGroups.adds(mut g: NumberGroups, key: [u8], numbers: Vec<u64>, count: u64) -> bool {
+    if g.sizes.len() != numbers.len() || !g.key.view_of().eq(key) { return false }
+    let sizes: Vec<u64> = []
+    for n in numbers {
+        if n >= MOST_CELLS { return false }
+        let size: u64 = 16
+        while size <= n { size *= 2 }
+        sizes.push(size)
+    }
+    if !g.widen(sizes) { return false }
+    let (at, step): (u64, u64) = (0, 1)
+    for k in 0..numbers.len() { at += numbers[k] * step; step *= g.sizes[k] }
+    g.counts[at] = g.counts[at] + count
+    true
+}
+
+pub fn NumberGroups.kinds(g: NumberGroups) -> u64 { let n: u64 = 0; for c in g.counts { if c > 0 { n += 1 } }; n }
+
+pub fn NumberGroups.text_at(g: NumberGroups, i: u64, mut out: std.bytes.Bytes) {
+    let (left, k): (u64, u64) = (i, 0)
+    for b in g.key { if b == SLOT { out.push_u64(left % g.sizes[k]); left = left / g.sizes[k]; k += 1 } else { out.push_byte(b) } }
+}
+
+pub fn NumberGroups.put_mark(g: NumberGroups, i: u64, mut out: std.bytes.Bytes) {
+    let text = std.bytes.Bytes.new()
+    g.text_at(i, mut text)
+    out.push_byte(if text.len() == MAX_COUNT_BYTES { 2 } else { 1 })
+    out.push_byte((text.len() & 0xff).to_u8())
+    out.push_bytes(text.view_of())
+}
+
+pub fn NumberGroups.is_like(g: NumberGroups, other: NumberGroups) -> bool { g.key.view_of().eq(other.key.view_of()) }

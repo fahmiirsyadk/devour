@@ -1,0 +1,75 @@
+namespace devour
+
+priv const DAYS_KEPT: u64 = 2
+
+pub linear struct OpenDay { priv day: acore.Day, priv ino: u64, priv reader: astore.Reader, priv files: Vec<astore.ColumnsFile>, priv proven: Option<(i64, u64)>, priv heavy: bool }
+
+pub linear struct OpenDays { priv dir: str, priv keep: u64, priv all: Vec<OpenDay> }
+
+pub fn OpenDays.new(keep: bool) -> OpenDays { OpenDays { dir: "", keep: if keep { DAYS_KEPT } else { 0 }, all: [] } }
+
+pub fn OpenDays.release(move d: OpenDays) needs { std.sys.Fs } {
+    let OpenDays { all, .. } = move d
+    for x in move all { x.close() }
+}
+
+pub fn OpenDay.close(move d: OpenDay) needs { std.sys.Fs } {
+    let OpenDay { reader, files, .. } = move d
+    reader.close()
+    for f in move files { f.close() }
+}
+
+priv fn ino_of(dir: str, day: acore.Day) -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.stat(std.path.join(dir, astore.partition_file_name(day)))) is .Ok(s) { s.inode } else { 0 } }
+
+pub fn OpenDays.take(mut d: OpenDays, dir: str, day: acore.Day) -> OpenDay needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let ino = if d.keep > 0 { ino_of(dir, day) } else { 0 }
+    let (hits, others): (Vec<OpenDay>, Vec<OpenDay>) = ([], [])
+    for x in move std.mem.take(mut d.all) {
+        if x.day == day && d.dir == dir && x.ino == ino && ino != 0 { hits.push(move x) }
+        else if d.dir != dir || ino_of(dir, x.day) != x.ino { x.close() }
+        else { others.push(move x) }
+    }
+    for x in move others { d.all.push(move x) }
+    d.dir = dir.clone()
+    let first = (try hits.pop()).ok()
+    for x in move hits { x.close() }
+    if move first is .Some(x) { return move x }
+    OpenDay { day, ino, reader: astore.Reader.open(dir, day)?, files: [], proven: .None, heavy: false }
+}
+
+pub fn OpenDays.give(mut d: OpenDays, move x: OpenDay) needs { std.sys.Fs } {
+    if d.keep == 0 || x.heavy || x.ino == 0 { x.close(); return }
+    d.all.push(move x)
+    if d.all.len() > d.keep { if move (try d.all.remove(0)) is .Ok(old) { old.close() } }
+}
+
+pub fn OpenDay.columns(mut x: OpenDay, dir: str) -> bool needs { std.sys.Fs } fails { astore.StoreError } {
+    if x.files.is_empty() { if move astore.ColumnsFile.open(dir, x.day, false, astore.KEEP_HEADERS)? is .Some(f) { x.files.push(move f) } } else { x.files[0].refresh()? }
+    let known: Option<(i64, u64)> = if x.files.is_empty() { .None } else { x.files[0].last() }
+    let .Some((id, mark)) = known else { return false }
+    if x.proven != known && x.reader.mark_of(id)? == .Some(mark) { x.proven = known }
+    x.proven == known
+}
+
+pub fn OpenDay.segments(x: OpenDay) -> u64 { if x.files.is_empty() { 0 } else { x.files[0].segments.len() } }
+
+pub fn OpenDay.span(x: OpenDay, i: u64) -> (i64, i64) { x.files[0].span(i) }
+
+pub fn OpenDay.share(x: OpenDay, i: u64, before: i64, since: Option<acore.Millis>) -> Option<Share> needs { std.sys.Fs } {
+    let (after, last) = x.files[0].span(i)
+    let (rows, oldest) = (x.files[0].segments[i].rows, x.files[0].segments[i].oldest)
+    if before > last && !(since is .Some(t) && oldest.ms < t.ms) { return .Some(Share { i, from: 0, to: rows, before, after, over: false }) }
+    if x.files[0].segment(i) is .Some(s) { .Some(part_of_segment(s, i, before, since)) } else { .None }
+}
+
+pub fn OpenDay.oldest_of(x: OpenDay, i: u64) -> Option<acore.Millis> { .Some(x.files[0].segments[i].oldest) }
+
+pub fn OpenDays.warm(mut d: OpenDays, dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let days = (try stored_or_none(dir)).ok() ?? []
+    if days.is_empty() { return }
+    if move (try d.take(dir, days[0])) is .Ok(x) {
+        let _ = try x.columns(dir)
+        let _ = try x.reader.last_of(.Logs, std.i64.MAX)
+        d.give(move x)
+    }
+}

@@ -69,6 +69,84 @@ A million spans of five services in 1,953 requests, on battery, median of 5 to 9
 
 Before, an entry was made of each span and then left out, and the notes were read again for each batch.
 
+## Counting logs, beside VictoriaLogs
+
+The same laptop, on mains power, on 29 December 2026, with its processor held at 1.2 GHz by the system (it can reach 4.5), so all
+times are longer than usual, for both. Devour is the version after 0.1.3, with columns (S14). VictoriaLogs is 1.57.0 with
+its default settings. The files are on the NVMe disk, one program runs at a time, in turns, and both gave the same answers.
+
+### Half a million logs
+
+500,000 different logs of one service with five attributes, as OTLP Protobuf in 500 requests from 8 clients. Median of five runs.
+
+| | Devour | VictoriaLogs |
+|---|---|---|
+| Taking them all in | 1.14 s (1.00–1.21) | 2.02 s (1.94–2.19) |
+| CPU for each log | 12 µs | 21 µs |
+| Peak memory while taking in, without file cache | 14 MiB | 653 MiB |
+| Disk for each log | 49 bytes | 19 bytes |
+
+One question over HTTP on a new connection, for all of them. Cold is the first question after a start, with the files out of the
+page cache:
+
+| Question | Devour, cold | VictoriaLogs, cold | Devour, warm | VictoriaLogs, warm | Warm, times as fast |
+|---|---|---|---|---|---|
+| All | 1.6 ms | 3.7 ms | 1.4 ms | 3.4 ms | 2.4 |
+| By method | 1.9 ms | 58 ms | 1.5 ms | 51 ms | 33 |
+| By status | 1.7 ms | 54 ms | 1.7 ms | 48 ms | 28 |
+| By status and method | 6.2 ms | 120 ms | 3.5 ms | 105 ms | 30 |
+| By path, of which there are 10,000 | 15 ms | 214 ms | 13 ms | 178 ms | 14 |
+| Sum of bytes | 1.7 ms | 29 ms | 1.5 ms | 21 ms | 14 |
+| Status 404 | 1.7 ms | 20 ms | 1.5 ms | 21 ms | 14 |
+| Status 400 to 599 | 1.8 ms | 26 ms | 1.7 ms | 22 ms | 13 |
+| Bytes from 10,000 to 20,000 | 5.3 ms | 32 ms | 2.0 ms | 28 ms | 14 |
+| A word in most logs | 1.9 ms | 102 ms | 1.5 ms | 83 ms | 56 |
+| A path in the text of few logs | 6.6 ms | 91 ms | 2.8 ms | 65 ms | 23 |
+| One of 10,000 paths | 5.8 ms | 50 ms | 2.3 ms | 30 ms | 13 |
+| One of 65,536 addresses | 5.2 ms | 33 ms | 2.5 ms | 27 ms | 11 |
+| A word in no log | 1.6 ms | 5.7 ms | 1.5 ms | 3.2 ms | 2.2 |
+
+- A request that does nothing takes 0.8 ms on a new connection, with either program. So *All* and *A word in no log* cannot
+  become ten times as fast.
+- The disk needs 2.5 ms for the first 4 KiB after it slept. That is much of the cold times over 4 ms, where Devour is 6 to
+  19 times as fast.
+- VictoriaLogs gives all 10,000 paths, and Devour the 500 largest and how many there are.
+
+### Twenty million logs, and logs that come meanwhile
+
+| Question, warm | Devour, 20 million | VictoriaLogs, 20 million | Times | Devour, live | VictoriaLogs, live | Times |
+|---|---|---|---|---|---|---|
+| All | 4.8 ms | 6.7 ms | 1.4 | 3.9 ms | 2.6 ms | 0.7 |
+| By method | 5.0 ms | 480 ms | 95 | 5.3 ms | 74 ms | 14 |
+| By status | 6.0 ms | 486 ms | 82 | 5.3 ms | 69 ms | 13 |
+| By status and method | 39 ms | 973 ms | 25 | 8.1 ms | 141 ms | 17 |
+| By path | 129 ms | 2,915 ms | 23 | 22 ms | 324 ms | 15 |
+| Sum of bytes | 5.1 ms | 168 ms | 33 | 4.9 ms | 32 ms | 6.6 |
+| Status 404 | 6.0 ms | 211 ms | 35 | 4.9 ms | 29 ms | 6.0 |
+| Bytes from 10,000 to 20,000 | 20 ms | 270 ms | 14 | 6.3 ms | 42 ms | 6.7 |
+| A word in most logs | 5.8 ms | 811 ms | 141 | 4.2 ms | 124 ms | 29 |
+| A path in the text of few logs | 35 ms | 655 ms | 19 | 6.3 ms | 100 ms | 16 |
+| One of 10,000 paths | 23 ms | 254 ms | 11 | 5.5 ms | 39 ms | 7.0 |
+| One of 65,536 addresses | 25 ms | 241 ms | 9.7 | 7.1 ms | 35 ms | 5.0 |
+| A path, by status | 33 ms | 276 ms | 8.2 | 7.4 ms | 51 ms | 7.0 |
+| A word in no log | 5.4 ms | 17 ms | 3.1 | 2.9 ms | 3.0 ms | 1.0 |
+
+One run of each. *Live* is 10,000 logs a second for 20 seconds on top of two million, with ten questions a second. Meanwhile Devour
+used 14% of one core and VictoriaLogs 270%. With only the logs of the last seconds stored, neither is clearly faster.
+
+- Both took about 50 seconds to take in twenty million. Devour was asked 100 seconds later, because the columns had to catch up.
+  Before they have, the rest is counted from the batches: an earlier build needed 0.3 to 1.4 seconds for the same questions
+  twelve seconds after five million logs.
+
+### What the columns cost `serve`
+
+| | Without | With |
+|---|---|---|
+| CPU at 10,000 logs a second | 7% of one core | 11% to 14% |
+| Highest memory at 10,000 logs a second, with file pages | 15 MB | 18 to 20 MB |
+| CPU without new logs | 0.15% of one core | 0.15% |
+| Disk for each log | 33 bytes | 49 bytes |
+
 ## 0.1.3 beside 0.1.2
 
 Measured on 28 December 2026 on the same laptop, in turns, on mains power. Both were built the same way, against glibc.

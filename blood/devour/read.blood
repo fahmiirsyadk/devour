@@ -25,7 +25,8 @@ OPTIONS:
 priv const COMMON_HELP: str = "  --service <name>       only this service
   --env <name>           only this environment; an empty name is data without one
   --trace <id>           only this trace
-  --where <key>=<value>  only with this attribute
+  --where <key>=<value>  only with this attribute; also !=, >=, <=, > and <, in quotes for the
+                         shell, and more than once: all must hold
   --day <YYYY-MM-DD>     only what was received on this day (UTC)
   --since, --until <..>  only what was received from then on, or before: 15m, 2h or 7d
                          ago, or a time in UTC such as 2026-12-24T07:00
@@ -98,9 +99,8 @@ priv fn parse_read(args: [str], what: What, now: acore.Millis) -> ReadOptions fa
                 limited = true
             }
             "--where" if what == .Logs || what == .Spans => {
-                let .Ok(i) = try value.find("=") else { fail BadOption { message: "--where $value: write key=value" } }
-                if i == 0 { fail BadOption { message: "--where $value: write key=value" } }
-                o.filter.attribute = .Some((value[0..i].clone(), value[i + 1..value.len()].clone()))
+                if o.filter.conditions.len() >= acore.MAX_CONDITIONS { fail BadOption { message: "--where is given more than ${acore.MAX_CONDITIONS} times" } }
+                o.filter.conditions.push(try { acore.Condition.parse(value)? } catch { e => fail BadOption { message: "--where $value: ${e.why}" } })
             }
             "--since" => o.since = .Some(moment_of(name, value, now)?)
             "--until" => o.until_at = .Some(moment_of(name, value, now)?)

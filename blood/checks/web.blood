@@ -246,5 +246,6 @@ pub fn check_web(program: str, root: str) -> bool needs { http.Client, std.sys.N
     good = told("data that comes later", try later(program, "$root/later")) && good
     good = told("auth and cors", try auth_and_cors(program, "$root/auth")) && good
     good = told("concurrent", try concurrent(program, "$root/concurrent")) && good
+    good = told("requests that wait", try waiting(program, "$root/waiting")) && good
     good
 }

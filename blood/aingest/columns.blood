@@ -1,0 +1,65 @@
+namespace aingest
+
+pub fn count_records(m: [u8]) -> u64 fails { Invalid } { try { records_in(m)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } } }
+
+priv fn records_in(m: [u8]) -> u64 fails { Why } {
+    let (n, at): (u64, u64) = (0, 0)
+    while next_part(m, mut at, m.len)? is .Some(group) {
+        if group.number != 1 || group.wire != LENGTH { continue }
+        let inner = group.from
+        while next_part(m, mut inner, group.to)? is .Some(scope) {
+            if scope.number != 2 || scope.wire != LENGTH { continue }
+            let record = scope.from
+            while next_part(m, mut record, scope.to)? is .Some(r) { if r.number == 2 && r.wire == LENGTH { n += 1 } }
+        }
+    }
+    n
+}
+
+pub fn wire_of_logs(body: [u8]) -> Vec<u8> fails { Invalid } { to_protobuf(.Logs, body)?.into_vec() }
+
+pub fn add_to_segment(m: [u8], mut to: acore.SegmentMaker) -> u64 fails { Invalid } {
+    let before = to.rows()
+    try { add_groups(m, mut to)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } }
+    to.rows() - before
+}
+
+priv fn add_groups(m: [u8], mut to: acore.SegmentMaker) fails { Why } {
+    let at: u64 = 0
+    while next_part(m, mut at, m.len)? is .Some(group) {
+        if group.number != 1 || group.wire != LENGTH { continue }
+        let from = group_origin(m, group)?
+        let origin = acore.origin_value(from.service, from.environment, from.version)
+        let inner = group.from
+        while next_part(m, mut inner, group.to)? is .Some(scope) {
+            if scope.number != 2 || scope.wire != LENGTH { continue }
+            let record = scope.from
+            while next_part(m, mut record, scope.to)? is .Some(r) { if r.number == 2 && r.wire == LENGTH { add_record(m, r, origin, mut to)? } }
+        }
+    }
+}
+
+priv fn add_record(m: [u8], record: Part, origin: [u8], mut to: acore.SegmentMaker) fails { Why } {
+    let severity: u64 = 0
+    let text: Option<Part> = .None
+    let at = record.from
+    while next_part(m, mut at, record.to)? is .Some(p) {
+        if p.number == 2 { severity = p.value }
+        if p.number == 5 { text = .Some(p) }
+    }
+    to.log(severity, origin)
+    at = record.from
+    while next_part(m, mut at, record.to)? is .Some(p) { if p.number == 6 && p.wire == LENGTH { add_attribute(m, p, mut to)? } }
+    if text is .Some(p) {
+        if last_part(m, p)? is .Some(x) && x.number == 1 { to.text(m[x.from..x.to]) } else { to.text(std.bytes.of_str(any_value(m, p)?.text)) }
+    } else { to.text(b"") }
+}
+
+priv fn add_attribute(m: [u8], pair: Part, mut to: acore.SegmentMaker) fails { Why } {
+    let (from, end, value) = short_pair(m, pair) ?? long_pair(m, pair)?
+    if last_part(m, value)? is .Some(x) {
+        if x.number == 1 { to.attribute(m[from..end], m[x.from..x.to]); return }
+        if x.number == 3 { to.whole(m[from..end], whole_of(x.value)); return }
+    }
+    to.attribute(m[from..end], std.bytes.of_str(any_value(m, value)?.text))
+}

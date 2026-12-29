@@ -1,0 +1,150 @@
+namespace astore
+
+priv const COLUMNS_SUFFIX: str = ".columns"
+priv const FIRST_LOOK: u64 = 8_192
+
+pub fn columns_file_name(day: acore.Day) -> str { "$PREFIX${day.iso()}$COLUMNS_SUFFIX" }
+
+pub fn parse_columns_file_name(name: str) -> Option<acore.Day> {
+    let stem = std.text.strip_suffix(name, COLUMNS_SUFFIX) ?? { return .None }
+    parse_partition_file_name("$stem$SUFFIX")
+}
+
+pub const KEEP_HEADERS: u64 = 131_072
+
+pub struct PlacedSegment {
+    pub after: i64,
+    pub last: i64,
+    priv last_mark: u64,
+    pub rows: u64,
+    pub oldest: acore.Millis,
+    priv at: u64,
+    priv size: acore.SegmentSize,
+    pub kept: Option<acore.Segment>,
+}
+
+pub linear struct ColumnsFile { priv fd: std.os.Fd, pub segments: Vec<PlacedSegment>, priv end: u64, priv keep: u64, priv held: u64, priv kept_from: u64 }
+
+pub fn ColumnsFile.open(dir: str, day: acore.Day, to_write: bool, keep: u64 = 0) -> Option<ColumnsFile> needs { std.sys.Fs } fails { StoreError } {
+    let path = std.path.join(dir, columns_file_name(day))
+    let fd = match move (try std.sys.Fs.open(path, if to_write { .ReadWriteCreate } else { .Read })) {
+        .Ok(x) => move x
+        .Err(e) => { if e.kind is .NotFound { return .None }; fail StoreError.Io(e) }
+    }
+    let f = ColumnsFile { fd: move fd, segments: [], end: 0, keep, held: 0, kept_from: 0 }
+    errdefer f.close()
+    try { f.look()? } catch { e => fail StoreError.Io(e) }
+    .Some(move f)
+}
+
+pub fn ColumnsFile.close(move f: ColumnsFile) needs { std.sys.Fs } {
+    let ColumnsFile { fd, .. } = move f
+    std.sys.Fs.close(move fd) ?? ()
+}
+
+priv fn read_all(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    while into.len() < len {
+        let got = std.sys.Fs.read_at(fd, at + into.len(), len - into.len(), mut into)?
+        if got == 0 { return false }
+    }
+    true
+}
+
+priv fn ColumnsFile.look(mut f: ColumnsFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(f.fd)?
+    let head = std.bytes.Bytes.new()
+    while f.end + acore.SEGMENT_HEAD <= size {
+        head.clear()
+        let first = std.num.min(FIRST_LOOK, size - f.end)
+        if !read_all(f.fd, f.end, first, mut head)? { return }
+        let .Some(z) = acore.segment_size(head.view_of()) else { return }
+        let whole = acore.SEGMENT_HEAD + z.header
+        if whole + z.data > size - f.end { return }
+        if whole > head.len() && !read_all(f.fd, f.end, whole, mut head)? { return }
+        let .Some(s) = acore.read_segment(z, head.view_range(acore.SEGMENT_HEAD, whole)) else { return }
+        f.place(s, z)
+        f.end += whole + z.data
+    }
+}
+
+priv fn ColumnsFile.place(mut f: ColumnsFile, s: acore.Segment, size: acore.SegmentSize) {
+    while !f.segments.is_empty() && f.segments[f.segments.len() - 1].after >= s.after && f.segments[f.segments.len() - 1].last <= s.last() {
+        if (try f.segments.pop()) is .Ok(old) && old.kept.is_some() { f.held -= old.size.header }
+    }
+    if !f.segments.is_empty() && f.segments[f.segments.len() - 1].last > s.after { return }
+    let p = PlacedSegment { after: s.after, last: s.last(), last_mark: s.last_mark, rows: s.rows, oldest: s.batches[0].received_at, at: f.end, size, kept: .None }
+    for b in s.batches { if b.received_at.ms < p.oldest.ms { p.oldest = b.received_at } }
+    if size.header <= f.keep { p.kept = .Some(s.clone()); f.held += size.header }
+    f.segments.push(p)
+    f.kept_from = std.num.min(f.kept_from, f.segments.len())
+    while f.held > f.keep && f.kept_from < f.segments.len() {
+        if f.segments[f.kept_from].kept.is_some() { f.held -= f.segments[f.kept_from].size.header; f.segments[f.kept_from].kept = .None }
+        f.kept_from += 1
+    }
+}
+
+pub fn ColumnsFile.segment(f: ColumnsFile, i: u64) -> Option<acore.Segment> needs { std.sys.Fs } {
+    if f.segments[i].kept is .Some(s) { return .Some(s.clone()) }
+    let head = std.bytes.Bytes.with_capacity(f.segments[i].size.header)
+    if !(read_all(f.fd, f.segments[i].at + acore.SEGMENT_HEAD, f.segments[i].size.header, mut head) ?? false) { return .None }
+    acore.read_segment(f.segments[i].size, head.view_of())
+}
+
+pub fn ColumnsFile.refresh(mut f: ColumnsFile) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        if std.sys.Fs.size(f.fd)? < f.end || !f.is_same()? { f.forget() }
+        f.look()?
+    } catch { e => fail StoreError.Io(e) }
+}
+
+priv fn ColumnsFile.is_same(f: ColumnsFile) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if f.segments.is_empty() { return true }
+    let head = std.bytes.Bytes.with_capacity(acore.SEGMENT_HEAD)
+    let i = f.segments.len() - 1
+    read_all(f.fd, f.segments[i].at, acore.SEGMENT_HEAD, mut head)? && acore.segment_size(head.view_of()) == .Some(f.segments[i].size)
+}
+
+pub fn ColumnsFile.cut_after(mut f: ColumnsFile, after: i64) {
+    while !f.segments.is_empty() && f.segments[f.segments.len() - 1].after >= after {
+        if (try f.segments.pop()) is .Ok(old) { f.end = old.at; if old.kept.is_some() { f.held -= old.size.header } }
+    }
+}
+
+pub fn ColumnsFile.last(f: ColumnsFile) -> Option<(i64, u64)> {
+    if f.segments.is_empty() { return .None }
+    let i = f.segments.len() - 1
+    .Some((f.segments[i].last, f.segments[i].last_mark))
+}
+
+pub fn ColumnsFile.span(f: ColumnsFile, i: u64) -> (i64, i64) { (f.segments[i].after, f.segments[i].last) }
+
+pub fn ColumnsFile.data(f: ColumnsFile, i: u64, places: Vec<acore.ColumnPlace>) -> acore.ColumnData needs { std.sys.Fs } fails { StoreError } {
+    let d = acore.ColumnData { places: places.clone(), bytes: [] }
+    for p in places {
+        let b = std.bytes.Bytes.with_capacity(p.len)
+        let _ = try { read_all(f.fd, f.segments[i].at + acore.SEGMENT_HEAD + f.segments[i].size.header + p.at, p.len, mut b)? } catch { e => fail StoreError.Io(e) }
+        d.bytes.push(move b)
+    }
+    d
+}
+
+pub fn ColumnsFile.forget(mut f: ColumnsFile) { f.segments = []; f.end = 0; f.held = 0; f.kept_from = 0 }
+
+priv fn write_whole(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len {
+        let n = std.sys.Fs.write_at(fd, at + done, bytes[done..])?
+        if n == 0 { fail std.sys.io(.BrokenPipe, "columns") }
+        done += n
+    }
+}
+
+pub fn ColumnsFile.append(mut f: ColumnsFile, head: [u8], data: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        std.sys.Fs.lock(f.fd, .ExclusiveNonBlocking)?
+        std.sys.Fs.truncate(f.fd, f.end)?
+        write_whole(f.fd, f.end + head.len, data)?
+        write_whole(f.fd, f.end, head)?
+        f.end += head.len + data.len
+    } catch { e => fail StoreError.Io(e) }
+}

@@ -1,0 +1,198 @@
+namespace checks
+
+priv struct Counts { priv service: str, priv place: str, priv level: str, priv status: Option<u64>, priv way: str, priv bytes: Option<u64>, priv text: str }
+
+priv const WAYS: [str; 3] = ["GET", "POST", ""]
+priv const WORDS: [(str, u64); 4] = [("info", 9), ("warn", 13), ("error", 17), ("fatal", 21)]
+
+priv fn sent_json(x: Counts, at_ns: u64, severity: u64, as_text: bool) -> str {
+    let all: Vec<str> = []
+    if x.status is .Some(s) { all.push(if as_text { attribute("status", "$s") } else { "{\"key\":\"status\",\"value\":{\"intValue\":\"$s\"}}" }) }
+    if x.way != "" { all.push(attribute("way", x.way)) }
+    if x.bytes is .Some(b) { all.push(if as_text { "{\"key\":\"bytes\",\"value\":{\"doubleValue\":$b}}" } else { "{\"key\":\"bytes\",\"value\":{\"intValue\":\"$b\"}}" }) }
+    "{\"timeUnixNano\":\"$at_ns\",\"severityNumber\":$severity,\"body\":{\"stringValue\":${quoted(x.text)}},\"attributes\":[${std.text.join(all, ",")}]}"
+}
+
+priv fn send_counted(s: Server, mut r: std.rand.Rng) -> Vec<Counts> needs { http.Client, std.sys.Clock } fails { Failed } {
+    let out: Vec<Counts> = []
+    for _ in 0u64..40 {
+        let (service, place) = (PEOPLE[r.below(3)], PLACES[r.below(3)])
+        let some: Vec<str> = []
+        for i in 0..1 + r.below(40) {
+            let (level, severity) = WORDS[r.below(4)]
+            let status: Option<u64> = if r.below(8) == 0 { .None } else { .Some([200u64, 200, 201, 301, 399, 400, 404, 499, 500, 503][r.below(10)]) }
+            let bytes: Option<u64> = if r.below(5) == 0 { .None } else { .Some(r.below(5_000)) }
+            let x = Counts { service: service.clone(), place: place.clone(), level: level.clone(), status, way: WAYS[r.below(3)].clone(), bytes, text: ["paid", "timeout of bank", "cart is empty"][r.below(3)].clone() }
+            some.push(sent_json(x, wall_ns() + i, severity, r.below(2) == 0))
+            out.push(x)
+        }
+        s.send("/v1/logs", logs("$service|$place", some))?
+    }
+    out
+}
+
+priv fn named(x: Counts, name: str) -> str {
+    match name {
+        "service" => x.service.clone()
+        "environment" => x.place.clone()
+        "severity" => x.level.clone()
+        "status" => if x.status is .Some(s) { "$s" } else { "null" }
+        _ => if x.way == "" { "null" } else { x.way.clone() }
+    }
+}
+
+priv fn same_counts(doc: std.json.Value, by: Vec<str>, fits: Vec<Counts>, what: str) fails { Failed } {
+    must(num(doc, "total") == fits.len() && num(doc, "other_count") == 0 && text_at(doc, "more") == "false", "D26: $what: ${cut(std.text.show(doc))}, not ${fits.len()}")?
+    let left = fits.len()
+    let last = std.u64.MAX
+    for g in items_at(doc, "groups") {
+        let mine: Vec<Counts> = []
+        for x in fits {
+            let same = true
+            for n in by { if named(x, n) != text_at(g, "values.$n") { same = false } }
+            if same { mine.push(x.clone()) }
+        }
+        let (numbers, sum, least, most): (u64, u64, u64, u64) = (0, 0, std.u64.MAX, 0)
+        for x in mine { if x.bytes is .Some(b) { numbers += 1; sum += b; least = std.num.min(least, b); most = std.num.max(most, b) } }
+        let count = num(g, "count")
+        must(count == mine.len() && count > 0 && count <= last && num(g, "numbers") == numbers, "D26: $what: ${cut(std.text.show(g))}, not ${mine.len()} with $numbers numbers")?
+        if numbers > 0 {
+            for (name, want) in [("sum", sum), ("min", least), ("max", most)] {
+                let got = std.num.parse_f64(text_at(g, name)) ?? -1.0
+                must(got == want.to_f64(), "D26: $what: $name of ${cut(std.text.show(g))}, not $want")?
+            }
+        } else { must(text_at(g, "sum") == "null" && text_at(g, "avg") == "null", "D26: $what: a sum of nothing")? }
+        last = count
+        left -= count
+    }
+    must(left == 0, "D26: $what: $left logs are in no group")?
+}
+
+priv fn counts_by_hand(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let r = std.rand.seeded(23)
+    let s = Server.start(program, folder)?
+    let all = {
+        errdefer s.kill()
+        let all = send_counted(s, mut r)?
+        pause(1_200)
+        all
+    }
+    s.end()?
+    must(all.len() > 400, "D26: only ${all.len()} logs")?
+    let w = web_start(program, folder)?
+    {
+        errdefer w.kill()
+        let met = 0u64
+        for by in ["", "status", "service,environment", "severity", "status,way,service"] {
+            for (words, query, keep) in [
+                ("", "", 0u64), ("--where status=404", "where=status%3D404", 1), ("--where status>=400", "where=status%3E%3D400", 2), ("--where status>=400 --where status<500", "where=status%3E%3D400&where=status%3C500", 3),
+                ("--where way!=GET", "where=way%21%3DGET", 4), ("--where bytes>4000 --severity error", "where=bytes%3E4000&severity=error", 5), ("--contains timeout --service pay", "contains=timeout&service=pay", 6), ("--where status>9000", "where=status%3E9000", 7),
+                ("--severity error", "severity=error", 8), ("--env live --service shop", "env=live&service=shop", 9),
+            ] {
+                let fits: Vec<Counts> = []
+                for x in all {
+                    let status = x.status ?? 0
+                    let yes = match keep { 0 => true, 1 => status == 404, 2 => status >= 400, 3 => status >= 400 && status < 500, 4 => x.way != "GET", 5 => (x.bytes ?? 0) > 4_000 && (x.level == "error" || x.level == "fatal"), 6 => x.text.contains("timeout") && x.service == "pay", 8 => x.level == "error" || x.level == "fatal", 9 => x.place == "live" && x.service == "shop", _ => false }
+                    if yes { fits.push(x.clone()) }
+                }
+                let args = "count --sum bytes --limit 500 --since 2026-12-25T00:00${if by == "" { "" } else { " --by $by" }}${if words == "" { "" } else { " $words" }}"
+                let doc = asked(program, folder, args)?
+                same_counts(doc, if by == "" { [] } else { [n.clone() for n in by.split(",")] }, fits, args)?
+                let url = "${w.url}/api/count?sum=bytes&limit=500&since=2026-12-25T00:00${if by == "" { "" } else { "&by=$by" }}${if query == "" { "" } else { "&$query" }}"
+                let g = fetch("GET", url, [])?
+                must(g.status == 200 && parsed(g.body)? == doc, "B4: $url: ${g.status} ${cut(g.body)}")?
+                if !fits.is_empty() { met += 1 }
+            }
+        }
+        must(met == 45, "D26: $met questions had an answer")?
+        for (query, part) in [("by=a,b,c,d,e", "4"), ("by=a,a", "twice"), ("by=a,,b", "empty"), ("by=a&by=b", "twice"), ("sum=a&sum=b", "twice"), ("sum=", "sum"), ("limit=501", "limit"), ("where=status%3E%3Dhigh", "number"), ("where=status", "key=value"), ("nonsense=1", "nonsense"), ("severity=error&severity=error", "twice"), (std.text.join(["where=a%3D1" for _ in 0u64..9], "&"), "8")] {
+            let g = fetch("GET", "${w.url}/api/count?$query", [])?
+            must(g.status == 400 && text_at(parsed(g.body)?, "error").contains(part) && !g.body.contains("--"), "B4: count?$query: ${g.status} ${cut(g.body)}")?
+        }
+    }
+    w.end()?
+    let few = asked(program, folder, "count --by status --limit 2 --since 2026-12-25T00:00")?
+    must(items_at(few, "groups").len() == 2 && num(few, "group_count") > 2 && text_at(few, "more") == "true", "D26: ${cut(std.text.show(few))}")?
+    let shown = asked(program, folder, "logs --where status>=500 --where way=POST --limit 10000")?
+    let want = 0u64
+    for x in all { if (x.status ?? 0) >= 500 && x.way == "POST" { want += 1 } }
+    must(items_at(shown, "logs").len() == want && want > 0, "D25: logs: ${items_at(shown, "logs").len()}, not $want")?
+}
+
+priv fn conditions_on_spans(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let s = Server.start(program, folder)?
+    {
+        errdefer s.kill()
+        s.send("/v1/traces", spans("shop", [traced(wall_ns(), 5, "n$i", T1, i, 0, "", [("status", "${i * 100}")]) for i in 1u64..8]))?
+        pause(600)
+    }
+    s.end()?
+    for (words, count) in [("--where status>=400", 4u64), ("--where status>200 --where status<=500", 3), ("--where status!=300", 6), ("--where status=300", 1), ("--where size!=1", 7), ("--where size>0", 0)] {
+        let doc = asked(program, folder, "spans $words")?
+        must(items_at(doc, "spans").len() == count, "D25: spans $words: ${items_at(doc, "spans").len()}, not $count")?
+    }
+}
+
+priv fn many_values(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let s = Server.start(program, folder)?
+    {
+        errdefer s.kill()
+        s.send("/v1/logs", logs("shop", ["{\"severityNumber\":9,\"body\":{\"stringValue\":\"x\"},\"attributes\":[${attribute("id", if i < 7 { std.text.repeat("y", 300) } else { "u$i" })}]}" for i in 0u64..900]))?
+        pause(600)
+    }
+    s.end()?
+    let doc = asked(program, folder, "count --by id --limit 500")?
+    must(num(doc, "group_count") == 893 && num(doc, "other_count") == 7 && num(doc, "total") == 900 && items_at(doc, "groups").len() == 500 && text_at(doc, "more") == "true", "D26: many values: ${num(doc, "group_count")}, ${num(doc, "other_count")}")?
+}
+
+priv fn columns_in(folder: str) -> u64 needs { std.sys.Fs } {
+    let n = 0u64
+    for e in std.sys.Fs.list(folder) ?? [] { if e.name.ends_with(".columns") { if (try std.sys.Fs.stat("$folder/${e.name}")) is .Ok(s) { n += s.len } } }
+    n
+}
+
+priv fn while_logs_come(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let (sent, bad, r) = (0u64, 0u64, std.rand.seeded(31))
+    let first = Server.start(program, folder)?
+    { errdefer first.kill(); first.send("/v1/logs", logs("shop", [log(wall_ns(), 9, "begin", "")]))?; sent += 1; pause(300) }
+    first.end()?
+    let web = web_start(program, folder)?
+    {
+        errdefer web.kill()
+        for round in 0u64..4 {
+            let s = Server.start(program, folder)?
+            {
+            errdefer s.kill()
+            let last = 0u64
+            for turn in 0u64..60 {
+                let many = 1 + r.below(300)
+                let level = if r.below(4) == 0 { 17u64 } else { 9 }
+                s.send("/v1/logs", logs("shop", [log(wall_ns() + i, level, "GET /p/$i in ${turn * i} ms", "") for i in 0..many]))?
+                sent += many
+                if level == 17 { bad += many }
+                if turn % 6 != 0 { continue }
+                let total = num(parsed(fetch("GET", "${web.url}/api/count?since=1h", [])?.body)?, "total")
+                must(total <= sent && total >= last, "S14: $total logs, of $sent, after $last")?
+                last = total
+                pause(150)
+            }
+            pause(1_300)
+            let doc = parsed(fetch("GET", "${web.url}/api/count?since=1h&by=severity&contains=GET", [])?.body)?
+            must(num(doc, "total") == sent - 1 && num(doc, "unreadable_batches") == 0, "S14: ${num(doc, "total")} after round $round, not ${sent - 1}")?
+            for g in items_at(doc, "groups") { if text_at(g, "values.severity") == "error" { must(num(g, "count") == bad, "S14: ${num(g, "count")} errors, not $bad")? } }
+            }
+            if round % 2 == 0 { s.kill() } else { s.end()? }
+        }
+        must(columns_in(folder) > 10_000, "S14: only ${columns_in(folder)} bytes of columns")?
+        must(num(asked(program, folder, "count --since 1h")?, "total") == sent, "S14: the command counts something else")?
+    }
+    web.end()?
+}
+
+pub fn check_count(program: str, root: str) -> bool needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let a = told("counts, against counting by hand", try counts_by_hand(program, "$root/counts"))
+    let b = told("conditions on spans", try conditions_on_spans(program, "$root/conditions"))
+    let c = told("more values than groups", try many_values(program, "$root/values"))
+    let d = told("counts while logs come, with kills and restarts", try while_logs_come(program, "$root/coming"))
+    a && b && c && d
+}

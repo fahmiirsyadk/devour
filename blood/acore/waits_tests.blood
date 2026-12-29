@@ -1,0 +1,86 @@
+namespace acore.tests
+
+priv struct Asked { id: u64, after: u64, until: u64 }
+
+priv struct Met { changed: u64 = 0, unchanged: u64 = 0, lost: u64 = 0, full: u64 = 0, left: u64 = 0, ended: u64 = 0 }
+
+priv fn newest_of(n: u64) -> acore.Newest { acore.Newest { token: if n == 0 { "" } else { "d/$n" }, days: [] } }
+
+priv fn waits_right(seed: u64, wrong: u64, mut met: Met) -> bool {
+    let r = Rng.new(seed)
+    let room = 1 + r.below(8)
+    let w = acore.Waits.new(room)
+    let asked: Vec<Asked> = []
+    let (now, stored, next): (u64, u64, u64) = (1_000_000_000, r.below(2), 1)
+    let (seen, read_ok, looks, first) = (0u64, true, 0u64, now)
+    for _ in 0..400 {
+        now += [1u64, 5, 20, 50, 130][r.below(5)] * 1_000_000
+        if r.below(12) == 0 { stored += 1 }
+        let ending = r.below(200) == 0
+        if r.below(3) == 0 {
+            let after = if r.below(5) == 0 && stored > 0 { stored - 1 } else { stored }
+            let wait = [0u64, 1, 90, 400, 2_000][r.below(5)]
+            let begun = w.begin(next, newest_of(after).token, wait, newest_of(stored), now)
+            seen = stored
+            read_ok = true
+            let want = if after != stored || wait == 0 { 0u64 } else if asked.len() >= room { 1 } else { 2 }
+            let got = match begun { .Answer => 0u64, .Full => 1, .Waits => 2 }
+            if got != want { return false }
+            if want == 1 { met.full += 1 }
+            if want == 2 { asked.push(Asked { id: next, after, until: now + wait * 1_000_000 }) }
+            next += 1
+        }
+        if !asked.is_empty() && r.below(25) == 0 {
+            let gone = asked.remove(r.below(asked.len())) ?? { return false }
+            w.forget(gone.id)
+            met.left += 1
+        }
+        if w.should_look(now) {
+            looks += 1
+            read_ok = r.below(4) > 0
+            if read_ok { seen = stored }
+            w.saw(if read_ok { .Some(newest_of(stored)) } else { .None }, now)
+        }
+        let left: Vec<Asked> = []
+        for a in asked {
+            let step = w.step(a.id, now, ending)
+            let late = wrong == 1 && now >= a.until + 1
+            let want: acore.WaitStep = if a.after != seen && wrong != 2 { .Changed } else if now < a.until && !ending { .Wait } else if late { .Wait } else if !read_ok { .Lost } else { .Unchanged }
+            if step != want { return false }
+            match step {
+                .Wait => left.push(Asked { id: a.id, after: a.after, until: a.until })
+                .Changed => met.changed += 1
+                .Unchanged => { met.unchanged += 1; if ending { met.ended += 1 } }
+                .Lost => met.lost += 1
+            }
+        }
+        asked = move left
+        if w.len() != asked.len() || w.len() > room { return false }
+    }
+    looks <= (now - first) / acore.WAIT_LOOK_NS + 1
+}
+
+test "B9: requests that wait, for many seeds, against a plain list" {
+    let met = Met {}
+    let bad: Vec<u64> = []
+    for seed in 0u64..600 { if !waits_right(seed, 0, mut met) { bad.push(seed) } }
+    assert bad == []
+    assert met.changed > 1_000 && met.unchanged > 1_000 && met.lost > 100 && met.full > 100 && met.left > 100 && met.ended > 20
+}
+
+test "B9: the check sees waits that end wrongly" {
+    for wrong in 1u64..3 {
+        let (seen, met) = (0u64, Met {})
+        for seed in 0u64..60 { if !waits_right(seed, wrong, mut met) { seen += 1 } }
+        assert seen > 30
+    }
+}
+
+test "B9 L9: what is stored is told at the next look" {
+    let w = acore.Waits.new(1)
+    assert w.begin(1, "d/1", 15_000, newest_of(1), 0) is .Waits
+    assert !w.should_look(99_999_999) && w.should_look(100_000_000)
+    w.saw(.Some(newest_of(2)), 100_000_000)
+    assert w.step(1, 100_000_000, false) == .Changed && w.newest().token == "d/2" && w.len() == 0
+    assert !w.should_look(900_000_000) && w.step(1, 900_000_000, false) == .Lost
+}

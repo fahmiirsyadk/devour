@@ -1,0 +1,114 @@
+namespace acore.tests
+
+priv struct Told { key: str, count: u64, numbers: u64, sum: i64, least: i64, most: i64 }
+
+priv struct Reached { other: u64 = 0, long: u64 = 0, missing: u64 = 0 }
+
+priv fn row_of(mut rows: acore.CountRows, values: Vec<Option<str>>, number: Option<acore.Number>) {
+    for v in values { if v is .Some(t) { rows.text(std.bytes.of_str(t)) } else { rows.none() } }
+    rows.finish(number)
+}
+
+priv fn sum_of(numbers: Vec<str>) -> acore.Sum {
+    let (c, rows) = (acore.LogCount.new(), acore.CountRows.new())
+    for n in numbers { row_of(mut rows, [], acore.Number.parse(n)) }
+    c.add(rows)
+    c.into_groups().0[0].sum.clone()
+}
+
+priv fn key_of(values: Vec<Option<str>>) -> str { std.text.join([if v is .Some(t) { "[$t]" } else { "none" } for v in values], "") }
+
+priv fn counts_right(seed: u64, wrong: u64, mut met: Reached) -> bool {
+    let r = Rng.new(seed)
+    let (names, kinds) = (r.below(4), [2u64, 9, 40, 900][r.below(4)])
+    let rows = acore.CountRows.new()
+    let c = acore.LogCount.new()
+    let told: Vec<Told> = []
+    let (total, other) = (0u64, 0u64)
+    for _ in 0..1_500 {
+        let values: Vec<Option<str>> = []
+        for _ in 0..names { values.push(match r.below(12) { 0 => .None, 1 => .Some(""), 2 => .Some(std.text.repeat("x", 255 + r.below(3))), _ => .Some("v${r.below(kinds)}") }) }
+        let n = r.below(2_001).to_i64() - 1_000
+        let has = r.below(3) > 0
+        row_of(mut rows, values, if has { acore.Number.parse("$n") } else { .None })
+        if r.below(50) == 0 { c.add(rows); rows.clear() }
+        total += 1
+        let long = false
+        for v in values { if v is .Some(t) { if t.len() > 256 { long = true } } else { met.missing += 1 } }
+        let key = if wrong == 1 { key_of(values).replace("none", "[]") } else { key_of(values) }
+        let at: Option<u64> = .None
+        for i in 0..told.len() { if told[i].key == key { at = .Some(i); break } }
+        if at is .None && long { other += 1; met.other += 1; if long { met.long += 1 }; continue }
+        if at is .None { at = .Some(told.len()); told.push(Told { key, count: 0, numbers: 0, sum: 0, least: 1_000_000, most: -1_000_000 }) }
+        let .Some(i) = at else { return false }
+        told[i].count += 1
+        if has {
+            told[i].numbers += 1
+            told[i].sum += n
+            if n < told[i].least { told[i].least = n }
+            if n > told[i].most { told[i].most = if wrong == 2 { n + 1 } else { n } }
+        }
+    }
+    c.add(rows)
+    if c.total() != total || c.other() != other { return false }
+    let (groups, kinds) = c.into_groups()
+    if kinds != told.len() || groups.len() != std.num.min(told.len(), 500) { return false }
+    let (all, last) = (other, std.u64.MAX)
+    let sizes = [t.count for t in told]
+    sizes.sort()
+    for i in 0..groups.len() { if groups[i].count != sizes[sizes.len() - 1 - i] { return false } }
+    for i in 500..std.num.max(sizes.len(), 500) { all += sizes[sizes.len() - 1 - i] }
+    for g in groups {
+        all += g.count
+        if g.count > last { return false }
+        last = g.count
+        let found = false
+        for t in told {
+            if t.key != key_of(g.values) { continue }
+            found = true
+            if t.count != g.count || t.numbers != g.sum.numbers() || g.sum.total().whole() != .Some(t.sum) { return false }
+            if t.numbers == 0 { if g.sum.least().is_some() || g.sum.average().is_some() { return false }; continue }
+            let (.Some(least), .Some(most), .Some(average)) = (g.sum.least(), g.sum.most(), g.sum.average()) else { return false }
+            if least.whole() != .Some(t.least) || most.whole() != .Some(t.most) || average != t.sum.to_f64() / t.numbers.to_f64() { return false }
+        }
+        if !found { return false }
+    }
+    all == total
+}
+
+test "D26: groups, sums and what is left over, for many seeds, against plain lists" {
+    let met = Reached {}
+    let bad: Vec<u64> = []
+    for seed in 0u64..120 { if !counts_right(seed, 0, mut met) { bad.push(seed) } }
+    assert bad == []
+    assert met.other > 1_000 && met.long > 1_000 && met.missing > 1_000
+}
+
+test "D26: the check sees a count that is wrong" {
+    for wrong in 1u64..3 {
+        let (seen, met) = (0u64, Reached {})
+        for seed in 0u64..40 { if !counts_right(seed, wrong, mut met) { seen += 1 } }
+        assert seen > 15
+    }
+}
+
+test "D26: whole numbers stay exact, and more than 64 bits becomes about right" {
+    assert sum_of(["9007199254740993", "9007199254740993"]).total().whole() == .Some(18_014_398_509_481_986)
+    let big = sum_of(["9223372036854775807", "9223372036854775807", "-1"]).total()
+    assert big.whole().is_none() && big.real() > 1.8e19 && big.real() < 1.9e19
+    assert sum_of(["1", "0.5"]).total().real() == 1.5
+}
+
+test "D26: many at once count as one by one" {
+    let (one, many, rows) = (acore.LogCount.new(), acore.LogCount.new(), acore.CountRows.new())
+    for i in 0u64..600 {
+        rows.clear()
+        row_of(mut rows, [.Some("v$i"), .None], .None)
+        for _ in 0..1 + i % 5 { one.add(rows) }
+        many.add_times(rows, 1 + i % 5)
+    }
+    assert one.total() == many.total() && one.other() == many.other() && many.other() == 0
+    let (a, b) = (one.into_groups().0, many.into_groups().0)
+    assert a.len() == 500 && b.len() == 500
+    for i in 0..a.len() { assert a[i].values == b[i].values && a[i].count == b[i].count }
+}

@@ -18,6 +18,7 @@ Every property has an ID, and a test names the ID that it checks.
 | I | invariants | V | releases and updates |
 | K | error groups | W | alerts |
 | L | liveness | J | help and setting up |
+| X | dashboard | | |
 
 R1 to R8 here are about retention. The working rules in AGENTS.md also use R1 to R20.
 
@@ -46,6 +47,8 @@ several regions.
 | `astore` | SQLite for each day, readers, error groups | Yes |
 | `awatch` | network checks, webhooks, scraping of `/metrics` | Yes |
 | `devour` | the program: commands, views, wiring | Yes |
+
+The dashboard (X1) is not one of them: it is a package of its own in `dashboard/`, and runs in the browser.
 
 Every decision, such as when an incident opens or what retention deletes, is made in `acore`. The
 other packages only translate between the outside world and the core.
@@ -296,6 +299,31 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   tells which form it has. Partitions of version 5 are upgraded in one transaction; their old notes stay, and
   never skip a batch because of an environment. The limits of S11 hold for each name, and for services,
   environments and versions together.
+- **S14** Beside a partition, `serve` keeps `telemetry-<day>.columns`: the logs of stored batches once more, by column, so
+  that counts (D26) need not read them. It is made only from what is stored (S2), by a task of its own, never while a
+  request waits for it.
+  - It can always be left out: whatever it lacks, or whatever of it is damaged, is counted from the batches, with the
+    same result.
+  - It is written without `fsync`. When it cannot be written, for example on a full disk, only counting is slower, and it is
+    tried again after 60 seconds.
+- **S15** The file is a list of segments. A segment holds whole batches in a row, 65,536 logs at most, and begins with a header
+  that names its batches and columns. The header and each column have a checksum, and the header is written last.
+  - While logs come, a small segment is written every 250 ms, once there are 1,024 new ones. After 32,768 logs, and at the
+    end of the program, one segment takes the place of the small ones, at the same place in the file. Who reads them just
+    then sees a wrong checksum, and counts from the batches.
+  - It names the last of its batches by process and number (S4). If the partition has another one there, the file belongs to
+    other data and is not used.
+- **S16** An attribute has a column in a segment if it has at most 255 different values of at most 256 bytes there, or only
+  whole numbers, or at most 255 templates: `/product/7700` is a template and the number 7700. The text of a log is kept as
+  templates too. At most 32 attributes have a column, and at most 24 columns of numbers are kept.
+  - Groups by one attribute kept as templates are counted as numbers, while these are below 131,072. Several of them, or
+    their sums, and what a header does not tell, are counted from the batches.
+- **S17** Making it holds one segment in memory. It covers today and the day before; older days stay as they are. Whoever reads
+  keeps at most 128 KiB of headers for each open day, and reads the others again when they are needed (D5). Batches without
+  columns are counted at most 32 at a time and 1 MiB of them, on several threads.
+- **S18** Before a partition is closed, at midnight and at the end of the program, its log is moved into the file. So a closed
+  day is whole in its `.db`, also while others have it open. When a reader is in the way for longer than a second, the log
+  stays beside it, and nothing is lost.
 
 ### Retention (`devour serve --retention-days`)
 
@@ -303,7 +331,8 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
 - **R2** The partition of today is never deleted (`retention_days` is at least 1).
 - **R3** A partition with a date in the future is never deleted.
 - **R4** A file whose name is not that of a partition is never deleted, and neither is a folder. Only the name
-  decides. A day is its partition file and SQLite's own files beside it (`-wal`, `-shm`, `-journal`).
+  decides. A day is its partition file, its columns (S14), and SQLite's own files beside it (`-wal`, `-shm`,
+  `-journal`).
 - **R5** `retention_days` counts days that hold data: today and the `retention_days` − 1 newest partitions
   before it are kept, and R1 follows. So a wrong clock (E2) deletes at most one day for each new day that begins
   to fill, and data of a server that is rarely used can stay longer. With a value of 1, R5 protects nothing.
@@ -570,6 +599,28 @@ share the rest, the latter at most half of it.
   - Ordered by `self` descending, then `total` descending, then name ascending (`--sort total` sorts by `total`
     descending). At most 2,000 distinct functions are kept apart in memory; overflow is counted in `other_self`
     and `other_count` (P2, D5).
+- **D25** `--where` compares an attribute of a log or span with `=`, `!=`, `>=`, `<=`, `>` or `<`, and may be given up to
+  8 times: all must hold.
+  - `=` and `!=` compare text, and `!=` also keeps those without the attribute. The others compare numbers, also
+    those that were sent as text, and leave out what is no number. A value to compare with that is no number is
+    refused.
+- **D26** `devour count` (also `GET /api/count` and MCP `count_logs`) counts the logs that fit the filters of
+  `devour logs`, by default of the last hour.
+  - `--by` names up to 4 attributes, or `service`, `environment`, `version` and `severity` of the log itself. Each
+    combination of values is a group, the largest first. A missing attribute is `null`, not empty text.
+  - `--sum` adds up one attribute: `numbers` (how many logs had a number), `sum`, `min`, `max` and `avg`. Whole
+    numbers are added exactly while they fit in 64 bits.
+  - The 500 largest groups can be shown, and `group_count` says how many there are. At least 65,536 are counted, with values
+    of at most 256 bytes. All other logs are in `other_count`, so the counts always add up to `total`.
+  - Batches are read from the newest back. When time runs out (B4, M6), the counts are exact from `since_ms` on.
+  - Counts come from columns (S14) and notes (S12) where these are enough, and else from the batches, of which only what is
+    asked for is read and checked. So a batch that was damaged later is not always noticed.
+- **D27** With `--every <duration>` (`every` over HTTP and MCP) each group of D26 also has `counts`, and with `--sum` its
+  `sums`, one for each step of that length. *Not built yet.*
+  - Steps begin at multiples of the duration since 1970, so a chart does not shift when it is read again. `from_ms` is the
+    beginning of the first one, and `every_ms` the length.
+  - A log is in the step in which it was *received* (D11), so the steps of a group add up to its count.
+  - At most 240 steps. More are refused, and the message names the shortest duration that fits.
 
 ## 6. What "accurate" means
 
@@ -712,28 +763,80 @@ For processing data elsewhere, or for your own frontend.
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`,
   and `Cache-Control: no-store`.
 - **B4** The API is `GET
-  /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,profiles,uptime,status,state,events}`.
-  - `logs`, `spans`, `service`, `deploys`, `errors`, `profiles` and `uptime` equal `--json` (D1 to D6, D14 to D16, D24, K1).
+  /api/{services,service,deploys,errors,patterns,count,lens,story,logs,spans,series,profiles,uptime,status,state,events}`.
+  - `logs`, `spans`, `service`, `deploys`, `errors`, `count`, `profiles` and `uptime` equal `--json` (D1 to D6, D14 to D16, D24, D26, K1).
   - Telemetry and errors accept `env` (D14), `/api/service` requires `service`, and `/api/errors` accepts
-    `all=yes|no`, or `id`, alone or with `since`, for one group (K8). A wrong, unknown or repeated parameter gets 400 with a reason.
+    `all=yes|no`, or `id`, alone or with `since`, for one group (K8). A wrong, unknown or repeated parameter gets 400 with a reason; only `where` may repeat (D25).
   - `limit` is 1 to 1,000 (default 200), and a list is at most 4 MiB. A search stops after 3 seconds between two
     batches, with `stopped_early: true`.
   - Up to `--threads` requests (1 to 8, default 4) are answered at once. All threads end on `SIGINT` or
     `SIGTERM`, or if one fails.
-- **B6** `/api/state` reflects newly stored data as soon as it is on disk so clients can poll cheaply.
+- **B6** `/api/state` reflects newly stored data as soon as it is on disk so clients can poll cheaply. It names the
+  `version` of Devour (*not built yet*), so that a client can tell whether it fits.
 - **B7** A folder that does not exist counts as empty.
 - **B8** `GET /api/status` returns a minimal public uptime summary (`overall`, `checks` with `name`, `state`,
   `uptime_24h`, `uptime_30d`, `active_incidents`, `updated_ms`) with no internal URLs, reasons, logs, traces,
   or alert rules.
-- **B9** `GET /api/events` long-polls for newly stored telemetry batches: accepts optional `after=<day>/<id>`
-  and `wait_ms=<0..=15000>` (default `5000`). Checks disk every 100 ms and returns `200 OK` JSON
-  (`changed`, `newest`, `days`, `now_ms`) immediately when `newest` differs from `after`, or after `wait_ms`
-  with `changed: false`.
+- **B9** `GET /api/events` waits for new telemetry: it accepts optional `after=<day>/<id>` and
+  `wait_ms=<0..=15000>` (default `5000`), and answers with `changed`, `newest`, `days` and `now_ms` as soon as
+  `newest` differs from `after`, or after `wait_ms` with `changed: false`. `HEAD` does not wait.
+  - Waiting holds a connection but no thread, so other requests are answered meanwhile. Each thread looks at the
+    disk at most every 100 ms, however many wait.
+  - At most three quarters of the connections of a thread may wait. More get 503 with `Retry-After: 1`.
+  - At the end of the program, those that wait are answered with `changed: false`.
+
+### Dashboard (`dashboard/`)
+
+For browsers, written in Blood with blood-web: plain static files that any web server can send. *Not built yet.* The first
+version has no logins, changes nothing in Devour, and has no query language.
+
+- **X1** It is its own package, and gets data only from the HTTP JSON API. Devour and the website build without it. It loads
+  nothing from other sites, and sends requests only to the address that the person entered.
+- **X2** To connect, a person enters the address and the key of `devour web` (B2). It asks `/api/state` and says what is
+  wrong: a wrong key, a version of Devour that is too old (B6), or no answer. For no answer it shows the
+  `--cors-origin` that this page needs.
+  - Plain `http://` is refused, except to `localhost`, `127.0.0.1` and `[::1]`.
+- **X3** The key stays in the memory of the tab. Only when the person asks for it is it kept in the browser, until they
+  choose to forget it. It is never in a URL, a title, an exported file or a message.
+- **X4** The views show the same numbers as the commands:
+
+  | View | Shows | From |
+  |---|---|---|
+  | Overview | services with their trouble first, newest errors, deploys, and checks that are down | `services`, `errors`, `deploys`, `uptime` |
+  | Services | requests, part failed, p50, p95 and p99 over time; one service with its operations and calls | `services`, `service`, `lens`, `story` |
+  | Errors | groups by the hour; one with its stack trace and last trace | `errors` |
+  | Logs | search, levels over time, patterns, and groups by attribute | `logs`, `patterns`, `count` |
+  | Spans | search; one trace as bars with its critical path and logs | `spans`, `logs` |
+  | Metrics | series as charts, added up by attribute | `series` |
+  | Profiles | functions by CPU, for a service, a trace or a span | `profiles` |
+  | Uptime | checks, alerts and incidents | `uptime` |
+
+- **X5** Service, environment and time hold in every view, except that uptime has none of them. The view and its filters are in the
+  part of the address after `#`, which no server sees. Reloading, going back and opening a copied address show the
+  same.
+- **X6** While the tab is visible and the time has no end, it waits for new data (B9) and reads again what is on screen, at
+  most every 2 seconds. A person can pause it, and an opened entry never moves.
+  - One request waits, and at most 3 others run at once. When a filter changes, older ones are cancelled, and a late
+    answer is never shown.
+- **X7** It never shows less than it knows as if it were all: `stopped_early`, `more`, `other_count`, `partly_counted` and
+  `unreadable_batches` are said beside the data. The newest step of a chart is marked while it is not complete.
+  - When reading fails, the old data stays, with its age and the reason. An empty view says why.
+- **X8** Text from outside is only ever text: never markup, a style or a link. Control characters and marks that
+  reverse direction show as in D4. Times in nanoseconds, IDs and whole numbers of 64 bits are exact.
+- **X9** A person can make dashboards of panels. A panel is a count (D26, D27) or a metric (D23) with its filters, drawn as
+  lines, bars, one number or a table.
+  - At most 20 dashboards with 24 panels each. They are kept in the browser, and go in and out as one JSON file.
+  - A file that is damaged, too large or has unknown fields is refused whole, and changes nothing.
+- **X10** Everything works with the keyboard alone, from 360 pixels of width, in light and dark, and with contrast as in WCAG 2.2
+  AA. Color is never the only sign, each chart also has its numbers as a table, and nothing moves with
+  `prefers-reduced-motion`.
+- **X11** Limits: 200 rows in a list, 20 lines and 240 steps in a chart, 4 MiB for one answer, and at most 300 KB to load,
+  compressed. More rows or lines are counted and said.
 
 ### MCP (`devour mcp`)
 
 The tools are `list_errors`, `list_error_groups`, `list_services`, `get_service`, `search_logs`,
-`list_log_patterns`, `search_traces`, `get_trace`, `list_metrics`, `get_metric`, `get_profiles`, `list_deploys`,
+`list_log_patterns`, `count_logs`, `search_traces`, `get_trace`, `list_metrics`, `get_metric`, `get_profiles`, `list_deploys`,
 `uptime_status` and `list_incidents`.
 
 - **M1** A separate program that the client starts, over stdin and stdout, or over Streamable HTTP (`POST /mcp`
@@ -887,6 +990,11 @@ and longer requests. F1 and F3 are not built yet (batch-level tail-aware samplin
   its log. If one of these passes, that is a problem that it names.
 - **L8** New settings (U14) hold at most 5 seconds after the file was written, and meanwhile nothing that arrives is
   refused or lost for it.
+- **L9** A request that waits for new data (B9) is answered at most 200 ms after the data can be read, or after its
+  `wait_ms`, unless another request keeps its thread busy.
+- **L10** The dashboard shows new data at most 3 seconds after it can be read, while its tab is visible and no search takes
+  longer. A request without an answer for 10 seconds, or 20 for one that waits, is cancelled and said (X7). It tries
+  again after 1 second, then twice as long each time, at most 30, also when `devour web` was started again.
 
 ## 13. Events in the environment
 

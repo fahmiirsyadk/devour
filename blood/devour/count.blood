@@ -1,0 +1,389 @@
+namespace devour
+
+priv const COUNT_HELP: str = "Count stored logs, all together or in groups, and add up a number that they have.
+
+USAGE: devour count [options]
+
+OPTIONS:
+  --by <names>           a group for each value of these attributes, at most 4, such as
+                         status,method; service, environment, version and severity are
+                         those of the log itself
+  --sum <name>           also add up this attribute, with its smallest, largest and average
+  --where <key>=<value>  only with this attribute; also !=, >=, <=, > and <, in quotes for the
+                         shell, and more than once: all must hold
+  --contains <text>      only logs with this text in the message
+  --severity <level>     this level or higher: trace, debug, info, warn, error, fatal
+  --service <name>       only this service
+  --env <name>           only this environment; an empty name is data without one
+  --trace <id>           only this trace
+  --day <YYYY-MM-DD>     only what was received on this day (UTC)
+  --since, --until <..>  what was received from then on (default 1h), or before: 15m, 2h or
+                         7d ago, or a time in UTC such as 2026-12-24T07:00
+  --limit <number>       1 to 500 groups, default 50, the largest first
+  --data-dir <directory> default devour-data
+  --json                 one JSON document instead of text
+
+It can be used while `devour serve` runs. The exit code is 1 if some stored data
+could not be read.
+"
+
+priv const COUNT_DEFAULT_MS: u64 = 3_600_000
+priv const COUNT_DEFAULT_LIMIT: u64 = 50
+
+priv struct CountAsked { priv by: Vec<str> = [], priv sum: Option<str> = .None }
+
+priv struct Counted {
+    priv groups: Vec<acore.CountGroup> = [],
+    priv kinds: u64 = 0,
+    priv total: u64 = 0,
+    priv other: u64 = 0,
+    priv damaged: u64 = 0,
+    priv stopped: bool = false,
+    priv since: Option<acore.Millis> = .None,
+}
+
+priv fn count_asked(options: Vec<str>, mut rest: Vec<str>) -> CountAsked fails { BadOption } {
+    let (by, sum): (Option<Vec<str>>, Option<str>) = (.None, .None)
+    let i: u64 = 0
+    while i < options.len() {
+        let name = options[i].clone()
+        if (name != "--by" && name != "--sum") || i + 1 == options.len() { rest.push(name.clone()); i += 1; if name != "--json" && i < options.len() { rest.push(options[i].clone()); i += 1 }; continue }
+        let value = options[i + 1].clone()
+        i += 2
+        if name == "--sum" {
+            if sum.is_some() { fail BadOption { message: "--sum is given twice" } }
+            if value.trim() == "" { fail BadOption { message: "--sum needs the name of an attribute" } }
+            sum = .Some(value.trim().clone())
+            continue
+        }
+        if by.is_some() { fail BadOption { message: "--by is given twice" } }
+        let names = [n.trim().clone() for n in value.split(",")]
+        if names.len() > acore.MAX_COUNT_NAMES { fail BadOption { message: "--by $value: at most ${acore.MAX_COUNT_NAMES} names" } }
+        for a in 0..names.len() {
+            if names[a] == "" { fail BadOption { message: "--by $value: a name is empty" } }
+            for b in 0..a { if names[a] == names[b] { fail BadOption { message: "--by $value: ${names[a]} is there twice" } } }
+        }
+        by = .Some(names)
+    }
+    CountAsked { by: by ?? [], sum }
+}
+
+priv fn with_count_defaults(mut o: ReadOptions) needs { std.sys.Clock } {
+    if o.since.is_none() && o.until_at.is_none() && o.day.is_none() { o.since = .Some(acore.Millis { ms: wall_now().ms.saturating_sub(COUNT_DEFAULT_MS) }) }
+}
+
+priv struct Counting { priv logs: acore.LogCount, priv scan: aingest.LogScan, priv plan: Option<acore.CountPlan>, priv unpacker: acore.Unpacker, priv before: i64, priv over: bool }
+
+priv const BATCHES_AT_ONCE: u64 = 32
+priv const BYTES_AT_ONCE: u64 = 1_048_576
+priv const KEPT_OPEN: u64 = 524_288
+priv const SHARED_BODY: u64 = 4_194_304
+
+priv fn rows_apart(b: astore.Stored, scan: aingest.LogScan) -> Option<acore.CountRows> {
+    let .Some((encoding, packing)) = b.format else { return .None }
+    try { .Some(scan.rows_in(encoding, acore.unpack(packing, b.body, SHARED_BODY)?)?) } catch { _ => .None }
+}
+
+priv fn Counting.batches(mut c: Counting, mut out: Counted, mut x: OpenDay, o: ReadOptions, floor: i64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
+    let (trace, want) = (trace_of(o.filter), want_of(o.filter))
+    let (ended, read) = (false, 0u64)
+    while !ended {
+        let (some, bytes): (Vec<astore.Stored>, u64) = ([], 0)
+        while some.len() < BATCHES_AT_ONCE && bytes < BYTES_AT_ONCE {
+            let .Some(batch) = x.reader.previous_with(.Logs, c.before, trace, want, floor)? else { ended = true; break }
+            if batch.id <= floor { ended = true; break }
+            if is_too_old(batch, o) { c.over = true; ended = true; break }
+            if o.until is .Some(t) && std.sys.Clock.now() >= t { out.stopped = true; ended = true; break }
+            c.before = batch.id
+            bytes += batch.body.len()
+            read += batch.body.len()
+            some.push(batch)
+        }
+        let scan = c.scan.clone()
+        let apart: Vec<Option<acore.CountRows>> = if some.len() < 4 { [.None for _ in some] } else { std.tasks.par_map_dynamic(some, 1) { b => rows_apart(b, scan) } }
+        for i in 0..some.len() {
+            out.since = .Some(some[i].received_at)
+            if apart[i] is .Some(rows) { c.logs.add(rows); continue }
+            try { c.scan.count(encoding_of_batch(some[i])?, body_of(mut c.unpacker, some[i])?, mut c.logs)? } catch { _ => out.damaged += 1 }
+        }
+    }
+    if read > KEPT_OPEN { x.heavy = true }
+    if !c.over && !out.stopped { c.before = floor + 1 }
+}
+
+priv const SEGMENTS_AT_ONCE: u64 = 64
+
+@derive(Copy)
+priv struct Share { priv i: u64, priv from: u64, priv to: u64, priv before: i64, priv after: i64, priv over: bool }
+
+priv fn part_of_segment(s: acore.Segment, i: u64, before: i64, since: Option<acore.Millis>) -> Share {
+    let to = 0u64
+    for b in s.batches { if b.id < before { to += b.rows } }
+    let x = Share { i, from: to, to, before, after: s.after, over: false }
+    for k in 0..s.batches.len() {
+        let b = s.batches[s.batches.len() - 1 - k]
+        if b.id >= before { continue }
+        if since is .Some(t) && b.received_at.ms < t.ms { x.over = true; break }
+        x.from -= b.rows
+    }
+    x
+}
+
+priv fn count_share(f: astore.ColumnsFile, plan: acore.CountPlan, x: Share, mut into: acore.GroupList) -> bool needs { std.sys.Fs } {
+    let work: Option<acore.SegmentWork> = if f.segments[x.i].kept is .Some(s) { work_of(s, plan, x) } else if f.segment(x.i) is .Some(s) { work_of(s, plan, x) } else { .None }
+    let .Some(w) = work else { return false }
+    let data = try { f.data(x.i, w.places())? } catch { _ => return false }
+    data.is_sound() && w.add_to(data, mut into)
+}
+
+priv fn work_of(s: acore.Segment, plan: acore.CountPlan, x: Share) -> Option<acore.SegmentWork> { if s.prepare(plan, x.from, x.to) is .Work(w) { .Some(w.clone()) } else { .None } }
+
+priv fn needs_reading(f: astore.ColumnsFile, plan: acore.CountPlan, x: Share) -> bool {
+    let .Some(s) = f.segments[x.i].kept else { return true }
+    work_of(s, plan, x) is .Some(w) && !w.places().is_empty()
+}
+
+priv const LANES_AT_ONCE: u64 = 8
+
+priv struct Lane { priv list: acore.GroupList, priv failed: Vec<u64> }
+
+priv fn count_lane(f: astore.ColumnsFile, plan: acore.CountPlan, all: Vec<Share>, first: u64, lanes: u64) -> Lane needs { std.sys.Fs } {
+    let (out, k) = (Lane { list: acore.GroupList.new(), failed: [] }, first)
+    while k < all.len() {
+        if !count_share(f, plan, all[k], mut out.list) { out.failed.push(k) }
+        k += lanes
+    }
+    out
+}
+
+priv fn Counting.shares(mut c: Counting, mut out: Counted, mut x: OpenDay, o: ReadOptions, all: Vec<Share>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
+    let .Some(plan) = c.plan.clone() else { return }
+    let lanes = if all.len() > 1 && needs_reading(x.files[0], plan, all[0]) { std.num.min(all.len(), LANES_AT_ONCE) } else { 1 }
+    let firsts: Vec<u64> = [i for i in 0..lanes]
+    let done: Vec<Lane> = if lanes > 1 { std.tasks.par_map_dynamic(firsts, 1) { i => count_lane(x.files[0], plan, all, i, lanes) } } else { [count_lane(x.files[0], plan, all, 0, 1)] }
+    for lane in done { lane.list.join(mut c.logs) }
+    for lane in done {
+        for k in lane.failed {
+            c.before = all[k].before
+            c.batches(mut out, mut x, o, all[k].after)?
+            if out.stopped { return }
+        }
+    }
+    if x.oldest_of(all[all.len() - 1].i) is .Some(t) { out.since = .Some(if o.since is .Some(s) { acore.Millis { ms: std.num.max(s.ms, t.ms) } } else { t }) }
+}
+
+priv fn Counting.day(mut c: Counting, mut open: OpenDays, mut out: Counted, o: ReadOptions, day: acore.Day) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
+    let x = open.take(o.data_dir, day)?
+    match (try c.opened(mut x, mut out, o)) {
+        .Ok(_) => open.give(move x)
+        .Err(e) => { x.close(); fail e }
+    }
+}
+
+priv fn Counting.opened(mut c: Counting, mut x: OpenDay, mut out: Counted, o: ReadOptions) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
+    c.over = false
+    c.before = start_of(mut x.reader, o)?
+    let own = c.plan.is_some() && (x.columns(o.data_dir) ?? false)
+    let left = if own { x.segments() } else { 0 }
+    while left > 0 && !c.over && !out.stopped {
+        if o.until is .Some(t) && std.sys.Clock.now() >= t { out.stopped = true; return }
+        let (after, last) = x.span(left - 1)
+        if after + 1 >= c.before { left -= 1; continue }
+        if c.before > last + 1 && x.reader.last_of(.Logs, c.before)? is .Some(id) && id > last { c.batches(mut out, mut x, o, last)?; if c.over || out.stopped { return } }
+        let (all, before, over): (Vec<Share>, i64, bool) = ([], c.before, false)
+        while left > 0 && !over && all.len() < SEGMENTS_AT_ONCE {
+            let (after, last) = x.span(left - 1)
+            if !all.is_empty() && last + 1 != before { break }
+            left -= 1
+            let .Some(s) = x.share(left, before, o.since) else { left += 1; break }
+            all.push(s)
+            before = after + 1
+            over = s.over
+        }
+        if all.is_empty() { c.batches(mut out, mut x, o, after)?; left -= 1; continue }
+        c.shares(mut out, mut x, o, all)?
+        c.over = c.over || over
+        c.before = before
+    }
+    if !c.over && !out.stopped && c.before > 1 && x.reader.last_of(.Logs, c.before)?.is_some() { c.batches(mut out, mut x, o, 0)? }
+}
+
+priv fn is_noted(o: ReadOptions, asked: CountAsked) -> bool {
+    let own = true
+    for n in asked.by { match n { "service" | "environment" | "version" | "severity" => (), _ => own = false } }
+    own && asked.sum.is_none() && o.filter.conditions.is_empty() && o.filter.contains.is_none() && o.filter.trace_id.is_none()
+}
+
+priv fn has_columns(o: ReadOptions) -> bool needs { std.sys.Fs } fails { astore.StoreError } {
+    for day in days_of(o)? { if !(std.sys.Fs.exists(std.path.join(o.data_dir, astore.columns_file_name(day))) ?? false) { return false } }
+    true
+}
+
+priv fn put_noted(mut rows: acore.CountRows, t: acore.Tally, by: Vec<str>, kind: u64) {
+    rows.clear()
+    for n in by {
+        match n {
+            "service" => rows.name(t.service)
+            "environment" => rows.name(t.environment)
+            "version" => rows.name(t.version)
+            _ => if kind + 1 == acore.LEVEL_KINDS { rows.none() } else { rows.name(awatch.LEVELS[kind].0) }
+        }
+    }
+    rows.finish(.None)
+}
+
+priv fn count_notes(o: ReadOptions, by: Vec<str>) -> Option<acore.LogCount> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let (c, rows) = (acore.LogCount.new(), acore.CountRows.new())
+    let until = if o.until_at is .Some(t) { acore.Millis { ms: t.ms.saturating_sub(1) } } else { acore.Millis { ms: std.u64.MAX } }
+    let how = each_tally(o, o.since ?? acore.Millis { ms: 0 }, until, false) { _, t =>
+        for kind in 0..t.logs.len() {
+            if t.logs[kind] == 0 || (o.filter.severity > 0 && (kind + 1 == acore.LEVEL_KINDS || awatch.LEVELS[kind].1 < o.filter.severity)) { continue }
+            put_noted(mut rows, t, by, kind)
+            c.add_times(rows, t.logs[kind])
+        }
+    }?
+    if how.partly || how.stopped { .None } else { .Some(move c) }
+}
+
+priv fn count_logs(o: ReadOptions, asked: CountAsked) -> Counted needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
+    let open = OpenDays.new(false)
+    defer open.release()
+    count_with(mut open, o, asked)?
+}
+
+priv fn count_with(mut open: OpenDays, o: ReadOptions, asked: CountAsked) -> Counted needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
+    if is_noted(o, asked) && !has_columns(o)? && count_notes(o, asked.by)? is .Some(c) {
+        let (total, other, (groups, kinds)) = (c.total(), c.other(), c.into_groups())
+        return Counted { total, other, since: o.since, groups, kinds }
+    }
+    let out = Counted {}
+    let plan: Option<acore.CountPlan> = if o.filter.trace_id.is_some() { .None } else { .Some(acore.CountPlan {
+        conditions: o.filter.conditions.clone(), contains: if o.filter.contains is .Some(t) { .Some(std.bytes.of_str(t)) } else { .None }, severity: o.filter.severity,
+        service: o.filter.service.clone(), environment: o.filter.environment.clone(), by: asked.by.clone(), sum: asked.sum.clone(),
+    }) }
+    let c = Counting { logs: acore.LogCount.new(std.sys.Clock.now()), scan: aingest.LogScan.new(o.filter, asked.by, asked.sum), plan, unpacker: acore.Unpacker.new(), before: 0, over: false }
+    for day in days_of(o)? {
+        match (try c.day(mut open, mut out, o, day)) {
+            .Ok(_) => ()
+            .Err(e) => if !disappeared(o.data_dir, day) { fail e }
+        }
+        if out.stopped { break }
+    }
+    if out.stopped { if out.since.is_none() { out.since = .Some(wall_now()) } } else { out.since = o.since }
+    let Counting { logs, .. } = move c
+    out.total = logs.total()
+    out.other = logs.other()
+    let (groups, kinds) = logs.into_groups()
+    out.groups = move groups
+    out.kinds = kinds
+    out
+}
+
+priv fn number_json(n: acore.Number) -> aingest.AttributeValue {
+    if n.whole() is .Some(w) { aingest.AttributeValue { text: "$w", quoted: false } } else { aingest.float_value(n.real()) }
+}
+
+priv fn put_count_group(mut out: std.bytes.Bytes, g: acore.CountGroup, asked: CountAsked) {
+    out.push_str("{\"values\":{")
+    for i in 0..g.values.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, asked.by[i])
+        out.push_byte(':')
+        if g.values[i] is .Some(text) { std.json.push_str(mut out, text) } else { out.push_str("null") }
+    }
+    out.push_str("},\"count\":${g.count}")
+    if asked.sum.is_some() {
+        out.push_str(",\"numbers\":${g.sum.numbers()}")
+        if g.sum.numbers() == 0 { out.push_str(",\"sum\":null,\"min\":null,\"max\":null,\"avg\":null") }
+        else {
+            for (name, value) in [("sum", Option<acore.Number>.Some(g.sum.total())), ("min", g.sum.least()), ("max", g.sum.most())] {
+                if value is .Some(n) { out.push_str(",\"$name\":"); put_attribute_value(mut out, number_json(n)) }
+            }
+            if g.sum.average() is .Some(a) { out.push_str(",\"avg\":"); put_attribute_value(mut out, aingest.float_value(a)) }
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn count_document(found: Counted, asked: CountAsked, limit: u64, max_bytes: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"by\":[")
+    for i in 0..asked.by.len() { if i > 0 { out.push_byte(',') }; std.json.push_str(mut out, asked.by[i]) }
+    out.push_str("],\"sum_of\":")
+    if asked.sum is .Some(name) { std.json.push_str(mut out, name) } else { out.push_str("null") }
+    out.push_str(",\"groups\":[")
+    let (shown, used) = (0u64, 0u64)
+    for g in found.groups {
+        if shown == limit { break }
+        let one = std.bytes.Bytes.new()
+        put_count_group(mut one, g, asked)
+        if used + one.len() + 1 > max_bytes { break }
+        used += one.len() + 1
+        if shown > 0 { out.push_byte(',') }
+        out.push_bytes(one)
+        shown += 1
+    }
+    out.push_str("],\"group_count\":${found.kinds},\"total\":${found.total},\"other_count\":${found.other},\"more\":${found.kinds > shown || found.other > 0},\"since_ms\":${ms_or_null(found.since)},\"unreadable_batches\":${found.damaged}${if found.stopped { ",\"stopped_early\":true" } else { "" }}}")
+    out
+}
+
+priv fn counted_document(o: ReadOptions, asked: CountAsked, mut open: OpenDays) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
+    let opts = o.clone()
+    with_count_defaults(mut opts)
+    count_document(count_with(mut open, opts, asked)?, asked, opts.limit, opts.max_bytes)
+}
+
+priv fn count_lines(found: Counted, asked: CountAsked, limit: u64) -> Vec<str> {
+    let head: Vec<str> = ["COUNT"]
+    if asked.sum.is_some() { for n in ["SUM", "AVG", "MIN", "MAX"] { head.push(n.clone()) } }
+    for n in asked.by { head.push(plain(n)) }
+    let rows: Vec<Vec<str>> = [head]
+    for i in 0..std.num.min(limit, found.groups.len()) {
+        let g = found.groups[i].clone()
+        let row: Vec<str> = ["${g.count}"]
+        if asked.sum.is_some() {
+            if g.sum.numbers() == 0 { for _ in 0u64..4 { row.push("-") } }
+            else if g.sum.average() is .Some(a) && g.sum.least() is .Some(least) && g.sum.most() is .Some(most) {
+                for n in [number_json(g.sum.total()), aingest.float_value(a), number_json(least), number_json(most)] { row.push(n.text.clone()) }
+            }
+        }
+        for v in g.values { row.push(if v is .Some(text) { if text == "" { "\"\"" } else { plain(text) } } else { "-" }) }
+        rows.push(row)
+    }
+    let out: Vec<str> = []
+    for row in rows {
+        let line = ""
+        for c in 0..row.len() {
+            line.push(row[c])
+            if c + 1 == row.len() { break }
+            let widest = 0u64
+            for other in rows { widest = std.num.max(widest, other[c].len()) }
+            line.push(std.text.repeat(" ", widest + 2 - row[c].len()))
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn count_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    for a in args { if a == "--help" { say(COUNT_HELP.trim_end()); return 0 } }
+    let rest: Vec<str> = []
+    let (o, asked) = try {
+        let asked = count_asked([a.clone() for a in args], mut rest)?
+        (parse_read(rest, .Logs, wall_now())?, asked)
+    } catch { e => { std.sys.Stdio.eprintln("devour count: ${e.message}\nRun `devour count --help`."); return 2 } }
+    if !rest.contains("--limit") { o.limit = COUNT_DEFAULT_LIMIT }
+    if o.limit > acore.MAX_COUNT_GROUPS { std.sys.Stdio.eprintln("devour count: --limit ${o.limit} is outside 1..=${acore.MAX_COUNT_GROUPS}"); return 2 }
+    if no_folder("count", o.data_dir) { return 1 }
+    with_count_defaults(mut o)
+    let found = try { count_logs(o, asked)? } catch { e => { std.sys.Stdio.eprintln("devour count: ${e.message()}"); return 1 } }
+    if json { say(count_document(found, asked, o.limit, o.max_bytes).into_str_lossy()) }
+    else if found.total == 0 { say("no logs that fit in this time range") }
+    else {
+        for line in count_lines(found, asked, o.limit) { say(line) }
+        if found.kinds > o.limit { say("(${found.kinds - o.limit} more groups, see --limit)") }
+        if found.other > 0 { say("(${found.other} more logs, beyond ${acore.GROUPS_COUNTED} groups or with a value over ${acore.MAX_COUNT_BYTES} bytes)") }
+    }
+    if found.damaged > 0 { std.sys.Stdio.eprintln("${found.damaged} stored batches cannot be read"); return 1 }
+    0
+}

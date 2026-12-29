@@ -1,0 +1,110 @@
+namespace aingest
+
+priv fn random_value(mut r: std.rand.Rng) -> str {
+    match r.below(12) {
+        0 => "{\"boolValue\":true}"
+        1 => "{\"doubleValue\":${r.below(6) * 100}.5}"
+        2 => "{\"doubleValue\":${r.below(6) * 100}}"
+        3 => "{\"doubleValue\":\"NaN\"}"
+        4 => "{\"stringValue\":\"\"}"
+        5 => "{\"stringValue\":\"${r.below(6) * 100}\"}"
+        6 => "{\"stringValue\":\"né ${r.below(3)}\"}"
+        7 => "{\"arrayValue\":{\"values\":[{\"intValue\":\"1\"}]}}"
+        8 => "{\"bytesValue\":\"MTIz\"}"
+        9 => "{}"
+        10 => "{\"intValue\":\"-${1 + r.below(300)}\"}"
+        _ => "{\"intValue\":\"${r.below(6) * 100}\"}"
+    }
+}
+
+priv fn random_logs(mut r: std.rand.Rng) -> str {
+    let groups: Vec<str> = []
+    for _ in 0..1 + r.below(3) {
+        let records: Vec<str> = []
+        for i in 0..r.below(25) {
+            let all: Vec<str> = []
+            for key in ["status", "way", "size", "status"] { if r.below(4) > 0 { all.push("{\"key\":\"$key\",\"value\":${random_value(mut r)}}") } }
+            let body = match r.below(5) { 0 => "", 1 => ",\"body\":{\"intValue\":\"5${r.below(9)}\"}", 2 => ",\"body\":{\"kvlistValue\":{\"values\":[{\"key\":\"slow\",\"value\":{\"intValue\":\"1\"}}]}}", _ => ",\"body\":{\"stringValue\":\"${["paid", "slow bank"][r.below(2)]} $i\"}" }
+            let trace = if r.below(3) == 0 { "" } else { ",\"traceId\":\"${std.text.repeat(["a", "b"][r.below(2)], 32)}\"" }
+            records.push("{\"severityNumber\":${r.below(25)}$body$trace,\"attributes\":[${std.text.join(all, ",")}]}")
+        }
+        groups.push("{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"${["shop", "pay"][r.below(2)]}\"}},{\"key\":\"env\",\"value\":{\"stringValue\":\"${["live", ""][r.below(2)]}\"}}]},\"scopeLogs\":[{\"logRecords\":[${std.text.join(records, ",")}]}]}")
+    }
+    "{\"resourceLogs\":[${std.text.join(groups, ",")}]}"
+}
+
+priv fn by_hand(e: LogEntry, name: str) -> Option<str> {
+    if name == "service" { return .Some(e.service.clone()) }
+    if name == "environment" { return .Some(e.environment.clone()) }
+    if name == "version" { return .Some(e.version.clone()) }
+    if name == "severity" { return if e.severity == 0 { .None } else { .Some(["trace", "debug", "info", "warn", "error", "fatal"][std.num.min((e.severity - 1) / 4, 5)].clone()) } }
+    for a in e.attributes { if a.key == name { return .Some(a.value.text.clone()) } }
+    .None
+}
+
+priv struct ByHand { priv values: Vec<Option<str>>, priv count: u64, priv numbers: u64, priv sum: f64 }
+
+priv fn random_filter(mut r: std.rand.Rng) -> Filter fails { acore.BadCondition } {
+    let f = Filter { severity: [0u64, 0, 9, 17][r.below(4)] }
+    for _ in 0..r.below(3) { f.conditions.push(acore.Condition.parse(["status>=300", "status!=200", "way=true", "size<250", "status=100", "size=", "way=null", "size=-7", "status!=100.5", "way>0"][r.below(10)])?) }
+    if r.below(3) == 0 { f.contains = .Some(["slow", "5", "", "bank 1"][r.below(4)].clone()) }
+    if r.below(4) == 0 { f.trace_id = .Some(std.text.repeat("a", 32)) }
+    if r.below(4) == 0 { f.service = .Some("shop") }
+    if r.below(4) == 0 { f.environment = .Some(["live", ""][r.below(2)].clone()) }
+    f
+}
+
+test "D26 R6: counting raw bytes gives what reading each log gives" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (counted, summed) = (0u64, 0u64)
+    for _ in 0..150 {
+        let json = random_logs(mut r)
+        let wire = to_protobuf(.Logs, std.bytes.of_str(json))?.into_vec()
+        let f = random_filter(mut r)?
+        let by: Vec<str> = []
+        for name in ["status", "severity", "way", "service", "environment", "version", "size"] { if by.len() < 4 && r.below(4) == 0 { by.push(name.clone()) } }
+        let sum: Option<str> = if r.below(2) == 0 { .Some(["size", "status"][r.below(2)].clone()) } else { .None }
+        let hand: Vec<ByHand> = []
+        let total = 0u64
+        for e in read_logs(.Protobuf, wire, f)? {
+            total += 1
+            let values = [by_hand(e, n) for n in by]
+            let at = hand.len()
+            for i in 0..hand.len() { if hand[i].values == values { at = i; break } }
+            if at == hand.len() { hand.push(ByHand { values, count: 0, numbers: 0, sum: 0.0 }) }
+            hand[at].count += 1
+            if sum is .Some(name) && by_hand(e, name) is .Some(text) && acore.Number.parse(text) is .Some(n) { hand[at].numbers += 1; hand[at].sum += n.real(); summed += 1 }
+        }
+        for (encoding, body) in [(acore.Encoding.Protobuf, wire.clone()), (acore.Encoding.Json, std.bytes.of_str(json))] {
+            let c = acore.LogCount.new()
+            let scan = LogScan.new(f, by, sum)
+            scan.count(encoding, body, mut c)?
+            assert c.total() == total && c.other() == 0
+            let groups = c.into_groups().0
+            assert groups.len() == hand.len()
+            for g in groups {
+                let same = [h.count for h in hand if h.values == g.values && h.numbers == g.sum.numbers() && h.sum == g.sum.total().real()]
+                assert same == [g.count]
+            }
+        }
+        counted += total
+    }
+    assert counted > 200 && summed > 20
+}
+
+test "D26: damaged batches never stop a count, and one that is refused adds nothing" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let refused = 0u64
+    let wire = to_protobuf(.Logs, std.bytes.of_str(random_logs(mut r)))?.into_vec()
+    if wire.is_empty() { return }
+    for _ in 0..3_000 {
+        let bytes = wire.clone()
+        for _ in 0..1 + r.below(3) { bytes[r.below(bytes.len())] = r.below(256).to_u8() }
+        let c = acore.LogCount.new()
+        let f = Filter {}
+        f.conditions.push(acore.Condition.parse("status>=0")?)
+        let scan = LogScan.new(f, ["way", "service"], .Some("size"))
+        if (try scan.count(.Protobuf, bytes, mut c)).is_err() { refused += 1; assert c.total() == 0 && c.into_groups().0.is_empty() }
+    }
+    assert refused > 100
+}

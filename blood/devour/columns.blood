@@ -1,0 +1,138 @@
+namespace devour
+
+priv const SEAL_EVERY_NS: u64 = 1_000_000_000
+priv const SEAL_BUSY_NS: u64 = 250_000_000
+priv const SEAL_ROUND_NS: u64 = 200_000_000
+priv const SEAL_AGAIN_NS: u64 = 60_000_000_000
+priv const SEGMENT_BATCHES: u64 = 8_192
+
+pub struct Sealer { priv day: Option<acore.Day>, priv maker: acore.SegmentMaker, priv at: i64, priv written: u64, priv written_batches: u64, priv looked: str, priv again_at: u64 }
+
+pub fn Sealer.new() -> Sealer { Sealer { day: .None, maker: acore.SegmentMaker.new(0), at: 0, written: 0, written_batches: 0, looked: "", again_at: 0 } }
+
+fn Watch.seal_logs(w: Watch, data_dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (s, more, trouble, before) = (Sealer.new(), false, false, 0i64)
+    loop {
+        if w.quit.wait_timeout(if more { 0 } else if s.at != before { SEAL_BUSY_NS } else { SEAL_EVERY_NS }) { let _ = try s.stop(data_dir); return }
+        if std.sys.Clock.now() < s.again_at { continue }
+        more = false
+        before = s.at
+        let start = std.sys.Clock.now()
+        match (try s.round(data_dir, start + SEAL_ROUND_NS)) {
+            .Ok(left) => {
+                if trouble { std.sys.Stdio.eprintln("columns: writing again") }
+                trouble = false
+                more = left
+            }
+            .Err(e) => {
+                if !trouble { std.sys.Stdio.eprintln("columns: ${e.message()}; counting is slower without them") }
+                trouble = true
+                s = Sealer.new()
+                s.again_at = std.sys.Clock.now() + SEAL_AGAIN_NS
+            }
+        }
+        if more { let _ = w.quit.wait_timeout((std.sys.Clock.now() - start) / 8) }
+    }
+}
+
+pub fn Sealer.stop(mut s: Sealer, data_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let .Some(day) = s.day else { return }
+    if s.maker.is_empty() { return }
+    let reader = astore.Reader.open(data_dir, day)?
+    defer reader.close()
+    s.write(data_dir, day, mut reader, true)?
+}
+
+priv fn change_of(data_dir: str, day: acore.Day) -> str needs { std.sys.Fs } {
+    let (path, out) = (std.path.join(data_dir, astore.partition_file_name(day)), "")
+    for name in [path.clone(), "$path-wal"] { if (try std.sys.Fs.stat(name)) is .Ok(x) { out.push("${x.inode} ${x.len} ${x.modified.ns} ") } }
+    out
+}
+
+pub fn Sealer.round(mut s: Sealer, data_dir: str, until: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let today = acore.day_of(wall_now())
+    let now = "${today.n} ${change_of(data_dir, today)}"
+    if now == s.looked { return false }
+    s.looked = ""
+    let days = [d for d in stored_or_none(data_dir)? if d.n + 1 >= today.n && d.n <= today.n + 1]
+    for k in 0..days.len() {
+        let day = days[days.len() - 1 - k]
+        if s.day is .Some(own) && day.n < own.n { continue }
+        match (try s.seal_day(data_dir, day, k + 1 < days.len(), until)) {
+            .Ok(left) => if left { return true }
+            .Err(e) => { if !disappeared(data_dir, day) { fail e }; s.day = .None }
+        }
+    }
+    s.looked = now
+    false
+}
+
+priv fn Sealer.begin(mut s: Sealer, data_dir: str, day: acore.Day, mut reader: astore.Reader) needs { std.sys.Fs } fails { astore.StoreError } {
+    let known: Option<(i64, u64)> = .None
+    if move astore.ColumnsFile.open(data_dir, day, false)? is .Some(f) { known = f.last(); f.close() }
+    s.at = 0
+    if known is .Some((id, mark)) && reader.mark_of(id)? == .Some(mark) { s.at = id }
+    s.maker = acore.SegmentMaker.new(s.at)
+    s.written = 0
+    s.written_batches = 0
+    s.day = .Some(day)
+}
+
+priv fn Sealer.write(mut s: Sealer, data_dir: str, day: acore.Day, mut reader: astore.Reader, whole: bool) needs { std.sys.Fs } fails { astore.StoreError } {
+    if s.maker.rows() == s.written && !(whole && s.written_batches > 0) { return }
+    let .Some(own) = reader.mark_of(s.maker.last())? else { return }
+    s.maker.mark_last(own)
+    let (head, data) = s.maker.parts(if whole { 0 } else { s.written_batches })
+    let .Some(f) = move astore.ColumnsFile.open(data_dir, day, true)? else { return }
+    defer f.close()
+    if f.last() is .Some((id, mark)) && reader.mark_of(id)? != .Some(mark) { f.forget() }
+    if whole { f.cut_after(s.maker.after()) }
+    f.append(head, data)?
+    s.written = s.maker.rows()
+    s.written_batches = s.maker.batches()
+}
+
+priv fn Sealer.end_segment(mut s: Sealer, data_dir: str, day: acore.Day, mut reader: astore.Reader) needs { std.sys.Fs } fails { astore.StoreError } {
+    s.write(data_dir, day, mut reader, true)?
+    s.start_after(s.at)
+}
+
+priv fn Sealer.start_after(mut s: Sealer, id: i64) {
+    s.at = id
+    s.maker = acore.SegmentMaker.new(id)
+    s.written = 0
+    s.written_batches = 0
+}
+
+priv fn Sealer.seal_day(mut s: Sealer, data_dir: str, day: acore.Day, over: bool, until: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(data_dir, day)?
+    defer reader.close()
+    if s.day != .Some(day) { s.begin(data_dir, day, mut reader)? }
+    let unpacker = acore.Unpacker.new()
+    let bad = Vec.filled<u8>(1, 0xffu8)
+    let ahead: Vec<i64> = []
+    let k = 0u64
+    loop {
+        if k == ahead.len() { ahead = reader.next_ids(.Logs, s.at)? ?? []; k = 0 }
+        let .Some(b) = (if k < ahead.len() { reader.batch_by_id(ahead[k])? } else { reader.next(.Logs, s.at)? }) else { break }
+        k = std.num.min(k + 1, ahead.len())
+        if std.sys.Clock.now() >= until { return true }
+        let from_json: Option<Vec<u8>> = if b.format is .Some(f) && f.0 is .Json { try { .Some(aingest.wire_of_logs(body_of(mut unpacker, b)?)?) } catch { _ => .Some([0xff]) } } else { .None }
+        if from_json is .Some(wire) { s.take(data_dir, day, mut reader, b, wire)?; continue }
+        let body: [u8] = body_of(mut unpacker, b) ?? bad.view_of()
+        s.take(data_dir, day, mut reader, b, body)?
+    }
+    if over { s.write(data_dir, day, mut reader, true)? } else if s.maker.rows() - s.written >= acore.SEGMENT_LEAST { s.write(data_dir, day, mut reader, false)? }
+    false
+}
+
+priv fn Sealer.take(mut s: Sealer, data_dir: str, day: acore.Day, mut reader: astore.Reader, b: astore.Stored, wire: [u8]) needs { std.sys.Fs } fails { astore.StoreError } {
+    let rows: Option<u64> = try { .Some(aingest.count_records(wire)?) } catch { _ => .None }
+    let good = rows is .Some(n) && n <= acore.SEGMENT_MOST
+    if !good || s.maker.rows() + (rows ?? 0) > acore.SEGMENT_MOST { s.end_segment(data_dir, day, mut reader)? }
+    s.at = b.id
+    let added: Option<u64> = if good { try { .Some(aingest.add_to_segment(wire, mut s.maker)?) } catch { _ => .None } } else { .None }
+    if added.is_none() || added != rows { s.start_after(b.id); return }
+    s.maker.end_batch(b.id, b.received_at, rows ?? 0, 0)
+    if s.maker.rows() >= acore.SEGMENT_ROWS || s.maker.batches() >= SEGMENT_BATCHES { s.end_segment(data_dir, day, mut reader)? }
+}

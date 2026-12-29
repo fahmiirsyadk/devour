@@ -3,7 +3,7 @@ namespace devour.tests
 priv const ASK: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_logs\",\"arguments\":{},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
 
 test "M6: a search without time left ends at once, and says that it did not see everything" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("devour-mcp")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let store = astore.SqliteStore.open(tmp.path())?

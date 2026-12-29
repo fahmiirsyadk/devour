@@ -1,0 +1,124 @@
+namespace checks
+
+priv fn timed(url: str) -> (Got, u64) needs { http.Client, std.sys.Clock } fails { Failed } {
+    let start = std.sys.Clock.now()
+    let g = fetch("GET", url, [])?
+    (g, (std.sys.Clock.now() - start) / 1_000_000)
+}
+
+priv fn left_waiting(port: str, count: u64) -> Vec<std.os.Fd> needs { std.sys.Net } fails { Failed } {
+    let address = std.sys.SocketAddr.parse("127.0.0.1:$port") ?? { fail Failed { message: "port $port" } }
+    let all: Vec<std.os.Fd> = []
+    for _ in 0..count {
+        let fd = try { std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch { _ => { hang_up(move all); fail Failed { message: "no connection" } } }
+        std.sys.Net.send(fd, b"GET /api/events?wait_ms=15000 HTTP/1.1\r\nhost: localhost\r\n\r\n") ?? ()
+        all.push(move fd)
+    }
+    all
+}
+
+priv fn hang_up(move all: Vec<std.os.Fd>) needs { std.sys.Net } { for fd in move all { std.sys.Net.close_quiet(move fd) } }
+
+priv fn others_go_on(w: Server) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let waits = "${w.url}/api/events?wait_ms=3000"
+    let (waited, slowest) = scope {
+        let t = fork { try timed(waits) }
+        pause(300)
+        let slowest: Result<u64, Failed> = try {
+            let most: u64 = 0
+            for path in ["/api/state", "/api/logs", "/api/services", "/api/state"] {
+                let (g, took) = timed("${w.url}$path")?
+                must(g.status == 200, "B9: $path: ${g.status}")?
+                most = std.num.max(most, took)
+            }
+            most
+        }
+        (t.join_ok(), slowest)
+    }
+    let (g, took) = waited?
+    let slow = slowest?
+    must(slow < 1_000, "B9: another request took $slow ms while one waits")?
+    let v = parsed(g.body)?
+    must(g.status == 200 && text_at(v, "changed") == "false" && text_at(v, "newest") == "", "B9: ${g.status} ${cut(g.body)}")?
+    must(g.policy.contains("default-src 'none'") && g.sniff == "nosniff" && g.cache == "no-store" && !g.cors, "B3: headers of a request that waited")?
+    must(took >= 2_900 && took < 4_000, "B9 L9: 3000 ms became $took")?
+}
+
+priv fn told_of_new_data(w: Server, program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let s = fill(program, folder, wall_ns())?
+    {
+        errdefer s.kill()
+        pause(1_500)
+        let (now, _) = timed("${w.url}/api/events?wait_ms=0")?
+        let newest = text_at(parsed(now.body)?, "newest")
+        must(newest.contains("/") && text_at(parsed(now.body)?, "changed") == "true", "B9: ${cut(now.body)}")?
+        let waits = "${w.url}/api/events?after=${newest.replace("/", "%2F")}&wait_ms=15000"
+        let (waited, sent) = scope {
+            let t = fork { try timed(waits) }
+            pause(500)
+            let sent = try s.send("/v1/logs", logs("late", [log(wall_ns(), 9, "just now", "")]))
+            (t.join_ok(), sent)
+        }
+        sent?
+        let (g, took) = waited?
+        let v = parsed(g.body)?
+        must(text_at(v, "changed") == "true" && text_at(v, "newest") != newest && took >= 400 && took < 3_000, "B9 L9: after $took ms ${cut(g.body)}")?
+    }
+    s.end()?
+}
+
+priv fn waits_are_few(w: Server, threads: u64) needs { http.Client, std.sys.Net, std.sys.Clock } fails { Failed } {
+    let port = w.url["http://127.0.0.1:".len()..w.url.len()].clone()
+    let most = 64 / threads * 3 / 4
+    for _ in 0..3 {
+        let held = left_waiting(port, most)?
+        pause(400)
+        let full = try timed("${w.url}/api/events?wait_ms=15000")
+        let other = try timed("${w.url}/api/state")
+        hang_up(move held)
+        let (one_more, _) = full?
+        must(one_more.status == 503, "B9: one more waits: ${one_more.status}")?
+        let (state, took_state) = other?
+        must(state.status == 200 && took_state < 1_000, "B9: others while many wait: $took_state ms")?
+        pause(400)
+        let (g, took) = timed("${w.url}/api/events?wait_ms=200")?
+        must(g.status == 200 && took < 1_000, "B9: a place that was left is not free: ${g.status}")?
+    }
+}
+
+priv fn wrong_waits(w: Server) needs { http.Client, std.sys.Clock } fails { Failed } {
+    for (query, part) in [("wait_ms=15001", "wait_ms"), ("wait_ms=x", "wait_ms"), ("wait_ms=1&wait_ms=1", "twice"), ("after=a&after=b", "twice"), ("since=1h", "since")] {
+        let (g, took) = timed("${w.url}/api/events?$query")?
+        must(g.status == 400 && text_at(parsed(g.body)?, "error").contains(part) && took < 1_000, "B9: $query: ${g.status}")?
+    }
+    let start = std.sys.Clock.now()
+    let head = fetch("HEAD", "${w.url}/api/events?wait_ms=5000", [])?
+    must(head.status == 200 && std.sys.Clock.now() - start < 1_000_000_000, "B9: HEAD waits")?
+}
+
+priv fn ends_well(program: str, folder: str, threads: str) needs { http.Client, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let w = web_start_with(program, folder, ["--threads", threads.clone()])?
+    let waits = "${w.url}/api/events?wait_ms=15000"
+    let (waited, ended) = scope {
+        let t = fork { try timed(waits) }
+        pause(500)
+        let ended = try Server.end(move w)
+        (t.join_ok(), ended)
+    }
+    ended?
+    let (g, took) = waited?
+    must(g.status == 200 && text_at(parsed(g.body)?, "changed") == "false" && took < 3_000, "B9: at the end, after $took ms: ${g.status} ${cut(g.body)}")?
+}
+
+priv fn waiting(program: str, folder: str) needs { http.Client, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let w = web_start_with(program, folder, ["--threads", "1"])?
+    {
+        errdefer w.kill()
+        others_go_on(w)?
+        wrong_waits(w)?
+        waits_are_few(w, 1)?
+        told_of_new_data(w, program, folder)?
+    }
+    w.end()?
+    for threads in ["1", "4"] { ends_well(program, "$folder-ends", threads)? }
+}

@@ -34,7 +34,13 @@ dependencies. IDs refer to [SPEC.md](../SPEC.md). Performance numbers live in
 
 ## Searching and viewing
 
-- No PromQL, LogQL or TraceQL, no Grafana data source, no custom dashboards, and no service map.
+- No PromQL, LogQL or TraceQL, no Grafana data source, no dashboard in the browser yet (X1), and no service map.
+- `devour count` reads columns (S14), but goes through the logs themselves for the newest quarter of a second, for days before
+  yesterday, for sums or several names in groups by an attribute with more than 255 different values, and for a text without a
+  template, such as random ids. That takes about half a second for 500,000 logs. It has no steps in time yet (D27).
+- When more than about 300,000 logs a second come for a while, the columns fall behind and counting is slower until they have
+  caught up. Counts stay exact.
+- Columns cost `serve` more CPU, memory and disk (see [BENCHMARKS.md](BENCHMARKS.md)), and cannot be turned off.
 - No inverted full-text index: searching for rare text scans batches in the time range (Protobuf
   batches that do not contain the literal substring or attribute key are skipped before decoding).
 - Metrics: series can only be added up, and percentiles are upper bounds.

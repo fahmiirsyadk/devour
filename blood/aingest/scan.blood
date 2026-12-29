@@ -1,0 +1,170 @@
+namespace aingest
+
+priv enum Column { Service, Environment, Version, Severity, Key { at: u64 } }
+
+priv const LEVEL_WORDS: [str; 6] = ["trace", "debug", "info", "warn", "error", "fatal"]
+
+pub struct LogScan {
+    priv filter: Filter,
+    priv columns: Vec<Column>,
+    priv keys: Vec<Vec<u8>>,
+    priv sum: Option<u64>,
+    priv plain: bool,
+    priv part: Vec<u8>,
+    priv rows: acore.CountRows,
+}
+
+pub fn LogScan.new(filter: Filter, by: Vec<str>, sum: Option<str>) -> LogScan {
+    let (columns, keys): (Vec<Column>, Vec<Vec<u8>>) = ([], [])
+    for name in by {
+        columns.push(match name {
+            "service" => .Service
+            "environment" => .Environment
+            "version" => .Version
+            "severity" => .Severity
+            _ => { keys.push(std.bytes.of_str(name)); .Key { at: keys.len() - 1 } }
+        })
+    }
+    let last: Option<u64> = .None
+    if sum is .Some(name) { keys.push(std.bytes.of_str(name)); last = .Some(keys.len() - 1) }
+    LogScan { filter: filter.clone(), part: std.bytes.of_str(filter.contains ?? ""), plain: keys.is_empty() && filter.conditions.is_empty(), columns, keys, sum: last, rows: acore.CountRows.new() }
+}
+
+pub fn LogScan.rows_in(s: LogScan, encoding: acore.Encoding, body: [u8]) -> acore.CountRows fails { Invalid } {
+    let own = s.clone()
+    own.rows.clear()
+    if raw_batch_may_match(encoding, body, own.filter, true) { own.go_through(encoding, body)? }
+    own.rows
+}
+
+pub fn LogScan.count(mut s: LogScan, encoding: acore.Encoding, body: [u8], mut into: acore.LogCount) fails { Invalid } {
+    if !raw_batch_may_match(encoding, body, s.filter, true) { return }
+    s.rows.clear()
+    s.go_through(encoding, body)?
+    into.add(s.rows)
+}
+
+priv fn LogScan.go_through(mut s: LogScan, encoding: acore.Encoding, body: [u8]) fails { Invalid } {
+    match encoding {
+        .Protobuf => try { s.scan(body)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } }
+        .Json => { let wire = to_protobuf(.Logs, body)?.into_vec(); try { s.scan(wire)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } } }
+    }
+}
+
+priv fn LogScan.scan(mut s: LogScan, m: [u8]) fails { Why } {
+    let found: Vec<Option<Part>> = []
+    let met: Vec<bool> = []
+    let at: u64 = 0
+    while next_part(m, mut at, m.len)? is .Some(group) {
+        let .Some(from) = matching_origin(m, group, s.filter)? else { continue }
+        let inner = group.from
+        while next_part(m, mut inner, group.to)? is .Some(scope) {
+            if scope.number != 2 || scope.wire != LENGTH { continue }
+            let record = scope.from
+            while next_part(m, mut record, scope.to)? is .Some(r) {
+                if r.number == 2 && r.wire == LENGTH { s.log(m, r, from, mut found, mut met)? }
+            }
+        }
+    }
+}
+
+priv fn LogScan.log(mut s: LogScan, m: [u8], record: Part, from: Origin, mut found: Vec<Option<Part>>, mut met: Vec<bool>) fails { Why } {
+    let severity: u64 = 0
+    let (trace, text): (Option<Part>, Option<Part>) = (.None, .None)
+    found.clear()
+    met.clear()
+    for _ in 0..s.keys.len() { found.push(.None) }
+    for c in s.filter.conditions { met.push(!c.needs_key()) }
+    let at = record.from
+    while next_part(m, mut at, record.to)? is .Some(p) {
+        match p.number {
+            2 => severity = p.value
+            5 => text = .Some(p)
+            6 => if !s.plain && p.wire == LENGTH { s.attribute(m, p, mut found, mut met)? }
+            9 => trace = .Some(p)
+            _ => ()
+        }
+    }
+    if severity < s.filter.severity { return }
+    for ok in met { if !ok { return } }
+    if s.filter.trace_id is .Some(id) && !(if trace is .Some(p) { is_hex_of(id, m[p.from..p.to]) } else { id == "" }) { return }
+    if s.filter.contains is .Some(part) && !text_contains(m, text, part, s.part)? { return }
+    for c in s.columns {
+        match c {
+            .Service => s.rows.name(from.service)
+            .Environment => s.rows.name(from.environment)
+            .Version => s.rows.name(from.version)
+            .Severity => if severity == 0 { s.rows.none() } else { s.rows.text(std.bytes.of_str(LEVEL_WORDS[acore.level_kind(severity)])) }
+            .Key { at: k } => if found[k] is .Some(p) { put_group_value(m, p, mut s.rows)? } else { s.rows.none() }
+        }
+    }
+    let number: Option<acore.Number> = if s.sum is .Some(k) && found[k] is .Some(p) { number_in(m, p)? } else { .None }
+    s.rows.finish(number)
+}
+
+priv fn LogScan.wants(s: LogScan, key: [u8]) -> bool {
+    for k in s.keys { if k.len() == key.len && k.view_of().eq(key) { return true } }
+    for c in s.filter.conditions { if c.is_named(key) { return true } }
+    false
+}
+
+priv fn short_pair(m: [u8], pair: Part) -> Option<(u64, u64, Part)> {
+    let from = pair.from + 2
+    if from > pair.to || m[pair.from] != 0x0a || m[pair.from + 1] >= 0x80 { return .None }
+    let to = from + m[pair.from + 1].to_u64()
+    if to + 2 > pair.to || m[to] != 0x12 || m[to + 1] >= 0x80 || to + 2 + m[to + 1].to_u64() != pair.to { return .None }
+    .Some((from, to, Part { number: 2, wire: LENGTH, from: to + 2, to: pair.to, value: 0 }))
+}
+
+priv fn long_pair(m: [u8], pair: Part) -> (u64, u64, Part) fails { Why } {
+    let (from, to, whole) = (0u64, 0u64, Part { number: 2, wire: LENGTH, from: pair.to, to: pair.to, value: 0 })
+    let at = pair.from
+    while next_part(m, mut at, pair.to)? is .Some(p) {
+        if p.number == 1 { from = p.from; to = p.to }
+        if p.number == 2 { whole = p }
+    }
+    (from, to, whole)
+}
+
+priv fn LogScan.attribute(s: LogScan, m: [u8], pair: Part, mut found: Vec<Option<Part>>, mut met: Vec<bool>) fails { Why } {
+    let (from, to, whole) = short_pair(m, pair) ?? long_pair(m, pair)?
+    let key = m[from..to]
+    if !s.wants(key) { return }
+    for k in 0..s.keys.len() { if found[k].is_none() && s.keys[k].view_of().eq(key) { found[k] = .Some(whole) } }
+    for i in 0..s.filter.conditions.len() {
+        if !s.filter.conditions[i].is_named(key) { continue }
+        let needs = s.filter.conditions[i].needs_key()
+        if met[i] == needs { continue }
+        met[i] = holds_value(m, whole, s.filter.conditions[i])?
+    }
+}
+
+priv fn whole_of(bits: u64) -> i64 { if bits <= std.i64.MAX.to_u64() { bits.to_i64() } else { -(std.u64.MAX - bits).to_i64() - 1 } }
+
+priv fn holds_value(m: [u8], value: Part, c: acore.Condition) -> bool fails { Why } {
+    if last_part(m, value)? is .Some(p) {
+        if p.number == 1 { return c.holds_bytes(m[p.from..p.to]) }
+        if p.number == 3 { return c.holds_whole(whole_of(p.value)) }
+    }
+    c.holds(any_value(m, value)?.text)
+}
+
+priv fn put_group_value(m: [u8], value: Part, mut rows: acore.CountRows) fails { Why } {
+    if last_part(m, value)? is .Some(p) && p.number == 1 {
+        try { std.bytes.validate_utf8(m[p.from..p.to])? } catch { std.Malformed { .. } => fail Why.NotUtf8 }
+        rows.text(m[p.from..p.to])
+        return
+    }
+    rows.name(any_value(m, value)?.text)
+}
+
+priv fn number_in(m: [u8], value: Part) -> Option<acore.Number> fails { Why } {
+    if last_part(m, value)? is .Some(p) && p.number == 3 { return .Some(acore.Number.of_whole(whole_of(p.value))) }
+    acore.Number.parse(any_value(m, value)?.text)
+}
+
+priv fn text_contains(m: [u8], text: Option<Part>, part: str, bytes: [u8]) -> bool fails { Why } {
+    let .Some(body) = text else { return part == "" }
+    if last_part(m, body)? is .Some(p) && p.number == 1 { return part == "" || std.bytes.find(m[p.from..p.to], 0, p.to - p.from, bytes) < p.to - p.from }
+    any_value(m, body)?.text.contains(part)
+}

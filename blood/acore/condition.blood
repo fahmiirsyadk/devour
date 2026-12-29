@@ -1,0 +1,133 @@
+namespace acore
+
+pub const MAX_CONDITIONS: u64 = 8
+
+@derive(Copy)
+pub struct Number { priv whole: Option<i64>, priv real: f64 }
+
+pub fn Number.parse(text: str) -> Option<Number> {
+    if text.is_empty() || text.len() > 64 { return .None }
+    let digits = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if is_digit(b) { digits = true; continue }
+        if b == '-' || b == '+' || b == '.' || (digits && (b == 'e' || b == 'E')) { continue }
+        return .None
+    }
+    if !digits || text.byte(0) == '+' { return .None }
+    let real = try { std.num.parse_f64(text)? } catch { _ => return .None }
+    if real != real || real > std.f64.MAX || real < -std.f64.MAX { return .None }
+    let whole: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }
+    .Some(Number { whole, real })
+}
+
+pub fn Number.of_whole(n: i64) -> Number { Number { whole: .Some(n), real: n.to_f64() } }
+
+pub fn Number.of_real(n: f64) -> Option<Number> { if n != n || n > std.f64.MAX || n < -std.f64.MAX { .None } else { .Some(Number { whole: .None, real: n }) } }
+
+pub fn Number.whole(n: Number) -> Option<i64> { n.whole }
+
+pub fn Number.real(n: Number) -> f64 { n.real }
+
+pub fn Number.is_below(a: Number, b: Number) -> bool {
+    if a.whole is .Some(x) && b.whole is .Some(y) { return x < y }
+    a.real < b.real
+}
+
+@derive(Copy, std.Eq)
+priv enum Compare { Is, IsNot, AtLeast, AtMost, Above, Below }
+
+pub struct Condition { priv key: str, priv how: Compare, priv text: str, priv number: Option<Number>, priv whole: Option<i64>, priv key_bytes: Vec<u8>, priv text_bytes: Vec<u8> }
+
+pub struct BadCondition { pub why: str }
+
+priv fn exact_whole(text: str) -> Option<i64> {
+    let n = try { std.num.parse_i64(text)? } catch { _ => return .None }
+    if "$n" == text { .Some(n) } else { .None }
+}
+
+pub fn Condition.equals(key: str, value: str) -> Condition { Condition { key: key.clone(), how: .Is, text: value.clone(), number: .None, whole: exact_whole(value), key_bytes: std.bytes.of_str(key), text_bytes: std.bytes.of_str(value) } }
+
+pub fn Condition.parse(given: str) -> Condition fails { BadCondition } {
+    let n = given.len()
+    let i: u64 = 0
+    while i < n {
+        let b = given.byte(i)
+        if b == '=' || b == '<' || b == '>' || (b == '!' && i + 1 < n && given.byte(i + 1) == '=') { break }
+        i += 1
+    }
+    if i == 0 || i == n { fail BadCondition { why: "write key=value, or !=, >=, <=, > or < in place of =" } }
+    let first = given.byte(i)
+    let two = first != '=' && i + 1 < n && given.byte(i + 1) == '='
+    let how: Compare = if first == '=' { .Is } else if first == '!' { .IsNot } else if first == '>' { if two { .AtLeast } else { .Above } } else { if two { .AtMost } else { .Below } }
+    let text = given[i + (if two { 2 } else { 1 })..n].clone()
+    let number: Option<Number> = if how == .Is || how == .IsNot { .None } else { Number.parse(text.trim()) }
+    if how != .Is && how != .IsNot && number.is_none() { fail BadCondition { why: "`$text` is not a number to compare with" } }
+    let key = if how == .Is { given[0..i].clone() } else { given[0..i].trim().clone() }
+    if key.is_empty() { fail BadCondition { why: "the name of the attribute is missing" } }
+    Condition { key_bytes: std.bytes.of_str(key), text_bytes: std.bytes.of_str(text), whole: exact_whole(text), key, how, text, number }
+}
+
+pub fn Condition.key(c: Condition) -> str { c.key.clone() }
+
+pub fn Condition.is_about(c: Condition, key: str) -> bool { c.key == key }
+
+pub fn Condition.is_named(c: Condition, key: [u8]) -> bool { c.key_bytes.view_of().eq(key) }
+
+pub fn Condition.needs_key(c: Condition) -> bool { c.how != .IsNot }
+
+pub fn Condition.holds(c: Condition, value: str) -> bool {
+    match c.how {
+        .Is => value == c.text
+        .IsNot => value != c.text
+        _ => Number.parse(value) is .Some(got) && c.compares(got)
+    }
+}
+
+pub fn Condition.holds_bytes(c: Condition, value: [u8]) -> bool {
+    match c.how {
+        .Is => value.eq(c.text_bytes)
+        .IsNot => !value.eq(c.text_bytes)
+        _ => value.len <= 64 && c.holds(std.text.from_utf8_lossy(value))
+    }
+}
+
+pub fn Condition.holds_whole(c: Condition, value: i64) -> bool {
+    match c.how {
+        .Is => c.whole == .Some(value)
+        .IsNot => c.whole != .Some(value)
+        _ => c.compares(Number.of_whole(value))
+    }
+}
+
+priv fn Condition.compares(c: Condition, got: Number) -> bool {
+    let .Some(want) = c.number else { return false }
+    match c.how {
+        .AtLeast => !got.is_below(want)
+        .AtMost => !want.is_below(got)
+        .Above => want.is_below(got)
+        _ => got.is_below(want)
+    }
+}
+
+pub fn Condition.whole_value(c: Condition) -> Option<(Vec<u8>, bool)> { if c.how == .Is || c.how == .IsNot { .Some((c.text_bytes.clone(), c.how == .IsNot)) } else { .None } }
+
+pub fn Condition.whole_bounds(c: Condition) -> Option<(i64, i64, bool)> {
+    if c.how == .Is || c.how == .IsNot {
+        let outside = c.how == .IsNot
+        return .Some(if c.whole is .Some(n) { (n, n, outside) } else { (1, 0, outside) })
+    }
+    let want = c.number?
+    let edge = 9_007_199_254_740_992.0
+    let (floor, exact): (i64, bool) = if want.whole is .Some(n) { (n, true) } else {
+        if want.real > edge || want.real < -edge { return .None }
+        (want.real.floor().to_i64(), want.real.floor() == want.real)
+    }
+    if (floor == std.i64.MIN && c.how == .Below) || (floor == std.i64.MAX && c.how != .Below && c.how != .AtMost) { return .None }
+    .Some(match c.how {
+        .AtLeast => (if exact { floor } else { floor + 1 }, std.i64.MAX, false)
+        .Above => (floor + 1, std.i64.MAX, false)
+        .AtMost => (std.i64.MIN, floor, false)
+        _ => (std.i64.MIN, if exact { floor - 1 } else { floor }, false)
+    })
+}

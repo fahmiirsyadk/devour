@@ -12,6 +12,10 @@ written.
 - **Metrics (`D23`, `D10`):** series added up by attribute, longer times, percentiles of exponential and native histograms, and the trace of an exemplar.
 - **Alerts (`W12`, `W13`, `N10`, `U14`):** percentiles, one metric divided by another, quiet hours for one destination, and new rules without a restart.
 - **All events and links of a span (`D2`),** and metrics in `devour export` (`D20`).
+- **Counting logs (`D25`, `D26`):** `devour count` in groups by attribute, with sums, and `--where` with `!=`, `>=`, `<=`, `>` and `<`.
+- **A closed day is whole in its `.db` (`S18`):** also when `devour web` had it open. Before, its data stayed in the `-wal` file, and a copy of the `.db` alone was empty.
+- **Logs by column (`S14`–`S17`):** `serve` also keeps the logs of today and yesterday by column, so that counts read only what is asked for.
+- **Live updates that hold nothing up (`B9`):** `GET /api/events` waits without a thread, so other requests are answered meanwhile.
 
 ## Shipped in v0.1.3
 
@@ -46,6 +50,11 @@ written.
 
 ## 2. A daily overview
 
+- **Web dashboard (`X1`–`X11`, `L10`):** static files in `dashboard/` that read the JSON API. In this order:
+  1. counts over time (`D27`) and the version in `/api/state` (`B6`);
+  2. connecting, overview, services, errors, logs and spans;
+  3. metrics, profiles and uptime;
+  4. your own panels (`X9`).
 - **Dashboards** in the terminal, kept as files.
 - **Alerts on anomalies,** compared with the same hour and weekday.
 - **Container & filesystem metrics** alongside built-in CPU, memory, load, disk I/O, and network.

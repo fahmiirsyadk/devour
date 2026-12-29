@@ -1,0 +1,195 @@
+namespace acore
+
+pub const LANES: u64 = 32
+priv const FEW_CODES: u64 = 6
+
+pub fn words_for(rows: u64) -> u64 { (rows + LANES - 1) / LANES }
+
+pub fn mask_rows(rows: u64, from: u64, to: u64) -> Vec<u32> {
+    let out = Vec.filled<u32>(words_for(rows), 0u32)
+    for w in 0..out.len() {
+        let base = w * LANES
+        let (a, b) = (std.num.max(from, base) - base, std.num.min(std.num.max(to, base), base + LANES) - base)
+        if a >= b { continue }
+        let high: u32 = if b == LANES { std.u32.MAX } else { (1u32 << b.to_u32()) - 1 }
+        out[w] = high & ~(if a == 0 { 0u32 } else { (1u32 << a.to_u32()) - 1 })
+    }
+    out
+}
+
+pub fn count_mask(mask: [u32]) -> u64 {
+    let n: u64 = 0
+    for m in mask { n += m.popcount().to_u64() }
+    n
+}
+
+pub fn keep_code(mut mask: [u32], codes: [u8], code: u8) {
+    let want = std.simd.u8x32.splat(code)
+    for w in 0..mask.len { if mask[w] != 0 { mask[w] = mask[w] & std.simd.boolx32.bitmask(std.simd.u8x32.load(codes, w * LANES) == want) } }
+}
+
+pub fn drop_code(mut mask: [u32], codes: [u8], code: u8) {
+    let want = std.simd.u8x32.splat(code)
+    for w in 0..mask.len { if mask[w] != 0 { mask[w] = mask[w] & ~std.simd.boolx32.bitmask(std.simd.u8x32.load(codes, w * LANES) == want) } }
+}
+
+pub fn keep_codes(mut mask: [u32], codes: [u8], good: [bool; 256]) {
+    let (wanted, last): (u64, u8) = (0, 0)
+    for i in 0u64..256 { if good[i] { wanted += 1; last = i.to_u8() } }
+    if wanted == 1 { keep_code(mut mask, codes, last); return }
+    if wanted <= 8 {
+        let any = Vec.filled<u32>(mask.len, 0u32)
+        for i in 0u64..256 {
+            if !good[i] { continue }
+            let want = std.simd.u8x32.splat(i.to_u8())
+            for w in 0..mask.len { any[w] = any[w] | std.simd.boolx32.bitmask(std.simd.u8x32.load(codes, w * LANES) == want) }
+        }
+        for w in 0..mask.len { mask[w] = mask[w] & any[w] }
+        return
+    }
+    for w in 0..mask.len {
+        if mask[w] == 0 { continue }
+        let bits: u32 = 0
+        for i in 0u64..LANES { if good[codes[w * LANES + i].to_u64()] { bits = bits | (1u32 << i.to_u32()) } }
+        mask[w] = mask[w] & bits
+    }
+}
+
+pub fn wide_at(data: [u8], width: u64, i: u64) -> u64 {
+    let at = i * width
+    match width {
+        1 => data[at].to_u64()
+        2 => data[at].to_u64() | (data[at + 1].to_u64() << 8)
+        4 => data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+        _ => {
+            let n: u64 = 0
+            for k in 0u64..8 { n = n | (data[at + k].to_u64() << (8 * k).to_u32()) }
+            n
+        }
+    }
+}
+
+priv fn halves(low: u32, high: u32) -> u32 { low | (high << 16) }
+
+pub fn keep_between(mut mask: [u32], data: [u8], width: u64, low: u64, high: u64) {
+    let most = match width { 1 => 0xffu64, 2 => 0xffff, 4 => 0xffff_ffff, _ => std.u64.MAX }
+    if low > high || low > most { for w in 0..mask.len { mask[w] = 0 }; return }
+    let top = std.num.min(high, most)
+    if width == 1 {
+        let (a, b) = (std.simd.u8x32.splat(low.to_u8()), std.simd.u8x32.splat(top.to_u8()))
+        for w in 0..mask.len {
+            if mask[w] == 0 { continue }
+            let x = std.simd.u8x32.load(data, w * LANES)
+            mask[w] = mask[w] & std.simd.boolx32.bitmask((x >= a) & (x <= b))
+        }
+        return
+    }
+    if width == 2 {
+        let (a, b) = (std.simd.u16x16.splat(low.to_u16()), std.simd.u16x16.splat(top.to_u16()))
+        for w in 0..mask.len {
+            if mask[w] == 0 { continue }
+            let (x, y) = (std.simd.u16x16.load(data, w * 64), std.simd.u16x16.load(data, w * 64 + 32))
+            mask[w] = mask[w] & halves(std.simd.boolx16.bitmask((x >= a) & (x <= b)), std.simd.boolx16.bitmask((y >= a) & (y <= b)))
+        }
+        return
+    }
+    for w in 0..mask.len {
+        if mask[w] == 0 { continue }
+        let bits: u32 = 0
+        for i in 0u64..LANES { let v = wide_at(data, width, w * LANES + i); if v >= low && v <= top { bits = bits | (1u32 << i.to_u32()) } }
+        mask[w] = mask[w] & bits
+    }
+}
+
+pub fn count_codes(mask: [u32], codes: [u8], used: u64) -> [u64; 256] {
+    let out: [u64; 256] = [0; 256]
+    if used <= FEW_CODES {
+        for c in 0..used {
+            let want = std.simd.u8x32.splat(c.to_u8())
+            let n: u64 = 0
+            for w in 0..mask.len { n += (mask[w] & std.simd.boolx32.bitmask(std.simd.u8x32.load(codes, w * LANES) == want)).popcount().to_u64() }
+            out[c] = n
+        }
+        return out
+    }
+    let odd: [u64; 256] = [0; 256]
+    for w in 0..mask.len {
+        let left = mask[w]
+        if left == std.u32.MAX {
+            let block = std.simd.u8x32.to_array(std.simd.u8x32.load(codes, w * LANES))
+            for i in 0u64..16 { out[block[i * 2]] += 1; odd[block[i * 2 + 1]] += 1 }
+            continue
+        }
+        while left != 0 {
+            let i = left.trailing_zeros().to_u64()
+            out[codes[w * LANES + i].to_u64()] += 1
+            left = left & (left - 1)
+        }
+    }
+    for c in 0u64..256 { out[c] += odd[c] }
+    out
+}
+
+@derive(Copy)
+pub struct Totals { pub numbers: u64, pub sum: u64, pub low: u64, pub high: u64 }
+
+
+pub fn joined_codes(first: [u8], second: [u8], size: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(first.len, 0u8)
+    if size <= 16 {
+        let table: [u8; 32] = [0; 32]
+        for i in 0u64..32 { table[i] = std.num.min(i % 16 * size, 255).to_u8() }
+        let steps = std.simd.u8x32.from_array(table)
+        let most = std.simd.u8x32.splat(15)
+        let at: u64 = 0
+        let small = true
+        while at < first.len {
+            let b = std.simd.u8x32.load(second, at)
+            if std.simd.boolx32.any(b > most) { small = false; break }
+            std.simd.u8x32.store(std.simd.u8x32.wrapping_add(std.simd.u8x32.load(first, at), std.simd.u8x32.swizzle(steps, b)), mut out, at)
+            at += LANES
+        }
+        if small { return out }
+    }
+    for i in 0..first.len { out[i] = (first[i].to_u64() + second[i].to_u64() * size).to_u8() }
+    out
+}
+
+pub struct TotalsBy { pub rows: Vec<u64>, pub all: Vec<Totals> }
+
+@overflow(wrap)
+pub fn totals_by(mask: [u32], codes: [u8], used: u64, data: [u8], width: u64, gaps: bool) -> TotalsBy {
+    let (rows, numbers, sum): ([u64; 256], [u64; 256], [u64; 256]) = ([0; 256], [0; 256], [0; 256])
+    let (low, high): ([u64; 256], [u64; 256]) = ([std.u64.MAX; 256], [0; 256])
+    for w in 0..mask.len {
+        let left = mask[w]
+        while left != 0 {
+            let i = w * LANES + left.trailing_zeros().to_u64()
+            left = left & (left - 1)
+            let c = codes[i]
+            let v = if width == 2 { data[i * 2].to_u64() | (data[i * 2 + 1].to_u64() << 8) } else { wide_at(data, width, i) }
+            rows[c] += 1
+            if gaps && v == 0 { continue }
+            numbers[c] += 1
+            sum[c] += v
+            if v < low[c] { low[c] = v }
+            if v > high[c] { high[c] = v }
+        }
+    }
+    TotalsBy { rows: [rows[k] for k in 0..used], all: [Totals { numbers: numbers[k], sum: sum[k], low: low[k], high: high[k] } for k in 0..used] }
+}
+
+@overflow(wrap)
+pub fn add_scaled(mut at: [u32], mask: [u32], data: [u8], width: u64, base: u64, step: u64) {
+    let (b, s) = (base.to_u32(), step.to_u32())
+    if width == 1 { for i in 0..at.len { at[i] += (data[i].to_u32() + b) * s }; return }
+    if width == 2 { for i in 0..at.len { at[i] += ((data[i * 2].to_u32() | (data[i * 2 + 1].to_u32() << 8)) + b) * s }; return }
+    for m in 0..mask.len {
+        let left = mask[m]
+        while left != 0 {
+            let i = m * LANES + left.trailing_zeros().to_u64()
+            left = left & (left - 1)
+            at[i] += ((wide_at(data, width, i) + base) * step & 0xffff_ffff).to_u32()
+        }
+    }
+}

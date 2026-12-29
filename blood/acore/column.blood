@@ -1,0 +1,264 @@
+namespace acore
+
+pub const SEGMENT_ROWS: u64 = 32_768
+pub const SEGMENT_MOST: u64 = 65_536
+pub const SEGMENT_LEAST: u64 = 1_024
+pub const MAX_COLUMNS: u64 = 32
+pub const MAX_CODES: u64 = 255
+pub const MAX_VALUE_BYTES: u64 = 256
+pub const SEGMENT_HEAD: u64 = 32
+pub const MAX_SEGMENT_HEADER: u64 = 4_194_304
+pub const MAX_SEGMENT_DATA: u64 = 33_554_432
+priv const SEGMENT_MAGIC: u64 = 0x31_4C_4F_43_52_56_45_44
+priv const SEGMENT_FORM: u64 = 1
+
+@overflow(wrap)
+priv fn mixed(state: simd<u32, 8>, block: simd<u32, 8>) -> simd<u32, 8> { std.simd.u32x8.rotate_left((state ^ block) * std.simd.u32x8.splat(0x9E37_79B1u32), 15) }
+
+@overflow(wrap)
+pub fn checksum(bytes: [u8], seed: u64 = 0) -> u64 {
+    let (a, at): (u64, u64) = (0x9E37_79B9_7F4A_7C15 ^ bytes.len ^ seed, 0)
+    if bytes.len >= 128 {
+        let (p, q) = (std.simd.u32x8.splat(0x85EB_CA77u32), std.simd.u32x8.splat(0xC2B2_AE3Du32))
+        let (r, s) = (std.simd.u32x8.splat(0x27D4_EB2Fu32), std.simd.u32x8.splat(0x1656_67B1u32))
+        while at + 128 <= bytes.len {
+            p = mixed(p, std.simd.u32x8.load(bytes, at))
+            q = mixed(q, std.simd.u32x8.load(bytes, at + 32))
+            r = mixed(r, std.simd.u32x8.load(bytes, at + 64))
+            s = mixed(s, std.simd.u32x8.load(bytes, at + 96))
+            at += 128
+        }
+        for lanes in [std.simd.u32x8.to_array(p), std.simd.u32x8.to_array(q), std.simd.u32x8.to_array(r), std.simd.u32x8.to_array(s)] {
+            for x in lanes { a = (a ^ x.to_u64()) * 0xBF58_476D_1CE4_E5B9; a = a ^ (a >> 29) }
+        }
+    }
+    while at + 8 <= bytes.len { a = (a ^ wide_at(bytes[at..at + 8], 8, 0)) * 0xBF58_476D_1CE4_E5B9; a = a ^ (a >> 29); at += 8 }
+    while at < bytes.len { a = (a ^ bytes[at].to_u64()) * 0xBF58_476D_1CE4_E5B9; a = a ^ (a >> 29); at += 1 }
+    let z = a * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 32)
+}
+
+@derive(Copy, std.Eq)
+pub struct ColumnPlace { pub at: u64, pub len: u64, pub sum: u64 }
+
+pub struct WholeColumn { pub low: i64, pub high: i64, pub width: u64, pub gaps: bool, pub numbers: u64, pub sum: Option<i64>, pub place: ColumnPlace }
+
+pub struct CodeColumn { pub values: Vec<Vec<u8>>, pub counts: Vec<u64>, pub place: ColumnPlace }
+
+pub struct TextColumn { pub templates: CodeColumn, pub slots: Vec<WholeColumn> }
+
+pub enum Column { Lost, Codes(CodeColumn), Whole(WholeColumn), Text(TextColumn) }
+
+pub struct NamedColumn { pub name: Vec<u8>, pub column: Column }
+
+@derive(Copy)
+pub struct SegmentBatch { pub id: i64, pub received_at: Millis, pub rows: u64 }
+
+pub struct SegmentOrigin { pub service: str, pub environment: str, pub version: str }
+
+pub struct Segment {
+    pub after: i64,
+    pub batches: Vec<SegmentBatch>,
+    pub last_mark: u64,
+    pub rows: u64,
+    pub levels: CodeColumn,
+    pub origins: Option<CodeColumn>,
+    pub columns: Vec<NamedColumn>,
+    pub more_columns: bool,
+    pub text: Option<TextColumn>,
+}
+
+pub fn Segment.last(s: Segment) -> i64 { if s.batches.is_empty() { s.after } else { s.batches[s.batches.len() - 1].id } }
+
+pub fn CodeColumn.present(c: CodeColumn, rows: u64) -> u64 {
+    let n: u64 = 0
+    for x in c.counts { n += x }
+    std.num.min(n, rows)
+}
+
+priv fn put_long(mut out: Vec<u8>, n: u64) { for k in 0u64..8 { out.push(((n >> (8 * k).to_u32()) & 0xff).to_u8()) } }
+
+priv fn put_signed(mut out: Vec<u8>, n: i64) { put(mut out, if n >= 0 { n.to_u64() << 1 } else { ((-(n + 1)).to_u64() << 1) | 1 }) }
+
+priv fn put_some(mut out: Vec<u8>, bytes: [u8]) { put(mut out, bytes.len); for b in bytes { out.push(b) } }
+
+priv fn put_place(mut out: Vec<u8>, p: ColumnPlace) { put(mut out, p.at); put(mut out, p.len); put_long(mut out, p.sum) }
+
+priv fn put_codes(mut out: Vec<u8>, c: CodeColumn) {
+    put(mut out, c.values.len())
+    for i in 0..c.values.len() { put_some(mut out, c.values[i]); put(mut out, c.counts[i]) }
+    put_place(mut out, c.place)
+}
+
+priv fn put_whole(mut out: Vec<u8>, c: WholeColumn) {
+    put_signed(mut out, c.low)
+    put_signed(mut out, c.high)
+    put(mut out, c.width)
+    put(mut out, if c.gaps { 1 } else { 0 })
+    put(mut out, c.numbers)
+    if c.sum is .Some(n) { put(mut out, 1); put_signed(mut out, n) } else { put(mut out, 0) }
+    put_place(mut out, c.place)
+}
+
+priv fn put_text(mut out: Vec<u8>, t: TextColumn) {
+    put_codes(mut out, t.templates)
+    put(mut out, t.slots.len())
+    for x in t.slots { put_whole(mut out, x) }
+}
+
+pub fn Segment.head(s: Segment, data: Vec<u8>) -> Vec<u8> {
+    let head: Vec<u8> = []
+    put(mut head, SEGMENT_FORM)
+    put_signed(mut head, s.after)
+    put(mut head, s.batches.len())
+    let (id, at) = (s.after, 0i64)
+    for b in s.batches {
+        put(mut head, (b.id - id).to_u64())
+        put_signed(mut head, b.received_at.ms.to_i64() - at)
+        put(mut head, b.rows)
+        id = b.id
+        at = b.received_at.ms.to_i64()
+    }
+    put_long(mut head, s.last_mark)
+    put_codes(mut head, s.levels)
+    if s.origins is .Some(c) { put(mut head, 1); put_codes(mut head, c) } else { put(mut head, 0) }
+    put(mut head, if s.more_columns { 1 } else { 0 })
+    put(mut head, s.columns.len())
+    for c in s.columns {
+        put_some(mut head, c.name)
+        match c.column {
+            .Lost => put(mut head, 0)
+            .Codes(x) => { put(mut head, 1); put_codes(mut head, x) }
+            .Whole(x) => { put(mut head, 2); put_whole(mut head, x) }
+            .Text(x) => { put(mut head, 3); put_text(mut head, x) }
+        }
+    }
+    if s.text is .Some(t) {
+        put(mut head, 1)
+        put_text(mut head, t)
+    } else { put(mut head, 0) }
+    let out = Vec.with_capacity<u8>(SEGMENT_HEAD + head.len())
+    put_long(mut out, SEGMENT_MAGIC)
+    put_long(mut out, head.len())
+    put_long(mut out, data.len())
+    put_long(mut out, checksum(head) ^ (data.len() << 1))
+    out.append_copy(head)
+    out
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SegmentSize { pub header: u64, pub data: u64, priv sum: u64 }
+
+pub fn segment_size(head: [u8]) -> Option<SegmentSize> {
+    if head.len < SEGMENT_HEAD || wide_at(head, 8, 0) != SEGMENT_MAGIC { return .None }
+    let s = SegmentSize { header: wide_at(head, 8, 1), data: wide_at(head, 8, 2), sum: wide_at(head, 8, 3) }
+    if s.header > MAX_SEGMENT_HEADER || s.data > MAX_SEGMENT_DATA { .None } else { .Some(s) }
+}
+
+priv fn take_long(from: [u8], mut at: u64) -> Option<u64> {
+    if from.len - at < 8 { return .None }
+    let n = wide_at(from[at..at + 8], 8, 0)
+    at += 8
+    .Some(n)
+}
+
+priv fn take_signed(from: [u8], mut at: u64) -> Option<i64> {
+    let n = take(from, mut at)?
+    .Some(if n & 1 == 0 { (n >> 1).to_i64() } else { -(n >> 1).to_i64() - 1 })
+}
+
+priv fn take_some(from: [u8], mut at: u64) -> Option<Vec<u8>> {
+    let len = take(from, mut at)?
+    if len > from.len - at { return .None }
+    at += len
+    .Some(std.slice.to_vec(from[at - len..at]))
+}
+
+priv fn take_place(from: [u8], mut at: u64, size: SegmentSize) -> Option<ColumnPlace> {
+    let p = ColumnPlace { at: take(from, mut at)?, len: take(from, mut at)?, sum: take_long(from, mut at)? }
+    if p.at > size.data || p.len > size.data - p.at { .None } else { .Some(p) }
+}
+
+priv fn take_codes(from: [u8], mut at: u64, size: SegmentSize, rows: u64) -> Option<CodeColumn> {
+    let n = take(from, mut at)?
+    if n > MAX_CODES { return .None }
+    let c = CodeColumn { values: [], counts: [], place: ColumnPlace { at: 0, len: 0, sum: 0 } }
+    let all: u64 = 0
+    for _ in 0..n {
+        c.values.push(take_some(from, mut at)?)
+        let count = take(from, mut at)?
+        if count > rows - all { return .None }
+        all += count
+        c.counts.push(count)
+    }
+    c.place = take_place(from, mut at, size)?
+    if c.place.len != 0 && c.place.len != words_for(rows) * LANES { return .None }
+    if c.place.len == 0 && !(n == 0 || (n == 1 && all == rows)) { return .None }
+    .Some(c)
+}
+
+priv fn take_whole(from: [u8], mut at: u64, size: SegmentSize, rows: u64, slot: bool = false) -> Option<WholeColumn> {
+    let (low, high) = (take_signed(from, mut at)?, take_signed(from, mut at)?)
+    let (width, gaps, numbers) = (take(from, mut at)?, take(from, mut at)? == 1, take(from, mut at)?)
+    let sum: Option<i64> = if take(from, mut at)? == 1 { .Some(take_signed(from, mut at)?) } else { .None }
+    let place = take_place(from, mut at, size)?
+    if low > high || numbers > rows || !(width == 1 || width == 2 || width == 4 || width == 8) || (place.len != words_for(rows) * LANES * width && !(slot && place.len == 0 && low == high)) { return .None }
+    .Some(WholeColumn { low, high, width, gaps, numbers, sum, place })
+}
+
+priv fn take_text(from: [u8], mut at: u64, size: SegmentSize, rows: u64) -> Option<TextColumn> {
+    let t = TextColumn { templates: take_codes(from, mut at, size, rows)?, slots: [] }
+    let used = take(from, mut at)?
+    if used > TEMPLATE_SLOTS { return .None }
+    for _ in 0..used { t.slots.push(take_whole(from, mut at, size, rows, true)?) }
+    for v in t.templates.values { let marks: u64 = 0; for b in v { if b == SLOT { marks += 1 } }; if marks > used { return .None } }
+    .Some(t)
+}
+
+pub fn read_segment(size: SegmentSize, head: [u8]) -> Option<Segment> {
+    if head.len != size.header || checksum(head) ^ (size.data << 1) != size.sum { return .None }
+    let at: u64 = 0
+    if take(head, mut at)? != SEGMENT_FORM { return .None }
+    let after = take_signed(head, mut at)?
+    let n = take(head, mut at)?
+    if n == 0 || n > SEGMENT_MOST { return .None }
+    let batches: Vec<SegmentBatch> = []
+    let (id, ms, rows) = (after, 0i64, 0u64)
+    for _ in 0..n {
+        let step = take(head, mut at)?
+        if step == 0 || step > std.i64.MAX.to_u64() / 2 { return .None }
+        id = id.checked_add(step.to_i64()) ?? { return .None }
+        ms = ms.checked_add(take_signed(head, mut at)?) ?? { return .None }
+        let own = take(head, mut at)?
+        if ms < 0 || own > SEGMENT_MOST - rows { return .None }
+        rows += own
+        batches.push(SegmentBatch { id, received_at: Millis { ms: ms.to_u64() }, rows: own })
+    }
+    let last_mark = take_long(head, mut at)?
+    let levels = take_codes(head, mut at, size, rows)?
+    let origins: Option<CodeColumn> = if take(head, mut at)? == 1 { .Some(take_codes(head, mut at, size, rows)?) } else { .None }
+    let more_columns = take(head, mut at)? == 1
+    let many = take(head, mut at)?
+    if many > MAX_COLUMNS { return .None }
+    let columns: Vec<NamedColumn> = []
+    for _ in 0..many {
+        let name = take_some(head, mut at)?
+        let column: Column = match take(head, mut at)? { 0 => .Lost, 1 => .Codes(take_codes(head, mut at, size, rows)?), 2 => .Whole(take_whole(head, mut at, size, rows)?), 3 => .Text(take_text(head, mut at, size, rows)?), _ => return .None }
+        columns.push(NamedColumn { name, column })
+    }
+    let text: Option<TextColumn> = if take(head, mut at)? == 1 { .Some(take_text(head, mut at, size, rows)?) } else { .None }
+    if at != head.len { return .None }
+    .Some(Segment { after, batches, last_mark, rows, levels, origins, columns, more_columns, text })
+}
+
+pub fn origin_value(service: str, environment: str, version: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in [service.clone(), environment.clone(), version.clone()] { put_some(mut out, std.bytes.of_str(part)) }
+    out
+}
+
+pub fn read_origin(value: [u8]) -> Option<SegmentOrigin> {
+    let at: u64 = 0
+    let o = SegmentOrigin { service: take_name(value, mut at)?, environment: take_name(value, mut at)?, version: take_name(value, mut at)? }
+    if at == value.len { .Some(o) } else { .None }
+}

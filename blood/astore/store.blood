@@ -210,7 +210,8 @@ priv fn take_partition(mut store: SqliteStore, day: acore.Day) -> Partition need
 priv fn close_partition(move part: Option<Partition>) needs { std.sys.Fs } {
     match move part {
         .Some(p) => {
-            let Partition { db, .. } = move p
+            let Partition { db, path, .. } = move p
+            let _ = try settle(mut db, path)
             bsqlite.Database.close(move db)
         }
         .None => ()

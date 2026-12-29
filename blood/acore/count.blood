@@ -1,0 +1,258 @@
+namespace acore
+
+pub const MAX_COUNT_GROUPS: u64 = 500
+pub const MAX_COUNT_BYTES: u64 = 256
+pub const MAX_COUNT_NAMES: u64 = 4
+pub const GROUPS_COUNTED: u64 = 65_536
+priv const GROUP_BYTES: u64 = 4_194_304
+
+pub struct Sum { priv numbers: u64 = 0, priv whole: Option<i64> = .Some(0), priv real: f64 = 0.0, priv least: Option<Number> = .None, priv most: Option<Number> = .None }
+
+priv fn Sum.add(mut s: Sum, n: Number) {
+    s.numbers += 1
+    s.whole = if s.whole is .Some(a) && n.whole is .Some(b) { try { .Some(a.checked_add(b)?) } catch { _ => .None } } else { .None }
+    s.real += n.real
+    if !(s.least is .Some(l) && !n.is_below(l)) { s.least = .Some(n) }
+    if !(s.most is .Some(m) && !m.is_below(n)) { s.most = .Some(n) }
+}
+
+pub fn Sum.add_times(mut s: Sum, n: Number, times: u64) {
+    if times == 0 { return }
+    let part = Sum { numbers: times, whole: .None, real: n.real * times.to_f64(), least: .Some(n), most: .Some(n) }
+    if n.whole is .Some(w) { part.whole = try { .Some(w.checked_mul(times.to_i64())?) } catch { _ => .None } }
+    s.join(part)
+}
+
+pub fn Sum.of_column(numbers: u64, sum: Option<i64>, low: i64, high: i64) -> Sum {
+    Sum { numbers, whole: sum, real: (sum ?? 0).to_f64(), least: .Some(Number.of_whole(low)), most: .Some(Number.of_whole(high)) }
+}
+
+pub fn Sum.join(mut s: Sum, other: Sum) {
+    if other.numbers == 0 { return }
+    s.numbers += other.numbers
+    s.whole = if s.whole is .Some(a) && other.whole is .Some(b) { try { .Some(a.checked_add(b)?) } catch { _ => .None } } else { .None }
+    s.real += other.real
+    if other.least is .Some(n) && !(s.least is .Some(l) && !n.is_below(l)) { s.least = .Some(n) }
+    if other.most is .Some(n) && !(s.most is .Some(m) && !m.is_below(n)) { s.most = .Some(n) }
+}
+
+pub fn Sum.numbers(s: Sum) -> u64 { s.numbers }
+
+pub fn Sum.total(s: Sum) -> Number { if s.whole is .Some(w) { Number.of_whole(w) } else { Number { whole: .None, real: s.real } } }
+
+pub fn Sum.least(s: Sum) -> Option<Number> { s.least }
+
+pub fn Sum.most(s: Sum) -> Option<Number> { s.most }
+
+pub fn Sum.average(s: Sum) -> Option<f64> { if s.numbers == 0 { .None } else { .Some(s.total().real / s.numbers.to_f64()) } }
+
+@derive(Copy)
+priv struct CountRow { priv from: u64, priv to: u64, priv long: bool, priv number: Option<Number> }
+
+pub struct CountRows { priv marks: std.bytes.Bytes, priv rows: Vec<CountRow>, priv from: u64, priv long: bool }
+
+pub fn CountRows.new() -> CountRows { CountRows { marks: std.bytes.Bytes.new(), rows: [], from: 0, long: false } }
+
+pub fn CountRows.clear(mut r: CountRows) {
+    r.marks.clear()
+    r.rows.clear()
+    r.from = 0
+    r.long = false
+}
+
+pub fn CountRows.len(r: CountRows) -> u64 { r.rows.len() }
+
+pub fn CountRows.none(mut r: CountRows) { r.marks.push_byte(0) }
+
+pub fn CountRows.text(mut r: CountRows, value: [u8]) {
+    if value.len > MAX_COUNT_BYTES { r.long = true; return }
+    r.marks.push_byte(if value.len == MAX_COUNT_BYTES { 2 } else { 1 })
+    r.marks.push_byte((value.len & 0xff).to_u8())
+    r.marks.push_bytes(value)
+}
+
+pub fn CountRows.name(mut r: CountRows, value: str) {
+    if value.len() > MAX_COUNT_BYTES { r.long = true; return }
+    r.marks.push_byte(if value.len() == MAX_COUNT_BYTES { 2 } else { 1 })
+    r.marks.push_byte((value.len() & 0xff).to_u8())
+    r.marks.push_str(value)
+}
+
+pub fn CountRows.finish(mut r: CountRows, number: Option<Number>) {
+    r.rows.push(CountRow { from: r.from, to: r.marks.len(), long: r.long, number })
+    r.from = r.marks.len()
+    r.long = false
+}
+
+pub struct CountGroup { pub values: Vec<Option<str>>, pub count: u64, pub sum: Sum }
+
+@derive(Copy)
+priv struct Marked { priv from: u64, priv to: u64, priv count: u64 }
+
+pub struct LogCount {
+    priv seed: u64,
+    priv marks: std.bytes.Bytes,
+    priv all: Vec<Marked>,
+    priv sums: Vec<Sum>,
+    priv table: Vec<u32>,
+    priv last: u64,
+    priv total: u64,
+    priv other: u64,
+    priv wide: Vec<NumberGroups>,
+}
+
+pub fn LogCount.new(seed: u64 = 0) -> LogCount { LogCount { seed, marks: std.bytes.Bytes.new(), all: [], sums: [], table: Vec.filled<u32>(64, 0u32), last: 0, total: 0, other: 0, wide: [] } }
+
+priv fn LogCount.mark(t: LogCount, i: u64) -> [u8] from { t } { t.marks.view_range(t.all[i].from, t.all[i].to) }
+
+priv fn LogCount.grow(mut t: LogCount) {
+    let table = Vec.filled<u32>(t.table.len() * 2, 0u32)
+    for i in 0..t.all.len() {
+        let at = checksum(t.mark(i), t.seed) % table.len()
+        while table[at] != 0 { at = (at + 1) % table.len() }
+        table[at] = (i + 1).to_u32()
+    }
+    t.table = move table
+}
+
+priv fn LogCount.place(mut t: LogCount, mark: [u8]) -> Option<u64> {
+    if t.last < t.all.len() && t.mark(t.last).eq(mark) { return .Some(t.last) }
+    let at = checksum(mark, t.seed) % t.table.len()
+    while t.table[at] != 0 {
+        let i = t.table[at].to_u64() - 1
+        if t.mark(i).eq(mark) { t.last = i; return .Some(i) }
+        at = (at + 1) % t.table.len()
+    }
+    if t.all.len() >= GROUPS_COUNTED || t.marks.len() + mark.len > GROUP_BYTES { return .None }
+    t.all.push(Marked { from: t.marks.len(), to: t.marks.len() + mark.len, count: 0 })
+    t.marks.push_bytes(mark)
+    t.table[at] = t.all.len().to_u32()
+    t.last = t.all.len() - 1
+    if t.all.len() * 2 > t.table.len() { t.grow() }
+    .Some(t.last)
+}
+
+priv fn LogCount.sum_at(mut t: LogCount, i: u64, sum: Sum) {
+    if sum.numbers == 0 { return }
+    while t.sums.len() <= i { t.sums.push(Sum {}) }
+    t.sums[i].join(sum)
+}
+
+pub fn LogCount.add(mut t: LogCount, rows: CountRows) {
+    for r in rows.rows {
+        t.total += 1
+        if r.long { t.other += 1; continue }
+        let .Some(i) = t.place(rows.marks.view_range(r.from, r.to)) else { t.other += 1; continue }
+        t.all[i].count += 1
+        if r.number is .Some(n) { while t.sums.len() <= i { t.sums.push(Sum {}) }; t.sums[i].add(n) }
+    }
+}
+
+pub fn LogCount.add_groups(mut t: LogCount, rows: CountRows, counts: Vec<u64>, sums: Vec<Sum>) {
+    for i in 0..rows.rows.len() {
+        let r = rows.rows[i]
+        t.total += counts[i]
+        let at: Option<u64> = if r.long { .None } else { t.place(rows.marks.view_range(r.from, r.to)) }
+        if at is .Some(k) { t.all[k].count += counts[i]; t.sum_at(k, sums[i]) } else { t.other += counts[i] }
+    }
+}
+
+pub fn LogCount.add_times(mut t: LogCount, rows: CountRows, times: u64) {
+    for r in rows.rows {
+        t.total += times
+        let at: Option<u64> = if r.long { .None } else { t.place(rows.marks.view_range(r.from, r.to)) }
+        if at is .Some(i) { t.all[i].count += times } else { t.other += times }
+    }
+}
+
+priv const WIDE_CELLS: u64 = 2_097_152
+
+pub fn LogCount.add_wide(mut t: LogCount, g: NumberGroups) {
+    for n in g.counts { t.total += n }
+    for k in 0..t.wide.len() { if t.wide[k].joins(g) { return } }
+    let held: u64 = 0
+    for w in t.wide { held += w.counts.len() }
+    if held + g.counts.len() <= WIDE_CELLS && !t.has_key(g) { t.wide.push(g.clone()); return }
+    let mark = std.bytes.Bytes.new()
+    for i in 0..g.counts.len() {
+        if g.counts[i] == 0 { continue }
+        mark.clear()
+        g.put_mark(i, mut mark)
+        if t.place(mark.view_of()) is .Some(k) { t.all[k].count += g.counts[i] } else { t.other += g.counts[i] }
+    }
+}
+
+priv fn LogCount.has_key(t: LogCount, g: NumberGroups) -> bool {
+    for w in t.wide { if w.is_like(g) { return true } }
+    false
+}
+
+pub fn LogCount.total(t: LogCount) -> u64 { t.total }
+
+pub fn LogCount.other(t: LogCount) -> u64 { t.other }
+
+priv fn values_of(mark: [u8]) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    let at: u64 = 0
+    while at < mark.len {
+        if mark[at] == 0 { out.push(.None); at += 1; continue }
+        let len = if mark[at] == 2 { MAX_COUNT_BYTES } else { mark[at + 1].to_u64() }
+        out.push(.Some(std.text.from_utf8_lossy(mark[at + 2..at + 2 + len])))
+        at += 2 + len
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Best { priv count: u64, priv wide: Option<u64>, priv at: u64 }
+
+priv fn LogCount.mark_of(t: LogCount, b: Best) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if b.wide is .Some(k) { t.wide[k].put_mark(b.at, mut out) } else { out.push_bytes(t.mark(b.at)) }
+    out
+}
+
+priv fn LogCount.offer(t: LogCount, mut best: Vec<Best>, b: Best) {
+    let full = best.len() == MAX_COUNT_GROUPS
+    if full && b.count < best[best.len() - 1].count { return }
+    let own: Option<std.bytes.Bytes> = .None
+    let (from, to) = (0u64, best.len())
+    while from < to {
+        let mid = (from + to) / 2
+        let before = best[mid].count > b.count
+        if best[mid].count == b.count {
+            if own.is_none() { own = .Some(t.mark_of(b)) }
+            before = own is .Some(m) && std.bytes.cmp(t.mark_of(best[mid]).view_of(), m.view_of()) is .Less
+        }
+        if before { from = mid + 1 } else { to = mid }
+    }
+    if from == MAX_COUNT_GROUPS { return }
+    if full { best.truncate(MAX_COUNT_GROUPS - 1) }
+    best.insert(from, b) ?? ()
+}
+
+priv fn LogCount.fold(mut t: LogCount) {
+    if t.wide.is_empty() { return }
+    let (key, numbers) = (std.bytes.Bytes.new(), Vec.new<u64>())
+    for i in 0..t.all.len() {
+        let mark = std.slice.to_vec(t.mark(i))
+        if mark.is_empty() || mark[0] == 0 || !split_text(mark[2..], mut key, mut numbers) || numbers.is_empty() { continue }
+        for k in 0..t.wide.len() { if t.wide[k].adds(key.view_of(), numbers, t.all[i].count) { t.all[i].count = 0; break } }
+    }
+}
+
+pub fn LogCount.kinds(t: LogCount) -> u64 {
+    let n: u64 = 0
+    for m in t.all { if m.count > 0 { n += 1 } }
+    for w in t.wide { n += w.kinds() }
+    n
+}
+
+pub fn LogCount.into_groups(move t: LogCount) -> (Vec<CountGroup>, u64) {
+    t.fold()
+    let best: Vec<Best> = []
+    for i in 0..t.all.len() { if t.all[i].count > 0 { t.offer(mut best, Best { count: t.all[i].count, wide: .None, at: i }) } }
+    for k in 0..t.wide.len() { for i in 0..t.wide[k].counts.len() { if t.wide[k].counts[i] > 0 { t.offer(mut best, Best { count: t.wide[k].counts[i], wide: .Some(k), at: i }) } } }
+    let out = [CountGroup { values: values_of(t.mark_of(b).view_of()), count: b.count, sum: if b.wide.is_none() && b.at < t.sums.len() { t.sums[b.at].clone() } else { Sum {} } } for b in best]
+    (out, t.kinds())
+}

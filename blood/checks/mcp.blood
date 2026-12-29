@@ -2,7 +2,7 @@
 namespace checks
 
 priv const META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
-priv const TOOLS: [str; 15] = ["list_errors", "list_error_groups", "get_error_group", "list_services", "get_service", "search_logs", "list_log_patterns", "search_traces", "get_trace", "list_metrics", "get_metric", "get_profiles", "list_deploys", "uptime_status", "list_incidents"]
+priv const TOOLS: [str; 16] = ["list_errors", "list_error_groups", "get_error_group", "list_services", "get_service", "search_logs", "list_log_patterns", "count_logs", "search_traces", "get_trace", "list_metrics", "get_metric", "get_profiles", "list_deploys", "uptime_status", "list_incidents"]
 const T1: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 priv const T2: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 priv const GOOD: str = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{$META}}"
@@ -132,6 +132,8 @@ priv fn answers(program: str, folder: str) needs { http.Client, std.sys.Process,
         ("search_logs", "{\"limit\":200,\"service\":\"shop\"}", "logs --limit 200 --service shop"),
         ("search_logs", "{\"severity\":\"warn\",\"contains\":\"s\"}", "logs --severity warn --contains s"),
         ("search_logs", "{\"trace_id\":\"${std.text.ascii_upper_str(T1)}\"}", "logs --trace $T1"),
+        ("search_logs", "{\"where\":[\"order>=42\",\"order<43\"],\"service\":\"pay\"}", "logs --where order>=42 --where order<43 --service pay --limit 20"),
+        ("count_logs", "{\"by\":\"service,severity\",\"sum\":\"order\",\"where\":\"order=42\",\"since\":\"2026-12-25T00:00\"}", "count --by service,severity --sum order --where order=42 --since 2026-12-25T00:00 --limit 20"),
         ("search_traces", "{}", "spans"),
         ("search_traces", "{\"slower_than_ms\":650}", "spans --slower-than-ms 650"),
         ("search_traces", "{\"errors_only\":true}", "spans --errors yes"),
@@ -174,6 +176,7 @@ priv fn wrong_arguments(program: str, folder: str) needs { http.Client, std.sys.
         ("search_logs", "{\"limit\":2.5}", "limit"), ("search_logs", "{\"limit\":-1}", "limit"), ("search_logs", "{\"limit\":1000000000000000000000000000000}", "limit"),
         ("search_logs", "{\"service\":null}", "string"), ("search_logs", "{\"severity\":\"loud\"}", "severity"), ("search_logs", "{\"day\":\"yesterday\"}", "day"),
         ("search_logs", "{\"--data-dir\":\"/\"}", "--data-dir"), ("search_logs", "{\"data_dir\":\"/\"}", "data_dir"), ("search_logs", "{\"limit\":1,\"limit\":2}", "twice"), ("search_logs", "[1]", "object"),
+        ("count_logs", "{\"by\":\"a,a\"}", "twice"), ("count_logs", "{\"where\":[1]}", "text"), ("count_logs", "{\"where\":\"a>b\"}", "number"), ("count_logs", "{\"limit\":201}", "limit"),
         ("search_traces", "{\"errors_only\":\"yes\"}", "boolean"), ("search_traces", "{\"severity\":\"warn\"}", "severity"), ("get_trace", "{}", "trace_id"),
         ("get_trace", "{\"trace_id\":\"12\"}", "trace_id"), ("get_metric", "{}", "name"), ("list_metrics", "{\"severity\":\"warn\"}", "severity"), ("uptime_status", "{\"limit\":1}", "limit"),
     ] {

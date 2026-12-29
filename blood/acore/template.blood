@@ -1,0 +1,121 @@
+namespace acore
+
+pub const TEMPLATE_SLOTS: u64 = 8
+pub const TEMPLATE_BYTES: u64 = 1_024
+priv const SLOT: u8 = 0xff
+priv const LONGEST_NUMBER: u64 = 18
+
+pub fn split_text(text: [u8], mut key: std.bytes.Bytes, mut numbers: Vec<u64>) -> bool {
+    key.clear()
+    numbers.clear()
+    if text.len > TEMPLATE_BYTES { return false }
+    let i: u64 = 0
+    while i < text.len {
+        if text[i] == SLOT { return false }
+        if !is_digit(text[i]) { key.push_byte(text[i]); i += 1; continue }
+        let (from, n) = (i, 0u64)
+        while i < text.len && is_digit(text[i]) { if i - from < LONGEST_NUMBER { n = n * 10 + (text[i] - '0').to_u64() }; i += 1 }
+        if i - from <= LONGEST_NUMBER && (text[from] != '0' || i - from == 1) && numbers.len() < TEMPLATE_SLOTS { key.push_byte(SLOT); numbers.push(n) } else { key.push_bytes(text[from..i]) }
+    }
+    true
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Fits { Equals, Begins, Ends, Holds }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SlotTest { pub slot: u64, priv fits: Fits, priv value: u64, priv power: u64, priv least: u64 }
+
+pub enum TextWays { Never, Always, Some(Vec<Vec<SlotTest>>) }
+
+priv fn digits_from(needle: [u8], at: u64) -> u64 {
+    let i = at
+    while i < needle.len && is_digit(needle[i]) { i += 1 }
+    i
+}
+
+priv fn slot_test(slot: u64, fits: Fits, digits: [u8]) -> Option<SlotTest> {
+    if digits.len > LONGEST_NUMBER { return .None }
+    if digits.len > 1 && digits[0] == '0' && (fits == .Equals || fits == .Begins) { return .None }
+    let (value, power): (u64, u64) = (0, 1)
+    for d in digits { value = value * 10 + (d - '0').to_u64(); power = power * 10 }
+    let how = if fits == .Begins && value == 0 { Fits.Equals } else { fits }
+    .Some(SlotTest { slot, fits: how, value, power, least: if digits.len == 1 { 0 } else { power / 10 } })
+}
+
+pub fn SlotTest.holds(t: SlotTest, n: u64) -> bool {
+    match t.fits {
+        .Equals => n == t.value
+        .Begins => {
+            let left = n
+            while left > t.value { left = left / 10 }
+            left == t.value
+        }
+        .Ends => n % t.power == t.value && n >= t.least
+        .Holds => {
+            let left = n
+            loop {
+                if left % t.power == t.value && left >= t.least { return true }
+                if left < 10 { return false }
+                left = left / 10
+            }
+        }
+    }
+}
+
+pub fn SlotTest.ranges(t: SlotTest, most: u64) -> Option<Vec<(u64, u64)>> {
+    if t.fits == .Equals { return .Some([(t.value, t.value)]) }
+    if t.fits != .Begins { return .None }
+    let out: Vec<(u64, u64)> = []
+    let (low, size): (u64, u64) = (t.value, 1)
+    while low <= most {
+        out.push((low, low + size - 1))
+        if low > std.u64.MAX / 20 { break }
+        low = low * 10
+        size = size * 10
+    }
+    .Some(out)
+}
+
+pub fn ways_in(key: [u8], needle: [u8]) -> TextWays {
+    if needle.len == 0 { return .Always }
+    let out: Vec<Vec<SlotTest>> = []
+    let slot: u64 = 0
+    for start in 0..key.len {
+        let (p, q, at) = (start, 0u64, slot)
+        let tests: Vec<SlotTest> = []
+        let good = true
+        if key[start] == SLOT {
+            slot += 1
+            q = digits_from(needle, 0)
+            if q == 0 { continue }
+            if slot_test(at, if q == needle.len { .Holds } else { .Ends }, needle[0..q]) is .Some(t) { tests.push(t) } else { continue }
+            p += 1
+            at += 1
+        }
+        while q < needle.len {
+            if p == key.len { good = false; break }
+            if key[p] == SLOT {
+                let end = digits_from(needle, q)
+                if end == q { good = false; break }
+                if slot_test(at, if end == needle.len { .Begins } else { .Equals }, needle[q..end]) is .Some(t) { tests.push(t) } else { good = false; break }
+                at += 1
+                q = end
+            } else {
+                if key[p] != needle[q] { good = false; break }
+                q += 1
+            }
+            p += 1
+        }
+        if !good { continue }
+        if tests.is_empty() { return .Always }
+        out.push(tests)
+    }
+    if out.is_empty() { .Never } else { .Some(out) }
+}
+
+pub fn equal_in(key: [u8], wanted: [u8], numbers: Vec<u64>) -> TextWays {
+    if !key.eq(wanted) { return .Never }
+    if numbers.is_empty() { return .Always }
+    .Some([[SlotTest { slot: k, fits: .Equals, value: numbers[k], power: 1, least: 0 } for k in 0..numbers.len()]])
+}

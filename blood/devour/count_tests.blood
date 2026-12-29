@@ -1,0 +1,163 @@
+namespace devour
+
+priv const COUNT_ASK: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"count_logs\",\"arguments\":{\"by\":\"n\",\"since\":\"1970-01-01T00:00\"},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+
+test "D26 M6 R10: a count that is cut at any batch is exact from the time that it names" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-count")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let sent: Vec<(u64, u64)> = []
+        for i in 0u64..12 {
+            let (at, many) = ((2 + i / 6) * 86_400_000 + i * 1_000, 1 + i % 4)
+            let records = std.text.join(["{\"attributes\":[{\"key\":\"n\",\"value\":{\"intValue\":\"$n\"}}]}" for n in 0..many], ",")
+            let b: [acore.Batch; 1] = [acore.Batch { received_at: acore.Millis { ms: at }, signal: .Logs, encoding: .Json, body: std.bytes.of_str("{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[$records]}]}]}") }]
+            store.write(mut b)?
+            sent.push((at, many))
+        }
+        let (cuts, whole, last) = (0u64, 0u64, 0u64)
+        for ms in 0u64..40 {
+            provide { std.sys.Clock.Test } {
+                std.sys.Clock.Test.reset()
+                std.sys.Clock.Test.advance(std.time.millis(10 * 86_400_000))
+                std.sys.Clock.Test.set_step(std.time.millis(1))
+                let o = ReadOptions { data_dir: tmp.path().clone(), since: .Some(acore.Millis { ms: 0 }), until: .Some((10 * 86_400_000 + ms) * 1_000_000) }
+                let found = count_logs(o, CountAsked { by: ["n"] })?
+                let since = found.since ?? acore.Millis { ms: 0 }
+                let (want, first) = (0u64, 0u64)
+                for (at, many) in sent { if at >= since.ms { want += many; first += 1 } }
+                assert found.total == want && found.damaged == 0 && found.total >= last
+                if want > 0 { assert found.groups[0].count == first && found.groups[0].values == [.Some("0")] }
+                last = found.total
+                if found.stopped { cuts += 1 } else { whole += 1; assert first == 12 && since.ms == 0 }
+            }
+        }
+        assert cuts >= 12 && whole > 5
+        for (ms, early) in [(0u64, true), (60_000u64, false)] {
+            let m = Mcp.new(tmp.path(), ms)
+            let .Some(a) = m.answer(std.bytes.of_str(COUNT_ASK)) else { assert false; return }
+            let text = a.into_str_lossy()
+            assert text.contains("\"isError\":false") && text.contains("\\\"stopped_early\\\":true") == early && text.contains("\\\"total\\\":${if early { 0u64 } else { 30 }},")
+        }
+    }
+}
+
+test "D26 S12 R6: counting from notes gives what reading the logs gives, and a missing note is noticed" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-noted")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let r = std.rand.seeded(seed)
+        let (gaps, asked, cut) = (seed % 3 == 0, 0u64, 0u64)
+        for i in 0u64..30 {
+            let (note, groups) = (acore.NoteMaker.new(), Vec.new<str>())
+            for _ in 0..1 + r.below(3) {
+                let service = ["shop", "pay", ""][r.below(3)].clone()
+                let place = ["live", ""][r.below(2)].clone()
+                let version = ["1", "2"][r.below(2)].clone()
+                note.from(service, place, version)
+                let records: Vec<str> = []
+                for n in 0..r.below(9) { let level = r.below(26); note.log(level); records.push("{\"severityNumber\":$level,\"attributes\":[{\"key\":\"n\",\"value\":{\"intValue\":\"$n\"}}]}") }
+                groups.push("{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"$service\"}},{\"key\":\"env\",\"value\":{\"stringValue\":\"$place\"}},{\"key\":\"service.version\",\"value\":{\"stringValue\":\"$version\"}}]},\"scopeLogs\":[{\"logRecords\":[${std.text.join(records, ",")}]}]}")
+            }
+            let b: [acore.Batch; 1] = [acore.Batch {
+                received_at: acore.Millis { ms: (2 + i / 10) * 86_400_000 + i * 1_000 }, signal: .Logs, encoding: .Json,
+                body: std.bytes.of_str("{\"resourceLogs\":[${std.text.join(groups, ",")}]}"), note: if gaps && i == 17 { .None } else { .Some(note.done()) },
+            }]
+            store.write(mut b)?
+        }
+        for _ in 0..60 {
+            let o = ReadOptions { data_dir: tmp.path().clone() }
+            let (from, to) = (r.below(32), r.below(32))
+            if r.below(2) == 0 { o.since = .Some(acore.Millis { ms: (2 + from / 10) * 86_400_000 + from * 1_000 }); cut += 1 }
+            if r.below(2) == 0 { o.until_at = .Some(acore.Millis { ms: (2 + to / 10) * 86_400_000 + to * 1_000 }) }
+            if r.below(4) == 0 { o.day = .Some(acore.Day { n: 2 + r.below(3).to_u32() }) }
+            if r.below(3) == 0 { o.filter.service = .Some(["shop", ""][r.below(2)].clone()) }
+            if r.below(3) == 0 { o.filter.environment = .Some(["live", ""][r.below(2)].clone()) }
+            o.filter.severity = [0u64, 0, 1, 9, 21][r.below(5)]
+            let by: Vec<str> = []
+            for n in ["severity", "version", "service", "environment"] { if r.below(3) == 0 { by.push(n.clone()) } }
+            let whole = o.clone()
+            whole.filter.conditions = [acore.Condition.parse("n>=0")?]
+            assert is_noted(o, CountAsked { by: by.clone() }) && !is_noted(whole, CountAsked { by: by.clone() })
+            let (fast, slow) = (count_logs(o, CountAsked { by: by.clone() })?, count_logs(whole, CountAsked { by: by.clone() })?)
+            assert fast.total == slow.total && fast.other == slow.other && fast.groups.len() == slow.groups.len()
+            for i in 0..fast.groups.len() { assert fast.groups[i].values == slow.groups[i].values && fast.groups[i].count == slow.groups[i].count }
+            if fast.total > 0 { asked += 1 }
+        }
+        assert asked > 10 && cut > 10
+        let noted = count_notes(ReadOptions { data_dir: tmp.path().clone() }, [])?
+        assert noted.is_none() == gaps
+    }
+}
+
+priv fn made_logs(mut r: std.rand.Rng, rows: u64) -> str {
+    let records: Vec<str> = []
+    for _ in 0..rows {
+        records.push("{\"severityNumber\":${r.below(25)},\"body\":{\"stringValue\":\"${["paid", "took"][r.below(2)]} ${r.below(400)} ms\"},\"attributes\":[{\"key\":\"n\",\"value\":{\"intValue\":\"${r.below(900)}\"}},{\"key\":\"way\",\"value\":{\"stringValue\":\"w${r.below(4)}\"}},{\"key\":\"id\",\"value\":{\"stringValue\":\"i${r.below(5_000)}\"}},{\"key\":\"host\",\"value\":{\"stringValue\":\"10.0.${r.below(3)}.${r.below(250)}\"}}]}")
+    }
+    "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"${["shop", "pay"][r.below(2)]}\"}}]},\"scopeLogs\":[{\"logRecords\":[${std.text.join(records, ",")}]}]}]}"
+}
+
+priv fn same_answers(mut r: std.rand.Rng, mut open: OpenDays, dir: str, rounds: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { astore.StoreError, acore.BadCondition } {
+    let found = 0u64
+    let now = wall_now().ms
+    for _ in 0..rounds {
+        let o = ReadOptions { data_dir: dir.clone() }
+        if r.below(2) == 0 { o.since = .Some(acore.Millis { ms: now - r.below(4_000) }) }
+        if r.below(2) == 0 { o.until_at = .Some(acore.Millis { ms: now - r.below(4_000) }) }
+        if r.below(3) == 0 { o.filter.service = .Some("shop") }
+        if r.below(3) == 0 { o.filter.contains = .Some(["paid", "took 1", "7 ms", "none"][r.below(4)].clone()) }
+        o.filter.severity = [0u64, 0, 9][r.below(3)]
+        for _ in 0..r.below(3) { o.filter.conditions.push(acore.Condition.parse(["n>=300", "n<700", "way=w1", "way!=w2", "id=i7", "host=10.0.1.7", "host!=10.0.2.9", "id!=i40"][r.below(8)])?) }
+        let asked = CountAsked { by: [n.clone() for n in ["way", "severity,way", "service", "", "host", "n", "id"][r.below(7)].split(",") if n != ""], sum: if r.below(2) == 0 { .Some("n") } else { .None } }
+        let slow = o.clone()
+        slow.filter.trace_id = .Some("")
+        let (x, y) = (count_with(mut open, o, asked)?, count_logs(slow, asked)?)
+        assert x.total == y.total && x.other == y.other && x.damaged == y.damaged && x.groups.len() == y.groups.len() && x.kinds == y.kinds
+        for i in 0..x.groups.len() { assert x.groups[i].values == y.groups[i].values && x.groups[i].count == y.groups[i].count && x.groups[i].sum.total().whole() == y.groups[i].sum.total().whole() }
+        if x.total > 0 { found += 1 }
+    }
+    found
+}
+
+test "S14 S15 D26 R5 R6: columns change no count, whatever happens to their file" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-columns")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let r = std.rand.seeded(seed)
+        let (sealer, found, sealed) = (Sealer.new(), 0u64, 0u64)
+        let open = OpenDays.new(true)
+        defer open.release()
+        let day = acore.day_of(wall_now())
+        let path = std.path.join(tmp.path(), astore.columns_file_name(day))
+        for turn in 0u64..14 {
+            for i in 0..1 + r.below(3) {
+                let kind = r.below(12)
+                let b: [acore.Batch; 1] = [acore.Batch {
+                    received_at: acore.Millis { ms: wall_now().ms - 4_000 + turn * 250 + i }, signal: if kind == 0 { .Traces } else { .Logs }, encoding: .Json,
+                    body: if kind == 0 { std.bytes.of_str("{}") } else if kind == 1 { std.bytes.of_str("{\"resourceLogs\":[{") } else { std.bytes.of_str(made_logs(mut r, 1 + r.below(900))) },
+                }]
+                store.write(mut b)?
+            }
+            for _ in 0..r.below(4) { let _ = sealer.round(tmp.path(), std.sys.Clock.now() + (if r.below(4) == 0 { 1 } else { 5_000_000_000 }))? }
+            let size = if (try std.sys.Fs.stat(path)) is .Ok(x) { x.len } else { 0 }
+            if size > 0 {
+                sealed += 1
+                match r.below(6) {
+                    0 => { let all = std.sys.Fs.read(path)?; all[r.below(all.len())] = r.below(256).to_u8(); std.sys.Fs.write(path, all)?; sealer = Sealer.new() }
+                    1 => { let all = std.sys.Fs.read(path)?; all.truncate(r.below(all.len())); std.sys.Fs.write(path, all)?; sealer = Sealer.new() }
+                    2 => sealer = Sealer.new()
+                    3 => { std.sys.Fs.remove(path)?; sealer = Sealer.new() }
+                    _ => ()
+                }
+            }
+            found += same_answers(mut r, mut open, tmp.path(), 12)?
+        }
+        assert found > 40 && sealed > 2
+    }
+}

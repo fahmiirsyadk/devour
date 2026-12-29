@@ -1022,7 +1022,7 @@ priv fn load_list(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock }
         t.waiting = false
         return
     }
-    if t.view != .Metrics { o.filter.attribute = t.attribute.clone() }
+    if t.view != .Metrics && t.attribute is .Some((key, value)) { o.filter.conditions = [acore.Condition.equals(key, value)] }
     if t.view == .Metrics {
         o.limit = METRICS_MAX
         let found = find_series(o, HISTORY)?

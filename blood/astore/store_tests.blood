@@ -625,3 +625,35 @@ test "D17: going through a day reads each note and each filter once" {
         }
     }
 }
+
+test "S18: a day that is closed is whole in its own file, also while somebody has it open" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-whole")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (dir, apart) = (std.path.join(tmp.path(), "data"), std.path.join(tmp.path(), "apart"))
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(apart)?
+        let first = {
+            let store = SqliteStore.open(dir)?
+            defer SqliteStore.close(move store)
+            for i in 0u64..20 { put(mut store, [item(1, b"first")])? }
+            let reader = Reader.open(dir, acore.Day { n: 1 })?
+            defer reader.close()
+            assert reader.newest_id()? == 20
+            put(mut store, [item(2, b"next")])?
+            std.sys.Fs.read(part_path(dir, 1))?
+        }
+        std.sys.Fs.write(part_path(apart, 1), first)?
+        assert bodies(apart, 1)?.len() == 20
+        let second = Reader.open(dir, acore.Day { n: 2 })?
+        defer second.close()
+        assert second.newest_id()? == 1
+        {
+            let store = SqliteStore.open(dir)?
+            defer SqliteStore.close(move store)
+            put(mut store, [item(2, b"more")])?
+        }
+        std.sys.Fs.write(part_path(apart, 2), std.sys.Fs.read(part_path(dir, 2))?)?
+        assert bodies(apart, 2)?.len() == 2
+    }
+}

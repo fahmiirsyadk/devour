@@ -1,0 +1,85 @@
+namespace devour
+
+priv struct EventsAsked { priv after: str = "", priv wait_ms: u64 = 5_000 }
+
+priv enum EventsAnswer { Now(http.Response), Later }
+
+priv fn events_asked(query: str) -> EventsAsked fails { BadOption } {
+    let pairs = try { http.parse_query_pairs(query)? } catch { _ => fail BadOption { message: "damaged parameters" } }
+    let (after, wait_ms): (Option<str>, Option<u64>) = (.None, .None)
+    for (key, value) in pairs {
+        match key {
+            "after" => {
+                if after.is_some() { fail BadOption { message: "after is given twice" } }
+                after = .Some(value.clone())
+            }
+            "wait_ms" => {
+                if wait_ms.is_some() { fail BadOption { message: "wait_ms is given twice" } }
+                let n = try { std.num.parse_u64(value)? } catch { _ => fail BadOption { message: "wait_ms must be 0..=${acore.MAX_WAIT_MS}" } }
+                if n > acore.MAX_WAIT_MS { fail BadOption { message: "wait_ms $n is outside 0..=${acore.MAX_WAIT_MS}" } }
+                wait_ms = .Some(n)
+            }
+            _ => fail BadOption { message: "unknown parameter $key" }
+        }
+    }
+    EventsAsked { after: after ?? "", wait_ms: wait_ms ?? 5_000 }
+}
+
+priv fn look(data_dir: str, cache: TraceCache) -> acore.Newest fails { astore.StoreError } {
+    let (token, days) = newest_state(data_dir, cache)?
+    acore.Newest { token, days }
+}
+
+priv fn events_text(changed: bool, newest: acore.Newest) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"changed\":$changed,")
+    push_state_fields(mut out, newest.token, newest.days)
+    out
+}
+
+priv fn begin_events(id: u64, req: http.Request, data_dir: str, cache: TraceCache, waits: view std.sync.Mutex<acore.Waits>) -> EventsAnswer needs { std.sys.Clock } {
+    let asked = try { events_asked(std.text.from_utf8_lossy(req.query()))? } catch { e => return .Now(refused(400, e.message)) }
+    let newest = try { look(data_dir, cache)? } catch { e => return .Now(refused(500, e.message())) }
+    let wait_ms = if req.method() is .Head { 0 } else { asked.wait_ms }
+    let changed = newest.token != asked.after
+    let body = events_text(changed, newest)
+    let now = std.sys.Clock.now()
+    let begun = waits.with { mut w => w.begin(id, asked.after, wait_ms, newest, now) }
+    match begun {
+        .Answer => .Now(json(200, move body))
+        .Full => .Now(refused(503, "too many requests wait already").with_header("retry-after", "1"))
+        .Waits => .Later
+    }
+}
+
+priv fn go_on_waiting(id: u64, data_dir: str, cache: TraceCache, waits: view std.sync.Mutex<acore.Waits>, ending: bool, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let due = waits.with { mut w => w.should_look(now) }
+    if due {
+        let seen: Option<acore.Newest> = try { .Some(look(data_dir, cache)?) } catch { _ => .None }
+        waits.with { mut w => w.saw(seen, now) }
+    }
+    let step = waits.with { mut w => w.step(id, now, ending) }
+    match step {
+        .Wait => .Wait
+        .Lost => .Abort
+        .Changed | .Unchanged => {
+            let newest = waits.with { mut w => w.newest() }
+            out.push_bytes(events_text(step == .Changed, newest))
+            .Done
+        }
+    }
+}
+
+priv layer Stopping(stop: std.sync.WaitFlag): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction { if stop.is_set() { .Stop } else { .Continue } }
+}
+
+priv layer StoppingOnSignal(signals: view std.sys.SignalWatcher, stop: std.sync.WaitFlag): http.Ticker needs { std.sys.Signals } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if stop.is_set() { return .Stop }
+        let quiet = try { std.sys.Signals.try_recv(signals)?.is_none() } catch { _ => false }
+        if !quiet { stop.notify_all() }
+        .Continue
+    }
+}

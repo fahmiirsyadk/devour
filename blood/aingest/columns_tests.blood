@@ -1,0 +1,105 @@
+namespace aingest
+
+priv fn data_of(bytes: [u8], places: Vec<acore.ColumnPlace>, from: u64) -> acore.ColumnData {
+    let d = acore.ColumnData { places: places.clone(), bytes: [] }
+    for p in places { let b = std.bytes.Bytes.new(); b.push_bytes(bytes[from + p.at..from + p.at + p.len]); d.bytes.push(move b) }
+    d
+}
+
+priv fn plan_of(f: Filter, by: Vec<str>, sum: Option<str>) -> acore.CountPlan {
+    acore.CountPlan { conditions: f.conditions.clone(), contains: if f.contains is .Some(t) { .Some(std.bytes.of_str(t)) } else { .None }, severity: f.severity, service: f.service.clone(), environment: f.environment.clone(), by: by.clone(), sum: sum.clone() }
+}
+
+priv fn real_of(n: Option<acore.Number>) -> f64 { if n is .Some(x) { x.real() } else { -1.5 } }
+
+priv fn busy_logs(mut r: std.rand.Rng, rows: u64) -> str {
+    let records: Vec<str> = []
+    let many = r.below(2) == 0
+    for _ in 0..rows {
+        let all: Vec<str> = []
+        if r.below(9) > 0 { all.push("{\"key\":\"size\",\"value\":{\"intValue\":\"${if many { r.below(90_000).to_i64() - 300 } else { r.below(40).to_i64() }}\"}}") }
+        if r.below(9) > 0 { all.push("{\"key\":\"status\",\"value\":{\"intValue\":\"${[200u64, 200, 301, 404, 500][r.below(5)]}\"}}") }
+        if r.below(9) > 0 { all.push("{\"key\":\"way\",\"value\":{\"stringValue\":\"${["GET", "PUT", "true", "100"][r.below(4)]}\"}}") }
+        if r.below(9) > 0 { all.push("{\"key\":\"path\",\"value\":{\"stringValue\":\"${["/p/${r.below(900)}", "/p/0${r.below(40)}", "/q/${r.below(9)}/${r.below(300)}", "/home", ""][r.below(5)]}\"}}") }
+        if r.below(9) > 0 { all.push("{\"key\":\"host\",\"value\":{\"stringValue\":\"10.0.${r.below(4)}.${r.below(250)}\"}}") }
+        let body = ["GET /p/${r.below(3_000)} in ${r.below(90)} ms", "slow bank ${r.below(5)}", "paid", "x${r.below(70_000)}y${r.below(3)}"][r.below(4)].clone()
+        records.push("{\"severityNumber\":${r.below(25)},\"body\":{\"stringValue\":\"$body\"},\"attributes\":[${std.text.join(all, ",")}]}")
+    }
+    "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"${["shop", "pay"][r.below(2)]}\"}}]},\"scopeLogs\":[{\"logRecords\":[${std.text.join(records, ",")}]}]}]}"
+}
+
+test "S14 S16 R6: counting from a segment gives what counting the batches gives" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (known, unknown, found) = (0u64, 0u64, 0u64)
+    for round in 0u64..8 {
+        let maker = acore.SegmentMaker.new(3)
+        let bodies: Vec<Vec<u8>> = []
+        for i in 0..1 + r.below(5) {
+            let wire = to_protobuf(.Logs, std.bytes.of_str(if round % 2 == 0 { random_logs(mut r) } else { busy_logs(mut r, 60 + r.below(700)) }))?.into_vec()
+            let rows = add_to_segment(wire, mut maker)?
+            maker.end_batch(4 + i.to_i64() * 2, acore.Millis { ms: 1_000 + i }, rows, 77)
+            bodies.push(move wire)
+        }
+        let bytes = maker.finish()
+        let size = acore.segment_size(bytes) ?? { assert false; return }
+        assert acore.SEGMENT_HEAD + size.header + size.data == bytes.len()
+        let .Some(s) = acore.read_segment(size, bytes[acore.SEGMENT_HEAD..acore.SEGMENT_HEAD + size.header]) else { assert false; return }
+        assert s.after == 3 && s.last_mark == 77 && s.batches.len() == bodies.len()
+        for _ in 0..160 {
+            let f = random_filter(mut r)?
+            f.trace_id = .None
+            if r.below(3) == 0 { f.contains = .Some(["/p/1", "GET", "ms", "7", "p/12 in", "x1", "y", "slow bank 3", "aid", "0"][r.below(10)].clone()) }
+            if r.below(4) == 0 { f.conditions = [acore.Condition.parse(["size>=100", "size<41.5", "size!=7", "size=12", "size>89000", "size<=-1", "way=100", "way>=50", "none=1", "none!=1"][r.below(10)])?] }
+            if r.below(3) == 0 { f.conditions.push(acore.Condition.parse(["path=/p/${r.below(900)}", "path!=/p/7", "path=/p/07", "path=/home", "path!=", "path=", "path=/q/3/${r.below(300)}", "host=10.0.1.${r.below(250)}", "host!=10.0.2.9", "host=10.0.1", "path>5", "path=\u{fe}"][r.below(12)])?) }
+            let by: Vec<str> = []
+            for name in ["status", "severity", "way", "service", "environment", "none"] { if by.len() < 4 && r.below(5) == 0 { by.push(name.clone()) } }
+            if r.below(4) == 0 { by = [["path", "host", "path", "size"][r.below(4)].clone()] }
+            let sum: Option<str> = if r.below(2) == 0 { .Some(["size", "status", "none"][r.below(3)].clone()) } else { .None }
+            let (a, b) = (r.below(bodies.len() + 1), r.below(bodies.len() + 1))
+            if r.below(2) == 0 { a = 0; b = bodies.len() }
+            let (from, to) = (0u64, 0u64)
+            for i in 0..bodies.len() { if i < a { from += s.batches[i].rows }; if i < b { to += s.batches[i].rows } }
+            let .Work(w) = s.prepare(plan_of(f, by, sum), from, to) else { unknown += 1; continue }
+            let d = data_of(bytes, w.places(), acore.SEGMENT_HEAD + size.header)
+            assert d.is_sound()
+            let (got, want, scan) = (acore.LogCount.new(), acore.LogCount.new(), LogScan.new(f, by, sum))
+            let list = acore.GroupList.new()
+            assert w.add_to(d, mut list)
+            list.join(mut got)
+            for i in a..std.num.max(a, b) { scan.count(.Protobuf, bodies[i], mut want)? }
+            assert got.total() == want.total() && got.other() == want.other()
+            if want.total() > 0 { found += 1 }
+            let ((x, kinds), (y, kinds_y)) = (got.into_groups(), want.into_groups())
+            assert x.len() == y.len() && kinds == kinds_y
+            for i in 0..x.len() {
+                assert x[i].values == y[i].values && x[i].count == y[i].count && x[i].sum.numbers() == y[i].sum.numbers()
+                assert x[i].sum.total().whole() == y[i].sum.total().whole() && (x[i].sum.total().real() - y[i].sum.total().real()).abs() < 0.001
+                assert real_of(x[i].sum.least()) == real_of(y[i].sum.least()) && real_of(x[i].sum.most()) == real_of(y[i].sum.most())
+            }
+            known += 1
+        }
+    }
+    assert known > 300 && unknown > 20 && found > 100
+}
+
+test "S14 R7: the check sees a segment that lacks one value" {
+    let (seen, r) = (0u64, std.rand.seeded(5))
+    for _ in 0u64..40 {
+        let wire = to_protobuf(.Logs, std.bytes.of_str(busy_logs(mut r, 80)))?.into_vec()
+        let maker = acore.SegmentMaker.new(0)
+        let rows = add_to_segment(wire, mut maker)?
+        maker.log(9, acore.origin_value("shop", "", ""))
+        maker.text(b"paid")
+        maker.end_batch(1, acore.Millis { ms: 1 }, rows + 1, 1)
+        let bytes = maker.finish()
+        let size = acore.segment_size(bytes) ?? { assert false; return }
+        let .Some(s) = acore.read_segment(size, bytes[acore.SEGMENT_HEAD..acore.SEGMENT_HEAD + size.header]) else { assert false; return }
+        let .Work(w) = s.prepare(plan_of(Filter {}, ["status"], .None), 0, s.rows) else { continue }
+        let (got, want, list, scan) = (acore.LogCount.new(), acore.LogCount.new(), acore.GroupList.new(), LogScan.new(Filter {}, ["status"], .None))
+        assert w.add_to(data_of(bytes, w.places(), acore.SEGMENT_HEAD + size.header), mut list)
+        list.join(mut got)
+        scan.count(.Protobuf, wire, mut want)?
+        if got.total() != want.total() { seen += 1 }
+    }
+    assert seen > 30
+}

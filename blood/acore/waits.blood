@@ -1,0 +1,53 @@
+namespace acore
+
+pub const WAIT_LOOK_NS: u64 = 100_000_000
+pub const MAX_WAIT_MS: u64 = 15_000
+
+pub struct Newest { pub token: str, pub days: Vec<Day> }
+
+priv struct Waiting { priv id: u64, priv after: str, priv until_ns: u64 }
+
+pub struct Waits { priv all: Vec<Waiting>, priv room: u64, priv seen: Newest, priv looked_ns: u64, priv stale: bool }
+
+pub enum WaitBegun { Answer, Waits, Full }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WaitStep { Changed, Unchanged, Wait, Lost }
+
+pub fn Waits.new(room: u64) -> Waits { Waits { all: [], room, seen: Newest { token: "", days: [] }, looked_ns: 0, stale: true } }
+
+pub fn Waits.begin(mut w: Waits, id: u64, after: str, wait_ms: u64, move seen: Newest, now_ns: u64) -> WaitBegun {
+    let changed = seen.token != after
+    w.saw(.Some(move seen), now_ns)
+    if changed || wait_ms == 0 { return .Answer }
+    if w.all.len() >= w.room { return .Full }
+    w.all.push(Waiting { id, after: after.clone(), until_ns: now_ns + std.num.min(wait_ms, MAX_WAIT_MS) * 1_000_000 })
+    .Waits
+}
+
+pub fn Waits.should_look(w: Waits, now_ns: u64) -> bool { !w.all.is_empty() && now_ns.saturating_sub(w.looked_ns) >= WAIT_LOOK_NS }
+
+pub fn Waits.saw(mut w: Waits, move seen: Option<Newest>, now_ns: u64) {
+    w.looked_ns = now_ns
+    w.stale = seen.is_none()
+    if move seen is .Some(s) { w.seen = move s }
+}
+
+pub fn Waits.step(mut w: Waits, id: u64, now_ns: u64, ending: bool) -> WaitStep {
+    for i in 0..w.all.len() {
+        if w.all[i].id != id { continue }
+        let step: WaitStep = if w.seen.token != w.all[i].after { .Changed }
+            else if !ending && now_ns < w.all[i].until_ns { .Wait }
+            else if w.stale { .Lost }
+            else { .Unchanged }
+        if step != .Wait { w.forget(id) }
+        return step
+    }
+    .Lost
+}
+
+pub fn Waits.forget(mut w: Waits, id: u64) { w.all.retain({ x => x.id != id }) }
+
+pub fn Waits.newest(w: Waits) -> Newest { w.seen.clone() }
+
+pub fn Waits.len(w: Waits) -> u64 { w.all.len() }

@@ -18,6 +18,7 @@ pub fn SqliteStore.expired(store: SqliteStore, today: acore.Day, retention_days:
 pub fn SqliteStore.sweep(store: SqliteStore, today: acore.Day) needs { std.sys.Fs } fails { StoreError } {
     try {
         for e in std.sys.Fs.list(store.dir)? {
+            if parse_columns_file_name(e.name) is .Some(day) && day.n < today.n && is_gone(store.dir, day) { let _ = remove_if_there(std.path.join(store.dir, e.name))? }
             let name = std.text.strip_suffix(e.name, "-shm") ?? { continue }
             let .Some(day) = parse_partition_file_name(name) else { continue }
             if day.n < today.n && is_gone(store.dir, day) { let _ = remove_if_there(std.path.join(store.dir, e.name))? }
@@ -31,6 +32,7 @@ pub fn SqliteStore.delete_day(store: SqliteStore, day: acore.Day) needs { std.sy
     if store.part is .Some(p) && p.day == day { return }
     try {
         let path = std.path.join(store.dir, partition_file_name(day))
+        let _ = remove_if_there(std.path.join(store.dir, columns_file_name(day)))?
         let any = false
         for end in BESIDE { if remove_if_there("$path$end")? { any = true } }
         // A log that outlives its database could be read into a new one with the

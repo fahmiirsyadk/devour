@@ -12,7 +12,7 @@ OPTIONS:
   --api-key-hash <hex>   require Authorization: Bearer <key> (SHA-256 hex from `devour key`)
   --cors-origin <origin> allow one exact http(s):// origin for custom frontends (requires --api-key-hash)
 
-Endpoints: GET /api/{services,service,deploys,errors,patterns,lens,story,logs,spans,series,profiles,uptime,status,state,events}
+Endpoints: GET /api/{services,service,deploys,errors,patterns,count,lens,story,logs,spans,series,profiles,uptime,status,state,events}
 
 It can be used while `devour serve` runs. It listens on 127.0.0.1 only and has no login:
 whoever can use this computer can read everything. From another computer, use SSH or a
@@ -47,8 +47,17 @@ priv enum ApiApp {
     Mcp(McpHttpConfig),
 }
 
-/// The answers. Uses a bounded in-memory trace filter cache for single-trace lookups.
-priv layer Api(app: ApiApp, cache: TraceCache): http.App needs { std.sys.Fs, std.sys.Clock } {
+priv struct WorkerState { priv waits: std.sync.Mutex<acore.Waits>, priv open: std.sync.Mutex<OpenDays> }
+
+priv fn WorkerState.new(room: u64) -> WorkerState { WorkerState { waits: std.sync.Mutex.new<acore.Waits>(acore.Waits.new(room)), open: std.sync.Mutex.new<OpenDays>(OpenDays.new(true)) } }
+
+priv fn WorkerState.release(move w: WorkerState) needs { std.sys.Fs } {
+    let WorkerState { waits, open } = move w
+    let _ = std.sync.Mutex.into_inner(move waits)
+    std.sync.Mutex.into_inner(move open).release()
+}
+
+priv layer Api(app: ApiApp, cache: TraceCache, own: WorkerState, stop: std.sync.WaitFlag): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         match app {
             .Web(config) => {
@@ -58,12 +67,29 @@ priv layer Api(app: ApiApp, cache: TraceCache): http.App needs { std.sys.Fs, std
             .Mcp(_) => b.add(.Post, "/mcp", 0)?
         }
     }
-    fn handle(mut req: http.Request) -> http.Response {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         match app {
-            .Web(config) => guarded(req, config, cache)
-            .Mcp(config) => handle_mcp_http(req, config)
+            .Mcp(config) => .Reply(handle_mcp_http(req, config))
+            .Web(config) => {
+                let answer = if refusal_of(req, config) is .Some(no) { no.clone() }
+                    else if req.param(0) == .Some("events") {
+                        match begin_events(meta.request_id, req, config.data_dir, cache, own.waits) {
+                            .Now(r) => r
+                            .Later => return .Pull { head: head_for(req, config), flight: http.FlightId.new(meta.request_id) }
+                        }
+                    } else { own.open.with { mut d => answer_to(req, config, cache, mut d) } }
+                for (name, value) in web_headers(req, config) { answer = answer.with_header(name, value) }
+                .Reply(answer)
+            }
         }
     }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        match app {
+            .Web(config) => go_on_waiting(flight.raw(), config.data_dir, cache, own.waits, stop.is_set(), mut out)
+            .Mcp(_) => .Abort
+        }
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { own.waits.with { mut w => w.forget(meta.request_id) } }
 }
 
 priv fn bearer_matches(auth: str, expected: aingest.KeyHash) -> bool {
@@ -86,34 +112,39 @@ priv fn valid_origin(origin: str) -> bool {
     true
 }
 
-priv fn guarded(req: http.Request, config: WebConfig, cache: TraceCache) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    let origin = req.header("origin")
-    let cors_match = config.cors_origin is .Some(allowed) && origin is .Some(got) && got == allowed
-    let answer = if !is_local(req.header("host") ?? "") { refused(403, "open this API as http://localhost or http://127.0.0.1") }
-        else if http.unmatched_response(req) is .Some(other) { other.clone() }
-        else if req.route_id == 1 {
-            if !cors_match { refused(403, "origin not allowed") }
-            else {
-                http.Response.bytes(204, [])
-                    .with_header("access-control-allow-methods", "GET, HEAD, OPTIONS")
-                    .with_header("access-control-allow-headers", "Authorization")
-                    .with_header("access-control-max-age", "600")
-            }
-        } else if !cors_match && (req.header("sec-fetch-site") is .Some(from)) && from != "same-origin" && from != "none" {
-            refused(403, "not for other sites")
-        } else if config.key is .Some(expected) && !bearer_matches(req.header("authorization") ?? "", expected) {
-            refused(401, "missing or wrong api key").with_header("www-authenticate", "Bearer")
-        } else {
-            answer_to(req, config, cache)
-        }
-    let corp = if cors_match { "cross-origin" } else { "same-origin" }
-    for (name, value) in [("content-security-policy", POLICY), ("x-content-type-options", "nosniff"), ("referrer-policy", "no-referrer"), ("cross-origin-resource-policy", corp), ("cache-control", "no-store")] {
-        answer = answer.with_header(name, value)
+priv fn from_allowed_origin(req: http.Request, config: WebConfig) -> bool { config.cors_origin is .Some(allowed) && req.header("origin") is .Some(got) && got == allowed }
+
+priv fn refusal_of(req: http.Request, config: WebConfig) -> Option<http.Response> {
+    let cors_match = from_allowed_origin(req, config)
+    if !is_local(req.header("host") ?? "") { return .Some(refused(403, "open this API as http://localhost or http://127.0.0.1")) }
+    if http.unmatched_response(req) is .Some(other) { return .Some(other.clone()) }
+    if req.route_id == 1 {
+        return .Some(if !cors_match { refused(403, "origin not allowed") } else {
+            http.Response.bytes(204, [])
+                .with_header("access-control-allow-methods", "GET, HEAD, OPTIONS")
+                .with_header("access-control-allow-headers", "Authorization")
+                .with_header("access-control-max-age", "600")
+        })
     }
-    if cors_match && config.cors_origin is .Some(allowed) {
-        answer = answer.with_header("access-control-allow-origin", allowed).with_header("vary", "Origin")
+    if !cors_match && (req.header("sec-fetch-site") is .Some(from)) && from != "same-origin" && from != "none" { return .Some(refused(403, "not for other sites")) }
+    if config.key is .Some(expected) && !bearer_matches(req.header("authorization") ?? "", expected) {
+        return .Some(refused(401, "missing or wrong api key").with_header("www-authenticate", "Bearer"))
     }
-    answer
+    .None
+}
+
+priv fn web_headers(req: http.Request, config: WebConfig) -> Vec<(str, str)> {
+    let cors_match = from_allowed_origin(req, config)
+    let all: Vec<(str, str)> = [("content-security-policy", POLICY.clone()), ("x-content-type-options", "nosniff"), ("referrer-policy", "no-referrer"), ("cross-origin-resource-policy", if cors_match { "cross-origin" } else { "same-origin" }), ("cache-control", "no-store")]
+    if cors_match && config.cors_origin is .Some(allowed) { all.push(("access-control-allow-origin", allowed.clone())); all.push(("vary", "Origin")) }
+    all
+}
+
+priv fn head_for(req: http.Request, config: WebConfig) -> http.ResponseHead {
+    let head = http.ResponseHead.ok()
+    head.headers.set("content-type", "application/json") ?? ()
+    for (name, value) in web_headers(req, config) { head.headers.set(name, value) ?? () }
+    head
 }
 
 /// The names of this computer, with any port (B2).
@@ -139,9 +170,9 @@ priv fn refused(status: u16, why: str) -> http.Response {
 
 priv fn json(status: u16, move body: std.bytes.Bytes) -> http.Response { http.Response.bytes(status, body.into_vec()).with_content_type("application/json") }
 
-priv fn answer_to(req: http.Request, config: WebConfig, cache: TraceCache) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn answer_to(req: http.Request, config: WebConfig, cache: TraceCache, mut open: OpenDays) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let query = std.text.from_utf8_lossy(req.query())
-    let made = try { web_document(req.param(0) ?? "", query, config.data_dir, cache)? } catch {
+    let made = try { web_document(req.param(0) ?? "", query, config.data_dir, cache, mut open)? } catch {
         BadOption { message } => return refused(400, message)
         e => return refused(500, e.message())
     }
@@ -149,7 +180,7 @@ priv fn answer_to(req: http.Request, config: WebConfig, cache: TraceCache) -> ht
 }
 
 /// The JSON for `/api/<what>?<query>`, or `None` when there is no such thing.
-priv fn web_document(what: str, query: str, data_dir: str, trace_cache: TraceCache) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
+priv fn web_document(what: str, query: str, data_dir: str, trace_cache: TraceCache, mut open: OpenDays) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadOption, astore.StoreError } {
     match what {
         "logs" => {
             let o = web_options(query, .Logs, data_dir, true)?
@@ -160,6 +191,7 @@ priv fn web_document(what: str, query: str, data_dir: str, trace_cache: TraceCac
             if o.limit > acore.MAX_PATTERNS { fail BadOption { message: "limit ${o.limit} is outside 1..=${acore.MAX_PATTERNS}" } }
             .Some(if without_data(data_dir)? { std.bytes.Bytes.from_vec(std.bytes.of_str("{\"patterns\":[],\"total_logs\":0,\"other_count\":0,\"more\":false,\"unreadable_batches\":0}")) } else { patterns_document(o)? })
         }
+        "count" => .Some(web_count(query, data_dir, mut open)?)
         "spans" => {
             let o = web_options(query, .Spans, data_dir, true)?
             .Some(if trace_of(o.filter) is .Some(hash) {
@@ -187,7 +219,6 @@ priv fn web_document(what: str, query: str, data_dir: str, trace_cache: TraceCac
         "uptime" => { no_options(query)?; .Some(uptime_document(data_dir, true, .Some(100))?.0) }
         "status" => { no_options(query)?; .Some(status_document(data_dir)?) }
         "state" => { no_options(query)?; .Some(state_document(data_dir, trace_cache)?) }
-        "events" => .Some(events_document(query, data_dir, trace_cache)?)
         _ => .None
     }
 }
@@ -223,7 +254,7 @@ priv fn web_options(query: str, what: What, data_dir: str, allow_limit: bool) ->
         let fits = match key { "service" | "env" | "since" | "until" => true, "limit" => allow_limit, "contains" | "day" => what != .Services, "trace" | "where" => what == .Logs || what == .Spans, "severity" => what == .Logs, "errors" | "slower_than_ms" => what == .Spans, "name" | "sum_by" => what == .Metrics, _ => false }
         if !fits { fail BadOption { message: "unknown parameter $key" } }
         let option = "--${key.replace("_", "-")}"
-        for n in 0..options.len() { if n % 2 == 0 && options[n] == option { fail BadOption { message: "$key is given twice" } } }
+        for n in 0..options.len() { if n % 2 == 0 && options[n] == option && key != "where" { fail BadOption { message: "$key is given twice" } } }
         if key == "limit" { limited = true }
         options.push(option)
         options.push(value.clone())
@@ -235,6 +266,20 @@ priv fn web_options(query: str, what: What, data_dir: str, allow_limit: bool) ->
     o.until = .Some(std.sys.Clock.now() + WEB_SEARCH_NS)
     o.max_bytes = WEB_MAX_BYTES
     o
+}
+
+priv fn web_count(query: str, data_dir: str, mut open: OpenDays) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadOption, astore.StoreError } {
+    let (rest, own): (str, Vec<str>) = ("", [])
+    for part in query.split("&") {
+        if !part.starts_with("by=") && !part.starts_with("sum=") { if rest != "" { rest.push("&") }; rest.push(part); continue }
+        let pairs = try { http.parse_query_pairs(part)? } catch { _ => fail BadOption { message: "damaged parameters" } }
+        for (key, value) in pairs { own.push("--$key"); own.push(value.clone()) }
+    }
+    let asked = try { count_asked(own, mut [])? } catch { e => fail BadOption { message: e.message.replace("--", "") } }
+    let o = web_options(rest, .Logs, data_dir, true)?
+    if o.limit > acore.MAX_COUNT_GROUPS { fail BadOption { message: "limit ${o.limit} is outside 1..=${acore.MAX_COUNT_GROUPS}" } }
+    if !(std.sys.Fs.exists(data_dir) ?? true) { return count_document(Counted {}, asked, o.limit, o.max_bytes) }
+    counted_document(o, asked, mut open)?
 }
 
 /// JSON for `/api/profiles`, with the same rules as `devour profiles --json` (B4, D24).
@@ -312,42 +357,6 @@ priv fn state_document(data_dir: str, cache: TraceCache) -> std.bytes.Bytes need
     let (newest, days) = newest_state(data_dir, cache)?
     let out = std.bytes.Bytes.new()
     out.push_byte('{')
-    push_state_fields(mut out, newest, days)
-    out
-}
-
-/// Long-poll for newly stored batches (SPEC B9).
-priv fn events_document(query: str, data_dir: str, cache: TraceCache) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
-    let pairs = try { http.parse_query_pairs(query)? } catch { _ => fail BadOption { message: "damaged parameters" } }
-    let after: Option<str> = .None
-    let wait_ms: Option<u64> = .None
-    for (key, value) in pairs {
-        if key == "after" {
-            if after.is_some() { fail BadOption { message: "after is given twice" } }
-            after = .Some(value.clone())
-        } else if key == "wait_ms" {
-            if wait_ms.is_some() { fail BadOption { message: "wait_ms is given twice" } }
-            let n = try { std.num.parse_u64(value)? } catch { _ => fail BadOption { message: "wait_ms must be 0..=15000" } }
-            if n > 15_000 { fail BadOption { message: "wait_ms $n is outside 0..=15000" } }
-            wait_ms = .Some(n)
-        } else {
-            fail BadOption { message: "unknown parameter $key" }
-        }
-    }
-    let want = after ?? ""
-    let max_wait = wait_ms ?? 5_000
-    let deadline = std.sys.Clock.now() + max_wait * 1_000_000
-    let (newest, days) = newest_state(data_dir, cache)?
-    while newest == want && std.sys.Clock.now() < deadline {
-        let left_ms = deadline.saturating_sub(std.sys.Clock.now()) / 1_000_000
-        if left_ms == 0 { break }
-        std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(left_ms, 100).to_i64()))
-        let next = newest_state(data_dir, cache)?
-        newest = next.0
-        days = next.1
-    }
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"changed\":${newest != want},")
     push_state_fields(mut out, newest, days)
     out
 }
@@ -443,17 +452,26 @@ priv fn web_options_for(threads: u64, index: u64) -> http.ServeOptions {
     http.ServeOptions { max_conns: std.num.max(share, 1), drain_ms: 1_000, tick_ms: .Some(50) }
 }
 
-priv fn run_http_worker(app: ApiApp, cache: TraceCache, handover: std.sync.Channel<i32>, options: http.ServeOptions, stop: std.sync.WaitFlag) -> Option<std.sys.IoError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn serve_helping(app: ApiApp, cache: TraceCache, own: WorkerState, listener: std.os.Fd, options: http.ServeOptions, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    provide { Api(app, cache, own, stop), Stopping(stop), http.WorkerLane.None, http.SseHub.None, http.PipeLane.None } { http.serve_exchange_on(listener, options)? }
+}
+
+priv fn serve_leading(app: ApiApp, cache: TraceCache, own: WorkerState, primary: std.os.Fd, signals: std.sys.SignalWatcher, options: http.ServeOptions, stop: std.sync.WaitFlag) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    provide { Api(app, cache, own, stop), StoppingOnSignal(signals, stop), http.WorkerLane.None, http.SseHub.None, http.PipeLane.None } { http.serve_exchange_on(primary, options)? }
+}
+
+priv fn run_http_worker(app: ApiApp, cache: TraceCache, handover: std.sync.Channel<i32>, options: http.ServeOptions, stop: std.sync.WaitFlag) -> Option<std.sys.IoError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let raw = match (try handover.recv()) {
         .Ok(r) => r
         .Err(_) => return .None
     }
     let listener = std.os.from_raw(raw)
     defer std.sys.Net.close_quiet(move listener)
+    let own = WorkerState.new(options.max_conns * 3 / 4)
+    defer WorkerState.release(move own)
+    if app is .Web(config) { own.open.with { mut d => d.warm(config.data_dir) } }
     let failed = try {
-        provide { Api(app, cache) } {
-            http.serve_on(listener, options, { _ => if stop.is_set() { .Stop } else { .Continue } })?
-        }
+        serve_helping(app, cache, own, listener, options, stop)?
         .None
     } catch {
         std.sys.IoError { path, kind } => .Some(std.sys.IoError { path, kind })
@@ -475,10 +493,12 @@ priv fn serve_http_rest(app: ApiApp, cache: TraceCache, handover: std.sync.Chann
         }
     } else {
         let options = web_options_for(threads, 0)
+        let own = WorkerState.new(options.max_conns * 3 / 4)
+        defer WorkerState.release(move own)
+        if app is .Web(config) { own.open.with { mut d => d.warm(config.data_dir) } }
         let failed: Option<std.sys.IoError> = try {
-            provide { Api(app, cache) } {
-                http.serve_on_signals(primary, signals, options, { _ => if stop.is_set() { .Stop } else { .Continue } })?
-            }
+            serve_leading(app, cache, own, primary, signals, options, stop)?
+            let _ = std.sys.Signals.try_recv(signals)?
             .None
         } catch {
             std.sys.IoError { path, kind } => .Some(std.sys.IoError { path, kind })

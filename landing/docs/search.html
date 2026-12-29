@@ -12,7 +12,8 @@
 <tr><td><code>--severity &lt;level&gt;</code></td><td>logs</td><td><code>devour logs --severity error</code></td></tr>
 <tr><td><code>--service &lt;name&gt;</code></td><td>logs, spans, metrics</td><td><code>devour spans --service shop</code></td></tr>
 <tr><td><code>--trace &lt;id&gt;</code></td><td>logs, spans</td><td><code>devour logs --trace 0af7651916cd43dd8448eb211c80319c</code></td></tr>
-<tr><td><code>--where &lt;key&gt;=&lt;value&gt;</code></td><td>logs, spans</td><td><code>devour logs --where http.method=GET</code></td></tr>
+<tr><td><code>--where &lt;key&gt;=&lt;value&gt;</code></td><td>logs, spans, count</td><td><code>devour logs --where http.method=GET</code></td></tr>
+<tr><td><code>--where</code> with <code>!=</code>, <code>&gt;=</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&lt;</code></td><td>logs, spans, count</td><td><code>devour logs --where 'status&gt;=400' --where 'status&lt;500'</code></td></tr>
 <tr><td><code>--errors yes</code></td><td>spans</td><td><code>devour spans --errors yes</code></td></tr>
 <tr><td><code>--slower-than-ms &lt;ms&gt;</code></td><td>spans</td><td><code>devour spans --slower-than-ms 500</code></td></tr>
 <tr><td><code>--child &lt;text&gt;</code></td><td>spans</td><td><code>devour spans --contains checkout --child postgres</code></td></tr>
@@ -51,6 +52,12 @@ devour spans --trace 0af7651916cd43dd8448eb211c80319c --json</pre>
 <p><code>devour patterns</code> clusters similar logs by replacing numbers, durations, UUIDs, IPv4 addresses and quoted strings with <code>&lt;*&gt;</code>, sorted by frequency:</p>
 <pre>devour patterns --since 1h
 devour patterns --service pay --json</pre>
+
+<h3 id="search-count">Count logs</h3>
+<p><code>devour count</code> counts the logs that match, in groups by attributes, and adds up a number that they have:</p>
+<pre>devour count --by status,method
+devour count --by route --sum bytes --where 'status&gt;=400'</pre>
+<p>It is also at <code>GET /api/count</code>, and agents have it as <code>count_logs</code>.</p>
 
 <h3 id="search-exit">Exit codes</h3>
 <table>

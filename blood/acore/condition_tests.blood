@@ -1,0 +1,46 @@
+namespace acore.tests
+
+priv fn holds(given: str, value: str) -> bool fails { acore.BadCondition } { acore.Condition.parse(given)?.holds(value) }
+
+test "D25: each comparison, with numbers as numbers and text as text" {
+    let seen = 0u64
+    for (given, value, want) in [
+        ("status=404", "404", true), ("status=404", "404.0", false), ("status=404", "4040", false), ("a=", "", true), ("a=b=c", "b=c", true),
+        ("status!=404", "404", false), ("status!=404", "200", true), ("status!=404", "", true),
+        ("status>=400", "400", true), ("status>=400", "399", false), ("status>=400", "1000", true), ("status>400", "400", false), ("status>400", "400.5", true),
+        ("status<=400", "400", true), ("status<=400", "401", false), ("status<400", "99", true), ("status<400", "400", false),
+        ("t>-5", "-4", true), ("t>-5", "-6", false), ("t< 1e3", "999.9", true), ("t<1e3", "1000", false),
+        ("n>9007199254740992", "9007199254740993", true), ("n<=9007199254740992", "9007199254740993", false),
+        ("status>=400", "", false), ("status>=400", "NaN", false), ("status>=400", "Infinity", false), ("status>=400", "many", false), ("status>=400", "0x500", false), ("status>=400", "500 ms", false),
+    ] {
+        assert holds(given, value)? == want
+        let c = acore.Condition.parse(given)?
+        assert c.holds_bytes(std.bytes.of_str(value)) == want
+        let n = std.num.parse_i64(value) ?? 0i64
+        if n != 0 && "$n" == value { assert c.holds_whole(n) == want }
+        seen += 1
+    }
+    assert seen == 29
+}
+
+test "D25: what makes no sense is refused" {
+    for wrong in ["", "status", "=404", ">=404", "!=1", " >=1", "status>=", "status>=high", "status>NaN", "status<1e999", "status!404", "a<b=c"] {
+        assert (try acore.Condition.parse(wrong)).is_err()
+    }
+    assert acore.Condition.parse("status >= 400")?.key() == "status" && acore.Condition.equals("a>b", "1").holds("1")
+}
+
+test "D25: comparisons of random numbers agree with the numbers themselves" {
+    let r = Rng.new(7)
+    let met = 0u64
+    for _ in 0..20_000 {
+        let (a, b) = (r.below(41).to_i64() - 20, r.below(41).to_i64() - 20)
+        let value = if r.below(2) == 0 { "$a" } else { "$a.0" }
+        for (mark, want) in [(">=", a >= b), ("<=", a <= b), (">", a > b), ("<", a < b)] {
+            let c = acore.Condition.parse("k$mark$b")?
+            assert c.holds(value) == want && c.holds_bytes(std.bytes.of_str(value)) == want && c.holds_whole(a) == want
+            if want { met += 1 }
+        }
+    }
+    assert met > 20_000
+}

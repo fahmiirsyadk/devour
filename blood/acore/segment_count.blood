@@ -1,0 +1,521 @@
+namespace acore
+
+priv const MOST_PLACES: u64 = 65_536
+
+pub struct CountPlan {
+    pub conditions: Vec<Condition> = [],
+    pub contains: Option<Vec<u8>> = .None,
+    pub severity: u64 = 0,
+    pub service: Option<str> = .None,
+    pub environment: Option<str> = .None,
+    pub by: Vec<str> = [],
+    pub sum: Option<str> = .None,
+}
+
+priv enum Source { Nothing, Codes { place: ColumnPlace, values: Vec<Option<Vec<u8>>>, counts: Vec<u64> }, Whole(WholeColumn), Text(TextColumn) }
+
+priv enum Sieve {
+    Codes { place: ColumnPlace, counts: Vec<u64>, good: [bool; 256] },
+    Between { place: ColumnPlace, width: u64, low: u64, high: u64, outside: bool },
+    Text { place: ColumnPlace, always: [bool; 256], some: Vec<(u8, Vec<Vec<SlotTest>>)>, slots: Vec<WholeColumn>, outside: bool },
+}
+
+pub struct SegmentWork { priv steps: Vec<Sieve>, priv by: Vec<Source>, priv sum: Option<Source>, priv nothing: bool, priv rows: u64, priv from: u64, priv to: u64, priv values_of: Option<TextColumn> }
+
+priv fn source_of(c: CodeColumn, rows: u64) -> Source {
+    let known: u64 = 0
+    let (values, counts): (Vec<Option<Vec<u8>>>, Vec<u64>) = ([.None], [0])
+    for i in 0..c.values.len() { values.push(.Some(c.values[i].clone())); counts.push(c.counts[i]); known += c.counts[i] }
+    counts[0] = rows - std.num.min(known, rows)
+    .Codes { place: c.place, values, counts }
+}
+
+priv fn Segment.source(s: Segment, name: str, fields: bool) -> Option<Source> {
+    if fields {
+        if name == "severity" { return .Some(source_of(s.levels, s.rows)) }
+        let part: Option<u64> = match name { "service" => .Some(0), "environment" => .Some(1), "version" => .Some(2), _ => .None }
+        if part is .Some(k) {
+            let .Some(c) = s.origins else { return .None }
+            let (values, counts): (Vec<Option<Vec<u8>>>, Vec<u64>) = ([.None], [0])
+            for i in 0..c.values.len() {
+                let o = read_origin(c.values[i])?
+                values.push(.Some(std.bytes.of_str(match k { 0 => o.service.clone(), 1 => o.environment.clone(), _ => o.version.clone() })))
+                counts.push(c.counts[i])
+            }
+            return .Some(.Codes { place: c.place, values, counts })
+        }
+    }
+    let key = std.bytes.of_str(name)
+    for c in s.columns {
+        if !c.name.view_of().eq(key) { continue }
+        return match c.column { .Lost => .None, .Codes(x) => .Some(source_of(x, s.rows)), .Whole(x) => .Some(.Whole(x.clone())), .Text(x) => .Some(.Text(x.clone())) }
+    }
+    if s.more_columns { .None } else { .Some(.Nothing) }
+}
+
+priv enum Kept { All, None, Some(Sieve), Unknown }
+
+priv fn keep_good(place: ColumnPlace, counts: Vec<u64>, good: [bool; 256]) -> Kept {
+    let (some, all) = (false, true)
+    for i in 0..counts.len() { if counts[i] > 0 { if good[i] { some = true } else { all = false } } }
+    if all { .All } else if !some { .None } else { .Some(.Codes { place, counts: counts.clone(), good }) }
+}
+
+priv fn Condition.keeps(c: Condition, source: Source) -> Kept {
+    match source {
+        .Nothing => if c.needs_key() { .None } else { .All }
+        .Codes { place, values, counts } => {
+            let good: [bool; 256] = [false; 256]
+            for i in 0..values.len() { good[i] = if values[i] is .Some(v) { c.holds_bytes(v) } else { !c.needs_key() } }
+            keep_good(place, counts, good)
+        }
+        .Text(t) => c.keeps_text(t)
+        .Whole(w) => {
+            let (low, high, outside) = c.whole_bounds()  ?? { return .Unknown }
+            let shift: u64 = if w.gaps { 1 } else { 0 }
+            if high < w.low || low > w.high || low > high { return if outside { .All } else { .None } }
+            let (a, b) = (std.num.max(low, w.low), std.num.min(high, w.high))
+            if !outside && !w.gaps && a == w.low && b == w.high { return .All }
+            .Some(.Between { place: w.place, width: w.width, low: (a - w.low).to_u64() + shift, high: (b - w.low).to_u64() + shift, outside })
+        }
+    }
+}
+
+priv fn settled(ways: Vec<Vec<SlotTest>>, slots: Vec<WholeColumn>) -> TextWays {
+    let out: Vec<Vec<SlotTest>> = []
+    for tests in ways {
+        let (left, possible): (Vec<SlotTest>, bool) = ([], true)
+        for t in tests {
+            if slots[t.slot].low != slots[t.slot].high { left.push(t) } else if !t.holds(slots[t.slot].low.to_u64()) { possible = false; break }
+        }
+        if !possible { continue }
+        if left.is_empty() { return .Always }
+        out.push(move left)
+    }
+    if out.is_empty() { .Never } else { .Some(move out) }
+}
+
+priv fn Condition.keeps_text(c: Condition, t: TextColumn) -> Kept {
+    let .Some((wanted, outside)) = c.whole_value() else { return .Unknown }
+    let (key, numbers) = (std.bytes.Bytes.new(), Vec.new<u64>())
+    if !split_text(wanted, mut key, mut numbers) { return if outside { .All } else { .None } }
+    let (always, some): ([bool; 256], Vec<(u8, Vec<Vec<SlotTest>>)>) = ([false; 256], [])
+    for i in 0..t.templates.values.len() {
+        match move equal_in(t.templates.values[i], key.view_of(), numbers) {
+            .Never => ()
+            .Always => always[i + 1] = true
+            .Some(ways) => match move settled(ways, t.slots) { .Never => (), .Always => always[i + 1] = true, .Some(left) => some.push(((i + 1).to_u8(), move left)) }
+        }
+    }
+    .Some(.Text { place: t.templates.place, always, some, slots: t.slots.clone(), outside })
+}
+
+priv fn text_step(t: TextColumn, needle: [u8]) -> Kept {
+    let always: [bool; 256] = [false; 256]
+    let some: Vec<(u8, Vec<Vec<SlotTest>>)> = []
+    let counts: Vec<u64> = [0]
+    for i in 0..t.templates.values.len() {
+        counts.push(t.templates.counts[i])
+        match move ways_in(t.templates.values[i], needle) {
+            .Never => ()
+            .Always => always[i + 1] = true
+            .Some(ways) => match move settled(ways, t.slots) { .Never => (), .Always => always[i + 1] = true, .Some(left) => some.push(((i + 1).to_u8(), move left)) }
+        }
+    }
+    if some.is_empty() { return keep_good(t.templates.place, counts, always) }
+    .Some(.Text { place: t.templates.place, always, some, slots: t.slots.clone(), outside: false })
+}
+
+pub enum Prepared { Unknown, Work(SegmentWork) }
+
+pub fn Segment.prepare(s: Segment, plan: CountPlan, from: u64, to: u64) -> Prepared {
+    let w = SegmentWork { steps: [], by: [], sum: .None, nothing: from >= to, rows: s.rows, from, to, values_of: .None }
+    let kept: Vec<Kept> = []
+    if plan.severity > 0 {
+        let good: [bool; 256] = [false; 256]
+        let counts: Vec<u64> = [s.rows - s.levels.present(s.rows)]
+        for i in 0..s.levels.values.len() {
+            counts.push(s.levels.counts[i])
+            for k in 0u64..6 { if s.levels.values[i].view_of().eq(std.bytes.of_str(LEVEL_NAMES[k])) && k * 4 + 1 >= plan.severity { good[i + 1] = true } }
+        }
+        kept.push(keep_good(s.levels.place, counts, good))
+    }
+    for (name, want) in [("service", plan.service.clone()), ("environment", plan.environment.clone())] {
+        let .Some(value) = want else { continue }
+        if s.source(name, true) is .Some(x) { kept.push(Condition.equals(name, value).keeps(x)) } else { return .Unknown }
+    }
+    for c in plan.conditions { if s.source(c.key(), false) is .Some(x) { kept.push(c.keeps(x)) } else { return .Unknown } }
+    if plan.contains is .Some(needle) && !needle.is_empty() { if s.text is .Some(t) { kept.push(text_step(t, needle)) } else { return .Unknown } }
+    for k in move kept {
+        match move k {
+            .All => ()
+            .None => w.nothing = true
+            .Unknown => return .Unknown
+            .Some(x) => w.steps.push(move x)
+        }
+    }
+    let places: u64 = 1
+    for name in plan.by {
+        let .Some(x) = s.source(name, true) else { return .Unknown }
+        if x is .Text(t) {
+            if plan.by.len() != 1 || plan.sum.is_some() || number_groups_of(t).is_none() { return .Unknown }
+            w.values_of = .Some(t.clone())
+            continue
+        }
+        match x { .Whole(_) | .Text(_) => return .Unknown, .Codes { values, .. } => places *= values.len(), .Nothing => () }
+        w.by.push(x)
+    }
+    if plan.sum is .Some(name) {
+        let .Some(x) = s.source(name, false) else { return .Unknown }
+        match x {
+            .Text(_) => return .Unknown
+            .Whole(c) => if c.sum.is_none() || c.low < -(1i64 << 47) || c.high > (1i64 << 47) { return .Unknown }
+            .Codes { values, .. } => places *= values.len()
+            .Nothing => ()
+        }
+        w.sum = .Some(x)
+    }
+    if places > MOST_PLACES { .Unknown } else { .Work(w) }
+}
+
+priv fn number_groups_of(t: TextColumn) -> Option<Vec<Option<NumberGroups>>> {
+    let (out, highest): (Vec<Option<NumberGroups>>, Vec<u64>) = ([], [])
+    let cells: u64 = 0
+    for v in t.templates.values {
+        highest.clear()
+        for b in v { if b == SLOT { highest.push(t.slots[highest.len()].high.to_u64()) } }
+        if highest.is_empty() { out.push(.None); continue }
+        let g = NumberGroups.fitting(v, highest)?
+        cells += g.counts.len()
+        if cells > 262_144 { return .None }
+        out.push(.Some(g))
+    }
+    .Some(out)
+}
+
+priv fn SegmentWork.gather_values(w: SegmentWork, t: TextColumn, d: ColumnData, mut c: GroupList) -> bool {
+    let .Some(mask) = w.mask(d) else { return false }
+    let .Some(groups) = number_groups_of(t) else { return false }
+    let ones: Vec<u8> = if t.templates.place.len == 0 { Vec.filled<u8>(words_for(w.rows) * LANES, 1u8) } else { [] }
+    let codes = if ones.is_empty() { d.bytes[d.at(t.templates.place) ?? { return false }].view_of() } else { ones.view_of() }
+    let plain: [u64; 256] = [0; 256]
+    for k in 0..groups.len() {
+        let own = mask.clone()
+        keep_code(mut own, codes, (k + 1).to_u8())
+        let .Some(g) = groups[k] else { plain[k + 1] = count_mask(own); continue }
+        let done = g.clone()
+        let (at, steps) = (Vec.filled<u32>(words_for(w.rows) * LANES, 0u32), g.steps())
+        for i in 0..steps.len() {
+            let x = t.slots[i].clone()
+            let (base, step) = (x.low.to_u64(), steps[i])
+            if x.place.len == 0 { for r in 0..at.len() { at[r] += (base * step).to_u32() }; continue }
+            add_scaled(mut at, own, d.bytes[d.at(x.place) ?? { return false }].view_of(), x.width, base, step)
+        }
+        for m in 0..own.len() {
+            let left = own[m]
+            while left != 0 { done.counts[at[m * LANES + left.trailing_zeros().to_u64()].to_u64()] += 1; left = left & (left - 1) }
+        }
+        c.push_wide(move done)
+    }
+    let all = count_mask(mask)
+    for k in 0..groups.len() { if plain[k + 1] > 0 { c.push_text(.Some(t.templates.values[k].clone()), plain[k + 1]) } }
+    let none = mask.clone()
+    keep_code(mut none, codes, 0)
+    if count_mask(none) > 0 && all > 0 { c.push_text(.None, count_mask(none)) }
+    true
+}
+
+priv fn Source.place(s: Source) -> Option<ColumnPlace> { match s { .Nothing => .None, .Codes { place, .. } => .Some(place), .Whole(w) => .Some(w.place), .Text(t) => .Some(t.templates.place) } }
+
+priv fn Sieve.place(s: Sieve) -> ColumnPlace { match s { .Codes { place, .. } => place, .Between { place, .. } => place, .Text { place, .. } => place } }
+
+priv fn SegmentWork.is_whole(w: SegmentWork) -> bool { w.from == 0 && w.to == w.rows }
+
+priv fn SegmentWork.one_column(w: SegmentWork) -> Option<Vec<u64>> {
+    if !w.is_whole() { return .None }
+    let known: Option<(ColumnPlace, Vec<u64>)> = .None
+    let all: Vec<Source> = [b.clone() for b in w.by]
+    if w.sum is .Some(x) { all.push(x.clone()) }
+    for x in all {
+        match x {
+            .Nothing => ()
+            .Whole(_) | .Text(_) => return .None
+            .Codes { place, counts, .. } => { if known is .Some((p, _)) && p != place { return .None }; known = .Some((place, counts.clone())) }
+        }
+    }
+    for s in w.steps {
+        let .Codes { place, counts, .. } = s else { return .None }
+        if known is .Some((p, _)) && p != place { return .None }
+        known = .Some((place, counts.clone()))
+    }
+    let .Some((_, counts)) = known else { return .Some([w.rows]) }
+    let out = counts.clone()
+    for s in w.steps { if s is .Codes { good, .. } { for i in 0..out.len() { if !good[i] { out[i] = 0 } } } }
+    .Some(out)
+}
+
+pub fn SegmentWork.places(w: SegmentWork) -> Vec<ColumnPlace> {
+    let out: Vec<ColumnPlace> = []
+    if w.nothing || (w.values_of.is_none() && (w.one_column().is_some() || w.is_plain_sum())) { return out }
+    let add = [x.place() for x in w.steps]
+    for s in w.steps { if s is .Text { some, slots, .. } { for (_, ways) in some { for tests in ways { for t in tests { add.push(slots[t.slot].place) } } } } }
+    for b in w.by { if b.place() is .Some(p) { add.push(p) } }
+    if w.values_of is .Some(t) { add.push(t.templates.place); for x in t.slots { add.push(x.place) } }
+    if w.sum is .Some(x) && x.place() is .Some(p) { add.push(p) }
+    for p in add { if p.len > 0 && !out.contains(p) { out.push(p) } }
+    out
+}
+
+priv fn SegmentWork.is_plain_sum(w: SegmentWork) -> bool { w.is_whole() && w.steps.is_empty() && w.by.is_empty() && w.sum is .Some(x) && x is .Whole(_) }
+
+pub struct ColumnData { pub places: Vec<ColumnPlace>, pub bytes: Vec<std.bytes.Bytes> }
+
+priv fn ColumnData.at(d: ColumnData, place: ColumnPlace) -> Option<u64> {
+    for i in 0..d.places.len() { if d.places[i] == place { return .Some(i) } }
+    .None
+}
+
+pub fn ColumnData.is_sound(d: ColumnData) -> bool {
+    if d.places.len() != d.bytes.len() { return false }
+    for i in 0..d.places.len() { if d.bytes[i].len() != d.places[i].len || checksum(d.bytes[i].view_of()) != d.places[i].sum { return false } }
+    true
+}
+
+priv fn text_mask(mut mask: Vec<u32>, codes: [u8], always: [bool; 256], some: Vec<(u8, Vec<Vec<SlotTest>>)>, slots: Vec<WholeColumn>, d: ColumnData) -> bool {
+    let out = mask.clone()
+    keep_codes(mut out, codes, always)
+    for (code, ways) in some {
+        let own = mask.clone()
+        keep_code(mut own, codes, code)
+        for tests in ways {
+            let left = own.clone()
+            for t in tests {
+                let c = slots[t.slot].clone()
+                let .Some(k) = d.at(c.place) else { return false }
+                keep_slot(mut left, d.bytes[k].view_of(), c, t)
+            }
+            for i in 0..out.len() { out[i] = out[i] | left[i] }
+        }
+    }
+    mask = move out
+    true
+}
+
+priv fn keep_slot(mut mask: [u32], data: [u8], c: WholeColumn, t: SlotTest) {
+    let base = c.low.to_u64()
+    if t.ranges(c.high.to_u64()) is .Some(ranges) {
+        let any = Vec.filled<u32>(mask.len, 0u32)
+        for (low, high) in ranges {
+            if high < base { continue }
+            let one: Vec<u32> = std.slice.to_vec(mask)
+            keep_between(mut one, data, c.width, std.num.max(low, base) - base, high - base)
+            for i in 0..mask.len { any[i] = any[i] | one[i] }
+        }
+        for i in 0..mask.len { mask[i] = any[i] }
+        return
+    }
+    for w in 0..mask.len {
+        let left = mask[w]
+        while left != 0 {
+            let i = left.trailing_zeros()
+            left = left & (left - 1)
+            if !t.holds(wide_at(data, c.width, w * LANES + i.to_u64()) + base) { mask[w] = mask[w] & ~(1u32 << i) }
+        }
+    }
+}
+
+priv fn SegmentWork.mask(w: SegmentWork, d: ColumnData) -> Option<Vec<u32>> {
+    let mask = mask_rows(w.rows, w.from, w.to)
+    for s in w.steps {
+        let ones: Vec<u8> = if s.place().len == 0 { Vec.filled<u8>(words_for(w.rows) * LANES, 1u8) } else { [] }
+        let data = if ones.is_empty() { d.bytes[d.at(s.place())?].view_of() } else { ones.view_of() }
+        match s {
+            .Codes { good, .. } => keep_codes(mut mask, data, good)
+            .Between { width, low, high, outside, .. } => {
+                if !outside { keep_between(mut mask, data, width, low, high); continue }
+                let inside = mask.clone()
+                keep_between(mut inside, data, width, low, high)
+                for i in 0..mask.len() { mask[i] = mask[i] & ~inside[i] }
+            }
+            .Text { always, some, slots, outside, .. } => {
+                let inside = mask.clone()
+                if !text_mask(mut inside, data, always, some, slots, d) { return .None }
+                for i in 0..mask.len() { mask[i] = if outside { mask[i] & ~inside[i] } else { inside[i] } }
+            }
+        }
+    }
+    .Some(mask)
+}
+
+pub struct GroupList { priv rows: CountRows, priv counts: Vec<u64>, priv sums: Vec<Sum>, priv wide: Vec<NumberGroups> }
+
+pub fn GroupList.new() -> GroupList { GroupList { rows: CountRows.new(), counts: [], sums: [], wide: [] } }
+
+priv fn GroupList.push_text(mut c: GroupList, value: Option<Vec<u8>>, count: u64) {
+    if value is .Some(v) { c.rows.text(v) } else { c.rows.none() }
+    c.rows.finish(.None)
+    c.counts.push(count)
+    c.sums.push(Sum {})
+}
+
+priv fn GroupList.push_wide(mut c: GroupList, move g: NumberGroups) {
+    for k in 0..c.wide.len() { if c.wide[k].joins(g) { return } }
+    c.wide.push(move g)
+}
+
+priv fn GroupList.push(mut c: GroupList, w: SegmentWork, at: u64, count: u64, sum: Sum) {
+    let left = at
+    for b in w.by {
+        match b {
+            .Codes { values, .. } => { if values[left % values.len()] is .Some(v) { c.rows.text(v) } else { c.rows.none() }; left = left / values.len() }
+            _ => c.rows.none()
+        }
+    }
+    c.rows.finish(.None)
+    c.counts.push(count)
+    c.sums.push(sum.clone())
+}
+
+pub fn GroupList.join(c: GroupList, mut to: LogCount) {
+    to.add_groups(c.rows, c.counts, c.sums)
+    for g in c.wide { to.add_wide(g) }
+}
+
+priv fn numbers_in(values: Vec<Option<Vec<u8>>>) -> Vec<Option<Number>> { [if v is .Some(x) { Number.parse(std.text.from_utf8_lossy(x)) } else { .None } for v in values] }
+
+pub fn SegmentWork.add_to(w: SegmentWork, d: ColumnData, mut c: GroupList) -> bool {
+    if w.nothing { return true }
+    if w.values_of is .Some(t) { return w.gather_values(t, d, mut c) }
+    if w.is_plain_sum() && w.sum is .Some(x) && x is .Whole(k) {
+        c.push(w, 0, w.rows, Sum.of_column(k.numbers, k.sum, k.low, k.high))
+        return true
+    }
+    if w.one_column() is .Some(counts) {
+        let groups: u64 = 1
+        for b in w.by { if b is .Codes { values, .. } { groups *= values.len() } }
+        let numbers: Vec<Option<Number>> = if w.sum is .Some(x) && x is .Codes { values, .. } { numbers_in(values) } else { [] }
+        if w.by.is_empty() {
+            let (all, sum) = (0u64, Sum {})
+            for i in 0..counts.len() { all += counts[i]; if i < numbers.len() && numbers[i] is .Some(n) { sum.add_times(n, counts[i]) } }
+            if all > 0 { c.push(w, 0, all, sum) }
+            return true
+        }
+        for i in 0..counts.len() {
+            if counts[i] == 0 { continue }
+            let (at, size): (u64, u64) = (0, 1)
+            for b in w.by { if b is .Codes { values, .. } { at += i * size; size *= values.len() } }
+            let sum = Sum {}
+            if i < numbers.len() && numbers[i] is .Some(n) { sum.add_times(n, counts[i]) }
+            c.push(w, at, counts[i], sum)
+        }
+        return true
+    }
+    let .Some(mask) = w.mask(d) else { return false }
+    w.gather(d, mask, mut c)
+}
+
+priv fn SegmentWork.gather(w: SegmentWork, d: ColumnData, mask: Vec<u32>, mut c: GroupList) -> bool {
+    let (sizes, data): (Vec<u64>, Vec<Option<u64>>) = ([], [])
+    let places: u64 = 1
+    for b in w.by {
+        if b is .Codes { place, values, .. } {
+            data.push(if place.len == 0 { .None } else { .Some(d.at(place) ?? { return false }) })
+            sizes.push(values.len())
+            places *= values.len()
+        }
+    }
+    let groups = places
+    let numbers: Vec<Option<Number>> = []
+    let whole: Option<WholeColumn> = .None
+    if w.sum is .Some(x) {
+        match x {
+            .Codes { place, values, .. } => {
+                data.push(if place.len == 0 { .None } else { .Some(d.at(place) ?? { return false }) })
+                sizes.push(values.len())
+                numbers = numbers_in(values)
+                places *= values.len()
+            }
+            .Whole(k) => whole = .Some(k.clone())
+            _ => ()
+        }
+    }
+    let one: Option<Vec<u8>> = if places <= 256 { w.one_code(d, data, sizes) } else { .None }
+    if whole is .Some(x) && one is .Some(codes) {
+        let t = totals_by(mask, codes, places, d.bytes[d.at(x.place) ?? { return false }].view_of(), x.width, x.gaps)
+        let base = x.low - (if x.gaps { 1 } else { 0 })
+        for g in 0..groups {
+            if t.rows[g] == 0 { continue }
+            let k = t.all[g]
+            c.push(w, g, t.rows[g], if k.numbers == 0 { Sum {} } else { Sum.of_column(k.numbers, .Some(k.sum.to_i64() + base * k.numbers.to_i64()), base + k.low.to_i64(), base + k.high.to_i64()) })
+        }
+        return true
+    }
+    let counts = Vec.filled<u64>(places, 0u64)
+    if one is .Some(codes) {
+        let got = count_codes(mask, codes, places)
+        for i in 0..places { counts[i] = got[i] }
+    } else {
+        return w.gather_wide(d, mask, data, sizes, groups, places, numbers, whole, mut c)
+    }
+    c.push_counts(w, groups, counts, numbers)
+    true
+}
+
+priv fn SegmentWork.one_code(w: SegmentWork, d: ColumnData, data: Vec<Option<u64>>, sizes: Vec<u64>) -> Option<Vec<u8>> {
+    let (out, size): (Option<Vec<u8>>, u64) = (.None, 1)
+    let rows = words_for(w.rows) * LANES
+    for k in 0..data.len() {
+        let own: Vec<u8> = if data[k] is .Some(i) { std.slice.to_vec(d.bytes[i].view_of()) } else { Vec.filled<u8>(rows, (sizes[k] - 1).to_u8()) }
+        out = if out is .Some(before) { .Some(joined_codes(before, own, size)) } else { .Some(move own) }
+        size *= sizes[k]
+    }
+    if out.is_none() { .Some(Vec.filled<u8>(rows, 0u8)) } else { out }
+}
+
+priv struct Gathered { priv numbers: u64 = 0, priv sum: i64 = 0, priv low: i64 = std.i64.MAX, priv high: i64 = std.i64.MIN }
+
+priv fn SegmentWork.gather_wide(w: SegmentWork, d: ColumnData, mask: Vec<u32>, data: Vec<Option<u64>>, sizes: Vec<u64>, groups: u64, places: u64, numbers: Vec<Option<Number>>, whole: Option<WholeColumn>, mut c: GroupList) -> bool {
+    let counts = Vec.filled<u64>(places, 0u64)
+    let sums: Vec<Gathered> = if whole.is_some() { [Gathered {} for _ in 0..places] } else { [] }
+    let (width, low, gaps, values): (u64, i64, bool, u64) = if whole is .Some(k) { (k.width, k.low, k.gaps, d.at(k.place) ?? { return false }) } else { (1, 0, false, 0) }
+    for m in 0..mask.len() {
+        let left = mask[m]
+        while left != 0 {
+            let row = m * LANES + left.trailing_zeros().to_u64()
+            left = left & (left - 1)
+            let (at, size): (u64, u64) = (0, 1)
+            for k in 0..data.len() {
+                at += size * (if data[k] is .Some(i) { d.bytes[i].view_of()[row].to_u64() } else { sizes[k] - 1 })
+                size *= sizes[k]
+            }
+            counts[at] += 1
+            if whole.is_none() { continue }
+            let v = wide_at(d.bytes[values].view_of(), width, row)
+            if gaps { if v == 0 { continue }; v -= 1 }
+            let n = low + v.to_i64()
+            sums[at].numbers += 1
+            sums[at].sum += n
+            sums[at].low = std.num.min(sums[at].low, n)
+            sums[at].high = std.num.max(sums[at].high, n)
+        }
+    }
+    if whole.is_some() {
+        for i in 0..groups { if counts[i] > 0 { c.push(w, i, counts[i], if sums[i].numbers == 0 { Sum {} } else { Sum.of_column(sums[i].numbers, .Some(sums[i].sum), sums[i].low, sums[i].high) }) } }
+        return true
+    }
+    c.push_counts(w, groups, counts, numbers)
+    true
+}
+
+priv fn GroupList.push_counts(mut c: GroupList, w: SegmentWork, groups: u64, counts: Vec<u64>, numbers: Vec<Option<Number>>) {
+    let kinds = counts.len() / groups
+    for g in 0..groups {
+        let (all, sum) = (0u64, Sum {})
+        for k in 0..kinds {
+            let n = counts[g + k * groups]
+            all += n
+            if n > 0 && k < numbers.len() && numbers[k] is .Some(x) { sum.add_times(x, n) }
+        }
+        if all > 0 { c.push(w, g, all, sum) }
+    }
+}

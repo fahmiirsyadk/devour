@@ -1,0 +1,98 @@
+namespace acore.tests
+
+priv fn found_by_template(text: str, needle: str) -> Option<bool> {
+    let (key, numbers) = (std.bytes.Bytes.new(), Vec.new<u64>())
+    if !acore.split_text(std.bytes.of_str(text), mut key, mut numbers) { return .None }
+    match acore.ways_in(key.view_of(), std.bytes.of_str(needle)) {
+        .Never => .Some(false)
+        .Always => .Some(true)
+        .Some(ways) => {
+            for tests in ways {
+                let all = true
+                for t in tests {
+                    let good = t.holds(numbers[t.slot])
+                    if t.ranges(1_000_000_000_000_000_000) is .Some(ranges) {
+                        let inside = false
+                        for (low, high) in ranges { if numbers[t.slot] >= low && numbers[t.slot] <= high { inside = true } }
+                        if inside != good { return .None }
+                    }
+                    if !good { all = false }
+                }
+                if all { return .Some(true) }
+            }
+            .Some(false)
+        }
+    }
+}
+
+test "S16 R6: searching a template and its numbers finds what searching the text finds" (seed: u64) {
+    let r = Rng.new(seed)
+    let (hits, misses) = (0u64, 0u64)
+    let parts = ["GET /p/", " in ", "ms", "0", "00", "007", "7", "10", "105", "1050", "a", "-", " ", ".", "é", "123456789012345678", "1234567890123456789", "42"]
+    for _ in 0..6_000 {
+        let text = ""
+        for _ in 0..r.below(8) { text.push(parts[r.below(18)]) }
+        let needle = if r.below(2) == 0 && text.len() > 0 {
+            let bytes = std.bytes.of_str(text)
+            let from = r.below(bytes.len())
+            let to = from + 1 + r.below(std.num.min(bytes.len() - from, 9))
+            std.bytes.to_str(bytes[from..to]) ?? "é"
+        } else { "${parts[r.below(18)]}${parts[r.below(18)]}" }
+        let want = text.contains(needle)
+        if found_by_template(text, needle) != .Some(want) { std.test.fail_msg("seed $seed: `$needle` in `$text` is not $want") }
+        if want { hits += 1 } else { misses += 1 }
+    }
+    assert hits > 1_000 && misses > 1_000
+    assert found_by_template("any", "") == .Some(true) && found_by_template("", "x") == .Some(false)
+}
+
+test "S16 R6: kernels give what going row by row gives" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0..60 {
+        let rows = 1 + r.below(400)
+        let padded = acore.words_for(rows) * 32
+        let used = [3u64, 16, 17, 256][r.below(4)]
+        let codes: Vec<u8> = [if i < rows { r.below(used).to_u8() } else { 0 } for i in 0..padded]
+        let width = [1u64, 2, 4, 8][r.below(4)]
+        let most = [200u64, 60_000, 4_000_000_000, 1u64 << 60][match width { 1 => 0u64, 2 => 1, 4 => 2, _ => 3 }]
+        let numbers: Vec<u64> = [if i < rows { r.next() % most } else { 0 } for i in 0..padded]
+        let data: Vec<u8> = []
+        for n in numbers { for k in 0..width { data.push(((n >> (8 * k).to_u32()) & 0xff).to_u8()) } }
+        let (from, to) = (r.below(rows + 1), r.below(rows + 1))
+        let good: [bool; 256] = [false; 256]
+        for _ in 0..1 + r.below(12) { good[r.below(used)] = true }
+        let (low, high) = (r.next() % most, r.next() % (most * 2))
+        let mask = acore.mask_rows(rows, from, to)
+        acore.keep_codes(mut mask, codes, good)
+        acore.keep_between(mut mask, data, width, low, high)
+        let one = r.below(used).to_u8()
+        if r.below(2) == 0 { acore.drop_code(mut mask, codes, one) } else { one = 255; if used == 256 { acore.drop_code(mut mask, codes, one) } }
+        let want: [u64; 256] = [0; 256]
+        let all = 0u64
+        for i in from..std.num.max(from, to) {
+            if !good[codes[i].to_u64()] || numbers[i] < low || numbers[i] > high || (codes[i] == one && (one != 255 || used == 256)) { continue }
+            want[codes[i].to_u64()] += 1
+            all += 1
+            assert acore.wide_at(data, width, i) == numbers[i]
+        }
+        assert acore.count_mask(mask) == all
+        let got = acore.count_codes(mask, codes, used)
+        for i in 0u64..256 { assert got[i] == want[i] }
+    }
+}
+
+test "S15: any changed byte changes the checksum" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0..400 {
+        let bytes: Vec<u8> = [r.below(256).to_u8() for _ in 0..1 + r.below(700)]
+        let was = acore.checksum(bytes)
+        let at = r.below(bytes.len())
+        let old = bytes[at]
+        bytes[at] = old ^ (1 + r.below(255)).to_u8()
+        assert acore.checksum(bytes) != was
+        bytes[at] = old
+        assert acore.checksum(bytes) == was
+        bytes.push(0)
+        assert acore.checksum(bytes) != was
+    }
+}

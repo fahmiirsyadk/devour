@@ -122,6 +122,7 @@ priv fn run(options: Options, settings: Option<Settings>) -> u8 needs { http.Cli
         let checking = fork { check_uptime(watch, settings, options.data_dir, watch_opened, queue, pages) }
         let watching = fork { report_health(writer, watch, options.write_timeout_ms, over) }
         let grouping = fork { watch.group_errors(options.data_dir) }
+        let sealing = fork { watch.seal_logs(options.data_dir) }
         let secret_names = options.server.secret_names()
         let hosting = fork { watch.collect_host(options.host_metrics_s, queue, options.server.max_body(), options.server.masks(), secret_names) }
         let code: u8 = 1
@@ -166,6 +167,7 @@ priv fn run(options: Options, settings: Option<Settings>) -> u8 needs { http.Cli
         checking.join_ok()
         hosting.join_ok()
         grouping.join_ok()
+        sealing.join_ok()
         code
     }
 }
@@ -218,6 +220,7 @@ COMMANDS:
   deploys   show when new versions began (see `devour deploys --help`)
   logs      show stored logs (see `devour logs --help`)
   patterns  cluster similar logs into patterns (see `devour patterns --help`)
+  count     count logs in groups, and add up numbers (see `devour count --help`)
   spans     show stored spans (see `devour spans --help`)
   export    stream one day of logs/spans as NDJSON (see `devour export --help`)
   metrics   show stored metrics (see `devour metrics --help`)
@@ -264,6 +267,7 @@ pub fn main() -> u8 {
             "deploys" => deploys_command(args.view_of()[1..], json),
             "logs" => read_command(.Logs, args.view_of()[1..], json),
             "patterns" => patterns_command(args.view_of()[1..], json),
+            "count" => count_command(args.view_of()[1..], json),
             "spans" => read_command(.Spans, args.view_of()[1..], json),
             "export" => export_command(args.view_of()[1..]),
             "metrics" => read_command(.Metrics, args.view_of()[1..], json),
