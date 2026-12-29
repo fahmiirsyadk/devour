@@ -362,7 +362,16 @@ fn Query.needs_from(q: Query, first: u64, given: Vec<str>) -> Option<Vec<str>> {
             .Running { by, all, .. } => { want(mut out, TIME, false); for n in by { want(mut out, n, false) }; for s in all { s.reads(mut out) } }
             .Join { by, .. } => for n in by { want(mut out, n, false) }
             .Union { .. } => ()
-            .Facets { .. } => return .None
+            .Facets { .. } => {
+                if i + 1 < q.pipes.len() && q.pipes[i + 1] is .Keep(.Field { name, many: false, is }) && name.view_of().eq(b"field_name") {
+                    match is {
+                        .Same(v) => { want(mut out, v, false); return .Some(out) }
+                        .OneOf(vs) => { for v in vs { want(mut out, v, false) }; return .Some(out) }
+                        _ => ()
+                    }
+                }
+                return .None
+            }
             .Sequence(_) => return .Some(out)
             .Sample(_) => { want(mut out, TIME, false); want(mut out, MSG, false) }
             .Uniq { by, .. } | .Top { by, .. } => { for n in by { want(mut out, n, false) }; return .Some(out) }

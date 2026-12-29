@@ -4,7 +4,7 @@ pub enum Picked { All, None, Unknown, Some(Sieve), Not(Vec<Picked>), Both(Vec<Pi
 
 priv const MOST_WAYS: u64 = 64
 
-pub struct QueryPlan { priv filter: QueryFilter, priv from: i64, priv to: i64, priv groups: Vec<Vec<u8>>, priv measures: Vec<Vec<u8>>, pub gathers: bool, priv step: Option<(i64, i64)>, pub best: Option<TopKey>, priv edge: Option<i64>, pub builds: bool, priv needs: Vec<Vec<u8>>, priv ranges: Vec<(i64, i64)> }
+pub struct QueryPlan { priv filter: QueryFilter, priv from: i64, priv to: i64, priv groups: Vec<Vec<u8>>, priv measures: Vec<Vec<u8>>, pub gathers: bool, priv step: Option<(i64, i64)>, pub best: Option<TopKey>, priv edge: Option<i64>, pub builds: bool, priv needs: Vec<Vec<u8>>, priv ranges: Vec<(i64, i64)>, priv facet_name: Option<Test> = .None }
 
 pub struct TopKey { priv name: Vec<u8>, pub down: bool, pub most: u64 }
 
@@ -44,6 +44,10 @@ pub fn QueryPlan.new(q: Query, keeps: bool = false) -> QueryPlan {
     if !p.gathers && gathers_rows(q.pipes, keeps) && q.needs(false) is .Some(names) {
         p.builds = names.len() <= 16
         for n in names { if n.ends_with("*") || n == "_time" { p.builds = false }; p.needs.push(std.bytes.of_str(n)) }
+    }
+    if !p.gathers && !p.builds && i + 1 < q.pipes.len() && q.pipes[i] is .Facets { .. } && q.pipes[i + 1] is .Keep(.Field { name, many: false, is }) && name.view_of().eq(b"field_name") {
+        let plain = match is { .SameAs(_) | .NotAfter { .. } | .Sub { .. } => false, _ => true }
+        if plain { p.facet_name = .Some(is.clone()); p.builds = true }
     }
     p
 }
@@ -559,6 +563,19 @@ pub fn QueryPlan.row_work(p: QueryPlan, s: Segment, mut x: QueryScratch) -> Opti
     if !w.sieve(s.pick(p.filter, false, mut x)) { return .None }
     p.sieve_edge(s, mut w)
     let out = RowWork { work: w, names: [], sources: [] }
+    if p.facet_name is .Some(wanted) {
+        let empty = QueryRow.new()
+        if s.more_columns || s.more_others || wanted.holds(TIME, empty, mut x) { return .None }
+        for o in s.others { if wanted.holds(o, empty, mut x) { return .None } }
+        let names: Vec<Vec<u8>> = []
+        for fixed in [b"_msg"[0..], b"service"[0..], b"environment"[0..], b"version"[0..], b"severity"[0..], b"severity_number"[0..], b"severity_text"[0..]] {
+            if wanted.holds(fixed, empty, mut x) { add_field(mut names, fixed) }
+        }
+        for c in s.columns { if wanted.holds(c.name, empty, mut x) { add_field(mut names, c.name) } }
+        if names.len() > 16 { return .None }
+        for n in names { match s.told(n)? { .Nothing => (), y => { out.names.push(n.clone()); out.sources.push(y) } } }
+        return .Some(out)
+    }
     for n in p.needs { match s.told(n)? { .Nothing => (), y => { out.names.push(n.clone()); out.sources.push(y) } } }
     .Some(out)
 }

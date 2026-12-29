@@ -394,6 +394,7 @@ priv fn QueryRun.take_in(mut r: QueryRun, i: u64, row: QueryRow) {
                 let (at, new) = if known { (r.stages[i].counts[k], false) } else { r.stages[i].table.place(row.name(k)) }
                 if new { r.stages[i].tallies.push(Tallied {}); more += 128 }
                 if !known { while r.stages[i].counts.len() <= k { r.stages[i].counts.push(0) }; r.stages[i].counts[k] = at }
+                if r.stages[i].tallies[at].n > 0 { continue }
                 if v.len > longest { r.stages[i].tallies[at] = Tallied { n: 1 }; continue }
                 more += r.stages[i].tallies[at].facet(v, 1, most, r.seed)
             }
