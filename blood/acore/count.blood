@@ -134,7 +134,10 @@ priv fn LogCount.place(mut t: LogCount, mark: [u8]) -> Option<u64> {
 
 priv fn LogCount.sum_at(mut t: LogCount, i: u64, sum: Sum) {
     if sum.numbers == 0 { return }
-    while t.sums.len() <= i { t.sums.push(Sum {}) }
+    if t.sums.len() <= i {
+        t.sums.reserve(i + 1 - t.sums.len())
+        while t.sums.len() <= i { t.sums.push(Sum {}) }
+    }
     t.sums[i].join(sum)
 }
 
@@ -144,7 +147,13 @@ pub fn LogCount.add(mut t: LogCount, rows: CountRows) {
         if r.long { t.other += 1; continue }
         let .Some(i) = t.place(rows.marks.view_range(r.from, r.to)) else { t.other += 1; continue }
         t.all[i].count += 1
-        if r.number is .Some(n) { while t.sums.len() <= i { t.sums.push(Sum {}) }; t.sums[i].add(n) }
+        if r.number is .Some(n) {
+            if t.sums.len() <= i {
+                t.sums.reserve(i + 1 - t.sums.len())
+                while t.sums.len() <= i { t.sums.push(Sum {}) }
+            }
+            t.sums[i].add(n)
+        }
     }
 }
 

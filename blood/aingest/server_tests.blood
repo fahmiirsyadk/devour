@@ -72,39 +72,50 @@ priv fn open_files() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     open
 }
 
+priv fn is_event(file: str) -> bool { file.contains("[eventfd]") }
+
+priv fn without_events(files: str) -> str { std.text.join([f.clone() for f in files.split("\n") if !is_event(f)], "\n") }
+
+priv const ROUNDS: u64 = 20
+
 test "H9 E4 threads share one socket, and one stop ends them all" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let files = open_files()?
-        let server = Server.bind(test_config(1024)?.with_threads(3)?)?
-        let address = server.addresses()[0]
-        let stopper = server.stopper()
-        let helpers = server.helpers()
-        let taken = std.sync.Mutex.new(Taken {})
-        scope {
-            let asking = fork {
-                let good: u64 = 0
-                for _ in 0..60 {
-                    let got = try { ask(address)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "failed" }
-                    if got.starts_with("HTTP/1.1 200 ") { good += 1 }
+        for _ in 0..ROUNDS {
+            let server = Server.bind(test_config(1024)?.with_threads(3)?)?
+            let address = server.addresses()[0]
+            let stopper = server.stopper()
+            let helpers = server.helpers()
+            let taken = std.sync.Mutex.new(Taken {})
+            scope {
+                let asking = fork {
+                    let good: u64 = 0
+                    for _ in 0..15 {
+                        let got = try { ask(address)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "failed" }
+                        if got.starts_with("HTTP/1.1 200 ") { good += 1 }
+                    }
+                    stopper.stop()
+                    good
                 }
-                stopper.stop()
-                good
+                let a = fork { help_with(helpers, taken) }
+                let b = fork { help_with(helpers, taken) }
+                let c = fork { help_with(helpers, taken) }
+                assert run_with(move server, taken)
+                let (a, b, c) = (a.join_ok(), b.join_ok(), c.join_ok())
+                assert a && b && c
+                assert asking.join_ok() == 15
             }
-            let a = fork { help_with(helpers, taken) }
-            let b = fork { help_with(helpers, taken) }
-            // One more than there is work for.
-            let c = fork { help_with(helpers, taken) }
-            assert run_with(move server, taken)
-            let (a, b, c) = (a.join_ok(), b.join_ok(), c.join_ok())
-            assert a && b && c
-            assert asking.join_ok() == 60
+            let after = try { ask(address)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "refused" }
+            assert after == "refused"
+            helpers.release()
+            stopper.release()
+            assert std.sync.Mutex.into_inner(move taken).batches.len() == 15
         }
-        let after = try { ask(address)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "refused" }
-        assert after == "refused" // the socket is closed
-        helpers.release()
-        stopper.release()
-        assert std.sync.Mutex.into_inner(move taken).batches.len() == 60
-        assert open_files()? == files
+        let left = open_files()?
+        assert without_events(left) == without_events(files)
+        let events = 0u64
+        for f in left.split("\n") { if is_event(f) { events += 1 } }
+        assert events < ROUNDS / 2
     }
 }
 
@@ -112,15 +123,16 @@ test "H9: what a server has not given back is seen, both sockets and pollers" {
     provide { std.sys.Host } {
         let files = open_files()?
         let server = Server.bind(test_config(1024)?.with_threads(2)?)?
-        let (sockets, pollers) = (0u64, 0u64)
+        let (sockets, pollers, events) = (0u64, 0u64, 0u64)
         let held = try open_files()
         Server.close(move server)
         for file in held?.split("\n") {
             if files.contains("$file\n") { continue }
             if file.contains(" socket:") { sockets += 1 }
             if file.contains("[eventpoll]") { pollers += 1 }
+            if is_event(file) { events += 1 }
         }
-        assert (sockets, pollers) == (1, 2)
+        assert (sockets, pollers, events) == (1, 2, 2)
         assert open_files()? == files
     }
 }

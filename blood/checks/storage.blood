@@ -194,7 +194,7 @@ priv fn old_days(program: str, folder: str, count: u64) -> Vec<str> needs { std.
     let out: Vec<str> = []
     for n in 1..count + 1 {
         let name = astore.partition_file_name(acore.Day { n: days[0].n - n.to_u32() })
-        std.sys.Fs.write("$folder/$name.new", data.clone()) ?? { fail Failed { message: "cannot write $name" } }
+        std.sys.Fs.write("$folder/$name.new", data) ?? { fail Failed { message: "cannot write $name" } }
         std.sys.Fs.rename("$folder/$name.new", "$folder/$name") ?? { fail Failed { message: "cannot rename $name" } }
         out.push(name)
     }

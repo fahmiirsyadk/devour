@@ -17,7 +17,7 @@ Please do this before you write a large change.
 
 ## Set up
 
-You need Linux on x86-64 and [Blood 0.0.25](https://github.com/anomalyco/blood/releases) on your `PATH`. New to
+You need Linux on x86-64 and [Blood 0.0.26](https://github.com/anomalyco/blood/releases) on your `PATH`. New to
 Blood? Run `blood guide`. The full checks also need `strace`, `openssl`, `curl` and user namespaces.
 
 ```bash

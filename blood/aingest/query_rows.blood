@@ -104,8 +104,8 @@ priv fn QueryScan.begin(mut s: QueryScan, m: [u8], scope: Part, labels: acore.Qu
     s.base.mark_stream()
     if s.wants(b"_stream") { s.base.put_stream(labels) }
     for n in s.own {
-        let v = match n { "service" => from.service.clone(), "environment" => from.environment.clone(), "version" => from.version.clone(), _ => continue }
-        if labels.place(std.bytes.of_str(n)).is_none() { s.base.add(std.bytes.of_str(n), std.bytes.of_str(v)) }
+        let v = match n { "service" => std.bytes.of_str(from.service), "environment" => std.bytes.of_str(from.environment), "version" => std.bytes.of_str(from.version), _ => continue }
+        if labels.place(std.bytes.of_str(n)).is_none() { s.base.add(std.bytes.of_str(n), v) }
     }
     let at = scope.from
     while next_part(m, mut at, scope.to)? is .Some(p) {

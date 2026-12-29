@@ -8,7 +8,7 @@
 <pre>devour 0.1.3</pre>
 
 <h3 id="install-build">Build from source</h3>
-<p>You can also build Devour from source with Blood 0.0.25 (<a href="https://blood-lang.org">blood-lang.org</a>). Go to the <code>blood</code> folder of the repository and run:</p>
+<p>You can also build Devour from source with Blood 0.0.26 (<a href="https://blood-lang.org">blood-lang.org</a>). Go to the <code>blood</code> folder of the repository and run:</p>
 <pre>blood pkg fetch
 blood build devour.main --release --opt s --strip-blame -o ~/.local/bin/devour</pre>
 <p>The first command gets the packages that Devour needs, and is needed only once. The flag <code>--strip-blame</code> removes function names from crash messages; leave it out if you want function names in crash traces.</p>

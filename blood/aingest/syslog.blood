@@ -101,12 +101,20 @@ priv fn close_gathered(mut g: SyslogGathered) {
 }
 
 priv fn offer_gathered(mut g: SyslogGathered, config: ServerConfig) needs { Intake, std.sys.Clock } {
-    while !g.waiting.is_empty() {
-        match (try keep(.Logs, .Protobuf, g.waiting[0].0.clone(), config)) {
+    let i: u64 = 0
+    while i < g.waiting.len() {
+        match (try keep(.Logs, .Protobuf, g.waiting[i].0.clone(), config)) {
             .Ok(_) => ()
-            .Err(r) => { if r.status == 429 { return }; g.lost += g.waiting[0].1 }
+            .Err(r) => { if r.status == 429 { break }; g.lost += g.waiting[i].1 }
         }
-        let _ = try g.waiting.remove(0)
+        i += 1
+    }
+    if i == g.waiting.len() {
+        g.waiting.clear()
+    } else if i > 0 {
+        let left: Vec<(Vec<u8>, u64)> = Vec.with_capacity(g.waiting.len() - i)
+        for k in i..g.waiting.len() { left.push((g.waiting[k].0.clone(), g.waiting[k].1)) }
+        g.waiting = move left
     }
 }
 
