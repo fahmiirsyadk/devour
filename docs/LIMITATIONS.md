@@ -23,10 +23,9 @@ from what its tests can show. Work that is not done yet is not a limitation; it 
   take memory above P1 (20 MiB), and checking a very large body occupies its worker thread while in flight.
 - **Columns cost more.** `serve` keeps columns (S14) for every log, which take more CPU, memory and disk (see
   [BENCHMARKS.md](BENCHMARKS.md)). They cannot be turned off.
-- **Some queries read the logs.** A query the columns cannot answer, such as unfiltered `facets`, a group
-  by time to the month, or by several attributes with many values, reads the logs themselves: about
-  half a second for 500,000 logs. So does every query about days before yesterday. `devour count` has the same limit for the
-  newest quarter of a second and for days before yesterday.
+- **Some queries read the logs.** A query the columns cannot answer, such as unfiltered `facets`, or a group by several
+  attributes with many values, reads the logs themselves: about half a second for 500,000 logs. So does every query about
+  days before yesterday. `devour count` has the same limit for the newest quarter of a second and for days before yesterday.
 - **Columns fall behind above about 300,000 logs a second.** Counts stay exact, but are slower until the columns catch up.
 - **No inverted full-text index.** Searching for rare text scans the batches in the time range; batches that do not contain the
   literal text or attribute key are skipped before decoding.
@@ -42,10 +41,6 @@ from what its tests can show. Work that is not done yet is not a limitation; it 
 - **A stalled write waits.** If writing `uptime.db` hangs, notices wait until the write completes or fails, and the stall is
   reported (L2, U7).
 - **`dns` checks** look only at addresses and rely on the system resolver timeout.
-
-## In progress
-
-- **Logs.** Alerts on a LogsQL query come next. The to-do list is in [COMPARISON.md](COMPARISON.md).
 
 ## Not planned
 

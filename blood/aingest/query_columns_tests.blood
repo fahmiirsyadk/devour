@@ -31,12 +31,13 @@ priv const FILTERS: [str; 64] = [
     "{service.name=shop}", "{service.name!=shop}", "{zone=a}", "severity_text:WARNING",
 ]
 
-priv const TAILS: [str; 40] = [
+priv const TAILS: [str; 42] = [
     "extract \"GET <p> in <ms> ms\" | stats by (p) count() n, max(ms) m", "extract \"/p/<n>\" from path | stats sum(n) s, count_uniq(n) u", "math bytes / 10 + size as x | stats max(x) a, min(x) b, count() n", "replace (\"/p/\", \"\") at path | uniq by (path) with hits", "collapse_nums | stats by (_msg) count() n", "format \"<way>-<status>-<service.name>\" as f | stats by (f) count() n", "split \" \" as w | unroll (w) | stats by (w) count() n", "unpack_words as w drop_duplicates | stats by (w) count() n",
     "extract_regexp \"(?P<n>[0-9]+)\" | stats by (n) count() n2", "len(path) as l | stats by (l) count() n", "rename path as p | stats by (p, way) count() n", "copy size as s | filter s:>1000 | stats sum(s) t, count() n", "math bytes * 2 as b | sort by (b desc, path, _msg) limit 5 | fields b, path, _msg", "unroll (took) | stats by (took, severity_text) count() n",
     "count() n", "stats by (status) count() n, sum(size) s, min(size) a, max(size) b, avg(bytes) c", "stats by (way, severity) count() n, count(status) m, sum(status) k", "stats by (service.name) sum(bytes) s, max(bytes) t, count_uniq(way) u", "stats by (path) count() n", "stats count_uniq(path) n",
     "stats by (_time:100ms) count() n", "stats by (_time:1s, way) sum(bytes) s, count() n", "stats quantile(0.9, bytes) q, median(bytes) m", "stats uniq_values(status) v", "stats count() if (status:>300) a, count() if (way:GET) b, sum(bytes) if (way:GET) c", "uniq by (path)", "uniq by (way, status) with hits", "uniq by (bytes) with hits",
     "top 5 by (path)", "top 3 by (status) rank", "field_values way", "stats by (size:500) count() n", "stats by (severity_text, severity_number) count() n", "stats by (zone) count() n", "stats sum_len(way) l, count_empty(way) e", "stats min(status) a, max(status) b, sum(status) c", "stats by (part) count() n", "stats by (took) count() n, rate() r", "filter way:GET | stats by (status) count() n", "stats by (service, environment) count() n, count(size) m",
+    "stats by (_time:month) count() n", "stats by (_time:year, way) count() n",
 ]
 
 priv fn sorted_lines(mut run: acore.QueryRun) -> Vec<str> fails { acore.QueryTooLarge } {
@@ -117,7 +118,7 @@ test "Y9 S19 R5 R6 R7: a query on columns gives the rows that reading the logs g
             let (a, b) = (FILTERS[r.below(64)], FILTERS[r.below(64)])
             let time = ["", "", "_time:<2026-12-23T04:26:41Z ", "_time:[2026-12-23T04:26:40.5Z, 2026-12-23T04:26:41.3Z] "][r.below(4)].clone()
             let filter = "$time${match r.below(5) { 0 => "$a $b", 1 => "($a or $b)", 2 => "!($a $b)", 3 => "$a !$b", _ => a.clone() }}"
-            let text = "$filter | ${TAILS[r.below(40)]}"
+            let text = "$filter | ${TAILS[r.below(42)]}"
             let q = acore.Query.parse(text, 0)?
             let (slow, fast) = (acore.QueryRun.new(q, 1), acore.QueryRun.new(q, 2))
             let scan = QueryScan.new(q)
