@@ -3,21 +3,15 @@
 What comes next, in order. Nothing here is a promise. A feature enters [SPEC.md](SPEC.md) before its code is
 written.
 
-## Ready for the next release
+## Shipped in v0.2.0
 
-- **Set up by an agent, without MCP (`J1`–`J6`):** `devour guide`, `devour doctor`, and messages that say what to run next.
-- **Errors with their stack trace (`K8`):** the last event of a group in the terminal, `devour errors <id>`, the JSON API and MCP.
-- **Sentry SDKs (`H21`–`H27`):** errors, logs, traces, metrics, sessions, feedback and check-ins, after only the DSN is changed.
-- **Web pages (`H24`, `H28`, `K9`):** they may send from the sites that you name, and source maps show the code of the source.
-- **Metrics (`D23`, `D10`):** series added up by attribute, longer times, percentiles of exponential and native histograms, and the trace of an exemplar.
-- **Alerts (`W12`, `W13`, `N10`, `U14`):** percentiles, one metric divided by another, quiet hours for one destination, and new rules without a restart.
-- **All events and links of a span (`D2`),** and metrics in `devour export` (`D20`).
-- **Counting logs (`D25`, `D26`):** `devour count` in groups by attribute, with sums, and `--where` with `!=`, `>=`, `<=`, `>` and `<`.
-- **Queries in LogsQL (`Y1`–`Y14`):** `devour query`, `GET /api/query` and MCP `query_logs` speak the language of VictoriaLogs, and are answered from the columns where these tell it.
-- **More senders (`H31`–`H35`):** JSON lines, Elasticsearch bulk and syslog.
-- **A closed day is whole in its `.db` (`S18`):** also when `devour web` had it open. Before, its data stayed in the `-wal` file, and a copy of the `.db` alone was empty.
-- **Logs by column (`S14`–`S17`):** `serve` also keeps the logs of today and yesterday by column, so that counts read only what is asked for.
-- **Live updates that hold nothing up (`B9`):** `GET /api/events` waits without a thread, so other requests are answered meanwhile.
+- **LogsQL query engine &amp; columnar log store (`Y1`–`Y15`, `S14`–`S17`, `W14`, `T28`):** `devour query` (including `--follow` live tail), `GET /api/query`, MCP `query_logs`, TUI `:` LogsQL bar, and LogsQL alerts. `.columns` v4 uses per-column raw DEFLATE level 1, indexes `_time` and OTLP resource attributes, supports month/year bucketing, and accelerates heavy pipes (`stats`, `facets`, `math`, `format`, `replace`, `set_stream_fields`, `extract`, `sample`, `running_stats`, `stream_context`).
+- **Service dependency map (`D28`, `T29`):** `devour map`, `GET /api/map`, MCP `service_map`, and TUI `d` overlay in Services (with external DB/HTTP targets, call count, error %, P50/P95).
+- **Trace waterfall redesign &amp; CPU profiles (`H29`, `T27`):** TUI waterfall with tree connectors, critical path highlight, timeline ruler, and `Space` subtree fold/unfold; OTLP v1.12 and Sentry CPU profiles with span correlation.
+- **Counting logs over time (`D25`–`D27`) &amp; disk-cap retention (`R9`–`R10`):** `devour count --by --sum --every <dur>` (up to 240 time buckets across CLI, HTTP API, MCP) and `--retention-mb`.
+- **Expanded ingest (`H21`–`H38`, `C21`):** Sentry SDKs + source maps, Zipkin v2 JSON traces (`/api/v2/spans`), journald, Datadog, Splunk HEC, JSON lines, Elasticsearch bulk, and syslog over UDP, TCP, and Unix stream socket (`--syslog-unix`).
+- **Set up by an agent (`J1`–`J6`) &amp; stack traces (`K8`, `K9`):** `devour guide`, `devour doctor`, error stack traces in TUI/CLI/API/MCP.
+- **Metrics, alerts &amp; storage polish (`D2`, `D10`, `D20`, `D23`, `W12`, `W13`, `N10`, `U14`, `B6`, `B9`, `S18`):** sum-by metrics, native/exponential histograms, exemplars, hot-reloaded alert rules, threadless `/api/events`, `"version"` in `/api/state`, whole closed `.db` days, and Blood 0.0.28 upgrade.
 
 ## Shipped in v0.1.3
 
@@ -46,36 +40,23 @@ written.
 - **Recurring UTC quiet hours (`N10`):** `"quiet_hours"` in `uptime.json`.
 - **macOS arm64 release target:** Apple Silicon binary in `release/build.sh` and `install.sh`.
 
-## 0. Logs
-
-In this order:
-
-1. journald, Datadog and Splunk as senders;
-2. retention by disk space, alerts on a query, live tailing of a query.
-
-## 1. Finding the cause
-
-- **CPU profiles** over OTLP: which functions took the time of a service, and of one span.
-
-## 2. A daily overview
+## 1. A daily overview
 
 - **Web dashboard (`X1`–`X11`, `L10`):** static files in `dashboard/` that read the JSON API. In this order:
-  1. counts over time (`D27`) and the version in `/api/state` (`B6`);
-  2. connecting, overview, services, errors, logs and spans;
-  3. metrics, profiles and uptime;
-  4. your own panels (`X9`).
+  1. connecting, overview, services, errors, logs and spans;
+  2. metrics, profiles and uptime;
+  3. your own panels (`X9`).
 - **Dashboards** in the terminal, kept as files.
 - **Alerts on anomalies,** compared with the same hour and weekday.
 - **Container & filesystem metrics** alongside built-in CPU, memory, load, disk I/O, and network.
 
-## 3. For a team
+## 2. For a team
 
 - Logins with two roles, optional hosted status page view, and MCP tools for everything new.
 
 ## Later
 
-- Prometheus, Loki and Tempo query APIs for Grafana, import of its dashboards and alert rules, and a service
-  map.
+- Prometheus, Loki and Tempo query APIs for Grafana, and import of its dashboards and alert rules.
 
 ## Not planned
 
