@@ -348,16 +348,26 @@ pub fn Query.needs(q: Query, filter_too: bool = true) -> Option<Vec<str>> {
 }
 
 fn Query.needs_from(q: Query, first: u64, given: Vec<str>) -> Option<Vec<str>> {
-    let out = given.clone()
+    let (out, made): (Vec<str>, Vec<str>) = (given.clone(), [])
     for i in first..q.pipes.len() {
+        let before = out.len()
         match q.pipes[i] {
-            .Fields(all) => { for n in all { if !out.contains(n) { out.push(n.clone()) } }; return .Some(out) }
+            .Fields(all) => { for n in all { if !out.contains(n) && !made.contains(n) { out.push(n.clone()) } }; return .Some(out) }
             .Keep(f) => f.fields(mut out)
             .Limit(_) | .Offset(_) | .NoEmpty | .Delete(_) => ()
-            .Copy(pairs) | .Rename(pairs) => for (from, _) in pairs { if !out.contains(from) { out.push(from.clone()) } }
+            .Copy(pairs) | .Rename(pairs) => for (from, _) in pairs { if !out.contains(from) && !made.contains(from) { out.push(from.clone()) } }
             .Length { name, .. } => want(mut out, name, false)
             .Sort { by, apart, .. } => { for k in by { want(mut out, k.name, false) }; for n in apart { want(mut out, n, false) } }
-            .Change { only, how } => { for f in only { f.fields(mut out) }; how.reads(mut out) }
+            .Change { only, how } => {
+                for f in only { f.fields(mut out) }
+                how.reads(mut out)
+                if !made.is_empty() {
+                    let kept: Vec<str> = [out[k].clone() for k in 0..out.len() if k < before || !made.contains(out[k])]
+                    out = kept
+                }
+                if only.is_empty() && how is .SetStream(_) && !made.contains("_stream") { made.push("_stream") }
+                continue
+            }
             .Unroll { only, fields } => { for f in only { f.fields(mut out) }; for n in fields { want(mut out, n, false) } }
             .Running { by, all, .. } => {
                 want(mut out, TIME, false)
@@ -381,7 +391,11 @@ fn Query.needs_from(q: Query, first: u64, given: Vec<str>) -> Option<Vec<str>> {
             }
             .Sequence(_) => return .Some(out)
             .Sample(_) => want(mut out, TIME, false)
-            .Uniq { by, .. } | .Top { by, .. } => { for n in by { want(mut out, n, false) }; return .Some(out) }
+            .Uniq { by, .. } | .Top { by, .. } => {
+                for n in by { want(mut out, n, false) }
+                if !made.is_empty() { out = [out[k].clone() for k in 0..out.len() if k < before || !made.contains(out[k])] }
+                return .Some(out)
+            }
             .Stats { by, all } => {
                 for b in by { want(mut out, b.name, false) }
                 for s in all {
@@ -389,10 +403,12 @@ fn Query.needs_from(q: Query, first: u64, given: Vec<str>) -> Option<Vec<str>> {
                     if (s.kind == .Count && s.many[0] && s.fields[0].is_empty()) || s.kind == .Rate { continue }
                     s.reads(mut out)
                 }
+                if !made.is_empty() { out = [out[k].clone() for k in 0..out.len() if k < before || !made.contains(out[k])] }
                 return .Some(out)
             }
             _ => return .None
         }
+        if !made.is_empty() { out = [out[k].clone() for k in 0..out.len() if k < before || !made.contains(out[k])] }
     }
     .None
 }

@@ -17,6 +17,15 @@ priv fn plain_real(s: [u8]) -> Option<f64> {
         return .Some(if from == 1 { -n.to_f64() } else { n.to_f64() })
     }
     if s[whole] != '.' || whole + 1 == s.len || digits_from(s, whole + 1) != s.len { return .None }
+    let frac_len = s.len - (whole + 1)
+    if whole - from + frac_len <= 15 && frac_len <= 9 {
+        let n = 0i64
+        for i in from..whole { n = n * 10 + (s[i] - '0').to_i64() }
+        let scale = 1.0f64
+        for i in whole + 1..s.len { n = n * 10 + (s[i] - '0').to_i64(); scale *= 10.0 }
+        let v = n.to_f64() / scale
+        return .Some(if from == 1 { -v } else { v })
+    }
     real_of(s)
 }
 
@@ -283,6 +292,11 @@ pub fn is_before_naturally(a: [u8], b: [u8]) -> bool {
         j = ej
     }
     false
+}
+
+pub fn put_real(mut out: std.bytes.Bytes, v: f64) {
+    if v == v && v == v.trunc() && v < 9e15 && v > -9e15 { out.push_i64(v.to_i64()); return }
+    out.push_str(real_text(v))
 }
 
 pub fn real_text(v: f64) -> str {

@@ -4,7 +4,7 @@ pub enum Picked { All, None, Unknown, Some(Sieve), Not(Vec<Picked>), Both(Vec<Pi
 
 priv const MOST_WAYS: u64 = 64
 
-pub struct QueryPlan { priv filter: QueryFilter, priv from: i64, priv to: i64, priv groups: Vec<Vec<u8>>, priv measures: Vec<Vec<u8>>, pub gathers: bool, priv step: Option<(i64, i64)>, pub best: Option<TopKey>, priv edge: Option<i64>, pub builds: bool, priv needs: Vec<Vec<u8>>, priv ranges: Vec<(i64, i64)>, priv facet_name: Option<Test> = .None, priv sample_n: u64 = 0, priv extract: Option<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = .None }
+pub struct QueryPlan { priv filter: QueryFilter, priv from: i64, priv to: i64, priv groups: Vec<Vec<u8>>, priv measures: Vec<Vec<u8>>, pub gathers: bool, priv step: Option<(i64, i64)>, pub best: Option<TopKey>, priv edge: Option<i64>, pub builds: bool, priv needs: Vec<Vec<u8>>, priv ranges: Vec<(i64, i64)>, priv facet_name: Option<Test> = .None, priv sample_n: u64 = 0, priv extract: Option<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = .None, priv affine: Option<(Vec<u8>, Vec<u8>, f64, f64, f64)> = .None }
 
 pub struct TopKey { priv name: Vec<u8>, pub down: bool, pub most: u64 }
 
@@ -48,8 +48,39 @@ pub fn QueryPlan.new(q: Query, keeps: bool = false) -> QueryPlan {
                 p.extract = .Some((from.clone(), by[0].field.clone(), by[0].before.clone(), by[1].before.clone()))
             }
         }
+        if !p.gathers && i + 1 < q.pipes.len() && q.pipes[i] is .Change { only, how: .Math(all) } && only.is_empty() && all.len() == 1 && q.pipes[i + 1] is .Stats { .. } {
+            if affine_of(all[0].0) is .Some((src, sc, dv, bs)) {
+                let dst = all[0].1.clone()
+                if p.takes(q.pipes[i + 1]) && !p.groups.contains(dst) {
+                    p.gathers = true
+                    p.affine = .Some((dst, src, sc, dv, bs))
+                } else {
+                    p.groups = []
+                    p.measures = []
+                    p.step = .None
+                }
+            }
+        }
+        if !p.gathers && i + 1 < q.pipes.len() && q.pipes[i] is .Change { only, how } && only.is_empty() {
+            if pregroup_edit(how) is .Some((dst, inputs)) {
+                if p.takes(q.pipes[i + 1]) && p.groups.contains(dst) && !p.measures.contains(dst) {
+                    let next_groups: Vec<Vec<u8>> = []
+                    for g in p.groups { if !g.view_of().eq(dst) { add_field(mut next_groups, g) } }
+                    for inp in inputs { add_field(mut next_groups, inp) }
+                    let next_measures: Vec<Vec<u8>> = []
+                    for m in p.measures { if !next_groups.contains(m) { next_measures.push(m.clone()) } }
+                    p.groups = next_groups
+                    p.measures = next_measures
+                    p.gathers = true
+                } else {
+                    p.groups = []
+                    p.measures = []
+                    p.step = .None
+                }
+            }
+        }
     }
-    if !p.gathers && gathers_rows(q.pipes, keeps) && q.needs(false) is .Some(names) {
+    if gathers_rows(q.pipes, keeps) && q.needs(false) is .Some(names) {
         p.builds = names.len() <= 16
         for n in names { if n.ends_with("*") { p.builds = false }; p.needs.push(std.bytes.of_str(n)) }
     }
@@ -398,8 +429,69 @@ priv fn extract_slot(s: Segment, from: [u8], before0: [u8], before1: [u8]) -> Op
     .Some(.Whole(t.slots[idx].clone()))
 }
 
+priv fn pregroup_edit(how: Edit) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+    match how {
+        .Replace { at, .. } => if at.view_of().eq(TIME) || at.view_of().eq(MSG) { .None } else { .Some((at.clone(), [at.clone()])) }
+        .Format { by, into, keep } => {
+            if keep.old || keep.filled || into.view_of().eq(TIME) { return .None }
+            let inputs: Vec<Vec<u8>> = []
+            for p in by {
+                if p.field.is_empty() { continue }
+                if p.field.view_of().eq(TIME) || p.field.view_of().eq(MSG) { return .None }
+                add_field(mut inputs, p.field)
+            }
+            if inputs.is_empty() { .None } else { .Some((into.clone(), inputs)) }
+        }
+        .SetStream(fields) => {
+            if fields.is_empty() { return .None }
+            let inputs: Vec<Vec<u8>> = []
+            for f in fields {
+                if f.ends_with("*") { return .None }
+                let b = std.bytes.of_str(f)
+                if b.view_of().eq(TIME) || b.view_of().eq(MSG) { return .None }
+                add_field(mut inputs, b)
+            }
+            .Some((std.bytes.of_str("_stream"), inputs))
+        }
+        _ => .None
+    }
+}
+
+priv fn affine_of(part: MathPart) -> Option<(Vec<u8>, f64, f64, f64)> {
+    match part {
+        .Field(src) => .Some((src.clone(), 1.0, 0.0, 0.0))
+        .Call { op: .Times, of } if of.len() == 2 => match (of[0], of[1]) {
+            (.Field(src), .Number(c)) | (.Number(c), .Field(src)) if c > 0.0 && c.is_finite() => .Some((src.clone(), c, 0.0, 0.0))
+            _ => .None
+        }
+        .Call { op: .Over, of } if of.len() == 2 => match (of[0], of[1]) {
+            (.Field(src), .Number(c)) if c > 0.0 && c.is_finite() => .Some((src.clone(), 1.0, c, 0.0))
+            _ => .None
+        }
+        .Call { op: .Plus, of } if of.len() == 2 => match (of[0], of[1]) {
+            (.Number(b), inner) | (inner, .Number(b)) if b.is_finite() => {
+                let (src, sc, dv, bs) = affine_of(inner)?
+                .Some((src, sc, dv, bs + b))
+            }
+            _ => .None
+        }
+        .Call { op: .Minus, of } if of.len() == 2 => match (of[0], of[1]) {
+            (inner, .Number(b)) if b.is_finite() => {
+                let (src, sc, dv, bs) = affine_of(inner)?
+                .Some((src, sc, dv, bs - b))
+            }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
 priv fn QueryPlan.source_for(p: QueryPlan, s: Segment, name: [u8]) -> Option<Source> {
     if p.extract is .Some((from, field, b0, b1)) && field.view_of().eq(name) { return extract_slot(s, from, b0, b1) }
+    if p.affine is .Some((dst, src, _, _, _)) && dst.view_of().eq(name) {
+        let .Whole(w) = s.told(src)? else { return .None }
+        return .Some(.Whole(w))
+    }
     s.told(name)
 }
 
@@ -496,6 +588,7 @@ pub fn QueryTables.is_exact(t: QueryTables) -> bool { for x in t.all { if x.logs
 
 pub fn QueryTables.pour(t: QueryTables, p: QueryPlan, mut run: QueryRun) {
     let row = QueryRow.new()
+    let transform: Option<(Vec<u8>, f64, f64, f64)> = if p.affine is .Some((dst, _, sc, dv, bs)) { .Some((dst.clone(), sc, dv, bs)) } else { .None }
     for x in t.all {
         let names = p.groups.clone()
         for i in 0..p.measures.len() { if (x.layout >> i) & 1 == 1 { names.push(p.measures[i].clone()) } }
@@ -506,7 +599,7 @@ pub fn QueryTables.pour(t: QueryTables, p: QueryPlan, mut run: QueryRun) {
             if time.len() > 0 { row.put(TIME, time) }
             for i in 0..names.len() { row.put(names[i], std.bytes.of_str(values[i] ?? "")) }
             let measure: Option<([u8], Sum)> = if x.measure is .Some(m) { .Some((p.measures[m].view_of(), sum.clone())) } else { .None }
-            run.push_group(row, times, measure, x.first)
+            run.push_group(row, times, measure, x.first, transform)
         }
     }
 }

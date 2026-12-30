@@ -548,14 +548,32 @@ fn QueryRow.unpack(mut row: QueryRow, found: Vec<(str, Vec<u8>)>, fields: Vec<st
     }
 }
 
-priv fn words_in_text(s: [u8], once: bool) -> Vec<Vec<u8>> {
-    let (out, at): (Vec<Vec<u8>>, u64) = ([], 0)
+fn word_spans(s: [u8], once: bool, mut spans: Vec<(u64, u64)>) {
+    spans.clear()
+    let at = 0u64
     while at < s.len {
-        let from = at
-        while at < s.len { let (c, n) = rune_at(s, at); if c == 0xfffd || !is_word_rune(c) { break }; at += n }
-        if at > from { let w = copy_of(s[from..at]); if !once || !out.contains(w) { out.push(w) } } else { at += rune_at(s, at).1 }
+        let b0 = s[at]
+        if b0 < 0x80 {
+            if !is_word_byte(b0) { at += 1; continue }
+            let from = at
+            at += 1
+            while at < s.len && s[at] < 0x80 && is_word_byte(s[at]) { at += 1 }
+            while at < s.len && s[at] >= 0x80 { let (c, n) = rune_at(s, at); if c == 0xfffd || !is_word_rune(c) { break }; at += n }
+            if !once || !(spans.any { p => s[p.0..p.1].eq(s[from..at]) }) { spans.push((from, at)) }
+        } else {
+            let from = at
+            while at < s.len { let (c, n) = rune_at(s, at); if c == 0xfffd || !is_word_rune(c) { break }; at += n }
+            if at > from {
+                if !once || !(spans.any { p => s[p.0..p.1].eq(s[from..at]) }) { spans.push((from, at)) }
+            } else { at += rune_at(s, at).1 }
+        }
     }
-    out
+}
+
+priv fn words_in_text(s: [u8], once: bool) -> Vec<Vec<u8>> {
+    let spans: Vec<(u64, u64)> = []
+    word_spans(s, once, mut spans)
+    [copy_of(s[a..b]) for (a, b) in spans]
 }
 
 priv fn split_by(s: [u8], by: [u8]) -> Vec<Vec<u8>> {
@@ -576,20 +594,24 @@ fn list_items(s: [u8]) -> Vec<Vec<u8>> {
     out
 }
 
-priv fn is_hex_byte(b: u8) -> bool { hex_digit(b.to_u32()).is_some() }
+priv fn is_hex_byte(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
 
 priv fn is_one_byte(b: u8, all: str) -> bool { for i in 0..all.len() { if all.byte(i) == b { return true } }; false }
+
+priv fn is_before_num(b: u8) -> bool { b == '_' || b == 'T' || b == 'X' || b == 'x' || b == 'v' || b == 's' || b == 'h' || b == 'm' }
+
+priv fn is_after_num(b: u8) -> bool { b == '_' || b == 'T' || b == 'Z' || b == 's' || b == 'm' || b == 'h' || b == 'u' || b == 'n' }
 
 fn put_collapsed(mut out: std.bytes.Bytes, s: [u8]) {
     let at = 0u64
     while at < s.len {
         let from = at
-        while from < s.len && !(is_hex_byte(s[from]) && (from == 0 || !is_word_byte(s[from - 1]) || is_one_byte(s[from - 1], "_TXxvshm"))) { from += 1 }
+        while from < s.len && !(is_hex_byte(s[from]) && (from == 0 || !is_word_byte(s[from - 1]) || is_before_num(s[from - 1]))) { from += 1 }
         out.push_bytes(s[at..from])
         if from == s.len { return }
         let (end, letters) = (from, false)
         while end < s.len && is_hex_byte(s[end]) { if !is_digit(s[end]) { letters = true }; end += 1 }
-        let alone = end == s.len || !is_word_byte(s[end]) || is_one_byte(s[end], "_TZsmhun")
+        let alone = end == s.len || !is_word_byte(s[end]) || is_after_num(s[end])
         if alone && (!letters || (end - from >= 4 && (end - from) % 2 == 0)) { out.push_str("<N>") } else { out.push_bytes(s[from..end]) }
         at = end
     }
@@ -684,21 +706,43 @@ fn Edit.apply(e: Edit, mut row: QueryRow, mut find: RegexFind, mut out: std.byte
     match e {
         .Extract { by, from, keep } => apply_extract(by, from, keep, mut row, mut out)
         .Matches { by, from, keep } => {
-            let s = copy_of(row.get(from))
+            out.push_bytes(row.get(from))
+            let s = out.view_of()
             let m = by.find(s, 0, mut find)
             for i in 0..by.names.len() {
                 if by.names[i] == "" { continue }
                 let (a, b) = if m is .Some(x) && x[i * 2 + 2] != NO_MARK { (x[i * 2 + 2], x[i * 2 + 3]) } else { (0u64, 0u64) }
-                row.keep(std.bytes.of_str(by.names[i]), s.view_of()[a..b], keep)
+                row.keep(std.bytes.of_str(by.names[i]), s[a..b], keep)
             }
         }
-        .Format { by, into, keep } => { for x in by { out.push_bytes(x.before); if !x.field.is_empty() { put_formatted(mut out, x.how, row.get(x.field)) } }; row.keep(into, out, keep) }
-        .Math(all) => for (m, into) in all { let v = real_text(m.value(row)); row.put(into, std.bytes.of_str(v)) }
+        .Format { by, into, keep } => {
+            for x in by {
+                out.push_bytes(x.before)
+                if !x.field.is_empty() {
+                    let v = row.get(x.field)
+                    if x.how == "" { out.push_bytes(v) } else { put_formatted(mut out, x.how, v) }
+                }
+            }
+            row.keep(into, out, keep)
+        }
+        .Math(all) => for (m, into) in all { out.clear(); put_real(mut out, m.value(row)); row.put(into, out) }
         .Replace { old, new, at, limit } => {
-            let (s, i, done) = (copy_of(row.get(at)), 0u64, 0u64)
-            if s.is_empty() || old.is_empty() { return }
-            while limit == 0 || done < limit { let k = std.bytes.find(s, i, s.len(), old); if k >= s.len() { break }; out.push_bytes(s.view_of()[i..k]); out.push_bytes(new); i = k + old.len(); done += 1 }
-            out.push_bytes(s.view_of()[i..s.len()])
+            let s = row.get(at)
+            if s.len == 0 || old.is_empty() { return }
+            let first = std.bytes.find(s, 0, s.len, old)
+            if first >= s.len { return }
+            let (i, done) = (0u64, 0u64)
+            let k = first
+            while true {
+                out.push_bytes(s[i..k])
+                out.push_bytes(new)
+                i = k + old.len()
+                done += 1
+                if limit > 0 && done >= limit { break }
+                k = std.bytes.find(s, i, s.len, old)
+                if k >= s.len { break }
+            }
+            out.push_bytes(s[i..s.len])
             row.put(at, out)
         }
         .ReplaceLike { by, new, at, limit } => {
@@ -733,6 +777,19 @@ fn Edit.apply(e: Edit, mut row: QueryRow, mut find: RegexFind, mut out: std.byte
         .ListJoin { by, from, into } => { let all = list_items(row.get(from)); for i in 0..all.len() { if i > 0 { out.push_bytes(by) }; out.push_bytes(all[i]) }; row.put(into, out) }
         .Pack { fields, logfmt, into } => { let text = row.pack(fields, logfmt); row.put(into, text) }
         .SetStream(all) => {
+            if all.len() == 1 && !all[0].ends_with("*") {
+                let name = std.bytes.of_str(all[0])
+                let v = row.get(name)
+                out.push_byte('{')
+                if v.len > 0 {
+                    out.push_bytes(name)
+                    out.push_byte('=')
+                    std.json.push_str(mut out, std.text.from_utf8_lossy(v))
+                }
+                out.push_byte('}')
+                row.put(b"_stream", out)
+                return
+            }
             let order: Vec<u64> = [i for i in 0..row.len()]
             order.sort_by { a, b => std.bytes.cmp(row.name(a), row.name(b)) }
             out.push_byte('{')

@@ -154,6 +154,30 @@ priv fn QueryRun.push_from(mut r: QueryRun, first: u64, given: QueryRow) {
 priv fn QueryRun.push_changed(mut r: QueryRun, start: u64, mut row: QueryRow, mut spare: QueryRow) {
     let many: Vec<QueryRow> = []
     for i in start..r.stages.len() {
+        if r.stages[i].pipe is .Change { only, how: .Words { from, into, once } } && only.is_empty() && i + 1 < r.stages.len() && r.stages[i + 1].pipe is .Unroll { only: u_only, fields } && u_only.is_empty() && fields.len() == 1 && fields[0] == into {
+            let (from_k, into_k, once_k) = (from.clone(), into.clone(), once)
+            let s_buf = std.mem.replace(mut r.stages[i].key, std.bytes.Bytes.new())
+            s_buf.clear()
+            s_buf.push_bytes(row.get(from_k))
+            let spans: Vec<(u64, u64)> = []
+            word_spans(s_buf.view_of(), once_k, mut spans)
+            if spans.is_empty() {
+                row.put(into_k, b"")
+                r.stages[i].key = s_buf
+                r.push_from(i + 2, row)
+                return
+            }
+            let src = s_buf.view_of()
+            let one = QueryRow.new()
+            for (a, b) in spans {
+                if r.is_done() { break }
+                one.copy_from(row)
+                one.put(into_k, src[a..b])
+                r.push_from(i + 2, one)
+            }
+            r.stages[i].key = s_buf
+            return
+        }
         match r.stages[i].pipe {
             .Fields(all) => { chosen(row, all, true, mut spare); std.mem.swap(mut row, mut spare) }
             .Delete(all) => { chosen(row, all, false, mut spare); std.mem.swap(mut row, mut spare) }
@@ -858,10 +882,30 @@ priv fn keyed_row(key: [u8], by: Vec<Vec<u8>>) -> QueryRow {
     row
 }
 
-pub fn QueryRun.push_group(mut r: QueryRun, row: QueryRow, times: u64, measure: Option<([u8], Sum)>, first: bool) {
+pub fn QueryRun.push_group(mut r: QueryRun, row: QueryRow, times: u64, measure: Option<([u8], Sum)>, first: bool, affine: Option<(Vec<u8>, f64, f64, f64)> = .None) {
     let i = 0u64
     while i < r.stages.len() && r.stages[i].pipe is .Keep(_) { i += 1 }
-    if i + 1 < r.stages.len() && r.stages[i].pipe is .Change { only, how: .Extract { .. } } && only.is_empty() && r.stages[i + 1].pipe is .Stats { .. } { i += 1 }
+    if i + 1 < r.stages.len() {
+        let mode = match r.stages[i].pipe {
+            .Change { only, how } if only.is_empty() => {
+                if (how is .Extract { .. } || how is .Math(_)) && r.stages[i + 1].pipe is .Stats { .. } { 1u8 }
+                else if !(how is .Extract { .. }) && !(how is .Math(_)) { 2u8 }
+                else { 0u8 }
+            }
+            _ => 0u8
+        }
+        if mode == 1 { r.push_group_at(i + 1, row, times, measure, first, affine); return }
+        if mode == 2 {
+            let edited = row.clone()
+            if r.stages[i].pipe is .Change { how, .. } { how.apply(mut edited, mut r.find, mut r.stages[i].key) }
+            r.push_group_at(i + 1, edited, times, measure, first, affine)
+            return
+        }
+    }
+    r.push_group_at(i, row, times, measure, first, affine)
+}
+
+priv fn QueryRun.push_group_at(mut r: QueryRun, i: u64, row: QueryRow, times: u64, measure: Option<([u8], Sum)>, first: bool, affine: Option<(Vec<u8>, f64, f64, f64)>) {
     let before = r.stages[i].table.size()
     match r.stages[i].pipe {
         .Uniq { by, .. } | .Top { by, .. } => {
@@ -882,7 +926,10 @@ pub fn QueryRun.push_group(mut r: QueryRun, row: QueryRow, times: u64, measure: 
                 let own = at * all.len() + k
                 if !all[k].is_measure() { if first { more += r.stages[i].tallies[own].add(all[k], row, r.seed, times) }; continue }
                 for f in all[k].fields {
-                    if measure is .Some((name, sum)) && f.view_of().eq(name) { r.stages[i].tallies[own].add_sum(all[k], sum, times, r.seed) }
+                    if measure is .Some((name, sum)) && f.view_of().eq(name) {
+                        let (scale, div, bias): (f64, f64, f64) = if affine is .Some((dst, sc, dv, bs)) && dst.view_of().eq(name) { (sc, dv, bs) } else { (1.0, 0.0, 0.0) }
+                        r.stages[i].tallies[own].add_sum(all[k], sum, times, r.seed, scale, div, bias)
+                    }
                     else if first && row.place(f).is_some() { more += r.stages[i].tallies[own].value(all[k], row.get(f), r.seed, times) }
                 }
             }
@@ -894,14 +941,24 @@ pub fn QueryRun.push_group(mut r: QueryRun, row: QueryRow, times: u64, measure: 
 
 fn QueryStat.is_measure(s: QueryStat) -> bool { match s.kind { .Sum | .Avg | .Min | .Max | .RateSum => true, _ => false } }
 
-priv fn Tallied.add_sum(mut t: Tallied, s: QueryStat, sum: Sum, times: u64, seed: u64) {
+priv fn Tallied.add_sum(mut t: Tallied, s: QueryStat, sum: Sum, times: u64, seed: u64, scale: f64, div: f64, bias: f64) {
     match s.kind {
         .Min | .Max => {
             if sum.numbers() < times { let _ = t.value(s, b"", seed) }
             let edge = if s.kind == .Min { sum.least() } else { sum.most() }
-            if edge is .Some(n) && n.whole() is .Some(w) { let _ = t.value(s, std.bytes.of_str("$w"), seed) }
+            if edge is .Some(n) && n.whole() is .Some(w) {
+                let text = if scale == 1.0 && div == 0.0 && bias == 0.0 { "$w" } else {
+                    let v = if div > 0.0 { w.to_f64() / div + bias } else { w.to_f64() * scale + bias }
+                    real_text(v)
+                }
+                let _ = t.value(s, std.bytes.of_str(text), seed)
+            }
         }
-        _ => { t.n += sum.numbers(); t.a += sum.total().real() }
+        _ => {
+            t.n += sum.numbers()
+            let total = sum.total().real()
+            t.a += if div > 0.0 { total / div + sum.numbers().to_f64() * bias } else { total * scale + sum.numbers().to_f64() * bias }
+        }
     }
 }
 

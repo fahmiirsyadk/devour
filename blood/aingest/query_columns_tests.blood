@@ -50,6 +50,29 @@ priv fn sorted_lines(mut run: acore.QueryRun) -> Vec<str> fails { acore.QueryToo
 
 priv fn by_columns(q: acore.Query, s: acore.Segment, bytes: [u8], at: u64, bodies: Vec<Vec<u8>>, mut into: acore.QueryRun, skip: u64 = 0) -> Option<u64> {
     let (plan, x) = (acore.QueryPlan.new(q), acore.QueryScratch.new())
+    if plan.gathers && plan.work(s, mut x) is .Some(work) {
+        let scan = QueryScan.new(q)
+        let (tables, from, read) = (acore.QueryTables.new(3), 0u64, 0u64)
+        for i in 0..s.batches.len() {
+            let b = s.batches[i]
+            from += b.rows
+            if plan.is_outside(b) { continue }
+            let (whole, step) = plan.group(b)
+            if !whole {
+                read += 1
+                if (try scan.run(.Protobuf, bodies[i], b.received_at, mut into)) is .Err(_) { return .None }
+                continue
+            }
+            for k in 0..work.passes.len() {
+                let w = work.passes[k].work.between(from - b.rows + (if i == 0 { skip } else { 0 }), from)
+                let list = acore.GroupList.new()
+                if !w.add_to(data_of(bytes, w.places(), at), mut list) { return .None }
+                tables.add(step, work.layout, work.passes[k].measure, k == 0, list)
+            }
+        }
+        tables.pour(plan, mut into)
+        return .Some(read)
+    }
     if plan.builds {
         let work = plan.row_work(s, mut x)?
         let (scan, from, read, d, part) = (QueryScan.new(q), 0u64, 0u64, data_of(bytes, work.places(), at), into.new_part())
@@ -64,29 +87,7 @@ priv fn by_columns(q: acore.Query, s: acore.Segment, bytes: [u8], at: u64, bodie
         into.absorb(move part)
         return .Some(read)
     }
-    if !plan.gathers { return .None }
-    let work = plan.work(s, mut x)?
-    let scan = QueryScan.new(q)
-    let (tables, from, read) = (acore.QueryTables.new(3), 0u64, 0u64)
-    for i in 0..s.batches.len() {
-        let b = s.batches[i]
-        from += b.rows
-        if plan.is_outside(b) { continue }
-        let (whole, step) = plan.group(b)
-        if !whole {
-            read += 1
-            if (try scan.run(.Protobuf, bodies[i], b.received_at, mut into)) is .Err(_) { return .None }
-            continue
-        }
-        for k in 0..work.passes.len() {
-            let w = work.passes[k].work.between(from - b.rows + (if i == 0 { skip } else { 0 }), from)
-            let list = acore.GroupList.new()
-            if !w.add_to(data_of(bytes, w.places(), at), mut list) { return .None }
-            tables.add(step, work.layout, work.passes[k].measure, k == 0, list)
-        }
-    }
-    tables.pour(plan, mut into)
-    .Some(read)
+    .None
 }
 
 priv fn made_segment(mut r: std.rand.Rng, mut bodies: Vec<Vec<u8>>) -> (Vec<u8>, u64) fails { Invalid } {

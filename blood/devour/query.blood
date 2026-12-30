@@ -263,7 +263,7 @@ priv fn answer_of(f: astore.ColumnsFile, s: acore.Segment, i: u64, plan: acore.Q
     for k in 0..end { if since is .Some(t) && s.batches[k].received_at.ms < t.ms { first = k + 1; out.over = true } }
     if first < end { out.oldest = .Some(s.batches[first].received_at) }
     let work: Option<acore.QueryWork> = if plan.gathers { plan.work(s, mut x) } else { .None }
-    let rows: Option<acore.RowWork> = if plan.builds { plan.row_work(s, mut x) } else { .None }
+    let rows: Option<acore.RowWork> = if work.is_none() && plan.builds { plan.row_work(s, mut x) } else { .None }
     let whole: Vec<(u64, u64, Option<i64>)> = []
     for k in first..end {
         if plan.is_outside(s.batches[k]) { continue }
