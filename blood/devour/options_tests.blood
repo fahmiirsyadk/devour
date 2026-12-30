@@ -45,3 +45,66 @@ test "R9: --retention-mb accepts valid MiB and refuses nonsensical values" {
         assert opened_with(bad) is .None
     }
 }
+
+priv layer TestQueued(ch: std.sync.Channel<acore.Batch>): aingest.Intake {
+    fn offer(move batch: acore.Batch) -> acore.Admit { let _ = ch.try_send(move batch); .Accepted }
+    fn beat(_id: str, _failed: bool, _at: acore.Millis) -> aingest.Heard { .Unknown }
+    fn reserve(_bytes: u64) -> bool { true }
+    fn give_back(_bytes: u64) {}
+}
+
+test "H34 C21 R9 R10: --syslog-unix receives framed syslog over Unix stream socket and removes socket on stop" {
+    assert opened_with("--syslog-unix /tmp/devour-test.sock").is_some()
+    assert opened_with("--syslog-unix /tmp/devour-test.sock --syslog-offset 7h").is_some()
+    assert opened_with("--syslog 127.0.0.1:0 --syslog-unix /tmp/devour-test.sock").is_some()
+    assert opened_with("--syslog-unix /tmp/a.sock --syslog-unix /tmp/b.sock").is_none()
+    assert opened_with("--syslog-unix /tmp/a.sock --syslog-from 10.0.0.0/8").is_none()
+
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-syslog-unix")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = "${tmp.path()}/syslog.sock"
+        let opts = opened_with("--syslog-unix $sock") ?? { assert false; return }
+        let cfg = opts.syslog ?? { assert false; return }
+        let ear = aingest.SyslogEar.bind(cfg, opts.server)?
+        assert ear.address().is_none() && ear.unix_path() == .Some(sock.clone())
+        let ch = std.sync.Channel.new<acore.Batch>(16)
+        defer std.sync.Channel.release(move ch)
+        let stopper = aingest.Stopper.standalone()
+        defer stopper.release()
+        let (sent, first, end) = scope {
+            let listening = fork { provide { TestQueued(ch) } { try ear.run(stopper, 2_000) } }
+            let sent = try {
+                let fd = std.sys.Unix.connect(sock)?
+                defer std.sys.Net.close_quiet(move fd)
+                let msg1 = "<13>Dec 29 18:00:00 h1 app1[42]: hello unix\n"
+                let msg2_body = "<14>1 2026-12-29T18:00:01Z h2 app2 99 - - framed unix"
+                let msg2 = "${msg2_body.len()} $msg2_body"
+                std.sys.Net.send(fd, std.bytes.of_str(msg1))?
+                std.sys.Net.send(fd, std.bytes.of_str(msg2[0..12]))?
+                std.sys.Net.send(fd, std.bytes.of_str(msg2[12..msg2.len()]))?
+            }
+            let first = try ch.recv()
+            stopper.stop()
+            (sent, first, listening.join_ok())
+        }
+        sent?
+        let done = end?
+        assert done.messages == 2 && done.lost == 0 && done.broken == 0
+        assert !std.sys.Fs.exists(sock)?
+        let batch: Vec<acore.Batch> = []
+        if first is .Ok(b) { batch.push(b) }
+        while ch.try_recv() is .Ok(b) { batch.push(b) }
+        assert !batch.is_empty()
+        let q = acore.Query.parse("*", 0)?
+        let scan = aingest.QueryScan.new(q)
+        let run = acore.QueryRun.new(q, 1)
+        for b in batch { scan.run(b.encoding, b.body, b.received_at, mut run)? }
+        run.finish()?
+        let out = std.bytes.Bytes.new()
+        run.take_out(mut out)
+        let text = std.text.from_utf8_lossy(out)
+        assert text.contains("hello unix") && text.contains("\"app_name\":\"app1\"")
+        assert text.contains("framed unix") && text.contains("\"app_name\":\"app2\"")
+    }
+}

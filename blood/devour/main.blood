@@ -94,7 +94,7 @@ priv fn serve_more(helpers: aingest.Helpers, queue: IngestQueue, watch: Watch) -
     served.is_ok()
 }
 
-priv fn hear_syslog(ear: Option<aingest.SyslogEar>, stopper: aingest.Stopper, queue: IngestQueue, watch: Watch) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+priv fn hear_syslog(ear: Option<aingest.SyslogEar>, stopper: aingest.Stopper, queue: IngestQueue, watch: Watch) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let .Some(e) = ear else { return true }
     let done = try { provide { Queued(queue, watch) } { e.run(stopper, DRAIN_MS)? } } catch { x => { std.sys.Stdio.eprintln("devour serve: syslog: ${io_text(x)}"); return false } }
     say("syslog: ${done.messages} messages${if done.lost > 0 { ", lost ${done.lost}" } else { "" }}${if done.refused > 0 { ", refused ${done.refused} from other networks" } else { "" }}${if done.broken > 0 { ", closed ${done.broken} connections with too long messages" } else { "" }}")
@@ -156,7 +156,10 @@ priv fn run(options: Options, settings: Option<Settings>) -> u8 needs { http.Cli
             })
             if uptime is .Some(c) && !c.sources.is_empty() { say("fetching metrics from ${c.sources.len()} targets") }
             if uptime is .Some(c) { say("watching ${c.targets.len()} checks and ${c.alerts.len()} alerts${if c.destinations.is_empty() { ", without a webhook" } else { "" }}") }
-            if ear is .Some(s) { say("listening for syslog on UDP and TCP at ${s.address().text()}") }
+            if ear is .Some(s) {
+                if s.address() is .Some(a) { say("listening for syslog on UDP and TCP at ${a.text()}") }
+                if s.unix_path() is .Some(p) { say("listening for syslog on Unix socket at $p") }
+            }
             let helpers = server.helpers()
             let stopper = server.stopper()
             let good = scope {

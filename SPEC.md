@@ -509,8 +509,9 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   `Authorization: Bearer <key>`), and H32 overrides. Answers `200 {"text":"Success","code":0}`.
   - What shippers ask first is answered as by Elasticsearch 8.9: `GET /insert/elasticsearch`, `_license`, and `{}` for
     `_ilm/policy`, `_index_template`, `_ingest`, `_nodes`, `_rollup` and `logstash`.
-- **H34** `--syslog` (C21) listens for syslog on UDP and TCP: RFC 3164 and 5424, CEF and `@cee:`, read as in Y13. On TCP a message
-  ends at a line break or has its length in front (RFC 6587), and has at most 256 KiB.
+- **H34** `--syslog` (C21) listens for syslog on UDP and TCP, and `--syslog-unix <path>` listens on a local Unix-domain
+  stream socket (mode `0660`, removed on clean exit): RFC 3164 and 5424, CEF and `@cee:`, read as in Y13. On TCP and Unix
+  stream sockets a message ends at a line break or has its length in front (RFC 6587), and has at most 256 KiB.
   - `hostname`, `app_name`, `proc_id` and the device of CEF are the stream. `message` is the text, and `timestamp` the time.
   - Messages are gathered for at most a second, then stored as one batch. Syslog has no answer: what is lost while the queue
     is full or in a crash is not sent again. On TCP the sender waits instead.
@@ -1039,9 +1040,10 @@ Invalid settings are refused at the start, with a message that says what to chan
   - `webhook` is a shorter way to write one `json`, `slack` or `discord` destination.
 - **C20** `--browser-origin` may be given up to 16 times: scheme, host and port, in small letters, never `*`.
   `--browser-key-hash` needs it and `--ingest-key-hash`, and must be another key.
-- **C21** `--syslog <address>` may be given once. On an address other than loopback, `--syslog-from <networks>` must name who may
-  send, such as `10.0.0.0/8,192.168.1.7`: syslog has no key, and UDP can claim any sender. `--syslog-offset <duration>` is the
-  zone of times without one, such as `7h`. Only IPv4 outside loopback, and at most 256 connections.
+- **C21** `--syslog <address>` and `--syslog-unix <path>` may each be given once, alone or together. On an address other than
+  loopback, `--syslog-from <networks>` must name who may send, such as `10.0.0.0/8,192.168.1.7`: syslog has no key, and UDP can
+  claim any sender. `--syslog-unix <path>` takes a non-empty path of at most 100 bytes; `--syslog-from` applies only to `--syslog`.
+  `--syslog-offset <duration>` is the zone of times without one, such as `7h`. Only IPv4 outside loopback, and at most 256 connections.
 - **C19** `--memory` is 16 MiB to 64 GiB. The default is 64 MiB, or more if other settings need it. It must hold what is
   set aside, one arriving body, and twice the largest batch in the queue; else `serve` does not start and says how much
   is needed.

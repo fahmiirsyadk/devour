@@ -16,7 +16,7 @@ from what its tests can show. Work that is not done yet is not a limitation; it 
   which speaks TLS 1.3 only. A healthy TLS 1.2-only server shows as failed.
 - **Bounded sizes.** One stored batch is at most 64 MiB, a limit of `bsqlite`. `serve` refuses `--max-body` over
   67,107,840 bytes, and `--batch` × `--max-body` over 512 MiB.
-- **Other senders of logs.** JSON lines, Elasticsearch bulk, Datadog, Splunk HEC and journald take `gzip` (and `zstd`/`deflate` where supported). Syslog has no TLS, compression or Unix sockets.
+- **Other senders of logs.** JSON lines, Elasticsearch bulk, Datadog, Splunk HEC and journald take `gzip` (and `zstd`/`deflate` where supported). Syslog supports UDP, TCP and Unix stream sockets, with no TLS or compression.
 - **Syslog can lose messages.** It has no answers and no key: what arrives in the last second before a crash, or over UDP while
   storage is behind, is gone. `--syslog-from` believes the sender's address, which UDP can fake.
 - **Memory bounds queued telemetry, not the process.** `--memory` (C19) limits what waits. Floods of large bodies can

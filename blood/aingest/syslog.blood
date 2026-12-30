@@ -7,9 +7,18 @@ priv const SYSLOG_BATCH: u64 = 524_288
 priv const GATHER_MS: u64 = 900
 priv const SYSLOG_STREAM: [str; 6] = ["hostname", "app_name", "proc_id", "cef.device_vendor", "cef.device_product", "cef.device_event_class_id"]
 
-pub struct SyslogConfig { priv listen: std.sys.SocketAddr, priv from: Vec<(u32, u32)>, priv offset: i64 }
+pub struct SyslogConfig { priv listen: Option<std.sys.SocketAddr>, priv from: Vec<(u32, u32)>, priv unix: Option<str>, priv offset: i64 }
 
 pub fn SyslogConfig.new(listen: std.sys.SocketAddr, networks: str, offset_ns: i64) -> SyslogConfig fails { BadSetting } {
+    SyslogConfig.with_unix(.Some(listen), networks, .None, offset_ns)?
+}
+
+pub fn SyslogConfig.with_unix(listen: Option<std.sys.SocketAddr>, networks: str, unix: Option<str>, offset_ns: i64) -> SyslogConfig fails { BadSetting } {
+    if listen.is_none() && unix.is_none() { fail BadSetting { message: "syslog needs --syslog or --syslog-unix" } }
+    if listen.is_none() && networks != "" { fail BadSetting { message: "--syslog-from needs --syslog" } }
+    if unix is .Some(path) {
+        if path == "" || path.len() > 100 || std.bytes.of_str(path).contains(0u8) { fail BadSetting { message: "--syslog-unix path must be 1 to 100 bytes" } }
+    }
     let from: Vec<(u32, u32)> = []
     for part in parts_of(networks) {
         let slash: Option<u64> = if (try part.find("/")) is .Ok(v) { .Some(v) } else { .None }
@@ -21,12 +30,12 @@ pub fn SyslogConfig.new(listen: std.sys.SocketAddr, networks: str, offset_ns: i6
         from.push((ip.bits() & mask, mask))
     }
     if from.len() > 64 { fail BadSetting { message: "at most 64 networks may send syslog" } }
-    if !is_loopback(listen) {
-        if listen.is_v6() { fail BadSetting { message: "${listen.text()}: syslog from other machines needs an IPv4 address" } }
-        if from.is_empty() { fail BadSetting { message: "${listen.text()} can be reached from other machines, and syslog has no key; name who may send with --syslog-from, such as 10.0.0.0/8" } }
+    if listen is .Some(addr) && !is_loopback(addr) {
+        if addr.is_v6() { fail BadSetting { message: "${addr.text()}: syslog from other machines needs an IPv4 address" } }
+        if from.is_empty() { fail BadSetting { message: "${addr.text()} can be reached from other machines, and syslog has no key; name who may send with --syslog-from, such as 10.0.0.0/8" } }
     }
     if offset_ns.abs() > 86_400_000_000_000 { fail BadSetting { message: "the offset of syslog is more than a day" } }
-    SyslogConfig { listen, from, offset: offset_ns }
+    SyslogConfig { listen, from, unix: if unix is .Some(p) { .Some(p.clone()) } else { .None }, offset: offset_ns }
 }
 
 fn SyslogConfig.takes(c: SyslogConfig, ip: u32) -> bool {
@@ -118,24 +127,50 @@ priv fn offer_gathered(mut g: SyslogGathered, config: ServerConfig) needs { Inta
     }
 }
 
-pub struct SyslogEar { priv config: SyslogConfig, priv server: ServerConfig, priv tcp: i32, priv udp: i32, priv address: std.sys.SocketAddr }
+pub struct SyslogEar { priv config: SyslogConfig, priv server: ServerConfig, priv tcp: i32, priv udp: i32, priv unix: i32, priv address: Option<std.sys.SocketAddr>, priv unix_path: Option<str> }
 
 @derive(Copy, std.Eq, std.Show)
 pub struct SyslogEnd { pub messages: u64, pub lost: u64, pub refused: u64, pub broken: u64 }
 
-pub fn SyslogEar.bind(config: SyslogConfig, server: ServerConfig) -> SyslogEar needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn SyslogEar.bind(config: SyslogConfig, server: ServerConfig) -> SyslogEar needs { std.sys.Net, std.sys.Unix, std.sys.Fs } fails { std.sys.IoError } {
     let listeners: Vec<i32> = []
     errdefer close_raw(listeners)
-    let address = listen_on(config.listen, mut listeners)?
-    let udp = try { std.sys.bind_udp(address)? } catch { e => fail std.sys.IoError { kind: e.kind, path: "${address.text()} (udp)" } }
-    errdefer std.sys.Net.close_quiet(move udp)
-    std.sys.Net.set_nonblocking(udp, true)?
-    SyslogEar { config: config.clone(), server: server.clone(), tcp: listeners[0], udp: std.os.into_raw(move udp), address }
+    let (tcp, udp, address): (i32, i32, Option<std.sys.SocketAddr>) = (-1, -1, .None)
+    if config.listen is .Some(at) {
+        let bound = listen_on(at, mut listeners)?
+        let u = try { std.sys.bind_udp(bound)? } catch { e => fail std.sys.IoError { kind: e.kind, path: "${bound.text()} (udp)" } }
+        errdefer std.sys.Net.close_quiet(move u)
+        std.sys.Net.set_nonblocking(u, true)?
+        tcp = listeners[0]
+        udp = std.os.into_raw(move u)
+        listeners.push(udp)
+        address = .Some(bound)
+    }
+    let (unix, unix_path): (i32, Option<str>) = (-1, .None)
+    if config.unix is .Some(path) {
+        let ufd = try { std.sys.Unix.listen_with_mode(path, 128, 0o660)? } catch { e => fail std.sys.IoError { kind: e.kind, path: "$path (unix)" } }
+        errdefer { std.sys.Net.close_quiet(move ufd); let _ = try std.sys.Fs.remove(path) }
+        std.sys.Net.set_nonblocking(ufd, true)?
+        unix = std.os.into_raw(move ufd)
+        unix_path = .Some(path.clone())
+    }
+    SyslogEar { config: config.clone(), server: server.clone(), tcp, udp, unix, address, unix_path }
 }
 
-pub fn SyslogEar.address(e: SyslogEar) -> std.sys.SocketAddr { e.address }
+pub fn SyslogEar.address(e: SyslogEar) -> Option<std.sys.SocketAddr> { e.address }
 
-pub fn SyslogEar.close(e: SyslogEar) needs { std.sys.Net } { close_raw([e.tcp, e.udp]) }
+pub fn SyslogEar.unix_path(e: SyslogEar) -> Option<str> { if e.unix_path is .Some(p) { .Some(p.clone()) } else { .None } }
+
+priv fn close_ear(e: SyslogEar) needs { std.sys.Net, std.sys.Fs } {
+    let fds: Vec<i32> = []
+    if e.tcp >= 0 { fds.push(e.tcp) }
+    if e.udp >= 0 { fds.push(e.udp) }
+    if e.unix >= 0 { fds.push(e.unix) }
+    close_raw(fds)
+    if e.unix_path is .Some(p) { let _ = try std.sys.Fs.remove(p) }
+}
+
+pub fn SyslogEar.close(e: SyslogEar) needs { std.sys.Net, std.sys.Fs } { close_ear(e) }
 
 priv struct Sender { priv fd: i32, priv held: std.bytes.Bytes, priv last_ms: u64 }
 
@@ -143,12 +178,12 @@ priv struct SyslogLoop { priv poll: std.sys.Poller, priv senders: Vec<Sender>, p
 
 priv fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
-pub fn SyslogEar.run(e: SyslogEar, stopper: Stopper, drain_ms: u64) -> SyslogEnd needs { Intake, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+pub fn SyslogEar.run(e: SyslogEar, stopper: Stopper, drain_ms: u64) -> SyslogEnd needs { Intake, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     let l = SyslogLoop { poll: move poll, senders: [], heard: SyslogGathered.new(), packet: std.bytes.Bytes.new(), refused: 0, broken: 0 }
     let result = try hear_syslog(e, stopper, drain_ms, mut l)
     for s in l.senders { if s.fd >= 0 { close_raw([s.fd]) } }
-    close_raw([e.tcp, e.udp])
+    close_ear(e)
     let SyslogLoop { poll: used, heard, refused, broken, .. } = move l
     close_poll(mut used)
     if result is .Err(x) { stopper.stop(); fail x }
@@ -156,8 +191,9 @@ pub fn SyslogEar.run(e: SyslogEar, stopper: Stopper, drain_ms: u64) -> SyslogEnd
 }
 
 priv fn hear_syslog(e: SyslogEar, stopper: Stopper, drain_ms: u64, mut l: SyslogLoop) needs { Intake, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
-    std.sys.Poll.register(mut l.poll, e.tcp, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    std.sys.Poll.register(mut l.poll, e.udp, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    if e.tcp >= 0 { std.sys.Poll.register(mut l.poll, e.tcp, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? }
+    if e.udp >= 0 { std.sys.Poll.register(mut l.poll, e.udp, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))? }
+    if e.unix >= 0 { std.sys.Poll.register(mut l.poll, e.unix, std.sys.Token { raw: 3 }, std.sys.Interest.of(.Readable))? }
     let (ready, until): (Vec<std.sys.PollEvent>, Option<u64>) = ([], .None)
     while true {
         let now = clock_ms()
@@ -178,7 +214,8 @@ priv fn hear_syslog(e: SyslogEar, stopper: Stopper, drain_ms: u64, mut l: Syslog
             match event.token.raw {
                 1 => accept_senders(e, mut l, now)
                 2 => hear_packets(e, mut l, now)
-                n => if n >= 3 && n - 3 < l.senders.len() { hear_sender(e, mut l, n - 3, now) }
+                3 => accept_unix_senders(e, mut l, now)
+                n => if n >= 4 && n - 4 < l.senders.len() { hear_sender(e, mut l, n - 4, now) }
             }
         }
         if l.heard.logs.is_some() && now >= l.heard.since_ms + GATHER_MS { close_gathered(mut l.heard) }
@@ -203,6 +240,22 @@ priv fn hear_packets(e: SyslogEar, mut l: SyslogLoop, now_ms: u64) needs { std.s
     }
 }
 
+priv fn register_sender(mut l: SyslogLoop, move fd: std.os.Fd, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    let place: Option<u64> = .None
+    for i in 0..l.senders.len() { if l.senders[i].fd < 0 { place = .Some(i); break } }
+    if place.is_none() && l.senders.len() >= MAX_SENDERS {
+        let oldest = 0u64
+        for i in 1..l.senders.len() { if l.senders[i].last_ms < l.senders[oldest].last_ms { oldest = i } }
+        forget_sender(mut l, oldest)
+        place = .Some(oldest)
+    }
+    let sender = Sender { fd: std.os.into_raw(move fd), held: std.bytes.Bytes.new(), last_ms: now_ms }
+    let i = place ?? l.senders.len()
+    let raw = sender.fd
+    if i == l.senders.len() { l.senders.push(sender) } else { l.senders[i] = sender }
+    if (try std.sys.Poll.register(mut l.poll, raw, std.sys.Token { raw: i + 4 }, std.sys.Interest.of(.Readable))).is_err() { forget_sender(mut l, i) }
+}
+
 priv fn accept_senders(e: SyslogEar, mut l: SyslogLoop, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let listener = std.os.from_raw(e.tcp)
     defer { let _ = std.os.into_raw(move listener) }
@@ -210,19 +263,16 @@ priv fn accept_senders(e: SyslogEar, mut l: SyslogLoop, now_ms: u64) needs { std
         let .Ok(fd) = move (try std.sys.Net.accept_nonblocking(listener)) else { return }
         let known = e.config.from.is_empty() || (match (try std.os.peer_addr(fd)) { .Ok(ip) => e.config.takes(ip), .Err(_) => false })
         if !known { l.refused += 1; std.sys.Net.close_quiet(move fd); continue }
-        let place: Option<u64> = .None
-        for i in 0..l.senders.len() { if l.senders[i].fd < 0 { place = .Some(i); break } }
-        if place.is_none() && l.senders.len() >= MAX_SENDERS {
-            let oldest = 0u64
-            for i in 1..l.senders.len() { if l.senders[i].last_ms < l.senders[oldest].last_ms { oldest = i } }
-            forget_sender(mut l, oldest)
-            place = .Some(oldest)
-        }
-        let sender = Sender { fd: std.os.into_raw(move fd), held: std.bytes.Bytes.new(), last_ms: now_ms }
-        let i = place ?? l.senders.len()
-        let raw = sender.fd
-        if i == l.senders.len() { l.senders.push(sender) } else { l.senders[i] = sender }
-        if (try std.sys.Poll.register(mut l.poll, raw, std.sys.Token { raw: i + 3 }, std.sys.Interest.of(.Readable))).is_err() { forget_sender(mut l, i) }
+        register_sender(mut l, move fd, now_ms)
+    }
+}
+
+priv fn accept_unix_senders(e: SyslogEar, mut l: SyslogLoop, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    let listener = std.os.from_raw(e.unix)
+    defer { let _ = std.os.into_raw(move listener) }
+    for _ in 0u64..64 {
+        let .Ok(fd) = move (try std.sys.Net.accept_nonblocking(listener)) else { return }
+        register_sender(mut l, move fd, now_ms)
     }
 }
 

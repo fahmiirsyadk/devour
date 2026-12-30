@@ -11,6 +11,7 @@ OPTIONS:
   --listen <address>          can be given 4 times; each takes everything above;
                               default 127.0.0.1:4318 and 127.0.0.1:4317
   --syslog <address>          also take syslog here, on UDP and TCP, such as 0.0.0.0:514
+  --syslog-unix <path>        also take syslog on a local Unix stream socket (mode 0660)
   --syslog-from <networks>    who may send it, such as 10.0.0.0/8,192.168.1.7; required
                               unless on loopback, because syslog has no key
   --syslog-offset <duration>  the zone of times without one, such as 7h; default UTC
@@ -130,7 +131,7 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
     let min_log_severity: u64 = 0
     let sample_traces: u64 = 100
     let wanted: Option<u64> = .None
-    let (syslog, syslog_from, syslog_offset): (Option<str>, str, i64) = (.None, "", 0)
+    let (syslog, syslog_unix, syslog_from, syslog_offset): (Option<str>, Option<str>, str, i64) = (.None, .None, "", 0)
     let i: u64 = 0
     while i < args.len {
         let name = args[i].clone()
@@ -140,6 +141,7 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
         match name {
             "--listen" => listen.push(value),
             "--syslog" => { if syslog.is_some() { fail BadOption { message: "--syslog can be given once" } }; syslog = .Some(value) }
+            "--syslog-unix" => { if syslog_unix.is_some() { fail BadOption { message: "--syslog-unix can be given once" } }; syslog_unix = .Some(value) }
             "--syslog-from" => syslog_from = value,
             "--syslog-offset" => syslog_offset = if acore.parse_span(std.bytes.of_str(value)) is .Some(n) { n.to_i64() } else { fail BadOption { message: "$name $value: not a duration such as 7h or -3h30m" } },
             "--data-dir" => data_dir = value,
@@ -190,10 +192,12 @@ pub fn Options.parse(args: [str]) -> Options fails { BadOption } {
         aingest.BadSetting { message } => fail BadOption { message }
         BadOption { message } => fail BadOption { message }
     }
-    if syslog.is_none() && (syslog_from != "" || syslog_offset != 0) { fail BadOption { message: "--syslog-from and --syslog-offset need --syslog" } }
-    let ear: Option<aingest.SyslogConfig> = if syslog is .Some(text) {
-        let at = try { std.sys.SocketAddr.parse(text)? } catch { _ => fail BadOption { message: "--syslog $text: not an address and port" } }
-        .Some(try { aingest.SyslogConfig.new(at, syslog_from, syslog_offset)? } catch { e => fail BadOption { message: "--syslog: ${e.message}" } })
+    if syslog.is_none() && syslog_unix.is_none() && (syslog_from != "" || syslog_offset != 0) { fail BadOption { message: "--syslog-from and --syslog-offset need --syslog or --syslog-unix" } }
+    let ear: Option<aingest.SyslogConfig> = if syslog.is_some() || syslog_unix.is_some() {
+        let at: Option<std.sys.SocketAddr> = if syslog is .Some(text) {
+            .Some(try { std.sys.SocketAddr.parse(text)? } catch { _ => fail BadOption { message: "--syslog $text: not an address and port" } })
+        } else { .None }
+        .Some(try { aingest.SyslogConfig.with_unix(at, syslog_from, syslog_unix, syslog_offset)? } catch { e => fail BadOption { message: "--syslog: ${e.message}" } })
     } else { .None }
     if queue < 1 || queue > acore.MAX_QUEUE_CAPACITY { fail BadOption { message: acore.CapacityOutOfRange { capacity: queue }.message() } }
     if batch < 1 || batch > acore.MAX_BATCH { fail BadOption { message: acore.BatchSizeOutOfRange { batch_max: batch }.message() } }

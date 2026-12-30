@@ -40,6 +40,8 @@ pub struct Stopper {
     priv wakers: Vec<std.sys.Waker>,
 }
 
+pub fn Stopper.standalone() -> Stopper { Stopper { asked: std.sync.Shared.new(std.sync.Atomic.new(false)), wakers: [] } }
+
 /// Can be called at any time and more than once, also before `run`.
 pub fn Stopper.stop(s: Stopper) {
     std.sync.Shared.with(s.asked, { a => a.store(true, std.sync.Ordering.Release) })
