@@ -7,19 +7,19 @@
 
   outputs = { self, nixpkgs }:
     let
-      version = "0.1.3";
+      version = "0.2.0";
       systems = {
         "x86_64-linux" = {
           asset = "devour-linux-x86_64";
-          sha256 = "20e7f64c7d8fdfdd0a5d9f80d37c41d53b8acf334b99372435459821b93e93ad";
+          sha256 = "c6ba769cb3cd2b5bdea052710dd009e92f790cf991d449018b00bf990e2ddd13";
         };
         "aarch64-linux" = {
           asset = "devour-linux-arm64";
-          sha256 = "689ba4ab561df42d662cc024e4337124c08dd96f62652099c39fb959936da66c";
+          sha256 = "143871cfb3d08a9b522a56409d8d88c5c6ac2e3c5bad27a3d04de9ca7e3c38a4";
         };
         "aarch64-darwin" = {
           asset = "devour-macos-arm64";
-          sha256 = "a504fdcbdca62da83a4cba720bd8183f0fc401e5c7e7695afac4f559d9a8734b";
+          sha256 = "0e28a40058ae581ebc64b73e9330514ef48f8b823381f2dee401b4916fffc400";
         };
       };
       forAllSystems = f: nixpkgs.lib.genAttrs (builtins.attrNames systems) (system: f system systems.${system});

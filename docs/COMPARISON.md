@@ -46,7 +46,7 @@ Checked on 29 December 2026. Devour's column comes from [SPEC.md](../SPEC.md), [
 
 | Feature | Devour | Loki | Jaeger |
 |---|---|---|---|
-| Single binary, no separate database | Yes (7.4 MB) | Yes (monolithic mode) | Yes, but needs a storage backend |
+| Single binary, no separate database | Yes (8.8 MB) | Yes (monolithic mode) | Yes, but needs a storage backend |
 | Time-based retention | Yes (`--retention-days`, by days that hold data) | Yes (global and per stream, off by default) | ? |
 | Retention per service or per stream | No | Yes (`retention_stream`, label selectors) | ? |
 | Retention by disk space | Yes (`--retention-mb`, R9) | ? | ? |
@@ -126,7 +126,7 @@ Taking in spans, 8 clients, 512 spans per request.
 | Spans per second | 603,000 | 164,000 | 135,000 | 105,000 | 9,600 |
 | Peak memory, without file cache | 10 MiB | 1,956 MiB | 534 MiB | 1,224 MiB | 1,323 MiB |
 | Disk per span | 49 bytes | 139–223 bytes | 61 bytes | 170–213 bytes | 360 bytes |
-| Program size | 7.4 MB | 115 MB | 25 MB | 523 MB | 114 MB |
+| Program size | 8.8 MB | 115 MB | 25 MB | 523 MB | 114 MB |
 | Finding one trace | 2.4 ms (`devour web`), 10.6 ms (CLI) | 230 ms | 11 ms | 371 ms | 3.2 ms |
 
 Jaeger found one trace faster than Devour's CLI (3.2 ms against 10.6 ms). Devour's JSON API (`devour web`, with its trace
@@ -200,7 +200,7 @@ SSO ([USAGE.md](USAGE.md), "Not planned").
 
 - **Speed:** taking in traces (603,000 spans per second, against 9,600 to 164,000 for the others measured).
 - **Memory:** lowest peak memory measured while taking in traces (10 MiB).
-- **Size:** smallest program measured (7.4 MB).
+- **Size:** smallest program measured (8.8 MB).
 - **Breadth in one program:** logs, traces, metrics, profiles, errors, uptime checks, alerts and SLOs in one binary, with a
   terminal view and an MCP server.
 

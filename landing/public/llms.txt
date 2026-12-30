@@ -1,6 +1,6 @@
 # Devour
 
-> Single-binary observability and uptime monitoring for Linux and macOS. Collects OpenTelemetry (OTLP HTTP + gRPC, including v1.12 CPU profiles), Zipkin v2, Sentry SDKs, Prometheus remote write, Loki push, journald, Datadog, Splunk HEC, JSON lines, Elasticsearch bulk, syslog (UDP/TCP/Unix), `/metrics` scrapes, Linux `/proc` host metrics, and uptime checks (HTTP, TCP, DNS, TLS certificate, heartbeat) into local daily SQLite + columnar files. No Docker, no JVM, no external database. Runs in ~16 MB RAM as an ~8.2 MB binary written in Blood.
+> Single-binary observability and uptime monitoring for Linux and macOS. Collects OpenTelemetry (OTLP HTTP + gRPC, including v1.12 CPU profiles), Zipkin v2, Sentry SDKs, Prometheus remote write, Loki push, journald, Datadog, Splunk HEC, JSON lines, Elasticsearch bulk, syslog (UDP/TCP/Unix), `/metrics` scrapes, Linux `/proc` host metrics, and uptime checks (HTTP, TCP, DNS, TLS certificate, heartbeat) into local daily SQLite + columnar files. No Docker, no JVM, no external database. Runs in ~16 MB RAM as an ~8.8 MB binary written in Blood.
 
 ## Links
 

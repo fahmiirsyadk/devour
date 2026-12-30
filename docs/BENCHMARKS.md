@@ -15,7 +15,7 @@ averages of two runs in turns, and of seven for Devour, five of them just before
 | Peak memory, without file cache | 10 MiB | 1,956 MiB | 534 MiB | 1,224 MiB | 1,323 MiB |
 | CPU for each span | 4.5 µs | 76 µs | 52 µs | 61 µs | 245 µs |
 | Disk for each span | 49 bytes | 139–223 bytes | 61 bytes | 170–213 bytes | 360 bytes |
-| Size of the program | 7.4 MB | 115 MB | 25 MB | 523 MB | 114 MB |
+| Size of the program (0.2.0) | 8.8 MB | 115 MB | 25 MB | 523 MB | 114 MB |
 
 How to read it:
 
@@ -264,11 +264,11 @@ The released programs on the machines of GitHub, while logs pour in as fast as t
 | Peak memory | 21 MiB | 12 MiB |
 | Peak memory, with an alert | 31 MiB | 15 MiB |
 
-| Size of the release | 0.1.2 | 0.1.3 |
-|---|---|---|
-| Linux x86-64 | 7,216,640 bytes | 7,391,456 bytes (+2.4%) |
-| Linux arm64 | 6,206,896 bytes | 6,322,960 bytes (+1.9%) |
-| macOS arm64 | 6,579,071 bytes | 6,647,327 bytes (+1.0%) |
+| Size of the release | 0.1.2 | 0.1.3 | 0.2.0 |
+|---|---|---|---|
+| Linux x86-64 | 7,216,640 bytes | 7,391,456 bytes (+2.4%) | 8,817,536 bytes (+19.3%) |
+| Linux arm64 | 6,206,896 bytes | 6,322,960 bytes (+1.9%) | 7,528,872 bytes (+19.1%) |
+| macOS arm64 | 6,579,071 bytes | 6,647,327 bytes (+1.0%) | 7,903,823 bytes (+18.9%) |
 
 ## Size of the program
 
