@@ -219,6 +219,25 @@ test "T28: typing a LogsQL query with :, showing it in filters, and clearing wit
     assert t.query == ""
 }
 
+test "T28: the foot names the LogsQL key, an empty prompt shows examples, and an empty answer says how to go back" {
+    let t = devour.Tui.new(120, 34)
+    t.intro = false
+    for (cols, rows) in [(120u64, 34u64), (80, 24)] {
+        assert screen(mut t, cols, rows)[rows - 1].contains(": LogsQL") && !screen(mut t, cols, rows)[rows - 1].contains("Esc: all logs")
+    }
+    assert !screen(mut t, 60, 24)[23].contains("LogsQL")
+    press(mut t, ":")
+    assert screen(mut t, 120, 34)[33].contains("stats by (service) count()")
+    press(mut t, "service:shop")
+    assert !screen(mut t, 120, 34)[33].contains("for example")
+    assert t.on_key(terminal.KEY_ENTER, false) is .Reload
+    let s = screen(mut t, 120, 34)
+    assert s[33].contains("Esc: all logs") && s[33].contains("q: quit") && s[33].split(": ").len() - 1 <= 6
+    assert has(s, "No log matches this query. Esc shows all logs again.")
+    t.view = .Spans
+    assert !screen(mut t, 120, 34)[33].contains("LogsQL")
+}
+
 test "T28 T3 T5: LogsQL query in TUI filters live logs, handles stats, errors, and escape sequences" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("devour-tui-logsql")?

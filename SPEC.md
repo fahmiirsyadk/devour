@@ -879,6 +879,8 @@ For people and agents who have only the program, without its website.
   within the TUI search timeout (T4), shows up to 500 matching rows (newest at the bottom for timestamped log
   rows), and refreshes live as new logs arrive (T3). An invalid or too-large query shows its error on screen
   without crashing. `Esc` clears the query, and the active query is shown in the filter summary.
+  - The foot of the logs view names `:`, and `Esc` while a query is active. An empty prompt shows examples, and a query
+    that finds nothing says so.
 - **T29** In the services view, `d` toggles a service dependency map overlay (D28) showing upstream callers and
   downstream callees (`calls`, `err%`, `p95`) for the selected service (or all edges if none is selected). `Esc`
   or `d` closes it.

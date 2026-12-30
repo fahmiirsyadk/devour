@@ -33,9 +33,14 @@ KEYS:
   l            in an entry: show or hide the libraries in a stack trace
   r  i         in errors: the chosen one is resolved, or ignored (then y for yes);
                u right after it: undo
-  d            in errors: also those that are resolved or ignored; u opens one again
-  Space        stop, and go on      q  quit
+  d            in services: toggle service dependency map; in errors: resolved/ignored
+  Space        pause/resume updates; in a trace waterfall: fold/unfold span subtree
+  q            quit
   Mouse        click, click again to open, and scroll. Hold Shift to select text
+
+SEND DATA (while `devour serve` runs):
+  OTLP         OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+  Sentry SDK   SENTRY_DSN=http://devour@127.0.0.1:4318/1   (more: `devour guide`)
 
 It can be used while `devour serve` runs. New data appears while the last line is chosen.
 "
@@ -541,6 +546,8 @@ priv fn Tui.paint_head(t: Tui, mut g: terminal.Grid) {
     put(mut g, g.cols.saturating_sub(width + 1), y, g.cols, state, style(.Soft, false))
 }
 
+priv const QUERY_EXAMPLES: str = "for example  service:pay status:>=500   or   * | stats by (service) count()"
+
 priv fn Tui.paint_foot(t: Tui, mut g: terminal.Grid) {
     let y = g.rows - 1
     if t.typing is .Some(text) {
@@ -550,6 +557,7 @@ priv fn Tui.paint_foot(t: Tui, mut g: terminal.Grid) {
     }
     if t.typing_query is .Some(text) {
         let x = put_to(mut g, 1, y, g.cols - 1, ":$text", style(.Bold, false))
+        if text == "" { put(mut g, x + 1, y, g.cols - 1, QUERY_EXAMPLES, style(.Soft, false)) }
         terminal.set_cursor(mut g, std.num.min(x, g.cols - 1), y, true)
         return
     }
@@ -570,7 +578,11 @@ priv fn Tui.paint_foot(t: Tui, mut g: terminal.Grid) {
         else if t.view == .Services { "Enter: in detail   d: map   ${if t.can_filter() { "f: filter   " } else { "" }}m: compare by   ?: keys   q: quit" }
         else if t.view == .Metrics { "Enter: chart   a: ${if t.added_up { "every series" } else { "add up" }}   ${if t.can_filter() { "f: filter   " } else { "" }}/: search   ?: keys   q: quit" }
         else if t.view == .Profiles { "o: sort by ${if t.profile_sort is .SelfFirst { "total" } else { "self" }}   /: search   ${if t.profile_span.is_some() || t.profile_trace.is_some() { "Esc: all profiles   " } else { "" }}?: keys   q: quit" }
-        else if t.layout().wide { "↑↓: choose   Enter: open   ${marks}f: filter   /: search   ?: all keys   q: quit" }
+        else if t.view == .Logs && g.cols >= 76 {
+            if t.query != "" { "Enter: open   /: search   : LogsQL   Esc: all logs   ?: keys   q: quit" }
+            else if t.layout().wide { "Enter: open   f: filter   /: search   : LogsQL   ?: all keys   q: quit" }
+            else { "Enter: open   /: search   : LogsQL   e: errors   ?: keys   q: quit" }
+        } else if t.layout().wide { "↑↓: choose   Enter: open   ${marks}f: filter   /: search   ?: all keys   q: quit" }
         else if t.view == .Errors { "Enter: open   $marks?: keys   q: quit" }
         else { "Enter: open   /: search   e: errors   ?: keys   q: quit" }
     let x = put_to(mut g, 1, y, g.cols - 1, keys, style(.Soft, false))
@@ -616,7 +628,7 @@ fn Tui.paint_list(mut t: Tui, mut g: terminal.Grid) {
             put_middle(mut g, g.rows - 3, "Nothing stored yet. Send data to `devour serve`.", style(.Soft, false))
             return
         }
-        let text = if t.stopped { "Nothing found yet, and not all was searched." } else if t.view == .Errors && !t.done { "No open errors." } else { "Nothing found." }
+        let text = if t.stopped { "Nothing found yet, and not all was searched." } else if t.view == .Errors && !t.done { "No open errors." } else if t.view == .Logs && t.query != "" { "No log matches this query. Esc shows all logs again." } else { "Nothing found." }
         put(mut g, 1, 2, g.cols, text, style(.Soft, false))
         return
     }
