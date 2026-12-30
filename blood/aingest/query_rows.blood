@@ -2,13 +2,22 @@ namespace aingest
 
 pub struct QueryScan {
     priv every: bool, priv exact: Vec<Vec<u8>>, priv starts: Vec<Vec<u8>>, priv own: Vec<str>, priv needles: Vec<Vec<u8>>,
-    priv base: acore.QueryRow, priv row: acore.QueryRow, priv name: std.bytes.Bytes, priv light: Vec<QueryScan>, priv bare: bool,
+    priv base: acore.QueryRow, priv row: acore.QueryRow, priv name: std.bytes.Bytes, priv light: Vec<QueryScan>, priv bare: bool, priv wants_attrs: bool,
 }
 
 priv const OWN_FIELDS: [str; 4] = ["service", "environment", "version", "severity"]
 
+priv fn needs_attrs(every: bool, exact: Vec<Vec<u8>>, starts: Vec<Vec<u8>>) -> bool {
+    if every || !starts.is_empty() { return true }
+    for n in exact {
+        let s = std.text.from_utf8_lossy(n)
+        if s != "_time" && s != "_stream" && s != "trace_id" && s != "span_id" && s != "event_name" && s != "severity_number" && s != "severity_text" { return true }
+    }
+    false
+}
+
 pub fn QueryScan.new(q: acore.Query) -> QueryScan {
-    let s = QueryScan { every: true, exact: [], starts: [], own: [], needles: [], base: acore.QueryRow.new(), row: acore.QueryRow.new(), name: std.bytes.Bytes.new(), light: [], bare: false }
+    let s = QueryScan { every: true, exact: [], starts: [], own: [], needles: [], base: acore.QueryRow.new(), row: acore.QueryRow.new(), name: std.bytes.Bytes.new(), light: [], bare: false, wants_attrs: true }
     if q.needs() is .Some(names) {
         s.every = false
         for n in names { if n == "*" { s.every = true } else if n.ends_with("*") { s.starts.push(std.bytes.of_str(n[0..n.len() - 1])) } else { s.exact.push(std.bytes.of_str(n)) } }
@@ -16,15 +25,17 @@ pub fn QueryScan.new(q: acore.Query) -> QueryScan {
     let named = q.names()
     for n in OWN_FIELDS { if named.contains(n) { s.own.push(n.clone()) } }
     s.bare = !s.every && s.exact.is_empty() && s.starts.is_empty()
+    s.wants_attrs = needs_attrs(s.every, s.exact, s.starts)
     for n in q.needles() { if is_plain_text(n) { s.needles.push(n.clone()) } }
     let first = q.filter_names()
     if !first.is_empty() && !(q.needs() is .Some(all) && all.len() == first.len()) {
-        let l = QueryScan { every: false, exact: [], starts: [], own: [], needles: [], base: acore.QueryRow.new(), row: acore.QueryRow.new(), name: std.bytes.Bytes.new(), light: [], bare: false }
+        let l = QueryScan { every: false, exact: [], starts: [], own: [], needles: [], base: acore.QueryRow.new(), row: acore.QueryRow.new(), name: std.bytes.Bytes.new(), light: [], bare: false, wants_attrs: true }
         for n in first {
             if n.ends_with("*") { return s }
             l.exact.push(std.bytes.of_str(n))
             for o in OWN_FIELDS { if o == n { l.own.push(n.clone()) } }
         }
+        l.wants_attrs = needs_attrs(false, l.exact, l.starts)
         s.light.push(l)
     }
     s
@@ -164,11 +175,13 @@ priv fn QueryScan.log(mut s: QueryScan, m: [u8], record: Part, labels: acore.Que
             1 => time = p.value
             2 => level = p.value
             3 => text = .Some(p)
-            5 => if last_part(m, p)? is .Some(kind) && kind.number == 6 {
-                let inner = kind.from
-                while next_part(m, mut inner, kind.to)? is .Some(pair) { if pair.number == 1 && pair.wire == LENGTH { s.pair(m, pair, b"", mut row, false, MAX_DEPTH)? } }
-            } else if s.wants(b"_msg") { s.put(m, b"_msg", p, mut row, false, MAX_DEPTH)? }
-            6 => if p.wire == LENGTH { s.pair(m, p, b"", mut row, false, MAX_DEPTH)? }
+            5 => if s.wants_attrs {
+                if last_part(m, p)? is .Some(kind) && kind.number == 6 {
+                    let inner = kind.from
+                    while next_part(m, mut inner, kind.to)? is .Some(pair) { if pair.number == 1 && pair.wire == LENGTH { s.pair(m, pair, b"", mut row, false, MAX_DEPTH)? } }
+                } else if s.wants(b"_msg") { s.put(m, b"_msg", p, mut row, false, MAX_DEPTH)? }
+            }
+            6 => if s.wants_attrs && p.wire == LENGTH { s.pair(m, p, b"", mut row, false, MAX_DEPTH)? }
             9 => trace = .Some(p)
             10 => span = .Some(p)
             11 => seen = p.value

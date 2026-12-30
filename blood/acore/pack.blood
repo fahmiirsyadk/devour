@@ -36,7 +36,7 @@ fn Packer.pack_bytes(mut p: Packer, bytes: [u8], mut out: Vec<u8>) -> bool {
     if bytes.len < PACK_FROM { return false }
     p.short.clear()
     let _ = std.compress.deflate.deflate_level_with_scratch_into(bytes, 1, mut p.scratch, mut p.short)
-    let shorter = !p.short.is_empty() && p.short.len() < bytes.len
+    let shorter = !p.short.is_empty() && p.short.len() * 8 < bytes.len * 7
     if shorter { out.append_copy(p.short) }
     if p.short.cap() > KEEP { p.short = [] }
     shorter

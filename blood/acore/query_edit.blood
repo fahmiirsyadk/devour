@@ -384,25 +384,37 @@ fn QueryRow.keep(mut row: QueryRow, name: [u8], value: [u8], keep: Keeping) {
 
 priv fn text_after(s: [u8], at: u64, mark: [u8]) -> Option<u64> { if mark.len == 0 { return .Some(at) }; let i = std.bytes.find(s, at, s.len, mark); if i >= s.len { .None } else { .Some(i) } }
 
-priv fn extracted(by: Vec<Piece>, s: [u8]) -> Vec<Vec<u8>> {
-    let out: Vec<Vec<u8>> = [[] for _ in by]
-    let at = text_after(s, 0, by[0].before) ?? { return out }
-    at += by[0].before.len()
+priv fn apply_extract(by: Vec<Piece>, from: [u8], keep: Keeping, mut row: QueryRow, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_bytes(row.get(from))
+    let s = out.view_of()
+    let at_opt = text_after(s, 0, by[0].before)
+    let .Some(at0) = at_opt else {
+        for i in 0..by.len() { if !by[i].field.is_empty() { row.keep(by[i].field, b"", keep) } }
+        return
+    }
+    let at = at0 + by[0].before.len()
+    let done = by.len()
     for i in 0..by.len() {
-        let next: Vec<u8> = if i + 1 < by.len() { by[i + 1].before.clone() } else { [] }
+        let has_next = i + 1 < by.len()
+        let next: [u8] = if has_next { by[i + 1].before.view_of() } else { b"" }
         if by[i].how != "plain" && at < s.len && (s[at] == '"' || s[at] == '\'' || s[at] == '`') && quoted_end(s, at) is .Some((text, end)) {
-            out[i] = std.bytes.of_str(text)
+            if !by[i].field.is_empty() { row.keep(by[i].field, std.bytes.of_str(text), keep) }
             at = end
-            if !starts(s[at..s.len], next) { return out }
-            at += next.len()
+            if !starts(s[at..s.len], next) { done = i + 1; break }
+            at += next.len
             continue
         }
-        if next.is_empty() { out[i] = copy_of(s[at..s.len]); return out }
-        let end = text_after(s, at, next) ?? { return out }
-        out[i] = copy_of(s[at..end])
-        at = end + next.len()
+        if next.len == 0 {
+            if !by[i].field.is_empty() { row.keep(by[i].field, s[at..s.len], keep) }
+            done = i + 1
+            break
+        }
+        let .Some(end) = text_after(s, at, next) else { done = i; break }
+        if !by[i].field.is_empty() { row.keep(by[i].field, s[at..end], keep) }
+        at = end + next.len
     }
-    out
+    for i in done..by.len() { if !by[i].field.is_empty() { row.keep(by[i].field, b"", keep) } }
 }
 
 priv const HEX: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
@@ -667,10 +679,10 @@ fn QueryRow.pack(row: QueryRow, fields: Vec<str>, logfmt: bool) -> std.bytes.Byt
     out
 }
 
-fn Edit.apply(e: Edit, mut row: QueryRow, mut find: RegexFind) {
-    let out = std.bytes.Bytes.new()
+fn Edit.apply(e: Edit, mut row: QueryRow, mut find: RegexFind, mut out: std.bytes.Bytes) {
+    out.clear()
     match e {
-        .Extract { by, from, keep } => { let all = extracted(by, row.get(from)); for i in 0..by.len() { if !by[i].field.is_empty() { row.keep(by[i].field, all[i], keep) } } }
+        .Extract { by, from, keep } => apply_extract(by, from, keep, mut row, mut out)
         .Matches { by, from, keep } => {
             let s = copy_of(row.get(from))
             let m = by.find(s, 0, mut find)

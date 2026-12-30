@@ -148,7 +148,7 @@ fn QueryReading.find_edge(mut r: QueryReading, mut open: OpenDays) needs { std.s
 }
 
 priv fn best_lane(f: astore.ColumnsFile, plan: acore.QueryPlan, n: u64, first: u64, lanes: u64, before: i64, since: Option<acore.Millis>) -> Vec<i64> needs { std.sys.Fs } {
-    let (out, i, x): (Vec<i64>, u64, acore.QueryScratch) = ([], first, acore.QueryScratch.new())
+    let (out, i, x, unpacker): (Vec<i64>, u64, acore.QueryScratch, acore.Unpacker) = ([], first, acore.QueryScratch.new(), acore.Unpacker.new())
     while i < n {
         if f.segment(i) is .Some(s) && plan.top_work(s, mut x) is .Some(w) && plan.best is .Some(key) {
             let (runs, at): (Vec<(u64, u64)>, u64) = ([], 0)
@@ -159,7 +159,7 @@ priv fn best_lane(f: astore.ColumnsFile, plan: acore.QueryPlan, n: u64, first: u
                 if b.id < before && k >= first && !plan.is_outside(b) && plan.group(b).0 { if !runs.is_empty() && runs[runs.len() - 1].1 == at { runs[runs.len() - 1].1 = at + b.rows } else { runs.push((at, at + b.rows)) } }
                 at += b.rows
             }
-            if (try f.data(i, w.top_places())) is .Ok(data) && data.is_sound() { for (a, b) in runs { let _ = w.between(a, b).add_best(data, key.down, key.most, mut out) } }
+            if (try f.data_with(i, w.top_places(), mut unpacker)) is .Ok(data) && data.is_sound() { for (a, b) in runs { let _ = w.between(a, b).add_best(data, key.down, key.most, mut out) } }
         }
         i += lanes
     }
@@ -219,33 +219,44 @@ fn QueryReading.segments(mut r: QueryReading, mut run: acore.QueryRun, mut x: Op
     let lanes = if all.len() > 1 && (plan.builds || plan.reads_columns()) { std.num.min(all.len(), LANES_AT_ONCE) } else { 1 }
     let firsts: Vec<u64> = [i for i in 0..lanes]
     let done: Vec<Vec<SegmentAnswer>> = if lanes > 1 { std.tasks.par_map_dynamic(firsts, 1) { i => answer_lane(x.files[0], plan, all, i, lanes, since, first) } } else { [answer_lane(x.files[0], plan, all, 0, 1, since, first)] }
+    let pending: Vec<(i64, i64)> = []
     for k in 0..all.len() {
-        if r.is_ended(run) { return }
-        let a = done[k % lanes][k / lanes].clone()
-        if k > 0 && r.is_late() { return }
-        r.before = all[k].1
-        if a.lost { r.range(mut run, mut x, x.span(all[k].0).0, emit)?; r.before = x.span(all[k].0).0 + 1; continue }
-        for p in a.parts { r.tables.add(p.step, p.layout, p.measure, p.first, p.list) }
-        for p in a.rows { run.absorb(p) }
-        r.those(mut run, mut x, a.left, emit)?
-        if r.out.stopped { return }
+        if r.is_ended(run) { break }
+        let a = std.mem.replace(mut done[k % lanes][k / lanes], SegmentAnswer { parts: [], rows: [], left: [], over: false, oldest: .None, lost: false })
+        if k > 0 && r.is_late() { break }
+        if a.lost || !a.parts.is_empty() || !a.rows.is_empty() {
+            if !pending.is_empty() {
+                r.those(mut run, mut x, pending, emit)?
+                pending = []
+                if r.is_ended(run) { return }
+            }
+            r.before = all[k].1
+            if a.lost { r.range(mut run, mut x, x.span(all[k].0).0, emit)?; r.before = x.span(all[k].0).0 + 1; continue }
+            for p in a.parts { r.tables.add(p.step, p.layout, p.measure, p.first, p.list) }
+            for p in move a.rows { run.absorb(move p) }
+            r.those(mut run, mut x, a.left, emit)?
+            if r.out.stopped { return }
+        } else {
+            for pair in a.left { pending.push(pair) }
+        }
         if a.oldest is .Some(t) { r.out.since = .Some(t) }
         r.over = a.over
         r.before = x.span(all[k].0).0 + 1
     }
+    if !pending.is_empty() && !r.is_ended(run) { r.those(mut run, mut x, pending, emit)? }
 }
 
 priv fn answer_lane(f: astore.ColumnsFile, plan: acore.QueryPlan, all: Vec<(u64, i64)>, first: u64, lanes: u64, since: Option<acore.Millis>, part: acore.QueryRun) -> Vec<SegmentAnswer> needs { std.sys.Fs } {
-    let (out, k, x): (Vec<SegmentAnswer>, u64, acore.QueryScratch) = ([], first, acore.QueryScratch.new())
+    let (out, k, x, unpacker): (Vec<SegmentAnswer>, u64, acore.QueryScratch, acore.Unpacker) = ([], first, acore.QueryScratch.new(), acore.Unpacker.new())
     while k < all.len() {
         let (i, before) = all[k]
-        out.push(if f.segments[i].kept is .Some(s) { answer_of(f, s, i, plan, before, since, mut x, part) } else if f.segment(i) is .Some(s) { answer_of(f, s, i, plan, before, since, mut x, part) } else { SegmentAnswer { parts: [], rows: [], left: [], over: false, oldest: .None, lost: true } })
+        out.push(if f.segments[i].kept is .Some(s) { answer_of(f, s, i, plan, before, since, mut x, part, mut unpacker) } else if f.segment(i) is .Some(s) { answer_of(f, s, i, plan, before, since, mut x, part, mut unpacker) } else { SegmentAnswer { parts: [], rows: [], left: [], over: false, oldest: .None, lost: true } })
         k += lanes
     }
     out
 }
 
-priv fn answer_of(f: astore.ColumnsFile, s: acore.Segment, i: u64, plan: acore.QueryPlan, before: i64, since: Option<acore.Millis>, mut x: acore.QueryScratch, part: acore.QueryRun) -> SegmentAnswer needs { std.sys.Fs } {
+priv fn answer_of(f: astore.ColumnsFile, s: acore.Segment, i: u64, plan: acore.QueryPlan, before: i64, since: Option<acore.Millis>, mut x: acore.QueryScratch, part: acore.QueryRun, mut unpacker: acore.Unpacker) -> SegmentAnswer needs { std.sys.Fs } {
     let out = SegmentAnswer { parts: [], rows: [], left: [], over: false, oldest: .None, lost: false }
     let (first, end, at): (u64, u64, Vec<u64>) = (0, 0, [0])
     for b in s.batches { at.push(at[at.len() - 1] + b.rows); if b.id < before { end += 1 } }
@@ -258,12 +269,12 @@ priv fn answer_of(f: astore.ColumnsFile, s: acore.Segment, i: u64, plan: acore.Q
         if plan.is_outside(s.batches[k]) { continue }
         let (told, step): (bool, Option<i64>) = if work.is_some() || rows.is_some() { plan.group(s.batches[k]) } else { (false, .None) }
         if !told { out.left.push((s.batches[k].id, s.batches[k].last_ns)); continue }
-        if rows.is_none() && !whole.is_empty() && whole[whole.len() - 1].1 == at[k] && whole[whole.len() - 1].2 == step { whole[whole.len() - 1].1 = at[k + 1] } else { whole.push((at[k], at[k + 1], step)) }
+        if (rows.is_none() || part.is_gathering_part()) && !whole.is_empty() && whole[whole.len() - 1].1 == at[k] && whole[whole.len() - 1].2 == step { whole[whole.len() - 1].1 = at[k + 1] } else { whole.push((at[k], at[k + 1], step)) }
     }
     if work is .Some(w) {
         let places: Vec<acore.ColumnPlace> = []
         for p in w.passes { for (a, b, _) in whole { for y in p.work.between(a, b).places() { if !places.contains(y) { places.push(y) } } } }
-        let data = f.data(i, places) ?? { out.lost = true; return out }
+        let data = f.data_with(i, places, mut unpacker) ?? { out.lost = true; return out }
         if !data.is_sound() { out.lost = true; return out }
         for (a, b, step) in whole {
             for k in 0..w.passes.len() {
@@ -274,7 +285,7 @@ priv fn answer_of(f: astore.ColumnsFile, s: acore.Segment, i: u64, plan: acore.Q
         }
     }
     if rows is .Some(w) {
-        let data = f.data(i, w.places()) ?? { out.lost = true; return out }
+        let data = f.data_with(i, w.places(), mut unpacker) ?? { out.lost = true; return out }
         let own = part.clone()
         let good = data.is_sound()
         for k in 0..whole.len() { let (a, b, _) = whole[whole.len() - 1 - k]; if good && !w.pour(data, a, b, mut own) { good = false } }
@@ -282,7 +293,7 @@ priv fn answer_of(f: astore.ColumnsFile, s: acore.Segment, i: u64, plan: acore.Q
         out.rows.push(own)
     }
     if out.left.len() > 0 && plan.sift(s, mut x) is .Some(w) {
-        let data = f.data(i, w.sieve_places()) ?? { out.lost = true; out.parts = []; return out }
+        let data = f.data_with(i, w.sieve_places(), mut unpacker) ?? { out.lost = true; out.parts = []; return out }
         if data.is_sound() && w.hits(data, s) is .Some(hits) {
             let (some, k): (Vec<(i64, i64)>, u64) = ([], 0)
             for (id, ns) in out.left { while s.batches[k].id != id { k += 1 }; if hits[k] { some.push((id, ns)) } }
@@ -331,14 +342,14 @@ fn QueryReading.those(mut r: QueryReading, mut run: acore.QueryRun, mut x: OpenD
 fn QueryReading.feed(mut r: QueryReading, mut run: acore.QueryRun, some: Vec<astore.Stored>, emit: (mut acore.QueryRun, mut Queried) -> ()) needs { std.tasks.Tasks } {
     if some.is_empty() { return }
     let (own, first) = (r.scan.clone(), run.new_part())
-    if some.len() < 4 {
+    if some.len() < 2 {
         for i in 0..some.len() {
             if run.is_done() { break }
             r.out.since = .Some(some[i].received_at)
             if run.out_len() > PRINT_AT { emit(mut run, mut r.out) }
             let part = first.clone()
             let good = try { r.scan.run(encoding_of_batch(some[i])?, body_of(mut r.unpacker, some[i])?, some[i].received_at, mut part)?; true } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => false }
-            if good { run.absorb(part) } else { r.out.damaged += 1 }
+            if good { run.absorb(move part) } else { r.out.damaged += 1 }
         }
         if run.out_len() > PRINT_AT { emit(mut run, mut r.out) }
         return
@@ -348,9 +359,9 @@ fn QueryReading.feed(mut r: QueryReading, mut run: acore.QueryRun, some: Vec<ast
     if run.is_gathering_part() {
         let done: Vec<(acore.QueryRun, u64)> = std.tasks.par_map_dynamic(firsts, 1) { lane => feed_gather_lane(some, lane, lanes, own, first) }
         r.out.since = .Some(some[some.len() - 1].received_at)
-        for (part, damaged) in done {
+        for (part, damaged) in move done {
             r.out.damaged += damaged
-            run.absorb(part)
+            run.absorb(move part)
         }
         if run.out_len() > PRINT_AT { emit(mut run, mut r.out) }
         return
@@ -360,7 +371,7 @@ fn QueryReading.feed(mut r: QueryReading, mut run: acore.QueryRun, some: Vec<ast
         if run.is_done() { break }
         r.out.since = .Some(some[i].received_at)
         if run.out_len() > PRINT_AT { emit(mut run, mut r.out) }
-        if done[i % lanes][i / lanes] is .Some(p) { run.absorb(p) } else { r.out.damaged += 1 }
+        if std.mem.replace(mut done[i % lanes][i / lanes], .None) is .Some(p) { run.absorb(move p) } else { r.out.damaged += 1 }
     }
     if run.out_len() > PRINT_AT { emit(mut run, mut r.out) }
 }

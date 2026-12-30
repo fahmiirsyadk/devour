@@ -61,7 +61,7 @@ priv fn by_columns(q: acore.Query, s: acore.Segment, bytes: [u8], at: u64, bodie
             read += 1
             if (try scan.run(.Protobuf, bodies[i], b.received_at, mut part)) is .Err(_) { return .None }
         }
-        into.absorb(part)
+        into.absorb(move part)
         return .Some(read)
     }
     if !plan.gathers { return .None }

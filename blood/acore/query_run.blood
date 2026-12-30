@@ -174,7 +174,7 @@ priv fn QueryRun.push_changed(mut r: QueryRun, start: u64, mut row: QueryRow, mu
                     many.push(one)
                 }
             }
-            .Change { only, how } => if only.is_empty() || only[0].holds(row, mut r.x) { how.apply(mut row, mut r.find) }
+            .Change { only, how } => if only.is_empty() || only[0].holds(row, mut r.x) { how.apply(mut row, mut r.find, mut r.stages[i].key) }
             .Unroll { only, fields } => {
                 if !only.is_empty() && !only[0].holds(row, mut r.x) { continue }
                 let (lists, most): (Vec<Vec<Vec<u8>>>, u64) = ([], 1)
@@ -225,7 +225,19 @@ priv fn row_mark_into(row: QueryRow, seed: u64, mut key: std.bytes.Bytes) -> u64
     xxh64(key)
 }
 
-priv fn is_sampled(row: QueryRow, one_in: u64, mut key: std.bytes.Bytes) -> bool { row_mark_into(row, 0, mut key) % one_in == 0 }
+@overflow(wrap)
+pub fn time_hash(ns: i64) -> u64 {
+    let z = ns.to_u64() + 0x9E37_79B9_7F4A_7C15
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn is_sampled(row: QueryRow, one_in: u64, mut key: std.bytes.Bytes) -> bool {
+    let t = row.get(TIME)
+    if t.len > 0 && exact_time(t) is .Some(ns) { return time_hash(ns) % one_in == 0 }
+    row_mark_into(row, 0, mut key) % one_in == 0
+}
 
 pub fn QueryRun.is_gathering_part(r: QueryRun) -> bool { let k = r.split_at(); k < r.stages.len() && gathers(r.stages[k].pipe) }
 
@@ -248,7 +260,7 @@ pub fn QueryRun.new_part(r: QueryRun) -> QueryRun {
 
 priv fn empty_stage(p: QueryPipe, seed: u64) -> Stage { Stage { pipe: p.clone(), left: 0, key: std.bytes.Bytes.new(), table: KeyTable.new(seed), counts: [], tallies: [], rows: [] } }
 
-pub fn QueryRun.absorb(mut r: QueryRun, part: QueryRun) {
+pub fn QueryRun.absorb(mut r: QueryRun, move part: QueryRun) {
     if part.too_large is .Some(why) { if r.too_large.is_none() { r.too_large = .Some(why.clone()) }; return }
     let k = r.split_at()
     if k == r.stages.len() || !gathers(r.stages[k].pipe) {
@@ -256,7 +268,12 @@ pub fn QueryRun.absorb(mut r: QueryRun, part: QueryRun) {
         return
     }
     let before = r.stages[k].table.size()
-    if part.stages[k].pipe is .Sort { .. } || part.stages[k].pipe is .Running { .. } { for row in part.stages[k].rows { r.take_in(k, row) }; return }
+    if part.stages[k].pipe is .Running { .. } {
+        let moved = std.mem.take(mut part.stages[k].rows)
+        for row in move moved { r.hold(k, row.size()); r.stages[k].rows.push(move row) }
+        return
+    }
+    if part.stages[k].pipe is .Sort { .. } { for row in part.stages[k].rows { r.take_in(k, row) }; return }
     if part.stages[k].pipe is .Facets { most, .. } {
         r.stages[k].left += part.stages[k].left
         let more = 0u64
@@ -758,6 +775,7 @@ pub fn QueryRun.finish(mut r: QueryRun) fails { QueryTooLarge } {
 priv struct Flow { priv n: u64 = 0, priv sum: f64 = 0.0, priv some: bool = false, priv text: Vec<u8> = [], priv last: Vec<Vec<u8>> = [] }
 
 priv fn Flow.add(mut f: Flow, s: QueryStat, row: QueryRow) {
+    if s.kind == .Count && s.many[0] && s.fields[0].is_empty() { f.n += 1; return }
     if s.kind == .First || s.kind == .Last {
         let v = copy_of(row.get(s.fields[0]))
         if s.kind == .First { if f.n == s.limit { f.text = v } } else if f.last.len() <= s.limit { f.last.push(v) } else { f.last[f.n % (s.limit + 1)] = v }
@@ -791,33 +809,46 @@ priv fn part_order(a: [u8], b: [u8]) -> Ordering { if a.len != b.len { if a.len 
 priv fn row_val(row: QueryRow, at: Option<u64>) -> [u8] from { row } { if at is .Some(i) { row.value(i) } else { b"" } }
 
 priv fn QueryRun.finish_running(mut r: QueryRun, i: u64, rows: Vec<QueryRow>, total: bool, by: Vec<Vec<u8>>, all: Vec<QueryStat>) {
-    let (n_by, order): (u64, Vec<u64>) = (by.len(), [k for k in 0..rows.len()])
+    if rows.is_empty() { return }
     let time_at: Vec<Option<u64>> = [row.place(TIME) for row in rows]
-    let by_at: Vec<Option<u64>> = []
-    if n_by > 0 { for row in rows { for n in by { by_at.push(row.place(n)) } } }
-    order.sort_by { a, b => {
-        for j in 0..n_by { let o = part_order(row_val(rows[a], by_at[a * n_by + j]), row_val(rows[b], by_at[b * n_by + j])); if !(o is .Equal) { return o } }
-        std.bytes.cmp(row_val(rows[a], time_at[a]), row_val(rows[b], time_at[b]))
-    } }
-    let from = 0u64
-    while from < order.len() {
-        let to = from + 1
-        let a = order[from]
-        while to < order.len() {
-            let (b, same) = (order[to], true)
-            for j in 0..n_by { if !row_val(rows[b], by_at[b * n_by + j]).eq(row_val(rows[a], by_at[a * n_by + j])) { same = false; break } }
-            if !same { break }
-            to += 1
-        }
+    if by.is_empty() {
+        let order: Vec<u64> = [k for k in 0..rows.len()]
+        order.sort_by { a, b => std.bytes.cmp(row_val(rows[a], time_at[a]), row_val(rows[b], time_at[b])) }
         let flows: Vec<Flow> = [Flow {} for _ in all]
-        if total { for k in from..to { for j in 0..all.len() { flows[j].add(all[j], rows[order[k]]) } } }
-        for k in from..to {
+        if total { for k in order { for j in 0..all.len() { flows[j].add(all[j], rows[k]) } } }
+        for k in order {
             if r.is_full(i + 1) { return }
-            let one = rows[order[k]].clone()
-            for j in 0..all.len() { if !total { flows[j].add(all[j], rows[order[k]]) }; one.put(all[j].into, flows[j].value(all[j])) }
+            let one = rows[k].clone()
+            for j in 0..all.len() { if !total { flows[j].add(all[j], rows[k]) }; one.put(all[j].into, flows[j].value(all[j])) }
             r.push_from(i + 1, one)
         }
-        from = to
+        return
+    }
+    let (groups, key, buckets) = (KeyTable.new(r.seed), std.bytes.Bytes.new(), Vec.new<Vec<u64>>())
+    for k in 0..rows.len() {
+        put_key(mut key, rows[k], by)
+        let (at, new) = groups.place(key)
+        if new { buckets.push([]) }
+        buckets[at].push(k)
+    }
+    let g_order: Vec<u64> = [g for g in 0..buckets.len()]
+    g_order.sort_by { a, b => {
+        let (ra, rb) = (buckets[a][0], buckets[b][0])
+        for n in by { let o = part_order(rows[ra].get(n), rows[rb].get(n)); if !(o is .Equal) { return o } }
+        .Equal
+    } }
+    for g in g_order {
+        if r.is_full(i + 1) { return }
+        let own = std.mem.take(mut buckets[g])
+        own.sort_by { a, b => std.bytes.cmp(row_val(rows[a], time_at[a]), row_val(rows[b], time_at[b])) }
+        let flows: Vec<Flow> = [Flow {} for _ in all]
+        if total { for k in own { for j in 0..all.len() { flows[j].add(all[j], rows[k]) } } }
+        for k in own {
+            if r.is_full(i + 1) { return }
+            let one = rows[k].clone()
+            for j in 0..all.len() { if !total { flows[j].add(all[j], rows[k]) }; one.put(all[j].into, flows[j].value(all[j])) }
+            r.push_from(i + 1, one)
+        }
     }
 }
 
@@ -830,6 +861,7 @@ priv fn keyed_row(key: [u8], by: Vec<Vec<u8>>) -> QueryRow {
 pub fn QueryRun.push_group(mut r: QueryRun, row: QueryRow, times: u64, measure: Option<([u8], Sum)>, first: bool) {
     let i = 0u64
     while i < r.stages.len() && r.stages[i].pipe is .Keep(_) { i += 1 }
+    if i + 1 < r.stages.len() && r.stages[i].pipe is .Change { only, how: .Extract { .. } } && only.is_empty() && r.stages[i + 1].pipe is .Stats { .. } { i += 1 }
     let before = r.stages[i].table.size()
     match r.stages[i].pipe {
         .Uniq { by, .. } | .Top { by, .. } => {

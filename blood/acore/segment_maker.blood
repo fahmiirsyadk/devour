@@ -125,10 +125,11 @@ pub struct SegmentMaker {
     priv first_ns: i64,
     priv last_ns: i64,
     priv untimed: bool,
+    priv times: Vec<i64>,
 }
 
 pub fn SegmentMaker.new(after: i64) -> SegmentMaker {
-    SegmentMaker { after, seen: after, batches: [], last_mark: 0, rows: 0, levels: Coder.new(), level_codes: [0; 6], origins: Coder.new(), origins_lost: false, columns: [], more: false, guess: 0, body: TextMaker.new(), text_lost: false, key: std.bytes.Bytes.new(), numbers: [], digits: std.bytes.Bytes.new(), others: [], more_others: false, grades: [.None, .None, .None, .None, .None, .None, .None], mixed: [false; 7], first_ns: std.i64.MAX, last_ns: std.i64.MIN, untimed: false }
+    SegmentMaker { after, seen: after, batches: [], last_mark: 0, rows: 0, levels: Coder.new(), level_codes: [0; 6], origins: Coder.new(), origins_lost: false, columns: [], more: false, guess: 0, body: TextMaker.new(), text_lost: false, key: std.bytes.Bytes.new(), numbers: [], digits: std.bytes.Bytes.new(), others: [], more_others: false, grades: [.None, .None, .None, .None, .None, .None, .None], mixed: [false; 7], first_ns: std.i64.MAX, last_ns: std.i64.MIN, untimed: false, times: [] }
 }
 
 pub fn SegmentMaker.rows(m: SegmentMaker) -> u64 { m.rows }
@@ -162,6 +163,7 @@ pub fn SegmentMaker.log(mut m: SegmentMaker, severity: u64, origin: [u8]) {
         m.levels.counts[m.level_codes[kind].to_u64() - 1] += 1
     }
     if !m.origins_lost && (origin.len > 3 * MAX_VALUE_BYTES || !m.origins.add(row, origin)) { m.origins_lost = true; m.origins = Coder.new() }
+    m.times.push(-1)
     m.rows += 1
     m.guess = 0
 }
@@ -259,6 +261,7 @@ pub fn SegmentMaker.time(mut m: SegmentMaker, ns: u64) {
     let t = if ns > std.i64.MAX.to_u64() { std.i64.MAX } else { ns.to_i64() }
     if t < m.first_ns { m.first_ns = t }
     if t > m.last_ns { m.last_ns = t }
+    if m.rows > 0 && m.times.len() == m.rows { m.times[m.rows - 1] = t }
 }
 
 pub fn SegmentMaker.other(mut m: SegmentMaker, name: [u8]) {
@@ -292,7 +295,15 @@ priv fn SegmentMaker.graded(m: SegmentMaker) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 pub fn SegmentMaker.end_batch(mut m: SegmentMaker, id: i64, received_at: Millis, rows: u64, mark: u64) {
-    if m.untimed || m.first_ns > m.last_ns { m.time(std.num.max(received_at.ms, 1) * 1_000_000) }
+    let fallback: i64 = if received_at.ms > (std.i64.MAX.to_u64() / 1_000_000) { std.i64.MAX } else { (received_at.ms * 1_000_000).to_i64() }
+    let start = m.rows.saturating_sub(rows)
+    for k in start..m.rows { if m.times[k] < 0 { m.times[k] = fallback } }
+    if m.untimed || m.first_ns > m.last_ns {
+        let bound = std.num.max(received_at.ms, 1) * 1_000_000
+        let t = if bound > std.i64.MAX.to_u64() { std.i64.MAX } else { bound.to_i64() }
+        if t < m.first_ns { m.first_ns = t }
+        if t > m.last_ns { m.last_ns = t }
+    }
     m.batches.push(SegmentBatch { id, received_at, rows, first_ns: m.first_ns, last_ns: m.last_ns })
     m.first_ns = std.i64.MAX
     m.last_ns = std.i64.MIN
@@ -362,6 +373,27 @@ pub fn SegmentMaker.parts(m: SegmentMaker, first: u64 = 0) -> (Vec<u8>, Vec<u8>)
     m.parts_with(mut packer, first)
 }
 
+priv fn time_column(times: Vec<i64>, x: Slice, mut data: Vec<u8>, mut packer: Packer) -> Option<WholeColumn> {
+    if x.rows == 0 || times.len() < x.from + x.rows { return .None }
+    let (low, high): (i64, i64) = (std.i64.MAX, std.i64.MIN)
+    for i in x.from..x.from + x.rows {
+        let n = times[i]
+        if n < 0 { return .None }
+        if n < low { low = n }
+        if n > high { high = n }
+    }
+    if low == high { return .Some(WholeColumn { low, high, width: 1, gaps: false, numbers: x.rows, sum: .None, place: ColumnPlace { at: data.len(), len: 0, sum: checksum([]) } }) }
+    let span = (high - low).to_u64()
+    let width: u64 = if span <= 0xff { 1 } else if span <= 0xffff { 2 } else if span <= 0xffff_ffff { 4 } else { 8 }
+    let total = words_for(x.rows) * LANES
+    let bytes = Vec.with_capacity<u8>(total * width)
+    for i in 0..total {
+        let v: u64 = if i < x.rows { (times[x.from + i] - low).to_u64() } else { 0 }
+        for k in 0..width { bytes.push(((v >> (8 * k).to_u32()) & 0xff).to_u8()) }
+    }
+    .Some(WholeColumn { low, high, width, gaps: false, numbers: x.rows, sum: .None, place: place_data(mut data, bytes, mut packer) })
+}
+
 pub fn SegmentMaker.parts_with(m: SegmentMaker, mut packer: Packer, first: u64 = 0) -> (Vec<u8>, Vec<u8>) {
     let x = Slice { from: 0, rows: m.rows }
     for k in 0..first { x.from += m.batches[k].rows }
@@ -379,6 +411,7 @@ pub fn SegmentMaker.parts_with(m: SegmentMaker, mut packer: Packer, first: u64 =
         made.push(NamedColumn { name: c.name.clone(), column })
     }
     let text: Option<TextColumn> = if m.text_lost { .None } else { .Some(m.body.column(x, mut data, mut packer)) }
-    let whole = Segment { after: if first == 0 { m.after } else { m.batches[first - 1].id }, batches: std.slice.to_vec(m.batches.view_of()[first..]), last_mark: m.last_mark, rows: x.rows, levels, origins, columns: made, more_columns: m.more, text, others: m.others.clone(), more_others: m.more_others, grades: m.graded() }
+    let times = time_column(m.times, x, mut data, mut packer)
+    let whole = Segment { after: if first == 0 { m.after } else { m.batches[first - 1].id }, batches: std.slice.to_vec(m.batches.view_of()[first..]), last_mark: m.last_mark, rows: x.rows, levels, origins, columns: made, more_columns: m.more, text, others: m.others.clone(), more_others: m.more_others, grades: m.graded(), times }
     (whole.head(data), data)
 }

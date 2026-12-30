@@ -16,7 +16,7 @@ priv fn asked_of(query: str, rows: Vec<QueryRow>, parts: u64 = 0) -> Vec<str> fa
         for k in 0..parts {
             let part = run.new_part()
             for i in k * n..std.num.min(rows.len(), (k + 1) * n) { part.push(rows[i]) }
-            run.absorb(part)
+            run.absorb(move part)
         }
     }
     run.finish()?

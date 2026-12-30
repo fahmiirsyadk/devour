@@ -4,7 +4,7 @@ pub enum Picked { All, None, Unknown, Some(Sieve), Not(Vec<Picked>), Both(Vec<Pi
 
 priv const MOST_WAYS: u64 = 64
 
-pub struct QueryPlan { priv filter: QueryFilter, priv from: i64, priv to: i64, priv groups: Vec<Vec<u8>>, priv measures: Vec<Vec<u8>>, pub gathers: bool, priv step: Option<(i64, i64)>, pub best: Option<TopKey>, priv edge: Option<i64>, pub builds: bool, priv needs: Vec<Vec<u8>>, priv ranges: Vec<(i64, i64)>, priv facet_name: Option<Test> = .None }
+pub struct QueryPlan { priv filter: QueryFilter, priv from: i64, priv to: i64, priv groups: Vec<Vec<u8>>, priv measures: Vec<Vec<u8>>, pub gathers: bool, priv step: Option<(i64, i64)>, pub best: Option<TopKey>, priv edge: Option<i64>, pub builds: bool, priv needs: Vec<Vec<u8>>, priv ranges: Vec<(i64, i64)>, priv facet_name: Option<Test> = .None, priv sample_n: u64 = 0, priv extract: Option<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = .None }
 
 pub struct TopKey { priv name: Vec<u8>, pub down: bool, pub most: u64 }
 
@@ -40,10 +40,18 @@ pub fn QueryPlan.new(q: Query, keeps: bool = false) -> QueryPlan {
             let most = offset.saturating_add(limit)
             if most <= MOST_BEST { p.best = .Some(TopKey { name: by[0].name.clone(), down: down != by[0].down, most }) }
         }
+        if q.pipes[i] is .Sample(n) && n > 1 { p.sample_n = n }
+        if !p.gathers && i + 1 < q.pipes.len() && q.pipes[i] is .Change { only, how: .Extract { by, from, keep } } && only.is_empty() && !keep.old && by.len() == 2 && !by[0].field.is_empty() && by[1].field.is_empty() && (by[0].how == "" || by[0].how == "plain") && !by[0].before.is_empty() && !by[1].before.is_empty() && !is_digit(by[1].before[0]) {
+            let has_non_digit = for b in by[0].before { if !is_digit(b) { break true } } else { false }
+            if has_non_digit && p.takes(q.pipes[i + 1]) {
+                p.gathers = true
+                p.extract = .Some((from.clone(), by[0].field.clone(), by[0].before.clone(), by[1].before.clone()))
+            }
+        }
     }
     if !p.gathers && gathers_rows(q.pipes, keeps) && q.needs(false) is .Some(names) {
         p.builds = names.len() <= 16
-        for n in names { if n.ends_with("*") || n == "_time" { p.builds = false }; p.needs.push(std.bytes.of_str(n)) }
+        for n in names { if n.ends_with("*") { p.builds = false }; p.needs.push(std.bytes.of_str(n)) }
     }
     if !p.gathers && !p.builds && i + 1 < q.pipes.len() && q.pipes[i] is .Facets { .. } && q.pipes[i + 1] is .Keep(.Field { name, many: false, is }) && name.view_of().eq(b"field_name") {
         let plain = match is { .SameAs(_) | .NotAfter { .. } | .Sub { .. } => false, _ => true }
@@ -108,15 +116,42 @@ fn Segment.has(s: Segment, name: [u8]) -> bool {
     s.more_columns
 }
 
+priv fn is_complete(src: Source, rows: u64) -> bool {
+    match src {
+        .Nothing => false
+        .Codes { counts, .. } => counts[0] == 0
+        .Whole(w) => !w.gaps
+        .Text(t) => t.templates.present(rows) == rows
+    }
+}
+
 fn Segment.told(s: Segment, name: [u8]) -> Option<Source> {
     let text = std.text.from_utf8_lossy(name)
     for n in s.others { if n.view_of().eq(name) { return .None } }
     if s.more_others { return .None }
     match text {
         "_time" | "_stream" | "_stream_id" | "trace_id" | "span_id" | "event_name" => return .None
-        "_msg" => { if s.has(name) { return .None }; return if s.text is .Some(t) { .Some(.Text(t.clone())) } else { .None } }
-        "service.name" => return if s.has(name) { .None } else { s.source("service", true) }
-        "service" | "environment" | "version" | "severity" => return if s.has(name) { .None } else { s.source(text, true) }
+        "_msg" => {
+            if s.has(name) {
+                let col = s.source(text, false)?
+                return if is_complete(col, s.rows) { .Some(col) } else { .None }
+            }
+            return if s.text is .Some(t) { .Some(.Text(t.clone())) } else { .None }
+        }
+        "service.name" => {
+            if s.has(name) {
+                let col = s.source(text, false)?
+                return if is_complete(col, s.rows) { .Some(col) } else { .None }
+            }
+            return s.source("service", true)
+        }
+        "service" | "environment" | "version" | "severity" => {
+            if s.has(name) {
+                let col = s.source(text, false)?
+                return if is_complete(col, s.rows) { .Some(col) } else { .None }
+            }
+            return s.source(text, true)
+        }
         "severity_number" | "severity_text" => return s.graded(text == "severity_text")
         _ => if text.starts_with("scope.") { return .None }
     }
@@ -343,13 +378,38 @@ priv fn as_text(w: WholeColumn, rows: u64) -> Option<TextColumn> {
     .Some(TextColumn { templates: CodeColumn { values: [[SLOT]], counts: [rows], place: ColumnPlace { at: 0, len: 0, sum: checksum([]) } }, slots: [w.clone()] })
 }
 
+priv fn extract_slot(s: Segment, from: [u8], before0: [u8], before1: [u8]) -> Option<Source> {
+    let .Text(t) = s.told(from)? else { return .None }
+    if t.templates.values.is_empty() || t.templates.present(s.rows) != s.rows { return .None }
+    let chosen: Option<u64> = .None
+    for v in t.templates.values {
+        let pos = std.bytes.find(v, 0, v.len(), before0)
+        if pos >= v.len() { return .None }
+        let slot_pos = pos + before0.len()
+        if slot_pos >= v.len() || v[slot_pos] != SLOT { return .None }
+        let after = slot_pos + 1
+        if after + before1.len() > v.len() || !v.view_of()[after..after + before1.len()].eq(before1) { return .None }
+        let idx = 0u64
+        for j in 0..slot_pos { if v[j] == SLOT { idx += 1 } }
+        if idx >= t.slots.len() { return .None }
+        if chosen is .Some(prev) { if prev != idx { return .None } } else { chosen = .Some(idx) }
+    }
+    let idx = chosen?
+    .Some(.Whole(t.slots[idx].clone()))
+}
+
+priv fn QueryPlan.source_for(p: QueryPlan, s: Segment, name: [u8]) -> Option<Source> {
+    if p.extract is .Some((from, field, b0, b1)) && field.view_of().eq(name) { return extract_slot(s, from, b0, b1) }
+    s.told(name)
+}
+
 pub fn QueryPlan.work(p: QueryPlan, s: Segment, mut x: QueryScratch) -> Option<QueryWork> {
     let base = SegmentWork { steps: [], by: [], sum: .None, nothing: false, rows: s.rows, from: 0, to: s.rows, values_of: .None, tree: [] }
     if !base.sieve(s.pick(p.filter, false, mut x)) { return .None }
     let (sources, layout, wholes): (Vec<Source>, u64, Vec<(u64, WholeColumn)>) = ([], 0, [])
-    for n in p.groups { sources.push(s.told(n)?) }
+    for n in p.groups { sources.push(p.source_for(s, n)?) }
     for i in 0..p.measures.len() {
-        match s.told(p.measures[i])? {
+        match p.source_for(s, p.measures[i])? {
             .Whole(w) => { if w.sum.is_none() || w.low < -(1i64 << 47) || w.high > (1i64 << 47) { return .None }; wholes.push((i, w.clone())) }
             .Text(_) => return .None
             y => { sources.push(y); layout = layout | (1u64 << i) }
@@ -556,13 +616,13 @@ pub fn keep_best(mut best: Vec<i64>, down: bool, most: u64) {
 
 pub fn QueryPlan.set_edge(mut p: QueryPlan, best: Vec<i64>) { if p.best is .Some(b) && best.len() >= b.most { p.edge = .Some(best[0]) } }
 
-pub struct RowWork { priv work: SegmentWork, priv names: Vec<Vec<u8>>, priv sources: Vec<Source> }
+pub struct RowWork { priv work: SegmentWork, priv names: Vec<Vec<u8>>, priv sources: Vec<Source>, priv is_time: Vec<bool>, priv sample_n: u64 = 0, priv time_idx: Option<u64> = .None }
 
 pub fn QueryPlan.row_work(p: QueryPlan, s: Segment, mut x: QueryScratch) -> Option<RowWork> {
     let w = SegmentWork { steps: [], by: [], sum: .None, nothing: false, rows: s.rows, from: 0, to: s.rows, values_of: .None, tree: [] }
     if !w.sieve(s.pick(p.filter, false, mut x)) { return .None }
     p.sieve_edge(s, mut w)
-    let out = RowWork { work: w, names: [], sources: [] }
+    let out = RowWork { work: w, names: [], sources: [], is_time: [] }
     if p.facet_name is .Some(wanted) {
         let empty = QueryRow.new()
         if s.more_columns || s.more_others || wanted.holds(TIME, empty, mut x) { return .None }
@@ -573,10 +633,28 @@ pub fn QueryPlan.row_work(p: QueryPlan, s: Segment, mut x: QueryScratch) -> Opti
         }
         for c in s.columns { if wanted.holds(c.name, empty, mut x) { add_field(mut names, c.name) } }
         if names.len() > 16 { return .None }
-        for n in names { match s.told(n)? { .Nothing => (), y => { out.names.push(n.clone()); out.sources.push(y) } } }
+        for n in names { match s.told(n)? { .Nothing => (), y => { out.names.push(n.clone()); out.sources.push(y); out.is_time.push(false) } } }
         return .Some(out)
     }
-    for n in p.needs { match s.told(n)? { .Nothing => (), y => { out.names.push(n.clone()); out.sources.push(y) } } }
+    for n in p.needs {
+        if n.view_of().eq(TIME) {
+            let t = s.times?
+            out.time_idx = .Some(out.sources.len())
+            out.names.push(n.clone())
+            out.sources.push(.Whole(t))
+            out.is_time.push(true)
+            continue
+        }
+        match s.told(n)? {
+            .Nothing => ()
+            y => {
+                out.names.push(n.clone())
+                out.sources.push(y)
+                out.is_time.push(false)
+            }
+        }
+    }
+    if p.sample_n > 1 && out.time_idx.is_some() { out.sample_n = p.sample_n }
     .Some(out)
 }
 
@@ -590,27 +668,106 @@ pub fn RowWork.places(r: RowWork) -> Vec<ColumnPlace> {
     out
 }
 
-priv fn put_template(mut out: std.bytes.Bytes, key: [u8], slots: Vec<WholeColumn>, places: Vec<Option<u64>>, d: ColumnData, row: u64) {
-    let k = 0u64
-    for b in key {
-        if b != SLOT { out.push_byte(b); continue }
-        out.push_u64(slots[k].low.to_u64() + (if places[k] is .Some(p) { wide_at(d.bytes[p].view_of(), slots[k].width, row) } else { 0 }))
-        k += 1
+priv fn split_template_spans(key: [u8]) -> Vec<(u64, u64)> {
+    let (out, start): (Vec<(u64, u64)>, u64) = ([], 0)
+    for i in 0..key.len {
+        if key[i] == SLOT { out.push((start, i)); start = i + 1 }
     }
+    out.push((start, key.len))
+    out
+}
+
+priv fn put_template_fast(mut out: std.bytes.Bytes, key: [u8], spans: Vec<(u64, u64)>, slots: Vec<WholeColumn>, places: Vec<Option<u64>>, d: ColumnData, row: u64) {
+    let n_slots = spans.len() - 1
+    for k in 0..n_slots {
+        let (a, b) = spans[k]
+        if b > a { out.push_bytes(key[a..b]) }
+        out.push_u64(slots[k].low.to_u64() + (if places[k] is .Some(p) { wide_at(d.bytes[p].view_of(), slots[k].width, row) } else { 0 }))
+    }
+    let (a, b) = spans[n_slots]
+    if b > a { out.push_bytes(key[a..b]) }
+}
+
+priv fn put_cached_time(mut out: std.bytes.Bytes, ns: i64, mut last_sec: i64, mut sec_buf: std.bytes.Bytes) {
+    let (sec, part) = if ns >= 0 { (ns / 1_000_000_000, ns % 1_000_000_000) } else {
+        let p = ((ns % 1_000_000_000) + 1_000_000_000) % 1_000_000_000
+        ((ns - p) / 1_000_000_000, p)
+    }
+    if sec != last_sec {
+        sec_buf.clear()
+        put_time_sec(mut sec_buf, sec)
+        last_sec = sec
+    }
+    out.push_bytes(sec_buf)
+    put_time_frac(mut out, part)
 }
 
 pub fn RowWork.pour(r: RowWork, d: ColumnData, from: u64, to: u64, mut into: QueryRun) -> bool {
     if r.work.nothing || from >= to { return true }
     let .Some(mask) = r.work.between(from, to).mask(d) else { return false }
-    let (row, text) = (QueryRow.new(), std.bytes.Bytes.new())
+    let (row, text, sec_buf) = (QueryRow.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let last_sec = std.i64.MIN
     let places: Vec<Vec<Option<u64>>> = []
+    let tpl_spans: Vec<Vec<Vec<(u64, u64)>>> = []
     for y in r.sources {
         let own: Vec<ColumnPlace> = match y { .Codes { place, .. } => [place], .Whole(w) => [w.place], .Text(t) => { let all = [t.templates.place]; for x in t.slots { all.push(x.place) }; all }, .Nothing => [] }
         let at: Vec<Option<u64>> = []
         for p in own { at.push(if p.len == 0 { .None } else { .Some(d.at(p) ?? { return false }) }) }
         places.push(at)
+        let spans: Vec<Vec<(u64, u64)>> = if y is .Text(t) { [split_template_spans(v) for v in t.templates.values] } else { [] }
+        tpl_spans.push(spans)
     }
     let slot_places: Vec<Vec<Option<u64>>> = [[at[k] for k in std.num.min(1, at.len())..at.len()] for at in places]
+    let do_sample = r.sample_n > 1 && r.time_idx.is_some()
+    let ti = r.time_idx ?? 0
+    if do_sample && r.sources[ti] is .Whole(tw) {
+        let (t_low, t_width, t_place) = (tw.low, tw.width, places[ti][0])
+        let t_bytes: [u8] = if t_place is .Some(p) { d.bytes[p].view_of() } else { b"" }
+        let sample_n = r.sample_n
+        for m in from / LANES..mask.len() {
+            let left = mask[m]
+            while left != 0 {
+                let i = m * LANES + left.trailing_zeros().to_u64()
+                left = left & (left - 1)
+                let tv = if t_bytes.len > 0 { wide_at(t_bytes, t_width, i) } else { 0 }
+                let ns = t_low + tv.to_i64()
+                if time_hash(ns) % sample_n != 0 { continue }
+                row.clear()
+                for k in 0..r.sources.len() {
+                    if k == ti {
+                        text.clear()
+                        put_cached_time(mut text, ns, mut last_sec, mut sec_buf)
+                        row.append(r.names[k], text)
+                        continue
+                    }
+                    match r.sources[k] {
+                        .Nothing => ()
+                        .Codes { values, .. } => {
+                            let c = if places[k][0] is .Some(p) { d.bytes[p].view_of()[i].to_u64() } else { values.len() - 1 }
+                            if values[c] is .Some(v) { row.append(r.names[k], v) }
+                        }
+                        .Whole(w) => {
+                            let v = if places[k][0] is .Some(p) { wide_at(d.bytes[p].view_of(), w.width, i) } else { 0 }
+                            if w.gaps { if v == 0 { continue }; v -= 1 }
+                            text.clear()
+                            if r.is_time[k] { put_cached_time(mut text, w.low + v.to_i64(), mut last_sec, mut sec_buf) } else { push_whole(mut text, w.low + v.to_i64()) }
+                            row.append(r.names[k], text)
+                        }
+                        .Text(t) => {
+                            let c = if places[k][0] is .Some(p) { d.bytes[p].view_of()[i].to_u64() } else { t.templates.values.len() }
+                            if c == 0 { continue }
+                            text.clear()
+                            put_template_fast(mut text, t.templates.values[c - 1], tpl_spans[k][c - 1], t.slots, slot_places[k], d, i)
+                            row.append(r.names[k], text)
+                        }
+                    }
+                }
+                into.push_fit(row)
+            }
+            if (m + 1) * LANES >= to { break }
+        }
+        return true
+    }
     for m in from / LANES..mask.len() {
         let left = mask[m]
         while left != 0 {
@@ -628,14 +785,14 @@ pub fn RowWork.pour(r: RowWork, d: ColumnData, from: u64, to: u64, mut into: Que
                         let v = if places[k][0] is .Some(p) { wide_at(d.bytes[p].view_of(), w.width, i) } else { 0 }
                         if w.gaps { if v == 0 { continue }; v -= 1 }
                         text.clear()
-                        push_whole(mut text, w.low + v.to_i64())
+                        if r.is_time[k] { put_cached_time(mut text, w.low + v.to_i64(), mut last_sec, mut sec_buf) } else { push_whole(mut text, w.low + v.to_i64()) }
                         row.append(r.names[k], text)
                     }
                     .Text(t) => {
                         let code = if places[k][0] is .Some(p) { d.bytes[p].view_of()[i].to_u64() } else { t.templates.values.len() }
                         if code == 0 { continue }
                         text.clear()
-                        put_template(mut text, t.templates.values[code - 1], t.slots, slot_places[k], d, i)
+                        put_template_fast(mut text, t.templates.values[code - 1], tpl_spans[k][code - 1], t.slots, slot_places[k], d, i)
                         row.append(r.names[k], text)
                     }
                 }

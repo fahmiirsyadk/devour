@@ -323,7 +323,8 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
     other data and is not used.
 - **S16** An attribute has a column in a segment if it has at most 255 different values of at most 256 bytes there, or only
   whole numbers, or at most 255 templates: `/product/7700` is a template and the number 7700. The text of a log is kept as
-  templates too. At most 32 attributes have a column, and at most 24 columns of numbers are kept.
+  templates too, and each log's timestamp (`_time`) as a whole-number column of nanoseconds. At most 32 attributes have a
+  column, and at most 24 columns of numbers are kept.
   - Groups by one attribute kept as templates are counted as numbers, while they span at most 131,072 in a segment. Several of them, or
     their sums, and what a header does not tell, are counted from the batches.
 - **S17** Making it holds one segment in memory. It covers today and the day before; older days stay as they are. Whoever reads
@@ -723,7 +724,7 @@ share the rest, the latter at most half of it.
   at most 100 streams and 1,000 matches in each. It looks close to the matches first, and further away only for those that still
   need logs.
 - **Y13** `running_stats`, `total_stats`, `facets`, `generate_sequence` (at most 10,000,000), `set_stream_fields`, `unpack_syslog`
-  and `sample` are as in LogsQL. `sample` chooses by a hash of the time and message, so the same query gives the same rows.
+  and `sample` are as in LogsQL. `sample` chooses by a hash of `_time` (or all fields when `_time` is absent), so the same query gives the same rows.
 - **Y14** `options(...)` takes `global_filter` and `time_offset`. `concurrency`, `parallel_readers` and `allow_partial_response` change
   nothing. What is about storage details is refused: `block_stats`, `blocks_count`, `query_stats`, `value_type` and `_stream_id`.
 - **Y15** `devour query --follow` (or `-f`) tails newly stored log batches that match a streaming LogsQL query

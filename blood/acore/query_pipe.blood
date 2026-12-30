@@ -359,7 +359,14 @@ fn Query.needs_from(q: Query, first: u64, given: Vec<str>) -> Option<Vec<str>> {
             .Sort { by, apart, .. } => { for k in by { want(mut out, k.name, false) }; for n in apart { want(mut out, n, false) } }
             .Change { only, how } => { for f in only { f.fields(mut out) }; how.reads(mut out) }
             .Unroll { only, fields } => { for f in only { f.fields(mut out) }; for n in fields { want(mut out, n, false) } }
-            .Running { by, all, .. } => { want(mut out, TIME, false); for n in by { want(mut out, n, false) }; for s in all { s.reads(mut out) } }
+            .Running { by, all, .. } => {
+                want(mut out, TIME, false)
+                for n in by { want(mut out, n, false) }
+                for s in all {
+                    if s.kind == .Count && s.many[0] && s.fields[0].is_empty() { continue }
+                    s.reads(mut out)
+                }
+            }
             .Join { by, .. } => for n in by { want(mut out, n, false) }
             .Union { .. } => ()
             .Facets { .. } => {
@@ -373,7 +380,7 @@ fn Query.needs_from(q: Query, first: u64, given: Vec<str>) -> Option<Vec<str>> {
                 return .None
             }
             .Sequence(_) => return .Some(out)
-            .Sample(_) => { want(mut out, TIME, false); want(mut out, MSG, false) }
+            .Sample(_) => want(mut out, TIME, false)
             .Uniq { by, .. } | .Top { by, .. } => { for n in by { want(mut out, n, false) }; return .Some(out) }
             .Stats { by, all } => {
                 for b in by { want(mut out, b.name, false) }

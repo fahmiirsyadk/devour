@@ -10,7 +10,8 @@ pub const SEGMENT_HEAD: u64 = 32
 pub const MAX_SEGMENT_HEADER: u64 = 4_194_304
 pub const MAX_SEGMENT_DATA: u64 = 33_554_432
 priv const SEGMENT_MAGIC: u64 = 0x31_4C_4F_43_52_56_45_44
-priv const SEGMENT_FORM: u64 = 3
+priv const SEGMENT_FORM: u64 = 4
+priv const SEGMENT_FORM_V3: u64 = 3
 priv const SEGMENT_FORM_PLAIN: u64 = 2
 pub const MAX_OTHERS: u64 = 64
 
@@ -75,6 +76,7 @@ pub struct Segment {
     pub others: Vec<Vec<u8>>,
     pub more_others: bool,
     pub grades: Vec<(Vec<u8>, Vec<u8>)>,
+    pub times: Option<WholeColumn> = .None,
 }
 
 pub fn Segment.last(s: Segment) -> i64 { if s.batches.is_empty() { s.after } else { s.batches[s.batches.len() - 1].id } }
@@ -153,6 +155,7 @@ pub fn Segment.head(s: Segment, data: Vec<u8>) -> Vec<u8> {
     for n in s.others { put_some(mut head, n) }
     put(mut head, s.grades.len())
     for (level, grade) in s.grades { put_some(mut head, level); put_some(mut head, grade) }
+    if s.times is .Some(t) { put(mut head, 1); put_whole(mut head, t) } else { put(mut head, 0) }
     let out = Vec.with_capacity<u8>(SEGMENT_HEAD + head.len())
     put_long(mut out, SEGMENT_MAGIC)
     put_long(mut out, head.len())
@@ -193,7 +196,7 @@ priv fn take_some(from: [u8], mut at: u64) -> Option<Vec<u8>> {
 priv fn take_place(from: [u8], mut at: u64, size: SegmentSize, form: u64) -> Option<ColumnPlace> {
     let offset = take(from, mut at)?
     let len = take(from, mut at)?
-    let raw = if form == SEGMENT_FORM { take(from, mut at)? } else { 0u64 }
+    let raw = if form >= SEGMENT_FORM_V3 { take(from, mut at)? } else { 0u64 }
     let sum = take_long(from, mut at)?
     let p = ColumnPlace { at: offset, len, raw, sum }
     if p.at > size.data || p.len > size.data - p.at { return .None }
@@ -243,7 +246,7 @@ pub fn read_segment(size: SegmentSize, head: [u8]) -> Option<Segment> {
     if head.len != size.header || checksum(head) ^ (size.data << 1) != size.sum { return .None }
     let at: u64 = 0
     let form = take(head, mut at)?
-    if form != SEGMENT_FORM && form != SEGMENT_FORM_PLAIN { return .None }
+    if form != SEGMENT_FORM && form != SEGMENT_FORM_V3 && form != SEGMENT_FORM_PLAIN { return .None }
     let after = take_signed(head, mut at)?
     let n = take(head, mut at)?
     if n == 0 || n > SEGMENT_MOST { return .None }
@@ -284,8 +287,9 @@ pub fn read_segment(size: SegmentSize, head: [u8]) -> Option<Segment> {
     let graded = take(head, mut at)?
     if graded > 8 { return .None }
     for _ in 0..graded { grades.push((take_some(head, mut at)?, take_some(head, mut at)?)) }
+    let times: Option<WholeColumn> = if form >= SEGMENT_FORM { if take(head, mut at)? == 1 { .Some(take_whole(head, mut at, size, rows, form, true)?) } else { .None } } else { .None }
     if at != head.len { return .None }
-    .Some(Segment { after, batches, last_mark, rows, levels, origins, columns, more_columns, text, others, more_others, grades })
+    .Some(Segment { after, batches, last_mark, rows, levels, origins, columns, more_columns, text, others, more_others, grades, times })
 }
 
 pub fn origin_value(service: str, environment: str, version: str) -> Vec<u8> {
