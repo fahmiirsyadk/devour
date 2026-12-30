@@ -104,7 +104,7 @@ priv fn walk(program: str, folder: str, mut t: Term, s: Server, now: u64, mut si
         must(shown[y].contains(name), "T2: line $y of the trace is not $name: ${shown[y]}")?
         y += 1
     }
-    must(shown[6].trim().starts_with("! charge card") && shown[6].contains("510 ms"), "the failed span: ${shown[6]}")?
+    must(shown[6].contains("├─! charge card") && shown[6].contains("510 ms"), "the failed span: ${shown[6]}")?
     t.keys("\u{1b}")
     let _ = t.sees("message")?
     t.keys("\u{1b}")
