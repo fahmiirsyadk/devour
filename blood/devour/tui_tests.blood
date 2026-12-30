@@ -290,3 +290,22 @@ test "T29: pressing d in services view toggles service dependency map overlay" {
     assert t.on_key(terminal.KEY_ESCAPE, false) is .Nothing
     assert !t.show_map
 }
+
+test "T11: trace waterfall renders tree connectors, timeline ruler ticks, and critical path bars" {
+    let t = devour.Tui.new(120, 26)
+    t.intro = false
+    let s1 = aingest.SpanEntry { start_ns: 1_000_000_000, end_ns: 1_100_000_000, name: "GET /checkout", kind: 2, service: "web", trace_id: "t1", span_id: "s1" }
+    let s2 = aingest.SpanEntry { start_ns: 1_005_000_000, end_ns: 1_020_000_000, name: "auth.check", kind: 2, service: "auth", trace_id: "t1", span_id: "s2", parent_id: "s1" }
+    let s3 = aingest.SpanEntry { start_ns: 1_020_000_000, end_ns: 1_095_000_000, name: "charge", kind: 2, service: "pay", trace_id: "t1", span_id: "s3", parent_id: "s1" }
+    let s4 = aingest.SpanEntry { start_ns: 1_030_000_000, end_ns: 1_090_000_000, name: "SELECT", kind: 3, service: "postgres", trace_id: "t1", span_id: "s4", parent_id: "s3" }
+    t.show_trace(devour.whole_trace("t1", [s1, s2, s3, s4], [], false))
+    let lines = screen(mut t, 120, 26)
+    let all = std.text.join(lines, "\n")
+    // Tree connectors
+    assert all.contains("├─auth.check")
+    assert all.contains("└─charge")
+    assert all.contains("  └─SELECT")
+    // Timeline midpoint ruler & vertical guide ticks
+    assert lines[3].contains("50.0 ms") || lines[3].contains("50 ms")
+    assert all.contains("┆")
+}

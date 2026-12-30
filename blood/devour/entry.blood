@@ -361,9 +361,10 @@ priv fn paint_beside(mut g: terminal.Grid, x: u64, y: u64, rows: u64, trace: Tra
     let top = scrolled(0, here ?? 0, room, len)
     let inner = terminal.new_grid(g.cols - x + 1, std.num.max(room, 1))
     terminal.clear(mut inner)
+    let (prefixes, critical) = trace_visuals(trace.bars)
     for i in 0..room {
         let at = top + i
-        if at < trace.bars.len() { paint_bar(mut inner, i, trace.bars[at], begin, end, false) }
+        if at < trace.bars.len() { paint_bar(mut inner, i, trace.bars[at], begin, end, false, prefixes[at], critical[at]) }
         else { paint_trace_log(mut inner, i, trace.logs[at - trace.bars.len()], begin, end, false) }
         if here == .Some(at) { put_here(mut inner, i) }
     }

@@ -790,15 +790,25 @@ priv fn paint_page(p: Page, mut g: terminal.Grid) {
     let right_col = names + 11
     put(mut g, 1, 3, names, "SPAN", style(.Soft, false))
     right(mut g, right_col, 3, "TOOK", style(.Soft, false))
-    if g.cols > right_col + 10 {
+    let total_ns = end.saturating_sub(begin)
+    let bar_wide = g.cols.saturating_sub(right_col + 1)
+    if bar_wide >= 10 {
         put(mut g, right_col + 1, 3, g.cols, "0 ms", style(.Soft, false))
-        right(mut g, g.cols - 1, 3, took_text(end.saturating_sub(begin)), style(.Soft, false))
+        if bar_wide >= 36 && total_ns > 0 {
+            put(mut g, right_col + 1 + bar_wide / 4, 3, g.cols - 8, took_text(total_ns / 4), style(.Soft, false))
+            put(mut g, right_col + 1 + bar_wide / 2, 3, g.cols - 8, took_text(total_ns / 2), style(.Soft, false))
+            put(mut g, right_col + 1 + bar_wide * 3 / 4, 3, g.cols - 8, took_text(total_ns * 3 / 4), style(.Soft, false))
+        } else if bar_wide >= 22 && total_ns > 0 {
+            put(mut g, right_col + 1 + bar_wide / 2, 3, g.cols - 8, took_text(total_ns / 2), style(.Soft, false))
+        }
+        right(mut g, g.cols - 1, 3, took_text(total_ns), style(.Soft, false))
     }
+    let (prefixes, critical) = trace_visuals(t.bars)
     let vis = trace_list_rows(g.cols, g.rows)
     let top = scrolled(0, p.cursor, vis, len)
     for i in 0..std.num.min(vis, len - top) {
         let at = top + i
-        if at < t.bars.len() { paint_bar(mut g, 4 + i, t.bars[at], begin, end, at == p.cursor) }
+        if at < t.bars.len() { paint_bar(mut g, 4 + i, t.bars[at], begin, end, at == p.cursor, prefixes[at], critical[at]) }
         else { paint_trace_log(mut g, 4 + i, t.logs[at - t.bars.len()], begin, end, at == p.cursor) }
     }
     if g.cols >= WIDE_COLS && g.rows >= 24 {
@@ -843,13 +853,58 @@ priv fn span_of(bars: Vec<Bar>) -> (u64, u64) {
     (begin, end)
 }
 
-priv fn paint_bar(mut g: terminal.Grid, y: u64, b: Bar, begin: u64, end: u64, chosen: bool) {
+priv fn has_sibling_below(bars: Vec<Bar>, from: u64, level: u64) -> bool {
+    for k in from + 1..bars.len() {
+        if bars[k].depth < level { return false }
+        if bars[k].depth == level { return true }
+    }
+    false
+}
+
+priv fn trace_visuals(bars: Vec<Bar>) -> (Vec<str>, Vec<bool>) {
+    let prefixes: Vec<str> = []
+    for i in 0..bars.len() {
+        let d = bars[i].depth
+        if d == 0 { prefixes.push(""); continue }
+        let p = ""
+        for level in 1..d { p.push(if has_sibling_below(bars, i, level) { "│ " } else { "  " }) }
+        p.push(if has_sibling_below(bars, i, d) { "├─" } else { "└─" })
+        prefixes.push(p)
+    }
+    let critical: Vec<bool> = Vec.filled<bool>(bars.len(), false)
+    let nodes = [acore.TraceSpan { id: b.span_id.clone(), parent_id: b.parent_id.clone(), start_ns: b.start_ns, end_ns: b.start_ns.saturating_add(b.took_ns) } for b in bars]
+    let (_, steps) = acore.critical_path(nodes)
+    for s in steps { if s.index < critical.len() { critical[s.index] = true } }
+    (prefixes, critical)
+}
+
+priv fn paint_guides(mut g: terminal.Grid, y: u64, right_col: u64, wide: u64, chosen: bool) {
+    if chosen || wide < 22 { return }
+    let tick = style(.Soft, false)
+    if wide >= 36 {
+        put(mut g, right_col + 1 + wide / 4, y, g.cols, "┆", tick)
+        put(mut g, right_col + 1 + wide / 2, y, g.cols, "┆", tick)
+        put(mut g, right_col + 1 + wide * 3 / 4, y, g.cols, "┆", tick)
+    } else {
+        put(mut g, right_col + 1 + wide / 2, y, g.cols, "┆", tick)
+    }
+}
+
+priv fn put_thin_bar(mut g: terminal.Grid, x: u64, y: u64, end: u64, width: u64, look: terminal.Style) {
+    for k in 0..width {
+        if x + k >= end { break }
+        put(mut g, x + k, y, end, "─", look)
+    }
+}
+
+priv fn paint_bar(mut g: terminal.Grid, y: u64, b: Bar, begin: u64, end: u64, chosen: bool, prefix: str = "", critical: bool = true) {
     let cols = g.cols
     if chosen { put_chosen(mut g, y, cols) }
     // Name, how long, and when: about half of the screen for the bars.
     let names = std.num.min(cols * 45 / 100, 60)
-    let x = 1 + std.num.min(b.depth * 2, names / 2)
-    x = put_to(mut g, x, y, names, if b.row.bad { "! ${b.row.text}" } else { b.row.text }, style(if b.row.bad { .Bad } else { .Usual }, chosen)) + 1
+    let x = if prefix != "" { put_to(mut g, 1, y, std.num.min(1 + names / 2, names), prefix, style(.Soft, chosen)) } else { 1u64 }
+    let name_ink: Ink = if b.row.bad { .Bad } else if critical { .Bold } else { .Usual }
+    x = put_to(mut g, x, y, names, if b.row.bad { "! ${b.row.text}" } else { b.row.text }, style(name_ink, chosen)) + 1
     put(mut g, x, y, names, b.row.service, style(.Soft, chosen))
     let took = took_text(b.took_ns)
     let right_col = names + 11
@@ -857,10 +912,12 @@ priv fn paint_bar(mut g: terminal.Grid, y: u64, b: Bar, begin: u64, end: u64, ch
     let wide = cols.saturating_sub(right_col + 1)
     let all = std.num.max(end.saturating_sub(begin), 1)
     if wide == 0 { return }
+    paint_guides(mut g, y, right_col, wide, chosen)
     let from = scale(b.start_ns.saturating_sub(begin), all, wide - 1)
     let size = std.num.max(scale(b.took_ns, all, wide), 1)
-    let look = style(if b.row.bad { .Bad } else { .Usual }, chosen)
-    put_hbar(mut g, right_col + from, y, cols, size, look)
+    if b.row.bad { put_hbar(mut g, right_col + from, y, cols, size, style(.Bad, chosen)) }
+    else if critical { put_hbar(mut g, right_col + from, y, cols, size, style(.Bold, chosen)) }
+    else { put_thin_bar(mut g, right_col + from, y, cols, size, style(.Soft, chosen)) }
 }
 
 priv fn paint_trace_log(mut g: terminal.Grid, y: u64, l: TraceLog, begin: u64, end: u64, chosen: bool) {
