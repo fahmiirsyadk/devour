@@ -34,7 +34,7 @@ Checked on 29 December 2026. Devour's column comes from [SPEC.md](../SPEC.md), [
 | Elasticsearch bulk | Yes | No | No |
 | Syslog (RFC 3164 and 5424, CEF) | Yes (UDP, TCP and Unix stream sockets; no TLS) | ? | No |
 | Zipkin v1 and v2 | Yes (v2 JSON at `/api/v2/spans`, H38) | ? | Yes |
-| Sentry SDK (errors, logs, traces, sessions, feedback, check-ins) | Yes | No | No |
+| Sentry SDK (errors, logs, traces, metrics, profiles, sessions, feedback, check-ins) | Yes | No | No |
 | Browser pages (with their own key and allowed sites) | Yes | ? | ? |
 | Source maps for stack traces | Yes | ? | ? |
 | Host metrics on Linux (`/proc`) | Yes | No | No |

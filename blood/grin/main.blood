@@ -1056,5 +1056,6 @@ pub fn root() -> u32 {
     measure(mut work, mut buf, out, 2, 2)
     old_monitor(mut out, mut buf, 8, 8, 0.0, 1.0)
     claws(mut out, [4.0, 6.0, 7.0, 1.0], 8, 8, 0.0, 1.0)
+    seer(mut out, mut buf, 8, 8, 0.0, 0.0, 0.0)
     1
 }

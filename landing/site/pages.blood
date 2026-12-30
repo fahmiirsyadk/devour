@@ -14,8 +14,8 @@ pub const RIVALS: [(str, str); 4] = [("grafana", "Grafana"), ("jaeger", "Jaeger"
 priv const MENU: [(str, [(str, str); 8]); 5] = [
     ("Product", [("Terminal", "#live"), ("Services and logs", "#services"), ("Traces", "#traces"), ("Error groups", "#errors"), ("Alerts", "#alerts"), ("Uptime", "#uptime"), ("AI agents", "#agents"), ("", "")]),
     ("Docs", [("Install", "docs/#install"), ("First steps", "docs/#first-steps"), ("Send data", "docs/#send"), ("Search", "docs/#search"), ("Alerts", "docs/#alerts"), ("Uptime checks", "docs/#uptime"), ("Storage", "docs/#storage"), ("Limits", "docs/#limits")]),
-    ("Compare", [("Devour vs Grafana", "compare/#grafana"), ("Devour vs Jaeger", "compare/#jaeger"), ("Devour vs VictoriaTraces", "compare/#victoria"), ("Devour vs OpenObserve", "compare/#openobserve"), ("All numbers", "#compare"), ("", ""), ("", ""), ("", "")]),
-    ("Works with", [("OpenTelemetry", "docs/#send"), ("Prometheus remote write", "docs/#send-prometheus"), ("Loki push", "docs/#send-loki"), ("/metrics pages", "docs/#send-scrape"), ("Slack and Discord", "docs/#uptime-webhook"), ("Claude Code", "docs/#agents"), ("", ""), ("", "")]),
+    ("Compare", [("Devour vs Grafana", "compare/#grafana"), ("Devour vs Jaeger", "compare/#jaeger"), ("Devour vs VictoriaTraces", "compare/#victoria"), ("Devour vs OpenObserve", "compare/#openobserve"), ("Devour vs Sentry", "docs/#sentry-compare"), ("All numbers", "#compare"), ("", ""), ("", "")]),
+    ("Works with", [("OpenTelemetry", "docs/#send"), ("Sentry SDKs", "docs/#send-sentry"), ("Prometheus remote write", "docs/#send-prometheus"), ("Loki push", "docs/#send-loki"), ("/metrics pages", "docs/#send-scrape"), ("Slack and Discord", "docs/#uptime-webhook"), ("Claude Code", "docs/#agents"), ("", "")]),
     ("Project", [("GitHub", ""), ("What is new", "docs/#new"), ("Releases", "/releases"), ("llms.txt", "llms.txt"), ("Status API", "#status-page"), ("", ""), ("", ""), ("", "")]),
 ]
 
@@ -45,7 +45,7 @@ fn draw_foot(mut v: web.View<web.NoMsg>, root: str) {
             link(mut v, page.REPO, "GitHub")
             v.text(". The program and this website are written in ")
             link(mut v, "https://blood-lang.org", "Blood")
-            v.text(", not affiliated with the Blood project. Grafana, Tempo, Loki, Prometheus, Jaeger, VictoriaTraces and OpenObserve belong to their owners.")
+            v.text(", not affiliated with the Blood project. Grafana, Tempo, Loki, Prometheus, Jaeger, VictoriaTraces, OpenObserve and Sentry belong to their owners.")
         }
     }
 }

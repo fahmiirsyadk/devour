@@ -1,12 +1,12 @@
 namespace page
 
 @derive(Copy, std.Eq, std.Show)
-pub enum Pic { Jaw, Tube, Eyes, Beats, Heart, Days, Fall, Bell, Skull, Keyhole, Sewn, Month, Race }
+pub enum Pic { Jaw, Tube, Eyes, Beats, Heart, Days, Fall, Bell, Skull, Keyhole, Sewn, Seer, Month, Race }
 
-pub const PICS: [(Pic, str, f64, f64); 13] = [
+pub const PICS: [(Pic, str, f64, f64); 14] = [
     (Pic.Jaw, "jaw", 62.0, 1.35), (Pic.Tube, "tube", 60.0, 2.0), (Pic.Eyes, "eyes", 78.0, 1.0), (Pic.Beats, "beats", 45.0, 1.1),
     (Pic.Heart, "heart", 80.0, 1.1), (Pic.Days, "days", 95.0, 1.0), (Pic.Fall, "fall", 45.0, 1.1), (Pic.Bell, "bell", 120.0, 1.4),
-    (Pic.Skull, "skull", 80.0, 1.4), (Pic.Keyhole, "keyhole", 150.0, 1.4), (Pic.Sewn, "sewn", 200.0, 1.4), (Pic.Month, "month", 45.0, 1.1), (Pic.Race, "race", 45.0, 1.1)]
+    (Pic.Skull, "skull", 80.0, 1.4), (Pic.Keyhole, "keyhole", 150.0, 1.4), (Pic.Sewn, "sewn", 200.0, 1.4), (Pic.Seer, "seer", 100.0, 1.4), (Pic.Month, "month", 45.0, 1.1), (Pic.Race, "race", 45.0, 1.1)]
 
 @derive(Copy)
 pub struct Stage {
@@ -24,6 +24,7 @@ priv const MARGIN: f32 = 26.0
 priv const CLOUD: u64 = 110_000 * 8
 priv const JAWS: u64 = 5
 priv const SKULL_YAW: f32 = -0.6
+priv const MID_MEAL: f32 = 3.33
 priv const ROWS_AT_ONCE: u32 = 6
 priv const COLUMNS_AT_ONCE: u32 = 6
 
@@ -297,6 +298,14 @@ fn Home.paint_sewn(mut s: Home, i: u64) {
     grin.sewn(mut s.out, w, h, seconds(s.clock), (x * 0.7 + if s.calm { 0.0 } else { 0.3 * std.f64.sin(t * 1.9) }).to_f32(), (0.0 - y).to_f32(), (if s.calm { 0.0 } else { std.f64.pow(pull, 6.0) }).to_f32())
 }
 
+fn Home.paint_seer(mut s: Home, i: u64) {
+    let (x, y) = s.toward(i, 0.5, s.view_w * 0.5, s.view_h * 0.6)
+    s.lean_x = if s.calm { 0.0 } else { s.lean_x + (x - s.lean_x) * 0.2 }
+    s.lean_y = if s.calm { 0.0 } else { s.lean_y + (y - s.lean_y) * 0.2 }
+    let (w, h) = (s.stages[i].w.to_u32(), s.stages[i].h.to_u32())
+    grin.seer(mut s.out, mut s.buf, w, h, if s.calm { MID_MEAL } else { seconds(s.clock) }, s.lean_x.to_f32(), s.lean_y.to_f32())
+}
+
 fn Home.paint_race(mut s: Home, i: u64) -> bool {
     let (w, h) = (s.stages[i].w.to_f64(), s.stages[i].h.to_f64())
     let gate = MARGIN.to_f64()
@@ -339,6 +348,7 @@ pub fn Home.paint(mut s: Home, i: u64, mut cmds: web.Cmds<Msg>) -> bool {
         .Skull => { s.paint_skull(i); false }
         .Keyhole => { s.paint_keyhole(i); false }
         .Sewn => { s.paint_sewn(i); false }
+        .Seer => { s.paint_seer(i); false }
         .Month => { s.paint_month(i); false }
         .Race => s.paint_race(i)
     }

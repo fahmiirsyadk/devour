@@ -19,7 +19,7 @@
   .tube { --w: min(100vw - 32px, 900px); position: relative; width: var(--w); margin: 26px calc(50% - var(--w) / 2) 0; aspect-ratio: 120 / 71; }
   .tube canvas { position: absolute; inset: 0; height: 100%; border-radius: 10px; }
   #glass { image-rendering: auto; }
-  #live .tabs { gap: 0 12px; width: min(100vw - 32px, 900px); margin: 18px calc(50% - min(50vw - 16px, 450px)) 6px; }
+  #live .tabs { gap: 0 8px; width: min(100vw - 32px, 960px); margin: 18px calc(50% - min(50vw - 16px, 480px)) 6px; }
   #told {
     display: block;
     min-height: 1.9em;
@@ -44,11 +44,9 @@
   .bento .cmd { margin-top: 18px; font-size: 15px; }
   .bento .tabs { justify-content: flex-start; }
   .bento #term { min-height: 262px; }
-  .more { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 36px; margin-top: 56px; }
-  .more li { border-top: 1px solid var(--rule); padding-block: 20px 26px; }
-  .more a { font-size: 25px; font-style: italic; color: var(--bone); text-decoration: none; }
-  .more a:hover { text-decoration: underline 1px; }
-  .more p { margin-top: 4px; font-size: 19px; color: var(--soft); text-wrap: pretty; }
+  .more { margin-top: 64px; }
+  .more h3 { font-size: 27px; color: var(--bone); margin-bottom: 14px; }
+  .more ul { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 36px; font-size: 21px; color: var(--soft); }
   .rows { position: relative; --n: 112px; --r: 76px; font-size: 19px; }
   .rows li, .race li { display: flex; justify-content: space-between; align-items: center; color: var(--soft); }
   #ups li { height: 74px; }
@@ -62,6 +60,7 @@
   #keyhole { height: 250px; margin-bottom: 22px; }
   #sewn { height: 210px; margin-bottom: 22px; }
   #month { height: 76px; }
+  #seer { height: 400px; width: calc(100% + 68px); max-width: none; margin: -20px -34px 14px; }
   #rung { transition: color .2s; }
   #rung.on { color: var(--red); }
   #still { font-size: 19px; color: var(--dim); }
@@ -78,7 +77,7 @@
 }
 @media (max-width: 1000px) {
   .page-home {
-    .gains, .more { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .gains, .more ul { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .bento article { grid-column: span 6; }
     .bento .w7, .bento .w5, .bento .w12, #errors { grid-column: span 12; }
   }
@@ -87,6 +86,7 @@
   .page-home {
     .tube { --w: min(100vw - 32px, 460px); aspect-ratio: 46 / 57; }
     .bento article { grid-column: span 12; padding: 28px 22px; }
+    #seer { width: calc(100% + 44px); margin-inline: -22px; }
   }
 }
 @media (max-width: 560px) {
@@ -95,13 +95,14 @@
     .gains b { font-size: 50px; }
     .gains h3 { font-size: 23px; }
     .gains p { font-size: 18px; }
-    .more { grid-template-columns: minmax(0, 1fr); }
+    .more ul { gap: 6px 22px; font-size: 19px; }
     .bento h3 { font-size: 28px; }
     .rows { --n: 92px; --r: 70px; font-size: 18px; }
     .bento #term { min-height: 340px; }
     #heart { height: 270px; }
     #days { height: 120px; }
     #eyes { height: 84px; }
+    #seer { height: 290px; }
     .pick { font-size: 17px; }
     .race { --n: 100px; --r: 76px; font-size: 17px; }
   }

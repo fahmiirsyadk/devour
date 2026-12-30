@@ -84,7 +84,7 @@ fn draw_head(s: Home, mut v: web.View<Msg>) {
                 v.code { v => v.text(COMMANDS[s.command].1) }
                 v.button { v => v.type_attr("button"); v.on_click(.Copy); v.text(if s.copied { "copied" } else { "copy" }) }
             }
-            words(mut v, "p", "say", COMMANDS[s.command].2)
+            words(mut v, "p", "say", if s.copied && s.command == 0 { PASTE } else { COMMANDS[s.command].2 })
         }
     }
 }
@@ -126,7 +126,7 @@ fn draw_cost(mut v: web.View<Msg>) {
         }
         v.p { v =>
             v.class("say")
-            v.text("Your OpenTelemetry, Prometheus and Loki senders stay as they are. ")
+            v.text("Your OpenTelemetry, Sentry, Zipkin, Prometheus, Loki and syslog senders stay as they are. ")
             v.a("./docs/#send") { v => v.text("Give them a new address.") }
         }
     }
@@ -246,13 +246,16 @@ fn draw_features(s: Home, mut v: web.View<Msg>) {
                 picture(mut v, "skull")
                 line_of_code(mut v, "", "new  217  pay  BankTimeout: no answer after 500 ms")
             }
-            card(mut v, "agents", "w7", "Let your agent look for itself", "Claude Code and other MCP clients get thirteen read-only tools to search logs, patterns, traces, errors and incidents, over stdio or Streamable HTTP.") { v =>
+            card(mut v, "agents", "w7", "Let your agent look for itself", "Claude Code and other MCP clients get eighteen read-only tools to search logs, patterns, traces, service maps, errors, profiles and incidents, over stdio or Streamable HTTP.") { v =>
                 picture(mut v, "keyhole")
                 v.pre { v =>
                     paint(mut v, "p", "you")
                     v.text("  Why do payments fail?\n\n")
                     paint(mut v, "p", "list_error_groups")
                     v.text("  pay: BankTimeout, 217 times\n")
+                    paint(mut v, "p", "service_map")
+                    v.text("  shop -> pay -> ")
+                    paint(mut v, "e", "bank.example (48.9% err)\n")
                     paint(mut v, "p", "get_trace")
                     v.text("  pay: ")
                     paint(mut v, "e", "charge card")
@@ -274,16 +277,19 @@ fn draw_features(s: Home, mut v: web.View<Msg>) {
                     paint(mut v, "e", "*******")
                 }
             }
+            card(mut v, "sentry", "w12", "Feed it your Sentry errors", "Keep the Sentry SDK you have and change one address. Errors, logs, traces and profiles then stay on your own machine. You read them in the terminal or ask your agent, without an account or a quota.") { v =>
+                picture(mut v, "seer")
+                v.div { v => v.class("tabs"); for i in 0..SENTRY_TABS.len { press(mut v, SENTRY_TABS[i].0, i == s.sentry_tab, .SentryTab(i)) } }
+                line_of_code(mut v, "sentry-cmd", SENTRY_TABS[s.sentry_tab].1)
+                words(mut v, "p", "say", SENTRY_TABS[s.sentry_tab].2)
+                v.p { v => v.class("say"); v.a("./docs/#sentry-compare") { v => v.text("Devour or Sentry itself?") } }
+            }
             card(mut v, "status-page", "w12", "A public status API for your customers", "GET /api/status serves a small summary, ready for a status page of your own: 24 hours and 30 days, open incidents, and no internal addresses or logs.") { v => picture(mut v, "month") }
         }
-        v.ul { v =>
+        v.div { v =>
             v.class("more")
-            for (title, text, to) in MORE {
-                v.li { v =>
-                    v.a("./docs/#$to") { v => v.text(title) }
-                    words(mut v, "p", "", text)
-                }
-            }
+            words(mut v, "h3", "", "Also built in")
+            v.ul { v => for name in MORE { words(mut v, "li", "", name) } }
         }
     }
 }

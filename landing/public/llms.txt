@@ -48,7 +48,7 @@ devour mcp            # Read-only MCP server over stdio (or --port for Streamabl
 - Elasticsearch bulk: `POST /insert/elasticsearch/_bulk` (same parameters)
 - Journald export: `POST /insert/journald`, Datadog logs: `POST /api/v2/logs`, Splunk HEC: `POST /services/collector/event`
 - Syslog over UDP, TCP, and Unix socket: `--syslog <host:port>`, `--syslog-unix <path>`; from other machines also `--syslog-from <networks>`; `--syslog-offset 7h` for times without a zone
-- Sentry SDKs: DSN `http://<key>@<host>:4318/<any number>` (errors, logs, traces, metrics, sessions, feedback, and check-ins as heartbeats; gzip or Brotli)
+- Sentry SDKs: DSN `http://<key>@<host>:4318/<any number>` (errors, logs, traces, metrics, profiles, sessions, feedback, and check-ins as heartbeats; gzip or Brotli). What differs from Sentry itself: https://fahmiirsyadk.github.io/devour/docs/#sentry-compare
 - Web pages: allow their site with `--browser-origin https://shop.example`; source maps go into `<data-dir>/source-maps`
 - Cron heartbeat: `POST /heartbeat/<id>` and `POST /heartbeat/<id>/fail`
 

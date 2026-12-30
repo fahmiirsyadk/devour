@@ -1,7 +1,7 @@
 namespace page
 
 @derive(Copy, std.Eq, std.Show)
-pub enum Msg { Move, Bite, Key, Hold, Command(u64), Copy, Scene(u64), Service(u64), Kind(u64), Kill, Day(u64), Race(u64) }
+pub enum Msg { Move, Bite, Key, Hold, Command(u64), Copy, Scene(u64), Service(u64), Kind(u64), Kill, Day(u64), Race(u64), SentryTab(u64) }
 
 pub struct Home {
     pub stages: Vec<Stage>,
@@ -29,6 +29,9 @@ pub struct Home {
     pub kind: u64 = 0,
     pub day: u64 = 6,
     pub race: u64 = 0,
+    pub sentry_tab: u64 = 0,
+    pub lean_x: f64 = 0.0,
+    pub lean_y: f64 = 0.0,
     pub race_from: Option<f64> = .None,
     pub arrived: u64 = 5,
     pub rings: bool = false,
@@ -170,7 +173,7 @@ pub fn home_on(mut s: Home, move m: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>)
         .Command(i) => { s.command = i; s.copied = false }
         .Copy => {
             cmds.clipboard_write<Msg>(COMMANDS[s.command].1)
-            cmds.timeout<Msg>(COPIED, 1600)
+            cmds.timeout<Msg>(COPIED, if s.command == 0 { 6000 } else { 1600 })
             s.copied = true
         }
         .Scene(i) => { s.player.go(i, s.clock); s.held = false; s.run(mut cmds) }
@@ -190,6 +193,7 @@ pub fn home_on(mut s: Home, move m: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>)
         }
         .Day(i) => s.day = i
         .Race(i) => { s.race = i; s.race_from = .None; if !s.calm { s.arrived = 0 } }
+        .SentryTab(i) => s.sentry_tab = i
     }
     if s.calm { s.run(mut cmds) }
     true

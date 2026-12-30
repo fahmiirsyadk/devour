@@ -325,9 +325,12 @@ priv fn Tape.choose(mut t: Tape, mut term: Term, key: str, what: str) needs { pt
 priv const ENTER: str = "\r"
 priv const ESC: str = "\u{1b}"
 
-priv fn Tape.logs_and_filter(mut t: Tape, mut term: Term, wide: bool) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Failed } {
+priv fn Tape.logs(mut t: Tape, mut term: Term) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
     t.scene("Logs", "Every log of every service, as it comes in.")
     t.watch(mut term, 4_500)
+}
+
+priv fn Tape.filter(mut t: Tape, mut term: Term, wide: bool) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Failed } {
     t.scene("Filter", "Only what you want to see: by service, environment, time, level or words.")
     if !wide { t.answered(mut term, "e", "e", "only errors", 2_400)?; return }
     t.answered(mut term, "f", "f", "change   Enter: done", 900)?
@@ -335,6 +338,16 @@ priv fn Tape.logs_and_filter(mut t: Tape, mut term: Term, wide: bool) needs { pt
     for _ in 0..2 { t.press(mut term, "\u{1b}[C", "Right", 450) }
     t.answered(mut term, "\u{1b}[C", "Right", "only errors", 900)?
     t.press(mut term, ENTER, "Enter", 1_900)
+}
+
+priv fn Tape.logsql(mut t: Tape, mut term: Term, wide: bool) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Failed } {
+    t.scene("LogsQL", "Ask the logs a question: filter, count and group them in one line.")
+    t.press(mut term, ":", ":", 1_400)
+    t.typed(mut term, if wide { "severity:error | stats by (service) count() as errors" } else { "service:pay failed" })
+    t.watch(mut term, 300)
+    if wide { t.answered(mut term, ENTER, "Enter", "errors=", 3_000)? } else { t.press(mut term, ENTER, "Enter", 3_000) }
+    t.best()
+    t.press(mut term, ESC, "Esc", 900)
 }
 
 priv fn Tape.trace(mut t: Tape, mut term: Term) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Failed } {
@@ -407,7 +420,7 @@ priv fn Tape.commands(mut t: Tape, mut term: Term, wide: bool) needs { pty.PtySy
     t.scene("Commands", "Every view is a command too, with exit codes and JSON for scripts.")
     t.look(mut term)
     t.watch(mut term, 500)
-    let all: Vec<(str, str)> = if wide { [("devour errors", "BankTimeout"), ("devour map", "Service map"), ("devour deploys", "2.4.0"), ("devour slo --uptime uptime.json", "checkout works")] } else { [("devour map", "Service map"), ("devour deploys", "2.4.0"), ("devour slo --uptime uptime.json", "checkout")] }
+    let all: Vec<(str, str)> = if wide { [("devour errors", "BankTimeout"), ("devour map --since 5m", "Service map"), ("devour deploys", "2.4.0"), ("devour slo --uptime uptime.json", "checkout works")] } else { [("devour map --since 5m", "Service map"), ("devour deploys", "2.4.0"), ("devour slo --uptime uptime.json", "checkout")] }
     for (line, want) in all {
         t.typed(mut term, line)
         t.watch(mut term, 250)
@@ -508,7 +521,9 @@ priv fn take(program: str, folder: str, tools: str, cols: u64, rows: u64) -> str
         let _ = term.until("the logs") { l => l[rows - 2].contains("▎") || any_has(l, "This log") }?
         t.begin = std.sys.Clock.now()
         t.look(mut term)
-        t.logs_and_filter(mut term, wide)?
+        t.logs(mut term)
+        t.logsql(mut term, wide)?
+        t.filter(mut term, wide)?
         t.trace(mut term)?
         t.services(mut term)?
         t.errors(mut term)?

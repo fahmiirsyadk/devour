@@ -84,15 +84,50 @@ devour serve --syslog-unix /run/devour-syslog.sock</pre>
 <p>Accepts Zipkin v2 JSON arrays (plain or <code>gzip</code>) at <code>/api/v2/spans</code> and <code>/insert/zipkin/api/v2/spans</code>, answering <code>202 Accepted</code>. <code>remoteEndpoint</code> maps to <code>peer.service</code>/<code>server.address</code> so external dependencies appear in <code>devour map</code>.</p>
 
 <h3 id="send-sentry">Sentry SDKs</h3>
-<p>Change only the DSN. The project can be any number:</p>
-<pre>SENTRY_DSN=http://devour@127.0.0.1:4318/1</pre>
-<p>Errors arrive with their stack trace, and logs, traces, metrics, sessions and feedback too. A check-in of a cron monitor counts as a report of the <a href="#uptime">heartbeat</a> with the same name. With an ingest key, the key takes the place of <code>devour</code>. The service is the tag <code>service</code>, or the name in the release: <code>shop@1.4.2</code> is <code>shop</code>. Verified end-to-end with <code>@sentry/node</code> 10.76, <code>sentry-sdk</code> 3.1 for Python, and <code>@sentry/browser</code> 11.29 in Chrome.</p>
-<p>For web pages, name their site, and give them a key of their own, because everybody can read it in the page:</p>
+<p>For an application that already uses a Sentry SDK. The SDK and your code stay as they are, and only the address changes.</p>
+<ol>
+<li>Start Devour, and leave it running:</li>
+</ol>
+<pre>devour serve</pre>
+<p>2. Start your application with the address of Devour as its DSN. The project, here <code>1</code>, can be any number:</p>
+<pre>SENTRY_DSN=http://devour@127.0.0.1:4318/1 node app.js</pre>
+<p>If a DSN is written in your code, change it there, because it goes before the variable.</p>
+<p>3. See what arrived. Give the ID of a group for its stack trace and its last trace:</p>
+<pre>devour errors
+devour errors 25ef6f53</pre>
+<p>Logs, traces, metrics, profiles, sessions and feedback arrive too, as far as the SDK sends them. A check-in of a cron monitor counts as a report of the <a href="#uptime">heartbeat</a> with the same name. The service is the tag <code>service</code>, or the name in the release: <code>shop@1.4.2</code> is <code>shop</code>. With an ingest key, the key takes the place of <code>devour</code>.</p>
+<p>Verified end-to-end with <code>@sentry/node</code> 10.76, <code>sentry-sdk</code> 3.1 for Python, and <code>@sentry/browser</code> 11.29 in Chrome.</p>
+
+<h3 id="sentry-pages">Sentry in web pages</h3>
+<p>Name the site whose pages may send. Pages of other sites get the answer <code>403</code>:</p>
+<pre>devour serve --browser-origin https://shop.example</pre>
+<p>On a public server, add an ingest key, and another key for the pages, because everybody can read that one:</p>
 <pre>devour serve --listen 0.0.0.0:4318 --ingest-key-hash &lt;hash&gt; \
   --browser-origin https://shop.example --browser-key-hash &lt;other hash&gt;</pre>
-<p>To see the code of the source and not of the minified file, copy the source maps into the data folder:</p>
+<p>To see your own code and not the minified file, copy the source maps into the data folder. Nothing is uploaded, and the Sentry CLI is not needed:</p>
 <pre>mkdir -p devour-data/source-maps
 cp dist/assets/*.map devour-data/source-maps/</pre>
+
+<h3 id="sentry-compare">Devour or Sentry itself?</h3>
+<p>Both take the same SDKs. What differs is where the data goes and how you look at it. As of December 2026:</p>
+<table>
+<thead>
+<tr><th></th><th>Devour</th><th>Sentry</th></tr>
+</thead>
+<tbody>
+<tr><td>Your data</td><td>Files in a folder on your machine</td><td>Sentry's servers in the <a href="https://docs.sentry.io/organization/data-storage-location/">US or the EU</a>, or your own</td></tr>
+<tr><td>To run it yourself</td><td>One program, about 16 MB of memory</td><td><a href="https://develop.sentry.dev/self-hosted/">Docker Compose</a>, at least 4 cores and 16 GB of memory</td></tr>
+<tr><td>To look at it</td><td>Terminal, <code>--json</code>, a read-only API, MCP</td><td>Web dashboard, the <a href="https://cli.sentry.dev/"><code>sentry</code> command</a>, MCP</td></tr>
+<tr><td>Login</td><td>None. Who can read the folder can read the data</td><td>An account, with teams</td></tr>
+<tr><td>Kept for</td><td>As long as you choose</td><td>Errors <a href="https://docs.sentry.io/security-legal-pii/security/data-retention-periods/">30 days on the free plan, 90 on the others</a></td></tr>
+<tr><td>Price</td><td>Free, on your own disk</td><td>Free up to 5,000 errors a month, then <a href="https://sentry.io/pricing/">by plan and amount</a></td></tr>
+<tr><td>Source maps</td><td>Copied into a folder</td><td>Uploaded by a <a href="https://docs.sentry.io/platforms/javascript/sourcemaps/">bundler plugin or the CLI</a></td></tr>
+<tr><td>Uptime checks</td><td>Up to 50</td><td><a href="https://sentry.io/pricing/">One on the free plan</a></td></tr>
+</tbody>
+</table>
+<p><strong>Stay with Sentry</strong> for session replay, attachments, a dashboard in the browser, errors assigned to people in a team, or its AI analysis. Devour has none of these.</p>
+<p><strong>Use Devour</strong> when the data should not leave your machine, when Sentry's own server is too big for yours, or when you work in the terminal or with an agent.</p>
+<p>The Sentry CLI talks to Sentry only. It cannot read from Devour or upload to it.</p>
 
 <h3 id="send-scrape">Read <code>/metrics</code> pages with scrape</h3>
 <p>If a program already has a <code>/metrics</code> page in the Prometheus text format, Devour can read it for you. Add a <code>scrape</code> list to the file that you pass to <code>devour serve --uptime</code>:</p>

@@ -2,19 +2,26 @@ namespace page
 
 pub const REPO: str = "https://github.com/fahmiirsyadk/devour"
 
-pub const COMMANDS: [(str, str, str); 5] = [
-    ("install", "curl -fsSL https://github.com/fahmiirsyadk/devour/releases/latest/download/install.sh | sh", "Single binary for Linux (x86-64, arm64) and macOS (Apple Silicon), verified with SHA-256. No Docker, no dependencies."),
-    ("run", "devour serve", "Listens on this computer only, on ports 4317 and 4318."),
-    ("send to it", "OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 node app.js", "For an app that already uses OpenTelemetry."),
-    ("look", "devour tui", "In another terminal, in the same folder."),
-    ("agent", "claude mcp add devour -- devour mcp --data-dir ~/devour-data", "Use the folder where your data is."),
+pub const COMMANDS: [(str, str, str); 3] = [
+    ("skill", "install this https://github.com/fahmiirsyadk/devour/blob/main/SKILL.md", "Paste it to Claude Code, Cursor or Codex. Your agent installs Devour, connects your app and knows how to ask it questions."),
+    ("curl", "curl -fsSL https://github.com/fahmiirsyadk/devour/releases/latest/download/install.sh | sh", "Verified with SHA-256. No Docker, no dependencies. Then run devour serve."),
+    ("nix", "nix profile install github:fahmiirsyadk/devour", "With Nix flakes, on Linux or macOS. Then run devour serve."),
+]
+pub const PASTE: str = "Copied. Now paste it to Claude Code, Cursor or Codex, and it does the rest."
+
+pub const SENTRY_TABS: [(str, str, str); 5] = [
+    ("1. start", "devour serve", "Leave it running. It listens on this computer only."),
+    ("2. send", "SENTRY_DSN=http://devour@127.0.0.1:4318/1 node app.js", "The address is the only change. Is a DSN written in your code? Then change it there."),
+    ("3. look", "devour errors", "The same error is one group. Give its ID to see the stack trace and the request behind it."),
+    ("web pages", "devour serve --browser-origin https://shop.example", "Lets the Sentry SDK in the pages of this site send too, and no other site."),
+    ("source maps", "mkdir -p devour-data/source-maps && cp dist/assets/*.map devour-data/source-maps/", "Stack traces of a page then show your own code. Nothing to upload, and no Sentry CLI."),
 ]
 
 pub const GAINS: [(str, str, str); 4] = [
     ("603k", "spans a second", "On a laptop, a million spans in a row, average of seven runs. The last one can be found at once."),
     ("16 MB", "of memory", "At a thousand spans a second, as top shows it. 22 MB at full speed."),
     ("2%", "of one core", "At a thousand spans a second. When nothing comes in, too little to measure."),
-    ("7.4 MB", "on disk", "The whole program, in one file. A million spans add 49 MB."),
+    ("8.2 MB", "on disk", "The whole program, in one file. A million spans add 49 MB."),
 ]
 
 pub const WEEK: [(str, f64); 7] = [("17", 0.55), ("18", 0.72), ("19", 0.34), ("20", 0.3), ("21", 0.81), ("22", 1.0), ("23", 0.46)]
@@ -26,7 +33,7 @@ pub const STEPS: [(str, f64, f64, bool); 4] = [("shop", 0.0, 629.0, false), ("pa
 
 pub const RACE_VIEWS: [(str, str, str); 4] = [("take in", "Taking in 1 million spans.", " s"), ("find", "Finding one trace.", " ms"), ("memory", "Memory at its peak.", " MiB"), ("size", "Program on disk.", " MB")]
 pub const RACE_WHO: [str; 5] = ["Devour", "VictoriaTraces", "Grafana Tempo", "OpenObserve", "Jaeger"]
-pub const RACE: [[f64; 5]; 4] = [[1.7, 7.4, 6.1, 9.5, 105.0], [2.4, 11.0, 230.0, 371.0, 3.2], [10.0, 534.0, 1956.0, 1224.0, 1323.0], [7.4, 25.0, 115.0, 523.0, 114.0]]
+pub const RACE: [[f64; 5]; 4] = [[1.7, 7.4, 6.1, 9.5, 105.0], [2.4, 11.0, 230.0, 371.0, 3.2], [10.0, 534.0, 1956.0, 1224.0, 1323.0], [8.2, 25.0, 115.0, 523.0, 114.0]]
 
 pub const LOGS: [(str, u64, str, str, str); 6] = [
     ("14:05:11.123", 9, "shop", "order 1042 paid", ""), ("14:05:11.301", 9, "auth", "session renewed", "user=88"), ("14:05:11.481", 13, "mail", "queue is slow", "waiting=212"),
@@ -34,17 +41,10 @@ pub const LOGS: [(str, u64, str, str, str); 6] = [
 pub const SPANS: [(str, bool, str, u64, str, str); 4] = [("14:05:11.402", false, "629.114", 629, "shop", "POST /checkout"), ("14:05:11.455", true, "551.870", 551, "pay", "charge card"), ("14:05:11.491", false, "402.020", 402, "mail", "render receipt"), ("14:05:11.611", false, "12.400", 12, "auth", "check session")]
 pub const DATE: str = "2026-12-23T"
 
-pub const MORE: [(str, str, str); 12] = [
-    ("Goals and error budgets", "How much failure is left this month, and how fast it is used up.", "uptime-slo"),
-    ("Deploys compared", "Each new version against the one before: requests, failures and times.", "services-deploys"),
-    ("Log patterns", "Lines that differ only in a number or a name are one line, with how many there were.", "search-patterns"),
-    ("Cron jobs", "A job that stops calling is reported, and so is one that says it failed.", "uptime-heartbeat"),
-    ("The host itself", "Processor, memory, disk and network of the machine, without another program.", "send-host"),
-    ("Pages of /metrics", "Fetched for you, so Prometheus is not needed for it.", "send-scrape"),
-    ("Fewer traces", "Keep one in a hundred, and still every one that failed or was slow.", "configuration"),
-    ("Quiet hours", "No message at night, and none while you repair something.", "uptime-pause"),
-    ("Old days go", "Say how many to keep. The rest is deleted for you.", "storage-retention"),
-    ("Everything out again", "A day of data as lines of JSON, for any other program.", "storage-archive"),
-    ("Your own front end", "A read-only JSON API with live updates, keys and CORS.", "terminal-web"),
-    ("Updates itself", "Checked with SHA-256, and only when you ask.", "install"),
+pub const MORE: [str; 15] = [
+    "LogsQL queries", "Service map", "CPU profiles",
+    "Error budgets", "Deploy comparison", "Log patterns",
+    "Cron job checks", "Host metrics", "Reads /metrics pages",
+    "Trace sampling", "Quiet hours", "Automatic cleanup",
+    "JSON export", "JSON API", "Self-update",
 ]

@@ -50,7 +50,7 @@ test "the page is whole before any program runs" {
 test "every button changes what it says it does" {
     let s = page.home_new("scene\tLogs\tAll of them.\nscene\tErrors\tOne each.")
     let cmds = web.Cmds.new<page.Msg>()
-    for (m, want) in [(page.Msg.Command(1), "devour serve"), (page.Msg.Service(2), "--service pay"), (page.Msg.Kind(3), "&quot;logs&quot;"), (page.Msg.Day(0), "--day 2026-12-17"), (page.Msg.Race(2), "Memory at its peak"), (page.Msg.Kill, "start again"), (page.Msg.Copy, "copied"), (page.Msg.Hold, ">play<")] {
+    for (m, want) in [(page.Msg.Copy, "Now paste it to Claude Code"), (page.Msg.Command(1), "download/install.sh"), (page.Msg.Command(2), "nix profile install"), (page.Msg.SentryTab(1), "The address is the only change"), (page.Msg.SentryTab(4), "devour-data/source-maps/"), (page.Msg.Service(2), "--service pay"), (page.Msg.Kind(3), "&quot;logs&quot;"), (page.Msg.Day(0), "--day 2026-12-17"), (page.Msg.Race(2), "Memory at its peak"), (page.Msg.Kill, "start again"), (page.Msg.Copy, "copied"), (page.Msg.Hold, ">play<")] {
         assert !html_of(s).contains(want)
         assert page.home_on(mut s, m, web.Event { kind: 1, value: "" }, mut cmds)
         assert html_of(s).contains(want)

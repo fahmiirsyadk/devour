@@ -1,0 +1,608 @@
+namespace grin
+
+const HIDE: f32 = 10.0
+const LIMB: f32 = 12.0
+const SHELL: f32 = 13.0
+const CLAW: f32 = 15.0
+const PALM: f32 = 16.0
+const SPIKE: f32 = 17.0
+const WIRE: f32 = 20.0
+const GORE: f32 = 21.0
+const RUST: f32 = 22.0
+
+const SIDES: u64 = 10
+const AWAY: f32 = -0.12
+const ROUND: [(f32, f32); 11] = [(-1.000000, 0.0), (-0.809017, -0.587785), (-0.309017, -0.951057), (0.309017, -0.951057), (0.809017, -0.587785), (1.000000, 0.000000), (0.809017, 0.587785), (0.309017, 0.951057), (-0.309017, 0.951057), (-0.809017, 0.587785), (-1.000000, 0.000000)]
+const LAMP: V = V { x: -0.45872, y: 0.63822, z: 0.61827 }
+const SHINE: V = V { x: -0.25907, y: 0.35871, z: 0.89678 }
+
+const WORLD_HIGH: f32 = 3.28
+const WORLD_LEAST: f32 = 3.90
+const TIP: f32 = 1.50
+const FOOT: f32 = -1.14
+const HALF_WIDE: f32 = 1.80
+const HALF_DEEP: f32 = 1.25
+const SLANT: V = V { x: 0.640, y: 0.330, z: 0.694 }
+const ROUND_LONG: f32 = 6.4
+const SNAP: f32 = 0.765
+const SPOTS: [(f32, f32, f32, f32); 6] = [(0.10, 0.92, 0.20, 0.33), (0.40, 0.34, 0.245, 0.44), (0.88, 0.74, 0.22, 0.57), (0.66, -0.70, 0.235, 0.50), (0.96, -0.24, 0.195, 0.53), (0.52, 1.14, 0.175, 0.40)]
+const CLEFT: f32 = 0.60
+const SLOPE: f32 = 0.26
+const UPPER: [f32; 6] = [0.40, 0.50, 0.37, 0.30, 0.23, 0.16]
+const LOWER: [f32; 6] = [0.40, 0.33, 0.37, 0.28, 0.21, 0.14]
+
+@derive(Copy)
+struct Ink { tone: f32, red: f32 }
+
+fn on(a: V, b: V, k: f32) -> V { v(a.x + b.x * k, a.y + b.y * k, a.z + b.z * k) }
+
+fn along(way: [V], t: f32) -> V {
+    let last = way.len - 1
+    let x = clamp01(t) * last.to_f32()
+    let i = std.num.min(x.to_u64(), last - 1)
+    let k = x - i.to_f32()
+    let a = way[if i == 0 { 0 } else { i - 1 }]
+    let b = way[i]
+    let c = way[i + 1]
+    let d = way[std.num.min(i + 2, last)]
+    let k2 = k * k
+    let k3 = k2 * k
+    let wa = -0.5 * k + k2 - 0.5 * k3
+    let wb = 1.0 - 2.5 * k2 + 1.5 * k3
+    let wc = 0.5 * k + 2.0 * k2 - 1.5 * k3
+    let wd = -0.5 * k2 + 0.5 * k3
+    v(a.x * wa + b.x * wb + c.x * wc + d.x * wd, a.y * wa + b.y * wb + c.y * wc + d.y * wd, a.z * wa + b.z * wb + c.z * wc + d.z * wd)
+}
+
+fn hoop(s: Paper, mut ring: [Dot], at: V, to: V, side: V, r: f32, lean: f32, u: f32) {
+    let other = cross(to, side)
+    let flat = std.f32.sqrt(1.0 - lean * lean)
+    let mid = turn(s.pose, at)
+    let way = turn(s.pose, to)
+    for j in 0..=SIDES {
+        let (c, k) = ROUND[j]
+        let out = turn(s.pose, on(scale(side, c), other, k))
+        ring[j] = Dot { at: on(mid, out, r), n: on(scale(out, flat), way, lean), u, w: (j.to_f32() / SIDES.to_f32() * 2.0 - 1.0) * 3.14159 }
+    }
+}
+
+fn sew(s: Paper, mut buf: [f32], a: [Dot], b: [Dot], mat: f32) {
+    for j in 0..SIDES {
+        if a[j].n.z < AWAY && a[j + 1].n.z < AWAY && b[j].n.z < AWAY && b[j + 1].n.z < AWAY { continue }
+        tri(s, mut buf, a[j], a[j + 1], b[j], mat)
+        tri(s, mut buf, a[j + 1], b[j + 1], b[j], mat)
+    }
+}
+
+fn limb(s: Paper, mut buf: [f32], way: [V], ra: f32, rm: f32, rb: f32, mat: f32, round: bool) {
+    let none = Dot { at: v(0.0, 0.0, 0.0), n: v(0.0, 0.0, 1.0), u: 0.0, w: 0.0 }
+    let before: [Dot; 11] = [none; 11]
+    let now: [Dot; 11] = [none; 11]
+    let rings = (way.len - 1) * (if way.len > 9 { 2 } else { 4 })
+    let first = unit(sub(along(way, 0.01), along(way, 0.0)))
+    let side = if std.f32.abs(first.z) < 0.9 { v(0.0, 0.0, 1.0) } else { v(0.0, 1.0, 0.0) }
+    let to = first
+    for i in 0..=rings {
+        let t = i.to_f32() / rings.to_f32()
+        to = unit(sub(along(way, t + 0.01), along(way, t - 0.01)))
+        side = unit(on(side, to, 0.0 - dot(side, to)))
+        hoop(s, mut now, along(way, t), to, side, mix(mix(ra, rm, t), mix(rm, rb, t), t), 0.0, t)
+        if i > 0 { sew(s, mut buf, before, now, mat) }
+        before = now
+    }
+    if !round { return }
+    let end = along(way, 1.0)
+    for i in 1u64..=3 {
+        let a = i.to_f32() / 3.0 * 1.5
+        hoop(s, mut now, on(end, to, std.f32.sin(a) * rb), to, side, std.f32.cos(a) * rb, std.f32.sin(a), 1.0)
+        sew(s, mut buf, before, now, mat)
+        before = now
+    }
+}
+
+fn ball(s: Paper, mut buf: [f32], at: V, ax: V, ay: V, az: V, mat: f32) {
+    let none = Dot { at: v(0.0, 0.0, 0.0), n: v(0.0, 0.0, 1.0), u: 0.0, w: 0.0 }
+    let before: [Dot; 11] = [none; 11]
+    let now: [Dot; 11] = [none; 11]
+    let nx = scale(ax, 1.0 / dot(ax, ax))
+    let ny = scale(ay, 1.0 / dot(ay, ay))
+    let nz = scale(az, 1.0 / dot(az, az))
+    for i in 0u64..=9 {
+        let b = i.to_f32() / 9.0 * 3.14159
+        let up = std.f32.cos(b)
+        let r = std.f32.sin(b)
+        for j in 0..=SIDES {
+            let (c, k) = ROUND[j]
+            let x = r * k
+            let z = r * c
+            now[j] = Dot { at: turn(s.pose, on(on(on(at, ax, x), ay, up), az, z)), n: turn(s.pose, unit(on(on(scale(nx, x), ny, up), nz, z))), u: x, w: up }
+        }
+        if i > 0 { sew(s, mut buf, before, now, mat) }
+        before = now
+    }
+}
+
+fn seen(s: Paper, a: V) -> V {
+    let p = turn(s.pose, a)
+    let k = EYE / (EYE - p.z)
+    v((p.x + s.pose.dx) * k, (p.y + s.pose.dy) * k, k)
+}
+
+fn rest(x: f32) -> f32 { x - std.f32.floor(x) }
+
+fn thread(s: Paper, mut buf: [f32], a: V, b: V, wide: u64, mat: f32) {
+    let pa = shot(s, turn(s.pose, a))
+    let pb = shot(s, turn(s.pose, b))
+    let long = std.f32.max(std.f32.abs(pb.x - pa.x), std.f32.abs(pb.y - pa.y))
+    let steps = std.f32.min(1200.0, std.f32.floor(long) + 1.0)
+    let (right, low) = (s.w.to_f32() - wide.to_f32(), s.h.to_f32() - wide.to_f32())
+    if (pa.x < 0.0 && pb.x < 0.0) || (pa.y < 0.0 && pb.y < 0.0) || (pa.x > right && pb.x > right) || (pa.y > low && pb.y > low) { return }
+    for i in 0..=steps.to_u64() {
+        let k = i.to_f32() / steps
+        let x = mix(pa.x, pb.x, k)
+        let y = mix(pa.y, pb.y, k)
+        if x < 0.0 || y < 0.0 || x >= right || y >= low { continue }
+        let z = mix(pa.z, pb.z, k)
+        for dy in 0..wide {
+            for dx in 0..wide {
+                let at = ((y.to_u64() + dy) * s.w + x.to_u64() + dx) * CELL
+                if z <= buf[at] || (buf[at] > 0.0 && buf[at + 6] == HIDE && (mat < GORE || mat >= RUST)) { continue }
+                buf[at] = z
+                buf[at + 1] = 0.0
+                buf[at + 2] = 0.0
+                buf[at + 3] = 1.0
+                buf[at + 4] = k
+                buf[at + 5] = 0.0
+                buf[at + 6] = mat
+            }
+        }
+    }
+}
+
+@derive(Copy)
+struct Pull { to: V, force: f32 }
+
+fn Pull.bend(p: Pull, a: V) -> V {
+    let d = sub(p.to, a)
+    let far = std.f32.sqrt(d.x * d.x + d.y * d.y)
+    let k = p.force * 0.34 * std.f32.exp(-(far - 1.2) * (far - 1.2) * 0.42)
+    v(a.x + d.x * k, a.y + d.y * k, a.z)
+}
+
+fn bug(s: Paper, mut buf: [f32], at: V, size: f32, roll: f32, time: f32, wild: f32, long: f32) {
+    let up = scale(v(0.0 - std.f32.sin(roll), std.f32.cos(roll), 0.0), long)
+    let side = scale(v(std.f32.cos(roll), std.f32.sin(roll), 0.0), 1.0 / std.f32.sqrt(long))
+    let front = v(0.0, 0.0, 1.0)
+    ball(s, mut buf, on(at, up, -0.20 * size), scale(side, 0.66 * size), scale(up, 0.86 * size), scale(front, 0.46 * size), SHELL)
+    ball(s, mut buf, on(at, up, 0.66 * size), scale(side, 0.47 * size), scale(up, 0.27 * size), scale(front, 0.34 * size), SHELL + 0.3)
+    ball(s, mut buf, on(at, up, 0.97 * size), scale(side, 0.25 * size), scale(up, 0.19 * size), scale(front, 0.22 * size), SHELL + 0.6)
+    for i in 0u64..6 {
+        let left = if i % 2 == 0 { -1.0 } else { 1.0 }
+        let n = (i / 2).to_f32()
+        let kick = wild * 0.16 * std.f32.sin(time * (17.0 + n * 3.0) + i.to_f32() * 2.4)
+        let root = on(on(at, side, left * 0.50 * size), up, (0.46 - 0.44 * n) * size)
+        let knee = on(on(root, side, left * 0.42 * size), up, (0.20 - 0.17 * n + kick) * size)
+        let foot = on(on(knee, side, left * (0.12 + 0.2 * kick) * size), up, (0.24 - 0.30 * n + kick) * size)
+        thread(s, mut buf, on(root, front, 0.10 * size), on(knee, front, 0.16 * size), 2, GORE + 0.90)
+        thread(s, mut buf, on(knee, front, 0.16 * size), foot, 2, GORE + 0.90)
+    }
+    for left in [-1.0f32, 1.0] {
+        let root = on(on(at, side, left * 0.12 * size), up, 1.10 * size)
+        let bend = on(on(root, side, left * 0.20 * size), up, 0.34 * size)
+        thread(s, mut buf, root, bend, 1, GORE + 0.95)
+        thread(s, mut buf, bend, on(on(bend, side, left * 0.30 * size), up, (0.10 + 0.10 * std.f32.sin(time * 7.0 + left)) * size), 1, GORE + 0.95)
+    }
+}
+
+@derive(Copy)
+struct Body { at: V, s: f32, c: f32, up: f32, down: f32, lift: f32 }
+
+fn Body.put(b: Body, a: V) -> V { v(b.at.x + a.x * b.c + a.z * b.s, b.at.y + a.y, b.at.z + a.z * b.c - a.x * b.s) }
+
+fn Body.spin(b: Body, n: V) -> V { v(n.x * b.c + n.z * b.s, n.y, n.z * b.c - n.x * b.s) }
+
+fn corner(side: f32, front: f32, k: f32) -> V { v(side * HALF_WIDE * k, mix(TIP, FOOT, k) - SLOPE * k * front, HALF_DEEP * k * front) }
+
+fn swing(a: V, angle: f32) -> V {
+    let hinge = corner(0.0, -1.0, CLEFT)
+    let (c, k) = (std.f32.cos(angle), std.f32.sin(angle))
+    let (y, z) = (a.y - hinge.y, a.z - hinge.z)
+    v(a.x, hinge.y + y * c + z * k, hinge.z + z * c - y * k)
+}
+
+fn Body.upper(b: Body, a: V) -> V { b.put(on(swing(a, b.up), v(0.0, 1.0, 0.0), b.lift)) }
+
+fn Body.lower(b: Body, a: V) -> V { b.put(swing(a, 0.0 - b.down)) }
+
+fn facet(s: Paper, mut buf: [f32], all: [V; 3], flat: [V; 3], n: V, mat: f32) {
+    let face = turn(s.pose, n)
+    tri(s, mut buf, Dot { at: turn(s.pose, all[0]), n: face, u: flat[0].x, w: flat[0].y }, Dot { at: turn(s.pose, all[1]), n: face, u: flat[1].x, w: flat[1].y }, Dot { at: turn(s.pose, all[2]), n: face, u: flat[2].x, w: flat[2].y }, mat)
+}
+
+fn lit_side(b: Body, side: f32, angle: f32) -> V {
+    let (c, k) = (std.f32.cos(angle), std.f32.sin(angle))
+    b.spin(v(side * SLANT.x, SLANT.y * c + SLANT.z * k, SLANT.z * c - SLANT.y * k))
+}
+
+fn pyramid(s: Paper, mut buf: [f32], b: Body) {
+    let tip = v(0.0, TIP, 0.0)
+    let (front, back) = (corner(0.0, 1.0, CLEFT), corner(0.0, -1.0, CLEFT))
+    let foot = corner(0.0, 1.0, 1.0)
+    let ahead = v(0.0, 0.0, 1.0)
+    for side in [-1.0f32, 1.0] {
+        let edge = corner(side, 0.0, CLEFT)
+        let heel = corner(side, 0.0, 1.0)
+        facet(s, mut buf, [b.upper(tip), b.upper(edge), b.upper(front)], [tip, edge, front], lit_side(b, side, b.up), HIDE)
+        facet(s, mut buf, [b.lower(edge), b.lower(heel), b.lower(front)], [edge, heel, front], lit_side(b, side, 0.0 - b.down), HIDE)
+        facet(s, mut buf, [b.lower(front), b.lower(heel), b.lower(foot)], [front, heel, foot], lit_side(b, side, 0.0 - b.down), HIDE)
+        facet(s, mut buf, [b.upper(front), b.upper(edge), b.upper(back)], [front, edge, back], ahead, DARK)
+        facet(s, mut buf, [b.lower(front), b.lower(edge), b.lower(back)], [front, edge, back], ahead, DARK)
+        facet(s, mut buf, [b.upper(edge), b.lower(edge), b.lower(back)], [edge, edge, back], ahead, DARK)
+        facet(s, mut buf, [b.upper(edge), b.lower(back), b.upper(back)], [edge, back, back], ahead, DARK)
+    }
+}
+
+fn spike(s: Paper, mut buf: [f32], a: V, b: V, belly: V, tip: V) {
+    let (pa, pb, pm, pt) = (turn(s.pose, a), turn(s.pose, b), turn(s.pose, belly), turn(s.pose, tip))
+    for (from, to) in [(pa, pm), (pm, pb)] {
+        let n = unit(cross(sub(to, from), sub(pt, from)))
+        let face = if n.z < 0.0 { scale(n, -1.0) } else { n }
+        tri(s, mut buf, Dot { at: from, n: face, u: 0.0, w: 0.0 }, Dot { at: to, n: face, u: 1.0, w: 0.0 }, Dot { at: pt, n: face, u: 0.5, w: 1.0 }, SPIKE)
+    }
+}
+
+fn teeth(s: Paper, mut buf: [f32], b: Body, top: bool) {
+    let start = corner(0.0, 1.0, CLEFT)
+    for side in [-1.0f32, 1.0] {
+        let run = sub(corner(side, 0.0, CLEFT), start)
+        let out = scale(unit(v(side * HALF_DEEP, 0.0, HALF_WIDE)), 0.075)
+        for i in 0u64..6 {
+            let n = i.to_f32()
+            let (from, to) = if top { ((n + 0.04) / 6.0, (n + 0.96) / 6.0) } else { ((n - 0.46) / 6.0, (n + 0.46) / 6.0) }
+            if !top && i == 0 && side > 0.0 { continue }
+            let long = if top { UPPER[i] } else { LOWER[i] }
+            let a = on(on(start, run, std.f32.max(0.0, from)), out, -0.9)
+            let z = on(on(start, run, to), out, -0.9)
+            let centre = !top && i == 0
+            let left = if centre { v(0.0 - z.x, z.y, z.z) } else { a }
+            let mid = if centre { on(start, v(0.0, 0.0, 1.0), -0.05) } else { on(scale(on(a, z, 1.0), 0.5), out, 0.72) }
+            let lean = v(0.0 - mid.x * 0.20, if top { -1.0 } else { 1.0 }, 0.0 - (mid.z + 0.35) * 0.20)
+            let tip = on(scale(on(left, z, 1.0), 0.5), lean, long)
+            if top { spike(s, mut buf, b.upper(left), b.upper(z), b.upper(mid), b.upper(tip)) } else { spike(s, mut buf, b.lower(left), b.lower(z), b.lower(mid), b.lower(tip)) }
+        }
+    }
+}
+
+fn sinews(s: Paper, mut buf: [f32], b: Body, time: f32) {
+    if b.up < 0.20 { return }
+    for side in [-1.0f32, 1.0] {
+        for i in 0i32..5 {
+            let k = 0.76 + 0.058 * i.to_f32()
+            let from = b.upper(on(corner(0.0, 1.0, CLEFT), sub(corner(side, 0.0, CLEFT), corner(0.0, 1.0, CLEFT)), k))
+            let to = b.lower(on(corner(0.0, 1.0, CLEFT), sub(corner(side, 0.0, CLEFT), corner(0.0, 1.0, CLEFT)), std.f32.min(1.0, k + 0.05 * hash(i, 81))))
+            let sag = 0.05 + 0.10 * hash(i, 82) + 0.012 * std.f32.sin(time * 31.0 + i.to_f32())
+            let last = from
+            for j in 1u64..=5 {
+                let e = j.to_f32() / 5.0
+                let at = on(on(from, sub(to, from), e), v(0.0 - side, 0.0, 0.0), sag * 4.0 * e * (1.0 - e))
+                thread(s, mut buf, last, at, if j == 1 || j == 5 { 3 } else { 2 }, GORE + 0.80)
+                last = at
+            }
+        }
+    }
+}
+
+@derive(Copy)
+struct Meal { q: f32, turn: i32 }
+
+fn meal_at(time: f32) -> Meal {
+    let n = std.f32.floor(time / ROUND_LONG)
+    Meal { q: time / ROUND_LONG - n, turn: n.to_i32() }
+}
+
+fn Meal.force(m: Meal) -> f32 { smooth(0.20, 0.40, m.q) * (1.0 - smooth(SNAP - 0.02, SNAP, m.q)) }
+
+fn Meal.gape(m: Meal, time: f32) -> f32 {
+    if m.q > SNAP {
+        let after = m.q - SNAP
+        return smooth(0.025, 0.05, after) * (0.15 + 0.10 * std.f32.abs(std.f32.sin((after - 0.025) * 62.0)) * (1.0 - smooth(0.10, 0.21, after)))
+    }
+    let wide = smooth(0.08, 0.27, m.q)
+    (0.15 + 0.85 * wide * (0.90 + 0.10 * smooth(0.27, 0.70, m.q)) + 0.012 * m.force() * std.f32.sin(time * 33.0)) * (1.0 - smooth(SNAP - 0.025, SNAP, m.q))
+}
+
+fn Meal.flash(m: Meal) -> f32 { if m.q < SNAP - 0.01 { 0.0 } else { 1.0 - smooth(SNAP, SNAP + 0.045, m.q) } }
+
+fn bone(s: Paper, mut buf: [f32], way: [V], ra: f32, rb: f32, mat: f32) {
+    let none = Dot { at: v(0.0, 0.0, 0.0), n: v(0.0, 0.0, 1.0), u: 0.0, w: 0.0 }
+    let before: [Dot; 11] = [none; 11]
+    let now: [Dot; 11] = [none; 11]
+    let last = way.len - 1
+    let side = v(0.0, 0.0, 1.0)
+    for i in 0..=last * 4 {
+        let part = std.num.min(i / 4, last - 1)
+        let k = (i - part * 4).to_f32() / 4.0
+        let to = unit(sub(way[part + 1], way[part]))
+        if i % 4 == 0 && i > 0 && i < last * 4 { to = unit(on(to, unit(sub(way[part], way[part - 1])), 1.0)) }
+        side = unit(on(side, to, 0.0 - dot(side, to)))
+        let t = i.to_f32() / (last * 4).to_f32()
+        let knob = if i == last * 4 { 1.0 } else { 0.72 + 0.46 * (2.0 * k - 1.0) * (2.0 * k - 1.0) }
+        hoop(s, mut now, on(way[part], sub(way[part + 1], way[part]), k), to, side, mix(ra, rb, t) * knob, 0.0, t)
+        if i > 0 { sew(s, mut buf, before, now, mat) }
+        before = now
+    }
+}
+
+@derive(Copy)
+struct Palm { at: V, to: V, curl: V, bent: f32, open: f32 }
+
+fn hand(s: Paper, mut buf: [f32], h: Palm, side: f32, time: f32) {
+    let across = scale(unit(cross(h.to, h.curl)), side)
+    ball(s, mut buf, on(h.at, h.to, 0.19), scale(across, 0.205), scale(h.to, 0.245), scale(h.curl, 0.090), PALM)
+    for i in 0u64..4 {
+        let n = i.to_f32() - 2.0
+        let thumb = i == 0
+        let long = if thumb { 0.80 } else if i == 2 { 1.12 } else { 1.0 }
+        let bent = h.bent * (if thumb { 0.7 } else { 1.0 }) + 0.15 * std.f32.sin(time * 9.0 - n * 1.3) * h.bent
+        let ahead = unit(on(h.to, across, if thumb { -1.05 } else { n * 0.30 * h.open }))
+        let root = on(on(h.at, h.to, if thumb { 0.13 } else { 0.33 }), across, if thumb { -0.15 } else { n * 0.142 })
+        let first = on(root, unit(on(scale(ahead, std.f32.cos(bent * 0.35)), h.curl, std.f32.sin(bent * 0.35) - 0.18)), 0.220 * long)
+        let second = on(first, unit(on(scale(ahead, std.f32.cos(bent * 1.15)), h.curl, std.f32.sin(bent * 1.15))), 0.190 * long)
+        let third = on(second, unit(on(scale(ahead, std.f32.cos(bent * 1.85)), h.curl, std.f32.sin(bent * 1.85))), 0.260 * long)
+        bone(s, mut buf, [root, first, second], 0.076, 0.062, LIMB)
+        limb(s, mut buf, [second, on(scale(on(second, third, 1.0), 0.5), h.curl, -0.030), third], 0.062, 0.044, 0.004, CLAW, false)
+    }
+}
+
+fn arm(s: Paper, mut buf: [f32], b: Body, side: f32, half: f32, m: Meal, pull: Pull, time: f32) {
+    let force = m.force()
+    let beat = rest(time * 0.80 + if side > 0.0 { 0.5 } else { 0.0 })
+    let rake = smooth(0.0, 0.42, beat) * (1.0 - smooth(0.52, 1.0, beat))
+    let calm = v(side * std.f32.min(2.10, half - 0.50), -0.66 + 0.03 * std.f32.sin(time * 1.6 + side), 0.18)
+    let far = std.f32.min(1.98, half - 0.10)
+    let shake = v(0.012 * std.f32.sin(time * 37.0 + side), 0.012 * std.f32.sin(time * 43.0), 0.0)
+    let suck = on(v(side * mix(far + 0.12, 1.60, rake), mix(-0.10, -0.42, rake) + 0.16 * std.f32.sin(beat * 3.14159), 0.66), shake, 1.0)
+    let at = on(calm, sub(suck, calm), force)
+    let toward = unit(on(sub(pull.to, at), v(0.0, 0.16, 0.0), 1.0))
+    let raised = v(side * 0.34, 0.92, 0.18)
+    let to = unit(on(raised, sub(toward, raised), force))
+    let still = v(side * -0.30, -0.10, 0.94)
+    let curl = unit(on(still, sub(v(0.0, -0.46, -0.80), still), force))
+    let square = unit(on(curl, to, 0.0 - dot(curl, to)))
+    let elbow = on(v(side * std.f32.min(1.92, half - 0.14), -1.20, 0.12), v(side * 0.22, 0.06, 0.16), force)
+    let shoulder = b.put(v(side * 1.18, -0.92, 0.06))
+    bone(s, mut buf, [shoulder, on(scale(on(shoulder, elbow, 1.0), 0.5), v(0.0, -0.10, 0.02), 1.0), elbow], 0.150, 0.130, LIMB)
+    bone(s, mut buf, [elbow, on(scale(on(elbow, at, 1.0), 0.5), v(side * 0.04, 0.0, 0.0), 1.0), on(at, to, 0.03)], 0.128, 0.092, LIMB)
+    hand(s, mut buf, Palm { at, to, curl: square, bent: mix(0.36 + 0.12 * std.f32.sin(time * 1.3 + side), 0.22 + 0.72 * rake, force), open: mix(1.0, 1.35 - 0.60 * rake, force) }, side, time)
+}
+
+fn prey(s: Paper, mut buf: [f32], side: f32, half: f32, m: Meal, pull: Pull, time: f32) {
+    let near = std.f32.min(1.62, half - 0.42)
+    for i in 0u64..SPOTS.len {
+        if i > 3 && half < 3.0 { continue }
+        let (fx, fy0, size, leaves) = SPOTS[i]
+        let n = i.to_f32()
+        let roam = 1.0 - pull.force
+        let fy = fy0 + 0.05 * roam * std.f32.sin(time * 1.7 + n * 2.0 + side)
+        let spot = v(side * mix(near, half - 0.36, fx) + 0.07 * roam * std.f32.sin(time * 1.1 + n * 1.3), fy, -0.62)
+        let toward = unit(v(pull.to.x - spot.x, pull.to.y - spot.y, 0.0))
+        let away = std.f32.atan2(toward.x, 0.0 - toward.y)
+        let go = leaves + if side > 0.0 { 0.04 } else { 0.0 }
+        let k = (m.q - go) / 0.145
+        if k >= 1.0 {
+            let back = (m.q - 0.80 - 0.010 * n) / 0.145
+            if back <= 0.0 { continue }
+            let come = smooth(0.0, 1.0, back)
+            let from = v(side * (half + 0.35), fy * 0.9 + 0.15, -0.62)
+            bug(s, mut buf, on(on(from, sub(spot, from), come), v(0.0, 0.02, 0.0), std.f32.sin(time * 16.0 + n) * (1.0 - come)), size, side * mix(1.57, 1.57 - 0.5 * n, come), time, 1.2 * (1.0 - come) + 0.3, 1.0)
+            continue
+        }
+        if k < 0.0 {
+            let slip = pull.force * smooth(go - 0.22, go, m.q)
+            let fight = 0.018 * slip * std.f32.sin(time * 37.0 + n * 2.0)
+            bug(s, mut buf, on(on(spot, toward, 0.20 * slip), v(0.0 - toward.y, toward.x, 0.0), fight), size, mix(side * (1.57 - 0.5 * n), away, smooth(0.0, 0.5, slip)), time, 0.4 + 1.3 * slip, 1.0 + 0.22 * slip)
+            continue
+        }
+        let e = k * k * (1.5 - 0.5 * k)
+        let from = on(spot, toward, 0.20)
+        let curl = std.f32.sin(e * 3.14159) * 0.42 * (if i % 2 == 0 { 1.0 } else { -1.0 })
+        let way = on(on(from, sub(pull.to, from), e), v(0.0 - toward.y, toward.x, 0.0), curl)
+        let deep = mix(mix(-0.62, 0.78, smooth(0.0, 0.55, e)), 0.10, smooth(0.72, 1.0, e))
+        bug(s, mut buf, v(way.x, way.y, deep), size * mix(1.15, 0.34, smooth(0.35, 1.0, e)), away + 3.4 * e * e * side, time, 1.8, 1.22 + 0.34 * std.f32.sin(e * 3.14159))
+    }
+}
+
+fn debris(s: Paper, mut buf: [f32], half: f32, pull: Pull, time: f32) {
+    if pull.force < 0.02 { return }
+    for i in 0i32..76 {
+        if hash(i, 71) > pull.force * std.f32.min(1.0, half / 4.0) { continue }
+        let p = rest(time * (0.42 + 0.40 * hash(i, 72)) + hash(i, 73))
+        let start = std.f32.min(1.0, half / 3.6) * (1.25 + 1.15 * hash(i, 74))
+        let a0 = hash(i, 75) * 6.28318
+        let mat = (if hash(i, 76) > 0.40 { WIRE } else { RUST }) + 0.98 * smooth(0.0, 0.18, p)
+        let head = swirl(pull.to, start, a0, p)
+        for j in 1u64..=4 {
+            let tail = swirl(pull.to, start, a0, std.f32.max(0.0, p - j.to_f32() * (0.020 + 0.014 * p)))
+            thread(s, mut buf, tail, head, if j < 3 && hash(i, 77) > 0.55 { 2 } else { 1 }, mat)
+            head = tail
+        }
+    }
+}
+
+fn swirl(to: V, start: f32, a0: f32, p: f32) -> V {
+    let r = start * (1.0 - p * std.f32.sqrt(p)) + 0.03
+    let a = a0 - 3.6 * p * p
+    v(to.x + std.f32.cos(a) * r * 1.45, to.y + std.f32.sin(a) * r * 0.92, mix(-0.55, 0.80, smooth(0.0, 0.5, p)) - 0.70 * smooth(0.80, 1.0, p))
+}
+
+fn splash(s: Paper, mut buf: [f32], b: Body, m: Meal) {
+    let e = (m.q - SNAP) / 0.13
+    if e < 0.0 || e > 1.0 { return }
+    let from = b.put(on(corner(0.0, 1.0, CLEFT), v(0.0, 0.0, 1.0), 0.50))
+    let burst = 0.16 + 0.84 * std.f32.sqrt(e)
+    for i in 0i32..52 {
+        let a = hash(i, m.turn + 21) * 6.28318
+        let push = 0.8 + 2.4 * hash(i, m.turn + 22)
+        let way = v(std.f32.cos(a) * push * 1.35, std.f32.sin(a) * push * 0.8 + 0.55, 0.5 * hash(i, 23))
+        let at = on(on(from, way, burst), v(0.0, -1.0, 0.0), 1.9 * e * e)
+        let tail = on(at, v(way.x, way.y - 3.8 * e, 0.0), -0.060 * (1.0 - 0.6 * e))
+        thread(s, mut buf, at, tail, if hash(i, 24) > 0.45 { 3 } else { 2 }, GORE + 0.98 * (1.0 - 0.6 * e))
+    }
+}
+
+fn galaxy(x: f32, y: f32, time: f32, force: f32) -> Ink {
+    let r = std.f32.sqrt(x * x + y * y)
+    let a = std.f32.atan2(y, x)
+    let arm = 0.5 + 0.5 * std.f32.cos(2.0 * a + 10.5 * std.f32.sqrt(r) + time * 7.0)
+    let thin = 0.5 + 0.5 * std.f32.cos(3.0 * a + 17.0 * std.f32.sqrt(r) + time * 9.0)
+    let heart = std.f32.exp(-r * r * 34.0)
+    let glow = std.f32.exp(-r * r * 3.2)
+    let tone = force * (1.5 * heart + arm * arm * (0.20 + 0.95 * glow) + 0.35 * thin * thin * thin * glow) + 0.05
+    Ink { tone, red: clamp01(1.0 - 1.6 * heart - 0.85 * thin * thin * thin * thin * glow) }
+}
+
+fn spikes(x: f32, y: f32, turn: i32, flash: f32) -> Ink {
+    let r = std.f32.sqrt(x * x * 0.55 + y * y)
+    let a = (std.f32.atan2(y, x) / 6.28318 + 0.5) * 58.0
+    let n = std.f32.floor(a)
+    let long = 0.95 + 1.95 * hash(n.to_i32(), turn + 31)
+    let wide = 0.48 * (1.0 - r / long) * hash(n.to_i32(), turn + 32)
+    if r < 0.45 || r > long || std.f32.abs(a - n - 0.5) > wide { return Ink { tone: 0.0, red: 0.0 } }
+    Ink { tone: flash * 1.3, red: if hash(n.to_i32(), turn + 33) > 0.45 { 1.0 } else { 0.0 } }
+}
+
+fn depth_at(x: f32, y: f32) -> f32 { (TIP + SLOPE * std.f32.abs(x) / HALF_WIDE - y) / (TIP - FOOT + SLOPE) }
+
+fn skin(u: f32, w: f32, lit: f32, time: f32, fresh: f32) -> Ink {
+    let k = depth_at(u, w)
+    let a = std.f32.abs(u)
+    let from_cut = std.f32.abs(k - CLEFT)
+    if from_cut < 0.021 {
+        let wet = noise(u * 23.0, w * 23.0 + 2.0)
+        return Ink { tone: 0.50 + 0.45 * lit + 0.45 * (wet - 0.5), red: 1.0 }
+    }
+    if k > CLEFT {
+        for i in 0i32..5 {
+            let x = 0.10 + 0.205 * i.to_f32()
+            let long = (0.035 + 0.13 * hash(i, 62)) * (0.75 + 0.25 * std.f32.sin(time * 0.35 + i.to_f32() * 1.9)) + 0.05 * fresh
+            let below = k - CLEFT
+            if below > long { continue }
+            let drop = smooth(long - 0.030, long - 0.008, below) * 0.013
+            if std.f32.abs(a - x) < 0.016 + 0.008 * hash(i, 63) + drop - 0.008 * below / long { return Ink { tone: 0.92, red: 1.0 } }
+        }
+    }
+    let worn = noise(a * 7.0 + 4.0, w * 7.0) - 0.5
+    let tone = 0.10 + 0.74 * lit + 0.22 * worn
+    let course = rest(k * 10.0) * 0.1
+    if course < 0.0065 && k > 0.12 && noise(a * 11.0, k * 40.0) > 0.24 { tone -= 0.42 }
+    let edge = std.f32.min(a - 0.008, std.f32.min((HALF_WIDE * k - a) * 0.80, (1.0 - k) * 2.4))
+    if edge < 0.016 + 0.014 * noise(a * 19.0 + w * 17.0, 5.0) { tone += if noise(a * 13.0, w * 13.0) > 0.22 { 0.58 } else { 0.0 } }
+    Ink { tone: clamp01(tone), red: 0.0 }
+}
+
+fn seer_ink(mat: f32, n: V, u: f32, w: f32, z: f32, time: f32, force: f32, flash: f32, fresh: f32) -> Ink {
+    let base = std.f32.floor(mat)
+    let more = mat - base
+    if base == WIRE { return Ink { tone: more * (0.84 + 0.22 * std.f32.sin(u * 5.0 + time * 1.1)), red: 0.0 } }
+    if base == GORE || base == RUST { return Ink { tone: more, red: 1.0 } }
+    let lit = std.f32.max(0.0, dot(n, LAMP))
+    let shine = std.f32.max(0.0, dot(n, SHINE))
+    let shine4 = shine * shine * shine * shine
+    let shine8 = shine4 * shine4
+    let gloss = shine8 * shine8 * shine4
+    let edge = 1.0 - smooth(0.04, 0.50, n.z)
+    if base == SPIKE {
+        let chip = noise(u * 5.0, w * 6.0) - 0.5
+        let tone = 0.26 + 0.86 * lit + 0.35 * gloss + 0.12 * chip - 0.50 * (1.0 - smooth(0.0, 0.22, w)) + 0.24 * force + 0.8 * flash
+        return Ink { tone, red: (0.85 * (1.0 - smooth(0.0, 0.20, w)) + smooth(0.45, 1.1, w + 0.4 * chip) * (0.18 + 0.82 * fresh)) * (1.0 - flash) }
+    }
+    if base == HIDE { return skin(u, w, lit, time, fresh) }
+    if base == SHELL {
+        if more > 0.4 { return Ink { tone: 0.10 + 0.40 * lit + 0.8 * gloss, red: 0.7 } }
+        if more > 0.1 { return Ink { tone: 0.26 + 0.62 * lit + 0.8 * gloss - 0.3 * edge, red: 1.0 } }
+        if std.f32.abs(u) < 0.06 { return Ink { tone: 0.0, red: 0.0 } }
+        let aside = std.f32.abs(u) - 0.46
+        let spot = std.f32.min(aside * aside + (w - 0.28) * (w - 0.28), aside * aside * 1.4 + (w + 0.34) * (w + 0.34))
+        if spot < 0.030 { return Ink { tone: 0.0, red: 1.0 } }
+        return Ink { tone: 0.44 + 0.62 * lit + 0.6 * gloss - 0.2 * edge, red: if gloss > 0.55 { 0.0 } else { 1.0 } }
+    }
+    if base == CLAW { return Ink { tone: clamp01(0.40 + 0.70 * lit + 0.8 * gloss - 0.35 * edge), red: 0.80 * smooth(0.45, 1.0, u) } }
+    if base == PALM {
+        let cord = std.f32.abs(rest(u * 1.9 * (1.0 - 0.25 * w) + 0.5) - 0.5) * 2.0
+        return Ink { tone: clamp01(0.06 + 0.70 * lit + 0.25 * gloss - 0.42 * edge + 0.52 * (cord - 0.55) * smooth(-0.75, 0.25, w)), red: 0.0 }
+    }
+    let ridge = noise(u * 34.0, w * 2.5) - 0.5
+    Ink { tone: clamp01((0.13 + 0.86 * lit + 0.40 * gloss - 0.42 * edge + 0.26 * ridge) * (1.0 - 0.16 * smooth(-0.15, -0.70, z))), red: 0.0 }
+}
+
+@export("grin_seer")
+pub fn grin_seer(mut out: [u8], mut buf: [f32], w: u32, h: u32, time: f32, look_x: f32, look_y: f32) { seer(mut out, mut buf, w, h, time, look_x, look_y) }
+
+pub fn seer(mut out: [u8], mut buf: [f32], w: u32, h: u32, time: f32, look_x: f32, look_y: f32) {
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    if out.len < wide * high * 4 || buf.len < wide * high * CELL || wide < 8 || high < 8 { return }
+    for i in 0..wide * high { buf[i * CELL] = 0.0 }
+    let unitpx = std.f32.min(w.to_f32() / WORLD_LEAST, h.to_f32() / WORLD_HIGH)
+    let half = w.to_f32() / unitpx * 0.5
+    let m = meal_at(time)
+    let force = m.force()
+    let flash = m.flash()
+    let fresh = if m.q > SNAP { 1.0 - smooth(SNAP + 0.03, 0.99, m.q) } else { 0.0 }
+    let yaw = look_x * 0.07
+    let pitch = 0.02 + look_y * 0.05
+    let jolt = flash * 0.05 * std.f32.sin(m.q * 900.0) + force * 0.007 * std.f32.sin(time * 41.0)
+    let s = Paper {
+        w: wide, h: high, zoom: unitpx * EYE,
+        pose: Pose { open: 0.0, sy: std.f32.sin(yaw), cy: std.f32.cos(yaw), sp: std.f32.sin(pitch), cp: std.f32.cos(pitch), sr: 0.0, cr: 1.0, dx: flash * 0.03 * std.f32.sin(m.q * 700.0), dy: 0.02, grow: 1.0 },
+    }
+    let lean = look_x * 0.24 + 0.07 * std.f32.sin(time * 0.55) * (1.0 - 0.6 * force)
+    let gape = m.gape(time)
+    let b = Body { at: v(0.0, 0.03 * std.f32.sin(time * 1.2) * (1.0 - force) + jolt + 0.06 * gape, -0.75), s: std.f32.sin(lean), c: std.f32.cos(lean), up: 0.68 * gape, down: 0.11 * gape, lift: 0.26 * gape }
+    pyramid(s, mut buf, b)
+    teeth(s, mut buf, b, true)
+    teeth(s, mut buf, b, false)
+    sinews(s, mut buf, b, time)
+    let throat_at = scale(on(b.upper(corner(0.0, 0.62, CLEFT)), b.lower(corner(0.0, 0.62, CLEFT)), 1.0), 0.5)
+    let pull = Pull { to: v(throat_at.x, throat_at.y, -0.10), force }
+    for side in [-1.0f32, 1.0] {
+        prey(s, mut buf, side, half, m, pull, time)
+        arm(s, mut buf, b, side, half, m, pull, time)
+    }
+    debris(s, mut buf, half, pull, time)
+    splash(s, mut buf, b, m)
+    let core = seen(s, throat_at)
+
+    let step = std.f32.floor(time * 8.0).to_i32()
+    let row = wide * CELL
+    let line = 0.0018 * std.f32.max(1.0, 112.0 / unitpx)
+    for y in 0..high {
+        let down = y.to_f32() / high.to_f32()
+        let sky = smooth(0.0, 0.20, down) * smooth(1.0, 0.86, down)
+        for x in 0..wide {
+            let at = y * wide + x
+            let i = at * CELL
+            let near = buf[i]
+            let mat = buf[i + 6]
+            let (dx, dy) = ((x.to_f32() - wide.to_f32() * 0.5) / unitpx - core.x, (high.to_f32() * 0.5 - y.to_f32()) / unitpx - core.y)
+            if flash > 0.0 && (near == 0.0 || (mat >= WIRE && mat < GORE)) {
+                let burst = spikes(dx, dy, m.turn, flash)
+                if burst.tone > grain(x, y, step) { if burst.red > 0.5 { put(mut out, at, 227, 33, 63) } else { put(mut out, at, 248, 244, 239) }; continue }
+            }
+            if near == 0.0 { out[at * 4 + 3] = 0; continue }
+            let hidden = (x > 1 && (buf[i - CELL] - near > line || buf[i - 2 * CELL] - near > line)) || (x + 2 < wide && (buf[i + CELL] - near > line || buf[i + 2 * CELL] - near > line))
+                || (y > 0 && buf[i - row] - near > line) || (y + 2 < high && (buf[i + row] - near > line || buf[i + 2 * row] - near > line))
+            let ink = if hidden { Ink { tone: 0.0, red: 0.0 } } else if mat == DARK { galaxy(dx / 0.88, dy / 0.66, time, force) } else { seer_ink(mat, unit(v(buf[i + 1], buf[i + 2], buf[i + 3])), buf[i + 4], buf[i + 5], EYE - 1.0 / near, time, force, flash, fresh) }
+            let rule = grain(x, y, step)
+            let thin = (mat >= WIRE && mat < GORE) || mat >= RUST
+            let tone = if thin { ink.tone * sky } else { ink.tone }
+            if tone <= rule {
+                if thin { out[at * 4 + 3] = 0 } else { put(mut out, at, 7, 6, 6) }
+                continue
+            }
+            if ink.red > hash(x.to_i32() + 900, y.to_i32() + step) { put(mut out, at, 227, 33, 63); continue }
+            let c = if tone > 0.55 + 0.35 * rule { 248u8 } else { 178u8 }
+            put(mut out, at, c, c - 4, c - 9)
+        }
+    }
+}

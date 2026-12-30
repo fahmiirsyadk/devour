@@ -5,8 +5,8 @@
 <li>Blood toolchain maturity. Blood, the language Devour is written in, is pre-alpha, and its cryptography has not been audited.</li>
 <li>One machine. There is no clustering, no shared storage across servers, and no multi-region checks.</li>
 <li>No TLS and no logins. Put a TLS reverse proxy or SSH tunnel in front when accessing from another machine.</li>
-<li>No query languages. There is no PromQL, LogQL or TraceQL. Devour is not a Grafana data source, and there is no service map or custom dashboard builder.</li>
-<li>Senders. Verified end-to-end with OpenTelemetry Collector, Prometheus 3.17 (<code>remote_write</code>), Grafana Alloy 1.23 (<code>loki.write</code>), <code>@sentry/node</code> 10.76, <code>sentry-sdk</code> 3.1 for Python, and <code>@sentry/browser</code> 11.29. Profiles, replays and attachments of Sentry are not stored. Prometheus remote write 2.0 is not accepted.</li>
+<li>No PromQL, LogQL or TraceQL. Devour speaks LogsQL (VictoriaLogs-compatible) for logs, has a built-in service map, and is not a Grafana data source or custom dashboard builder.</li>
+<li>Senders. Verified end-to-end with OpenTelemetry Collector, Prometheus 3.17 (<code>remote_write</code>), Grafana Alloy 1.23 (<code>loki.write</code>), <code>@sentry/node</code> 10.76, <code>sentry-sdk</code> 3.1 for Python, and <code>@sentry/browser</code> 11.29. Replays and attachments of Sentry are not stored. Prometheus remote write 2.0 is not accepted.</li>
 <li>Notification destinations. Slack, Discord, Teams, Telegram, PagerDuty and public mail servers are tested only against simulated servers and require TLS 1.3.</li>
 <li>URL checks support only TLS 1.3 (upstream Blood limitation) and IPv4. DNS checks rely on the system resolver timeout, and certificate checks do not check revocation.</li>
 <li>Quiet hours are the same on each UTC day, and a manual pause is for all destinations.</li>
