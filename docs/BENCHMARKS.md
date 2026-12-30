@@ -71,7 +71,7 @@ Before, an entry was made of each span and then left out, and the notes were rea
 
 ### The service map
 
-`devour map` after 0.2.0, on 31 December 2026 with other programs running, so the times vary by a third. The answers are the
+`devour map` of 0.2.1 beside 0.2.0, on 31 December 2026 with other programs running, so the times vary by a third. The answers are the
 same, except that a map that is cut now says so:
 
 | Stored | Time | Before | Peak memory | Before |

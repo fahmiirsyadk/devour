@@ -1,5 +1,11 @@
 <section id="new">
 <h2>What is new</h2>
+<h3 id="new-0-2-1">0.2.1</h3>
+<ul>
+<li><strong>A quicker service map.</strong> <code>devour map</code> takes about a quarter of the time and at most half the memory. Searches through many spans are quicker too.</li>
+<li><strong>More names on the map.</strong> It knows the new OpenTelemetry names <code>db.system.name</code> and <code>service.peer.name</code>, so more databases and services appear.</li>
+<li><strong>A map that is cut says so.</strong> With more than 200,000 spans it said that it was whole.</li>
+</ul>
 <h3 id="new-0-2-0">0.2.0</h3>
 <ul>
 <li><strong>LogsQL engine &amp; columnar store (<code>.columns</code> v4).</strong> Query logs with VictoriaLogs-compatible LogsQL pipes (<code>devour query</code>, <code>GET /api/query</code>, MCP <code>query_logs</code>, TUI <code>:</code>, <code>--follow</code> live tail, and LogsQL alerts). Columnar blocks use per-column DEFLATE level 1, index <code>_time</code> and OTLP resource attributes, and accelerate <code>stats</code>, <code>facets</code>, <code>math</code>, <code>format</code>, <code>replace</code>, <code>set_stream_fields</code>, <code>extract</code>, <code>sample</code>, <code>running_stats</code>, and <code>stream_context</code>.</li>

@@ -3,6 +3,10 @@
 What comes next, in order. Nothing here is a promise. A feature enters [SPEC.md](SPEC.md) before its code is
 written.
 
+## Shipped in v0.2.1
+
+- **A quicker service map (`D28`, `S10`):** about a quarter of the time and at most half the memory; `db.system.name` and `service.peer.name`; a map that is cut says so.
+
 ## Shipped in v0.2.0
 
 - **LogsQL query engine &amp; columnar log store (`Y1`–`Y15`, `S14`–`S17`, `W14`, `T28`):** `devour query` (including `--follow` live tail), `GET /api/query`, MCP `query_logs`, TUI `:` LogsQL bar, and LogsQL alerts. `.columns` v4 uses per-column raw DEFLATE level 1, indexes `_time` and OTLP resource attributes, supports month/year bucketing, and accelerates heavy pipes (`stats`, `facets`, `math`, `format`, `replace`, `set_stream_fields`, `extract`, `sample`, `running_stats`, `stream_context`).
