@@ -657,3 +657,61 @@ test "S18: a day that is closed is whole in its own file, also while somebody ha
         assert bodies(apart, 2)?.len() == 2
     }
 }
+
+test "S10 R5 R6: going back finds the same batches as by hand, while others are asked for and new ones come" (seed: u64) {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-walk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = std.rand.seeded(seed)
+        let kinds = [acore.Signal.Traces, .Logs, .Metrics, .Profiles]
+        let rare = r.below(4)
+        let made: Vec<acore.Signal> = []
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        for _ in 0..12 {
+            let some: Vec<acore.Batch> = []
+            for _ in 0..1 + r.below(120) {
+                let k = r.below(4)
+                if k == rare && r.below(40) > 0 { k = (k + 1) % 4 }
+                made.push(kinds[k])
+                some.push(acore.Batch { received_at: acore.Millis { ms: DAY_MS + 9 }, signal: kinds[k], encoding: .Protobuf, body: [1] })
+            }
+            put(mut store, some)?
+        }
+        let reader = Reader.open(tmp.path(), acore.Day { n: 1 })?
+        defer reader.close()
+        let before: [i64; 4] = [std.i64.MAX; 4]
+        let (found, ends, came) = (0u64, 0u64, 0u64)
+        for _ in 0..1_500 {
+            let k = r.below(4)
+            if r.below(60) == 0 { before[k] = if r.below(2) == 0 { std.i64.MAX } else { 1 + r.below(made.len() + 5).to_i64() } }
+            if r.below(200) == 0 {
+                made.push(kinds[k])
+                put(mut store, [acore.Batch { received_at: acore.Millis { ms: DAY_MS + 9 }, signal: kinds[k], encoding: .Protobuf, body: [1] }])?
+                came += 1
+            }
+            for _ in 0..1 + r.below(12) {
+                let want: Option<i64> = .None
+                for i in 0..made.len() { if made[i] == kinds[k] && i.to_i64() + 1 < before[k] { want = .Some(i.to_i64() + 1) } }
+                let got = reader.previous(kinds[k], before[k], .None)?.map { move b => b.id }
+                assert got == want
+                if want is .Some(id) { before[k] = id; found += 1 } else { ends += 1 }
+            }
+        }
+        assert found > 1_000 && ends > 10 && came > 0
+    }
+}
+
+test "S10: going back through all batches of a kind looks at none twice" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-once")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = SqliteStore.open(tmp.path())?
+        defer SqliteStore.close(move store)
+        put(mut store, [acore.Batch { received_at: acore.Millis { ms: DAY_MS + 9 }, signal: if i % 3 == 0 { .Logs } else { .Traces }, encoding: .Protobuf, body: [1] } for i in 0u64..900])?
+        let r = Reader.open(tmp.path(), acore.Day { n: 1 })?
+        defer r.close()
+        assert ids_with(mut r, .Traces, .None)?.len() == 600 && r.looked_at == 600
+        assert r.previous(.Logs, std.i64.MAX, .None)?.is_some() && r.looked_at == 601
+    }
+}

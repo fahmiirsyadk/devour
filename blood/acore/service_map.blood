@@ -1,21 +1,9 @@
-/// Service dependency graph from stored spans (SPEC D28).
 namespace acore
 
 pub const MAX_MAP_SPANS: u64 = 200_000
+pub const MAX_MAP_BYTES: u64 = 16_777_216
 pub const MAX_MAP_EDGES: u64 = 512
-
-pub struct MapSpan {
-    pub trace_id: str,
-    pub span_id: str,
-    pub parent_id: str,
-    pub service: str,
-    /// OTLP SpanKind: 3 is CLIENT.
-    pub kind: u64,
-    pub error: bool,
-    pub took_ns: u64,
-    /// External peer target (peer.service, db.system, or server.address) for CLIENT spans.
-    pub peer: str = "",
-}
+priv const NAMES_COMPARED: u64 = 64
 
 @derive(std.Eq, std.Show)
 pub struct MapEdge {
@@ -35,66 +23,124 @@ pub struct ServiceMap {
     pub truncated: bool,
 }
 
-priv struct EdgeAccum {
-    from: str,
-    to: str,
-    external: bool,
-    calls: u64,
-    errors: u64,
-    took: Vec<u64>,
-}
+@derive(Copy)
+priv struct MapRow { priv at: u64, priv trace: u32, priv span: u32, priv parent: u32, priv service: u32, priv peer: u32, priv error: bool, priv took_ns: u64 }
+
+priv struct EdgeCount { priv from: u64, priv to: u64, priv external: bool, priv calls: u64, priv errors: u64, priv took: Vec<u64> }
 
 pub struct ServiceMapBuilder {
-    priv spans: Vec<MapSpan>,
+    priv rows: Vec<MapRow>,
+    priv ids: std.bytes.Bytes,
+    priv names: Vec<str>,
+    priv name_bytes: u64,
+    priv service: u64,
     priv max_spans: u64,
     priv max_edges: u64,
+    priv max_bytes: u64,
     priv truncated: bool,
 }
 
-pub fn ServiceMapBuilder.new(max_spans: u64 = MAX_MAP_SPANS, max_edges: u64 = MAX_MAP_EDGES) -> ServiceMapBuilder {
-    ServiceMapBuilder { spans: [], max_spans, max_edges, truncated: false }
+pub fn ServiceMapBuilder.new(max_spans: u64 = MAX_MAP_SPANS, max_edges: u64 = MAX_MAP_EDGES, max_bytes: u64 = MAX_MAP_BYTES) -> ServiceMapBuilder {
+    ServiceMapBuilder { rows: [], ids: std.bytes.Bytes.new(), names: [""], name_bytes: 0, service: 0, max_spans, max_edges, max_bytes, truncated: false }
 }
 
-pub fn ServiceMapBuilder.add(mut b: ServiceMapBuilder, s: MapSpan) {
-    if b.spans.len() >= b.max_spans { b.truncated = true; return }
-    b.spans.push(s.clone())
+priv fn ServiceMapBuilder.has_room(b: ServiceMapBuilder, more: u64) -> bool { b.ids.len() + b.name_bytes + more <= b.max_bytes }
+
+priv fn ServiceMapBuilder.number_of(mut b: ServiceMapBuilder, name: str) -> u64 {
+    for i in 0..std.num.min(b.names.len(), NAMES_COMPARED) { if b.names[i] == name { return i } }
+    if b.names[b.names.len() - 1] == name { return b.names.len() - 1 }
+    if !b.has_room(name.len()) { b.truncated = true; return 0 }
+    b.name_bytes += name.len()
+    b.names.push(name.clone())
+    b.names.len() - 1
 }
 
-pub fn ServiceMapBuilder.is_full(b: ServiceMapBuilder) -> bool { b.spans.len() >= b.max_spans }
+pub fn ServiceMapBuilder.from(mut b: ServiceMapBuilder, service: str) { b.service = b.number_of(service) }
 
-priv fn span_order(a: MapSpan, b: MapSpan) -> std.Ordering {
-    let t = std.bytes.cmp(std.bytes.of_str(a.trace_id), std.bytes.of_str(b.trace_id))
+pub fn ServiceMapBuilder.add(mut b: ServiceMapBuilder, trace: [u8], span: [u8], parent: [u8], peer: str, error: bool, took_ns: u64) {
+    if b.truncated { return }
+    if b.rows.len() >= b.max_spans { b.truncated = true; return }
+    let to = b.number_of(peer)
+    if b.truncated || !b.has_room(trace.len + span.len + parent.len) { b.truncated = true; return }
+    let at = b.ids.len()
+    b.ids.push_bytes(trace)
+    b.ids.push_bytes(span)
+    b.ids.push_bytes(parent)
+    b.rows.push(MapRow { at, trace: trace.len.to_u32(), span: span.len.to_u32(), parent: parent.len.to_u32(), service: b.service.to_u32(), peer: to.to_u32(), error, took_ns })
+}
+
+pub fn ServiceMapBuilder.is_cut(b: ServiceMapBuilder) -> bool { b.truncated }
+
+priv fn ServiceMapBuilder.trace_of(b: ServiceMapBuilder, r: MapRow) -> [u8] from { b } { b.ids.view_of()[r.at..r.at + r.trace.to_u64()] }
+
+priv fn ServiceMapBuilder.span_of(b: ServiceMapBuilder, r: MapRow) -> [u8] from { b } {
+    let at = r.at + r.trace.to_u64()
+    b.ids.view_of()[at..at + r.span.to_u64()]
+}
+
+priv fn ServiceMapBuilder.parent_of(b: ServiceMapBuilder, r: MapRow) -> [u8] from { b } {
+    let at = r.at + r.trace.to_u64() + r.span.to_u64()
+    b.ids.view_of()[at..at + r.parent.to_u64()]
+}
+
+priv fn first_eight(id: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..8 { n = n << 8 | (if i < id.len { id[i].to_u64() } else { 0 }) }
+    n
+}
+
+priv fn ServiceMapBuilder.compare(b: ServiceMapBuilder, x: u64, y: u64) -> std.Ordering {
+    let t = std.bytes.cmp(b.trace_of(b.rows[x]), b.trace_of(b.rows[y]))
     if !(t is .Equal) { return t }
-    std.bytes.cmp(std.bytes.of_str(a.span_id), std.bytes.of_str(b.span_id))
+    let s = std.bytes.cmp(b.span_of(b.rows[x]), b.span_of(b.rows[y]))
+    if !(s is .Equal) { return s }
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
 }
 
-priv fn find_span(spans: Vec<MapSpan>, start: u64, end: u64, wanted: str) -> Option<u64> {
+priv fn ServiceMapBuilder.by_trace(b: ServiceMapBuilder) -> Vec<u64> {
+    let keys = [first_eight(b.trace_of(r)) for r in b.rows]
+    let order = order_of(keys)
+    let start: u64 = 0
+    while start < order.len() {
+        let end = start + 1
+        while end < order.len() && keys[order[end]] == keys[order[start]] { end += 1 }
+        if end > start + 1 {
+            let part = [order[i] for i in start..end]
+            part.sort_by { x, y => b.compare(x, y) }
+            for i in 0..part.len() { order[start + i] = part[i] }
+        }
+        start = end
+    }
+    order
+}
+
+priv fn ServiceMapBuilder.find(b: ServiceMapBuilder, order: Vec<u64>, start: u64, end: u64, wanted: [u8]) -> Option<u64> {
     let (lo, hi) = (start, end)
-    let wb = std.bytes.of_str(wanted)
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        match std.bytes.cmp(std.bytes.of_str(spans[mid].span_id), wb) {
-            .Equal => return .Some(mid)
-            .Less => lo = mid + 1
-            .Greater => hi = mid
-        }
+        if std.bytes.cmp(b.span_of(b.rows[order[mid]]), wanted) is .Less { lo = mid + 1 } else { hi = mid }
     }
-    .None
+    if lo < end && b.span_of(b.rows[order[lo]]).eq(wanted) { .Some(lo) } else { .None }
 }
 
-priv fn add_edge(mut acc: Vec<EdgeAccum>, max_edges: u64, mut truncated: bool, from: str, to: str, external: bool, error: bool, took_ns: u64) {
-    let found: Option<u64> = .None
-    for i in 0..acc.len() {
-        if acc[i].from == from && acc[i].to == to && acc[i].external == external { found = .Some(i); break }
+priv fn same_names(names: Vec<str>) -> Vec<u64> {
+    let order = order_of_words(names)
+    let first = Vec.filled<u64>(names.len(), 0u64)
+    for k in 0..order.len() { first[order[k]] = if k > 0 && names[order[k]] == names[order[k - 1]] { first[order[k - 1]] } else { order[k] } }
+    first
+}
+
+priv fn count_call(mut all: Vec<EdgeCount>, max_edges: u64, from: u64, to: u64, external: bool, r: MapRow) -> bool {
+    let k = all.len()
+    for i in 0..all.len() { if all[i].from == from && all[i].to == to && all[i].external == external { k = i; break } }
+    if k == all.len() {
+        if k >= max_edges { return false }
+        all.push(EdgeCount { from, to, external, calls: 0, errors: 0, took: Vec.filled<u64>(BUCKETS, 0u64) })
     }
-    let idx = if found is .Some(i) { i } else {
-        if acc.len() >= max_edges { truncated = true; return }
-        acc.push(EdgeAccum { from: from.clone(), to: to.clone(), external, calls: 0, errors: 0, took: Vec.filled<u64>(BUCKETS, 0u64) })
-        acc.len() - 1
-    }
-    acc[idx].calls += 1
-    if error { acc[idx].errors += 1 }
-    acc[idx].took[bucket_of(took_ns)] += 1
+    all[k].calls += 1
+    if r.error { all[k].errors += 1 }
+    all[k].took[bucket_of(r.took_ns)] += 1
+    true
 }
 
 priv fn edge_order(a: MapEdge, b: MapEdge) -> std.Ordering {
@@ -106,48 +152,46 @@ priv fn edge_order(a: MapEdge, b: MapEdge) -> std.Ordering {
     if a.external == b.external { .Equal } else if !a.external { .Less } else { .Greater }
 }
 
-pub fn ServiceMapBuilder.finish(mut b: ServiceMapBuilder, only_service: Option<str> = .None) -> ServiceMap {
-    let total_spans = b.spans.len()
-    b.spans.sort_by { x, y => span_order(x, y) }
-    let acc: Vec<EdgeAccum> = []
+pub fn ServiceMapBuilder.finish(b: ServiceMapBuilder, only_service: Option<str> = .None) -> ServiceMap {
+    let name = same_names(b.names)
+    let none = name[0]
+    let order = b.by_trace()
     let truncated = b.truncated
+    let all: Vec<EdgeCount> = []
+    let answered: Vec<bool> = Vec.filled<bool>(order.len(), false)
     let start: u64 = 0
-    while start < b.spans.len() {
-        let trace = b.spans[start].trace_id.clone()
+    while start < order.len() {
+        let first = b.rows[order[start]]
         let end = start + 1
-        while end < b.spans.len() && b.spans[end].trace_id == trace { end += 1 }
-        if trace != "" {
-            let has_remote_child: Vec<bool> = Vec.filled<bool>(end - start, false)
+        while end < order.len() && b.trace_of(b.rows[order[end]]).eq(b.trace_of(first)) { end += 1 }
+        if first.trace > 0 {
             for i in start..end {
-                let child = b.spans[i]
-                if child.parent_id == "" || child.service == "" { continue }
-                if find_span(b.spans, start, end, child.parent_id) is .Some(p) {
-                    let parent = b.spans[p]
-                    if parent.service != "" && parent.service != child.service {
-                        has_remote_child[p - start] = true
-                        add_edge(mut acc, b.max_edges, mut truncated, parent.service, child.service, false, child.error, child.took_ns)
-                    }
-                }
+                let r = b.rows[order[i]]
+                let to = name[r.service.to_u64()]
+                if r.parent == 0 || to == none { continue }
+                let .Some(p) = b.find(order, start, end, b.parent_of(r)) else { continue }
+                let from = name[b.rows[order[p]].service.to_u64()]
+                if from == none || from == to { continue }
+                answered[p] = true
+                if !count_call(mut all, b.max_edges, from, to, false, r) { truncated = true }
             }
             for i in start..end {
-                let s = b.spans[i]
-                if s.kind == 3 && !has_remote_child[i - start] && s.service != "" && s.peer != "" && s.peer != s.service {
-                    add_edge(mut acc, b.max_edges, mut truncated, s.service, s.peer, true, s.error, s.took_ns)
-                }
+                let r = b.rows[order[i]]
+                let (from, to) = (name[r.service.to_u64()], name[r.peer.to_u64()])
+                if answered[i] || from == none || to == none || from == to { continue }
+                if !count_call(mut all, b.max_edges, from, to, true, r) { truncated = true }
             }
         }
         start = end
     }
     let edges: Vec<MapEdge> = []
-    let nodes: Vec<str> = []
-    for e in acc {
-        if only_service is .Some(svc) && e.from != svc && e.to != svc { continue }
-        if !nodes.contains(e.from) { nodes.push(e.from.clone()) }
-        if !nodes.contains(e.to) { nodes.push(e.to.clone()) }
-        let p50_ms = (took_at_most(e.took, 0.5) ?? 0) / 1_000_000
-        let p95_ms = (took_at_most(e.took, 0.95) ?? 0) / 1_000_000
-        edges.push(MapEdge { from: e.from.clone(), to: e.to.clone(), external: e.external, calls: e.calls, errors: e.errors, p50_ms, p95_ms })
+    let nodes: Vec<u64> = []
+    for e in all {
+        if only_service is .Some(s) && b.names[e.from] != s && b.names[e.to] != s { continue }
+        for n in [e.from, e.to] { if !nodes.contains(n) { nodes.push(n) } }
+        let (p50, p95) = (took_at_most(e.took, 0.5) ?? 0, took_at_most(e.took, 0.95) ?? 0)
+        edges.push(MapEdge { from: b.names[e.from].clone(), to: b.names[e.to].clone(), external: e.external, calls: e.calls, errors: e.errors, p50_ms: p50 / 1_000_000, p95_ms: p95 / 1_000_000 })
     }
     edges.sort_by { x, y => edge_order(x, y) }
-    ServiceMap { edges, services: nodes.len(), spans: total_spans, truncated }
+    ServiceMap { edges, services: nodes.len(), spans: b.rows.len(), truncated }
 }

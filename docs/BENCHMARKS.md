@@ -69,6 +69,18 @@ A million spans of five services in 1,953 requests, on battery, median of 5 to 9
 
 Before, an entry was made of each span and then left out, and the notes were read again for each batch.
 
+### The service map
+
+`devour map` after 0.2.0, on 31 December 2026 with other programs running, so the times vary by a third. The answers are the
+same, except that a map that is cut now says so:
+
+| Stored | Time | Before | Peak memory | Before |
+|---|---|---|---|---|
+| 13 minutes of the demo shop: small requests in JSON | 0.9 s | 2.9 to 4.3 s | 17 MiB | 21 MiB |
+| 199,680 spans in 390 requests in Protobuf | 0.55 s | 1.7 s | 33 MiB | 73 MiB |
+
+Before, each batch took two searches of its own, and each span became an entry with all its text and attributes.
+
 ## Counting logs
 
 The same laptop, on mains power, on 29 December 2026, with its processor held at 1.2 GHz by the system (it can reach 4.5), so all

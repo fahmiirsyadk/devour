@@ -290,6 +290,7 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
 - **S10** Schema 4: metric batches also have a row in `trace_filter`, with an empty filter, so that batches of
   one kind are found without reading the others. A partition of version 3 gets the missing rows in one
   transaction when it is written again, and can be read before that.
+  - Going back through one kind looks up one batch, then twice as many at once each time, at most 256, and none twice.
 - **S11** Schema 5 adds `batch_note`: one row for each batch, written in the same transaction (S1) and never
   changed.
   - It holds when the batch was received, its highest level (a failed span counts as 17), its longest span, and
@@ -692,10 +693,12 @@ share the rest, the latter at most half of it.
   received in the time window (default last 15 minutes; `--since`, `--until`, `--service`, `--env`, `--data-dir`, `--json`).
   - Within each trace, every span whose `parent_id` matches a span from another service records a call
     `parent.service -> child.service` with its duration and error status (`status == 2`).
-  - A `CLIENT` span (`kind == 3`) that has no child span from another service and carries `peer.service`, `db.system`, or
-    `server.address` records an external edge `span.service -> target` (`external: true`).
-  - Each edge aggregates `calls`, `errors`, `p50_ms`, and `p95_ms` (upper bounds via `took_at_most`). At most 200,000 spans
-    and 512 edges are tracked in memory; if exceeded, `truncated` is `true`.
+  - A `CLIENT` span (`kind == 3`) that has no child span from another service and carries
+    `service.peer.name`, `peer.service`, `db.system.name`, `db.system` or `server.address` records an external edge
+    `span.service -> target` (`external: true`). The first of these that is not empty is the target.
+  - Each edge aggregates `calls`, `errors`, `p50_ms`, and `p95_ms` (upper bounds via `took_at_most`). At most 200,000 spans,
+    16 MiB of their IDs and names, and 512 edges are kept in memory. If one more came, `truncated` is `true`.
+  - The newest spans are kept. Of two with the same trace and ID, the one that was read first is the parent.
   - Edges are ordered by `calls` descending, then `from` and `to` ascending. With `--service <name>`, only edges where
     `from == name` or `to == name` are returned.
 

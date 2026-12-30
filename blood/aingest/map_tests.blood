@@ -1,0 +1,116 @@
+namespace aingest
+
+priv fn made_spans(mut r: std.rand.Rng) -> std.bytes.Bytes {
+    let all = std.bytes.Bytes.new()
+    for _ in 0..1 + r.below(5) {
+        let (group, scope, resource) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let (service, environment) = (["", "web", "api", "pay"][r.below(4)].clone(), ["", "production", "staging"][r.below(3)].clone())
+        if service != "" { put_bytes(mut resource, 1, made_pair("service.name", service)) }
+        if environment != "" { put_bytes(mut resource, 1, made_pair("deployment.environment.name", environment)) }
+        for _ in 0..r.below(40) {
+            let fields: Vec<std.bytes.Bytes> = []
+            for number in [1u32, 2, 4] {
+                let one = std.bytes.Bytes.new()
+                let size: u64 = if r.below(12) == 0 { r.below(20) } else if number == 1 { 16 } else { 8 }
+                put_bytes(mut one, number, Vec.filled<u8>(size, r.below(if number == 1 { 3 } else { 9 }).to_u8()))
+                if r.below(8) > 0 { fields.push(one) }
+            }
+            for _ in 0..r.below(4) {
+                let one = std.bytes.Bytes.new()
+                put_bytes(mut one, 9, made_pair(["service.peer.name", "peer.service", "db.system.name", "db.system", "server.address", "http.route"][r.below(6)], ["", "bank", "postgres", "api"][r.below(4)]))
+                fields.push(one)
+            }
+            for (number, ns) in [(7u8, r.below(1_000) * 1_000_000), (8, r.below(5_000) * 1_000_000)] {
+                let one = std.bytes.Bytes.new()
+                one.push_byte(number << 3 | 1)
+                for i in 0u32..8 { one.push_byte(((ns >> (8 * i)) & 255).to_u8()) }
+                fields.push(one)
+            }
+            if r.below(5) > 0 { let one = std.bytes.Bytes.new(); one.push_bytes([0x30, r.below(6).to_u8()]); fields.push(one) }
+            if r.below(3) == 0 { let one = std.bytes.Bytes.new(); put_bytes(mut one, 15, [0x18, r.below(3).to_u8()]); fields.push(one) }
+            let span = std.bytes.Bytes.new()
+            for i in 0..fields.len() { fields.swap(i, r.below(fields.len())) }
+            for one in fields { span.push_bytes(one) }
+            put_bytes(mut scope, 2, span)
+        }
+        if r.below(2) == 0 { put_bytes(mut group, 1, resource); put_bytes(mut group, 2, scope) } else { put_bytes(mut group, 2, scope); put_bytes(mut group, 1, resource) }
+        put_bytes(mut all, 1, group)
+    }
+    all
+}
+
+priv fn made_pair(key: str, value: str) -> std.bytes.Bytes {
+    let (pair, any) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    put_bytes(mut pair, 1, std.bytes.of_str(key))
+    put_bytes(mut any, 1, std.bytes.of_str(value))
+    put_bytes(mut pair, 2, any)
+    pair
+}
+
+priv fn peer_by_hand(e: SpanEntry) -> str {
+    if e.kind != 3 { return "" }
+    for key in ["service.peer.name", "peer.service", "db.system.name", "db.system", "server.address"] { for a in e.attributes { if a.key == key && a.value.text != "" { return a.value.text.clone() } } }
+    ""
+}
+
+test "D28 R6: the spans of a map are those that a search reads, in any order of their fields" {
+    let (edges, outside, failed): (u64, u64, u64) = (0, 0, 0)
+    for seed in 0u64..300 {
+        let r = std.rand.seeded(seed)
+        let body = made_spans(mut r)
+        for environment in [Option<str>.None, .Some("production"), .Some("")] {
+            let (direct, by_hand) = (acore.ServiceMapBuilder.new(), acore.ServiceMapBuilder.new())
+            add_to_map(.Protobuf, body, environment, mut direct)?
+            for e in read_spans(.Protobuf, body, Filter { environment: environment.clone() })? {
+                by_hand.from(e.service)
+                by_hand.add(std.bytes.of_str(e.trace_id), std.bytes.of_str(e.span_id), std.bytes.of_str(e.parent_id), peer_by_hand(e), e.status == 2, e.took_ns())
+            }
+            let (got, want) = (direct.finish(), by_hand.finish())
+            assert got.edges == want.edges && got.spans == want.spans && got.services == want.services && !got.truncated
+            for e in got.edges { edges += 1; if e.external { outside += 1 }; failed += e.errors }
+        }
+    }
+    assert edges > 1_000 && outside > 300 && failed > 100
+}
+
+test "D28 D3: a map of JSON, of spans that do not fit, and of a damaged request" {
+    let json = r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"web"}}]},"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0000000000000001","kind":3,"startTimeUnixNano":"0","endTimeUnixNano":"5000000","attributes":[{"key":"server.address","value":{"stringValue":"bank"}},{"key":"db.system","value":{"stringValue":"postgres"}}]},{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0000000000000002","kind":3,"attributes":[{"key":"server.address","value":{"stringValue":"bank"}}]}]}]}]}"#
+    let whole = acore.ServiceMapBuilder.new(2)
+    add_to_map(.Json, json, .None, mut whole)?
+    let m = whole.finish()
+    assert !m.truncated && m.spans == 2 && m.edges.len() == 2 && m.edges[0].to == "bank" && m.edges[1].to == "postgres" && m.edges[1].external
+    let small = acore.ServiceMapBuilder.new(1)
+    add_to_map(.Json, json, .None, mut small)?
+    assert small.is_cut() && small.finish().truncated
+    let none = acore.ServiceMapBuilder.new()
+    assert (try add_to_map(.Json, "{\"resourceSpans\":[{", .None, mut none)) is .Err(_)
+    assert (try add_to_map(.Protobuf, [0x0a, 0x7f], .None, mut none)) is .Err(_)
+    assert none.finish().spans == 0
+}
+
+test "D28: what a client span calls has a name by the new and the old names of a service and a database" {
+    let cases: Vec<(Vec<(str, str)>, str)> = [
+        ([("db.system.name", "postgresql"), ("db.namespace", "shop")], "postgresql"), ([("db.system", "redis")], "redis"),
+        ([("server.address", "db1"), ("db.system", "postgres"), ("db.system.name", "postgresql")], "postgresql"),
+        ([("db.system.name", ""), ("db.system", "mysql")], "mysql"), ([("db.system.name", "postgresql"), ("peer.service", "orders-db")], "orders-db"),
+        ([("server.address", "bank.example")], "bank.example"), ([("peer.service", "old"), ("service.peer.name", "new")], "new"),
+        ([("service.peer.name", ""), ("peer.service", "old")], "old"), ([("db.system.name", "postgresql"), ("service.peer.name", "orders-db")], "orders-db"),
+    ]
+    for (attributes, want) in cases {
+        let (group, scope, resource, span) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        put_bytes(mut resource, 1, made_pair("service.name", "shop"))
+        put_bytes(mut span, 1, Vec.filled<u8>(16, 1u8))
+        put_bytes(mut span, 2, Vec.filled<u8>(8, 1u8))
+        span.push_bytes([0x30, 3])
+        for (key, value) in attributes { put_bytes(mut span, 9, made_pair(key, value)) }
+        put_bytes(mut scope, 2, span)
+        put_bytes(mut group, 1, resource)
+        put_bytes(mut group, 2, scope)
+        let body = std.bytes.Bytes.new()
+        put_bytes(mut body, 1, group)
+        let b = acore.ServiceMapBuilder.new()
+        add_to_map(.Protobuf, body, .None, mut b)?
+        let m = b.finish()
+        assert m.edges.len() == 1 && m.edges[0].from == "shop" && m.edges[0].to == want && m.edges[0].external
+    }
+}

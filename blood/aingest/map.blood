@@ -1,0 +1,62 @@
+namespace aingest
+
+priv const PEER_KEYS: [str; 5] = ["service.peer.name", "peer.service", "db.system.name", "db.system", "server.address"]
+priv const CLIENT: u64 = 3
+
+pub fn add_to_map(encoding: acore.Encoding, body: [u8], environment: Option<str>, mut into: acore.ServiceMapBuilder) fails { Invalid } {
+    let filter = Filter { environment: environment.clone() }
+    match to_protobuf_if_json(.Traces, encoding, body)? {
+        .Some(m) => try { map_spans(m, filter, mut into)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } },
+        .None => try { map_spans(body, filter, mut into)? } catch { w => fail Invalid { encoding: .Protobuf, why: w } },
+    }
+}
+
+priv fn map_spans(m: [u8], filter: Filter, mut into: acore.ServiceMapBuilder) fails { Why } {
+    let at: u64 = 0
+    while next_part(m, mut at, m.len)? is .Some(group) {
+        let .Some(origin) = matching_origin(m, group, filter)? else { continue }
+        into.from(origin.service)
+        let inner = group.from
+        while next_part(m, mut inner, group.to)? is .Some(scope) {
+            if scope.number != 2 || scope.wire != LENGTH { continue }
+            let record = scope.from
+            while next_part(m, mut record, scope.to)? is .Some(r) {
+                if r.number == 2 && r.wire == LENGTH { map_span(m, r, mut into)? }
+                if into.is_cut() { return }
+            }
+        }
+    }
+}
+
+priv fn map_span(m: [u8], record: Part, mut into: acore.ServiceMapBuilder) fails { Why } {
+    let nothing = Part { number: 0, wire: LENGTH, from: 0, to: 0, value: 0 }
+    let (trace, span, parent) = (nothing, nothing, nothing)
+    let (kind, start, end, status): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let at = record.from
+    while next_part(m, mut at, record.to)? is .Some(p) {
+        match p.number {
+            1 => trace = p,
+            2 => span = p,
+            4 => parent = p,
+            6 => kind = p.value,
+            7 => start = p.value,
+            8 => end = p.value,
+            15 => { let inner = p.from; while next_part(m, mut inner, p.to)? is .Some(s) { if s.number == 3 { status = s.value } } }
+            _ => (),
+        }
+    }
+    let peer = if kind == CLIENT { peer_of(m, record)? } else { "" }
+    into.add(m[trace.from..trace.to], m[span.from..span.to], m[parent.from..parent.to], peer, status == 2, end.saturating_sub(start))
+}
+
+priv fn peer_of(m: [u8], record: Part) -> str fails { Why } {
+    let found: [str; 5] = ["", "", "", "", ""]
+    let at = record.from
+    while next_part(m, mut at, record.to)? is .Some(p) {
+        if p.number != 9 || p.wire != LENGTH { continue }
+        let (from, to, _) = short_pair(m, p) ?? long_pair(m, p)?
+        for i in 0u64..5 { if found[i] == "" && m[from..to].eq(std.bytes.of_str(PEER_KEYS[i])) { found[i] = attribute(m, p)?.value.text } }
+    }
+    for name in found { if name != "" { return name.clone() } }
+    ""
+}

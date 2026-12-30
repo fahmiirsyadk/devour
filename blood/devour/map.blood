@@ -13,8 +13,8 @@ OPTIONS:
   --data-dir <directory> default devour-data
   --json                 one JSON document instead of text
 
-Edges are built from parent-child spans across services, plus CLIENT spans with peer.service,
-db.system or server.address. It can be used while `devour serve` runs.
+Edges are built from parent-child spans across services, plus CLIENT spans with service.peer.name,
+peer.service, db.system.name, db.system or server.address. It can be used while `devour serve` runs.
 "
 
 priv const MAP_DEFAULT_MS: u64 = 900_000
@@ -27,16 +27,6 @@ pub struct MapResult {
     pub damaged: u64 = 0,
 }
 
-priv fn peer_of(attrs: Vec<aingest.Attribute>) -> str {
-    let (db, host): (str, str) = ("", "")
-    for a in attrs {
-        if a.key == "peer.service" && a.value.text != "" { return a.value.text.clone() }
-        if a.key == "db.system" && db == "" && a.value.text != "" { db = a.value.text.clone() }
-        if a.key == "server.address" && host == "" && a.value.text != "" { host = a.value.text.clone() }
-    }
-    if db != "" { db } else { host }
-}
-
 pub fn find_service_map(o: ReadOptions) -> MapResult needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let until = o.until_at ?? wall_now()
     let since = o.since ?? acore.Millis { ms: until.ms.saturating_sub(MAP_DEFAULT_MS) }
@@ -46,45 +36,30 @@ pub fn find_service_map(o: ReadOptions) -> MapResult needs { std.sys.Fs, std.sys
     if !stored_or_none(o.data_dir)?.is_empty() {
         let bounds = ReadOptions { data_dir: o.data_dir.clone(), day: o.day, since: .Some(since), until_at: .Some(until), until: o.until }
         let days = days_of(bounds)?
-        let filter = aingest.Filter { environment: o.filter.environment.clone() }
         let want = acore.Want { environment: o.filter.environment.clone() }
         let unpacker = acore.Unpacker.new()
         for day in days {
-            match (try read_map_day(o.data_dir, day, bounds, filter, want, mut unpacker, mut builder, mut stopped, mut damaged)) {
+            match (try read_map_day(o.data_dir, day, bounds, want, mut unpacker, mut builder, mut stopped, mut damaged)) {
                 .Ok(_) => ()
                 .Err(e) => if !disappeared(o.data_dir, day) { fail e }
             }
-            if stopped || builder.is_full() { break }
+            if stopped || builder.is_cut() { break }
         }
     }
     let map = builder.finish(o.filter.service)
     MapResult { map, since, until, stopped, damaged }
 }
 
-priv fn read_map_day(data_dir: str, day: acore.Day, bounds: ReadOptions, filter: aingest.Filter, want: acore.Want, mut unpacker: acore.Unpacker, mut builder: acore.ServiceMapBuilder, mut stopped: bool, mut damaged: u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+priv fn read_map_day(data_dir: str, day: acore.Day, bounds: ReadOptions, want: acore.Want, mut unpacker: acore.Unpacker, mut builder: acore.ServiceMapBuilder, mut stopped: bool, mut damaged: u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let reader = astore.Reader.open(data_dir, day)?
     defer reader.close()
     let before = start_of(mut reader, bounds)?
     while reader.previous_with(.Traces, before, .None, want)? is .Some(batch) {
         if is_too_old(batch, bounds) { break }
-        if builder.is_full() { break }
         if bounds.until is .Some(t) && std.sys.Clock.now() >= t { stopped = true; break }
         before = batch.id
-        let spans = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { damaged += 1; continue } }
-        for s in spans {
-            let peer = if s.kind == 3 { peer_of(s.attributes) } else { "" }
-            builder.add(acore.MapSpan {
-                trace_id: s.trace_id.clone(),
-                span_id: s.span_id.clone(),
-                parent_id: s.parent_id.clone(),
-                service: s.service.clone(),
-                kind: s.kind,
-                error: s.status == 2,
-                took_ns: s.took_ns(),
-                peer,
-            })
-            if builder.is_full() { break }
-        }
+        try { aingest.add_to_map(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, want.environment, mut builder)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => damaged += 1 }
+        if builder.is_cut() { break }
     }
 }
 

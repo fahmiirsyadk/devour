@@ -22,6 +22,7 @@ pub linear struct Reader {
     /// Batches with a smaller id have no note (S11).
     priv noted_from: i64,
     priv ahead: Ahead,
+    priv walk: Walk,
     /// Notes and filters that were read, to see that none is read again and again (D17).
     pub looked_at: u64,
 }
@@ -48,7 +49,7 @@ pub fn Reader.open(dir: str, day: acore.Day) -> Reader needs { std.sys.Fs, std.s
     let version = if empty { 0 } else { as_int(read(mut db, path, "PRAGMA user_version")?) }
     let filtered_from = if !empty && version != PLAIN_VERSION && version != UNFILTERED_VERSION && version != 0 { first_filtered(mut db, path)? } else { std.i64.MAX }
     let noted_from = if !empty && (version == SCHEMA_VERSION || version == NO_ENVIRONMENT_VERSION) { first_noted(mut db, path)? } else { std.i64.MAX }
-    Reader { path, db, empty, filtered_from, metrics_too: version >= UNNOTED_VERSION, noted_from, ahead: Ahead {}, looked_at: 0 }
+    Reader { path, db, empty, filtered_from, metrics_too: version >= UNNOTED_VERSION, noted_from, ahead: Ahead {}, walk: Walk {}, looked_at: 0 }
 }
 
 /// Opens a database to read, and waits while another process is just opening or
@@ -247,12 +248,26 @@ pub fn Reader.previous_of_any(mut r: Reader, signal: acore.Signal, before: i64, 
 priv const LAST_OF: str = "SELECT id FROM trace_filter WHERE id < ?1 AND signal = ?2 ORDER BY id DESC LIMIT 1"
 priv const FIRST_AFTER: str = "SELECT id FROM trace_filter WHERE id > ?1 AND signal = ?2 ORDER BY id LIMIT 1"
 
-/// Every batch has a small row in `trace_filter`. Without that, the
-/// few logs of a day full of traces are found only by going through all the traces.
+priv const WALK_MOST: u64 = 256
+priv const PREVIOUS_FEW: str = "SELECT id FROM trace_filter WHERE id < ?1 AND signal = ?2 ORDER BY id DESC LIMIT ?3"
+
+priv struct Walk { priv signal: Option<acore.Signal> = .None, priv before: i64 = 0, priv many: u64 = 0, priv ids: std.VecDeque<i64> = std.VecDeque.new<i64>() }
+
 priv fn Reader.previous_of(mut r: Reader, signal: acore.Signal, before: i64) -> Option<Stored> needs { std.sys.Fs } fails { StoreError } {
     if !r.has_rows(signal) || before <= r.filtered_from { return r.any_previous(signal, before)? }
-    let known = r.filter_id(LAST_OF, before, signal)?
-    r.any_previous(signal, if known is .Some(id) { id + 1 } else { r.filtered_from })?
+    let goes_on = r.walk.signal == .Some(signal) && r.walk.before == before
+    if !goes_on || r.walk.ids.is_empty() {
+        let many = if goes_on { std.num.min(r.walk.many * 2, WALK_MOST) } else { 1 }
+        let key: [bsqlite.OwnedVal; 3] = [.Int(before), .Int(signal_code(signal)), .Int(many.to_i64())]
+        let rows = try { r.db.query_params(PREVIOUS_FEW, key)? } catch { e => fail StoreError.Sqlite { path: r.path.clone(), error: e } }
+        r.looked_at += rows.len()
+        r.walk = Walk { signal: .Some(signal), before, many }
+        for i in 0..rows.len() { r.walk.ids.push_back(int_at(rows, i, 0)) }
+    }
+    let .Some(id) = r.walk.ids.pop_front() else { return r.any_previous(signal, r.filtered_from)? }
+    r.walk.before = id
+    if r.batch_by_id(id)? is .Some(b) { return .Some(b) }
+    r.any_previous(signal, id)?
 }
 
 priv fn Reader.has_rows(r: Reader, signal: acore.Signal) -> bool { r.metrics_too || !(signal is .Metrics | .Profiles) }

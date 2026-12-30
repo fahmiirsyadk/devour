@@ -1,14 +1,24 @@
 namespace acore.tests
 
-/// Independent brute-force O(N^2) reference checker for D28 (AGENTS.md R6).
-priv fn ref_edge_counts(spans: Vec<acore.MapSpan>, only_service: Option<str>) -> Vec<(str, str, bool, u64, u64)> {
+priv struct MadeSpan { pub trace: str, pub span: str, pub parent: str, pub service: str, pub peer: str = "", pub error: bool = false, pub took_ns: u64 = 1_000_000 }
+
+priv fn map_of(spans: Vec<MadeSpan>, only: Option<str> = .None, max_spans: u64 = 200_000, max_edges: u64 = 512, max_bytes: u64 = 16_777_216) -> acore.ServiceMap {
+    let b = acore.ServiceMapBuilder.new(max_spans, max_edges, max_bytes)
+    for s in spans {
+        b.from(s.service)
+        b.add(std.bytes.of_str(s.trace), std.bytes.of_str(s.span), std.bytes.of_str(s.parent), s.peer, s.error, s.took_ns)
+    }
+    b.finish(only)
+}
+
+priv fn ref_edge_counts(spans: Vec<MadeSpan>, only_service: Option<str>) -> Vec<(str, str, bool, u64, u64)> {
     let out: Vec<(str, str, bool, u64, u64)> = []
     let has_remote: Vec<bool> = Vec.filled<bool>(spans.len(), false)
     for i in 0..spans.len() {
         let c = spans[i]
-        if c.trace_id == "" || c.parent_id == "" || c.service == "" { continue }
+        if c.trace == "" || c.parent == "" || c.service == "" { continue }
         for p in 0..spans.len() {
-            if spans[p].trace_id == c.trace_id && spans[p].span_id == c.parent_id {
+            if spans[p].trace == c.trace && spans[p].span == c.parent {
                 if spans[p].service != "" && spans[p].service != c.service {
                     has_remote[p] = true
                     ref_add(mut out, spans[p].service, c.service, false, c.error)
@@ -19,7 +29,7 @@ priv fn ref_edge_counts(spans: Vec<acore.MapSpan>, only_service: Option<str>) ->
     }
     for i in 0..spans.len() {
         let s = spans[i]
-        if s.trace_id != "" && s.kind == 3 && !has_remote[i] && s.service != "" && s.peer != "" && s.peer != s.service {
+        if s.trace != "" && !has_remote[i] && s.service != "" && s.peer != "" && s.peer != s.service {
             ref_add(mut out, s.service, s.peer, true, s.error)
         }
     }
@@ -57,54 +67,64 @@ test "D28 R5 R6 R7: service map agrees with independent checker and catches plan
     let r = std.rand.seeded(seed)
     let svcs = ["web", "api", "auth", "pay", "db-proxy"]
     let peers = ["", "", "postgres", "redis", "stripe"]
-    let spans: Vec<acore.MapSpan> = []
+    let spans: Vec<MadeSpan> = []
     for t in 0u64..12 {
         let trace_id = "trace-$t"
         let count = 1 + r.below(8)
         for s in 0..count {
-            let parent_id = if s == 0 { "" } else { "s-${r.below(s)}" }
-            let kind: u64 = if r.below(3) == 0 { 3 } else { 2 }
-            spans.push(acore.MapSpan {
-                trace_id: trace_id.clone(),
-                span_id: "s-$s",
-                parent_id,
+            let parent = if s == 0 { "" } else { "s-${r.below(s)}" }
+            spans.push(MadeSpan {
+                trace: trace_id.clone(),
+                span: "s-$s",
+                parent,
                 service: svcs[r.below(5)].clone(),
-                kind,
                 error: r.below(4) == 0,
                 took_ns: (1 + r.below(500)) * 1_000_000,
                 peer: peers[r.below(5)].clone(),
             })
         }
     }
-    // Shuffle arrival order deterministically.
     for i in 0..spans.len() {
         let j = r.below(spans.len())
         let tmp = spans[i].clone()
         spans[i] = spans[j].clone()
         spans[j] = tmp
     }
-    let b = acore.ServiceMapBuilder.new()
-    for s in spans { b.add(s) }
-    let full = b.finish(.None)
+    let full = map_of(spans)
     let want_full = ref_edge_counts(spans, .None)
     assert !full.truncated
     assert matches_ref(full, want_full)
-    // Verify descending calls ordering.
     for i in 1..full.edges.len() { assert full.edges[i - 1].calls >= full.edges[i].calls }
-    // Verify --service filter matches reference.
-    let b2 = acore.ServiceMapBuilder.new()
-    for s in spans { b2.add(s) }
-    let only_api = b2.finish(.Some("api"))
+    let only_api = map_of(spans, .Some("api"))
     assert matches_ref(only_api, ref_edge_counts(spans, .Some("api")))
-    // R7: planted mistake (mutated call count) is caught by checker.
     if !full.edges.is_empty() {
         let broken = acore.ServiceMap { edges: full.edges.clone(), services: full.services, spans: full.spans, truncated: full.truncated }
         broken.edges[0].calls += 1
         assert !matches_ref(broken, want_full)
     }
-    // Truncation bounds are enforced.
-    let small = acore.ServiceMapBuilder.new(5, 1)
-    for s in spans { small.add(s) }
-    let cut = small.finish(.None)
+    let cut = map_of(spans, .None, 5, 1)
     assert cut.truncated && cut.spans == 5 && cut.edges.len() <= 1
+}
+
+test "D28 R6: IDs of any length, IDs that begin alike and spans that came twice are joined as by hand" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let traces = ["", "a", "12345678", "12345678a", "12345678b", "12345678\0", "1234567", "0123456789abcdef0123456789abcdef"]
+    let ids = ["", "1", "12345678", "123456789", "12345678\0", "x"]
+    let names = ["", "web", "api", "pay"]
+    let spans: Vec<MadeSpan> = []
+    for _ in 0..150 { spans.push(MadeSpan { trace: traces[r.below(8)].clone(), span: ids[r.below(6)].clone(), parent: ids[r.below(6)].clone(), service: names[r.below(4)].clone(), peer: names[r.below(4)].clone(), error: r.below(2) == 0 }) }
+    assert matches_ref(map_of(spans), ref_edge_counts(spans, .None))
+    assert matches_ref(map_of(spans, .Some("pay")), ref_edge_counts(spans, .Some("pay")))
+}
+
+test "D28 P2: a map says that it is cut only when a span, a name or an edge did not fit" {
+    let spans: Vec<MadeSpan> = [MadeSpan { trace: "t$i", span: "s", parent: "", service: "web$i", peer: "db$i" } for i in 0u64..200]
+    let whole = map_of(spans, .None, 200)
+    assert !whole.truncated && whole.spans == 200 && whole.edges.len() == 200 && whole.services == 400
+    assert map_of(spans, .None, 199).truncated && map_of(spans, .None, 200, 199).truncated
+    let bytes: u64 = 0
+    for s in spans { bytes += s.trace.len() + s.span.len() + s.service.len() + s.peer.len() }
+    assert !map_of(spans, .None, 200, 200, bytes).truncated
+    let cut = map_of(spans, .None, 200, 200, bytes - 1)
+    assert cut.truncated && cut.spans == 199 && cut.edges.len() == 199
 }
