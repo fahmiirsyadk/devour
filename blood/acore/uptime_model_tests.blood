@@ -20,11 +20,12 @@ pub struct Size {
     crashes: u8 = 1,
     lost_answers: u8 = 1,
     pauses: u8 = 1,
+    disk_fails: u8 = 0,
 }
 
 /// A planted mistake, for the non-vacuity checks (AGENTS.md R7).
 @derive(Copy, std.Eq, std.Show)
-pub enum Mistake { None, ForgetsOpen, ForgetsNotices, SettlesTooEarly, SendsBeforeStoring, SendsWhilePaused, SettlesNever, CountsAgain, ForgetsHeld, MissesResume }
+pub enum Mistake { None, ForgetsOpen, ForgetsNotices, SettlesTooEarly, SendsBeforeStoring, SendsWhilePaused, SettlesNever, CountsAgain, ForgetsHeld, MissesResume, MarksSavedOnFail }
 
 /// An incident as an independent reader of the observations sees it.
 @derive(std.Eq, std.Hash)
@@ -66,10 +67,11 @@ pub struct World {
     crashes: u8,
     lost_answers: u8,
     pauses: u8,
+    disk_fails: u8,
 }
 
 @derive(Copy, std.Eq, std.Show)
-pub enum Act { SeeUp, SeeFailed, Store, Send, Arrive, LoseAnswer, Settle, Pause, Resume, Crash }
+pub enum Act { SeeUp, SeeFailed, Store, StoreFail, Send, Arrive, LoseAnswer, Settle, Pause, Resume, Crash }
 
 pub struct UptimeModel { size: Size, bug: Mistake, config: acore.CheckConfig }
 
@@ -147,13 +149,13 @@ impl verify.Model<World, Act> for UptimeModel {
         let disk = Disk { last: .None, open: .None, closed: [], hour: .None, notices: [], truth: truth.clone() }
         out.push(World {
             book: m.book(disk, .None), disk, truth, dirty: false, flight: .None, got: [], paused: .None, resumed: false, sent_while_paused: false,
-            seen: 0, crashes: 0, lost_answers: 0, pauses: 0,
+            seen: 0, crashes: 0, lost_answers: 0, pauses: 0, disk_fails: 0,
         })
     }
 
     fn actions(m: Self, w: World, mut out: Vec<Act>) {
         if w.seen < m.size.seen { out.push(.SeeUp); out.push(.SeeFailed) }
-        if w.dirty { out.push(.Store) }
+        if w.dirty { out.push(.Store); if w.disk_fails < m.size.disk_fails { out.push(.StoreFail) } }
         if w.flight is .Some(f) {
             if f.arrived { out.push(.Settle); if w.lost_answers < m.size.lost_answers { out.push(.LoseAnswer) } } else { out.push(.Arrive); if m.bug == .SettlesTooEarly { out.push(.Settle) } }
         } else if !w.dirty || m.bug == .SendsBeforeStoring {
@@ -170,6 +172,7 @@ impl verify.Model<World, Act> for UptimeModel {
             .SeeUp => see(m, mut w, true)
             .SeeFailed => see(m, mut w, false)
             .Store => store(mut w)
+            .StoreFail => { w.disk_fails += 1; if m.bug == .MarksSavedOnFail { w.book.saved() } }
             .Send => {
                 let n = w.book.next_for("", w.now(m))?
                 if w.paused.is_some() { w.sent_while_paused = true }
@@ -235,7 +238,10 @@ priv fn rule(mut broken: Vec<verify.FailureId>, name: str, holds: bool) {
 
 /// The sizes that are walked. Each has more of something than the first.
 priv fn sizes() -> Vec<Size> {
-    [Size {}, Size { seen: 5, pauses: 0 }, Size { seen: 3, crashes: 2 }, Size { seen: 3, pauses: 2 }, Size { fails: 2, recovers: 2, seen: 5, lost_answers: 0 }]
+    [
+        Size {}, Size { seen: 5, pauses: 0 }, Size { seen: 3, crashes: 2 }, Size { seen: 3, pauses: 2 },
+        Size { fails: 2, recovers: 2, seen: 5, lost_answers: 0 }, Size { seen: 3, disk_fails: 2 },
+    ]
 }
 
 test "non-vacuity: each rule catches a planted mistake" {
@@ -248,6 +254,8 @@ test "non-vacuity: each rule catches a planted mistake" {
         let way = way_to_it(model(Size { seen: 3 }, bug)?)
         std.test.assert_msg(way.starts_with("$want:"), "$bug: $way, not $want")
     }
+    let fail_way = way_to_it(model(Size { seen: 3, disk_fails: 1 }, .MarksSavedOnFail)?)
+    std.test.assert_msg(fail_way.starts_with("counted_once:"), "MarksSavedOnFail: $fail_way, not counted_once")
 }
 
 test "I1-I4 U4 U7 N1 N8 E5: every order of events, with the real book" {

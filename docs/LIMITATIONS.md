@@ -23,8 +23,8 @@ from what its tests can show. Work that is not done yet is not a limitation; it 
   take memory above P1 (20 MiB), and checking a very large body occupies its worker thread while in flight.
 - **Columns cost more.** `serve` keeps columns (S14) for every log, which take more CPU, memory and disk (see
   [BENCHMARKS.md](BENCHMARKS.md)). They cannot be turned off.
-- **Some queries read the logs.** A query the columns cannot answer, such as `facets`, `sample`, `running_stats`, a group
-  by time to the month, by several attributes with many values, or by a resource attribute, reads the logs themselves: about
+- **Some queries read the logs.** A query the columns cannot answer, such as unfiltered `facets`, a group
+  by time to the month, or by several attributes with many values, reads the logs themselves: about
   half a second for 500,000 logs. So does every query about days before yesterday. `devour count` has the same limit for the
   newest quarter of a second and for days before yesterday.
 - **Columns fall behind above about 300,000 logs a second.** Counts stay exact, but are slower until the columns catch up.
@@ -45,8 +45,7 @@ from what its tests can show. Work that is not done yet is not a limitation; it 
 
 ## In progress
 
-- **Logs.** Retention by disk space, alerts on a query and live tail of a query come next. The to-do list is in
-  [COMPARISON.md](COMPARISON.md).
+- **Logs.** Alerts on a LogsQL query come next. The to-do list is in [COMPARISON.md](COMPARISON.md).
 
 ## Not planned
 
@@ -55,6 +54,6 @@ from what its tests can show. Work that is not done yet is not a limitation; it 
 
 ## What the tests can show
 
-- Exhaustive model checking (`acore/uptime_model_tests.blood`) covers one check, one destination, at most 5 observations and
-  a non-failing disk. Larger cases and disk failures use randomized runs.
+- Exhaustive model checking (`acore/uptime_model_tests.blood`) covers one check, one destination, at most 5 observations,
+  crashes, lost answers, pauses and failing disk writes (E3). Larger cases use randomized runs.
 - Thread schedules are tested with random pauses, not exhaustive lock interleavings (R8).

@@ -24,34 +24,78 @@ pub fn add_to_segment(m: [u8], mut to: acore.SegmentMaker) -> u64 fails { Invali
     to.rows() - before
 }
 
+priv struct ResAttr { name: Vec<u8>, bytes: Vec<u8>, whole: Option<i64> }
+
 priv fn add_groups(m: [u8], mut to: acore.SegmentMaker) fails { Why } {
     let at: u64 = 0
     while next_part(m, mut at, m.len)? is .Some(group) {
         if group.number != 1 || group.wire != LENGTH { continue }
         let from = group_origin(m, group)?
         let origin = acore.origin_value(from.service, from.environment, from.version)
-        name_others(m, group, from, mut to)?
+        let res: Vec<ResAttr> = []
+        collect_group(m, group, from, mut res, mut to)?
         let inner = group.from
         while next_part(m, mut inner, group.to)? is .Some(scope) {
             if scope.number != 2 || scope.wire != LENGTH { continue }
             let record = scope.from
-            while next_part(m, mut record, scope.to)? is .Some(r) { if r.number == 2 && r.wire == LENGTH { add_record(m, r, origin, mut to)? } }
+            while next_part(m, mut record, scope.to)? is .Some(r) { if r.number == 2 && r.wire == LENGTH { add_record(m, r, origin, res, mut to)? } }
         }
     }
 }
 
-priv fn name_others(m: [u8], group: Part, origin: Origin, mut to: acore.SegmentMaker) fails { Why } {
+priv fn collect_group(m: [u8], group: Part, origin: Origin, mut res: Vec<ResAttr>, mut to: acore.SegmentMaker) fails { Why } {
     let at = group.from
     while next_part(m, mut at, group.to)? is .Some(p) {
         if p.wire != LENGTH { continue }
         let inner = p.from
         while next_part(m, mut inner, p.to)? is .Some(x) {
             if x.wire != LENGTH || x.number != 1 { continue }
-            if p.number == 1 { name_pair(m, x, b"", origin, mut to, MAX_DEPTH)?; continue }
+            if p.number == 1 { collect_resource_pair(m, x, origin, mut res, mut to)?; continue }
             let scope = x.from
             if p.number == 2 { while next_part(m, mut scope, x.to)? is .Some(y) { if y.number == 3 && y.wire == LENGTH { name_pair(m, y, b"scope.attributes", origin, mut to, MAX_DEPTH)? } } }
         }
     }
+}
+
+priv fn is_reserved_attr(key: str) -> bool {
+    key == "_msg" || key == "_time" || key == "_stream" || key == "_stream_id" ||
+    key == "trace_id" || key == "span_id" || key == "event_name" ||
+    key == "severity" || key == "severity_number" || key == "severity_text" ||
+    key.starts_with("scope.")
+}
+
+priv fn put_res_attr(mut res: Vec<ResAttr>, move attr: ResAttr) {
+    for i in 0..res.len() {
+        if res[i].name.view_of().eq(attr.name) { res[i] = move attr; return }
+    }
+    res.push(move attr)
+}
+
+priv fn collect_resource_pair(m: [u8], pair: Part, origin: Origin, mut res: Vec<ResAttr>, mut to: acore.SegmentMaker) fails { Why } {
+    let (from, end, value) = short_pair(m, pair) ?? long_pair(m, pair)?
+    let name = m[from..end]
+    let x = last_part(m, value)?
+    if x is .Some(p) && p.number == 6 { name_inner(m, p, name, origin, mut to, MAX_DEPTH)?; return }
+    let key = std.text.from_utf8_lossy(name)
+    if key == "service.name" { return }
+    if (key == "service" || key == "environment" || key == "version") && x is .Some(p) && p.number == 1 {
+        let want = if key == "service" { origin.service } else if key == "environment" { origin.environment } else { origin.version }
+        if std.bytes.of_str(want).view_of().eq(m[p.from..p.to]) { return }
+    }
+    if key == "service" || key == "environment" || key == "version" || is_reserved_attr(key) { to.other(name); return }
+    if x is .Some(p) {
+        if p.number == 1 { put_res_attr(mut res, ResAttr { name: std.slice.to_vec(name), bytes: std.slice.to_vec(m[p.from..p.to]), whole: .None }); return }
+        if p.number == 2 { put_res_attr(mut res, ResAttr { name: std.slice.to_vec(name), bytes: std.bytes.of_str(if p.value == 0 { "false" } else { "true" }), whole: .None }); return }
+        if p.number == 3 { put_res_attr(mut res, ResAttr { name: std.slice.to_vec(name), bytes: [], whole: .Some(whole_of(p.value)) }); return }
+        if p.number == 4 {
+            let text = any_value(m, value)?.text
+            if acore.real_text(std.f64.from_bits(p.value)) == text {
+                put_res_attr(mut res, ResAttr { name: std.slice.to_vec(name), bytes: std.bytes.of_str(text), whole: .None })
+                return
+            }
+        }
+    }
+    to.other(name)
 }
 
 priv fn name_pair(m: [u8], pair: Part, prefix: [u8], origin: Origin, mut to: acore.SegmentMaker, depth: u32) fails { Why } {
@@ -76,7 +120,7 @@ priv fn name_inner(m: [u8], list: Part, prefix: [u8], origin: Origin, mut to: ac
     while next_part(m, mut at, list.to)? is .Some(pair) { if pair.number == 1 && pair.wire == LENGTH { name_pair(m, pair, prefix, origin, mut to, deeper(depth)?)? } }
 }
 
-priv fn add_record(m: [u8], record: Part, origin: [u8], mut to: acore.SegmentMaker) fails { Why } {
+priv fn add_record(m: [u8], record: Part, origin: [u8], res: Vec<ResAttr>, mut to: acore.SegmentMaker) fails { Why } {
     let (severity, time, seen): (u64, u64, u64) = (0, 0, 0)
     let (text, name): (Option<Part>, Option<Part>) = (.None, .None)
     let at = record.from
@@ -97,6 +141,10 @@ priv fn add_record(m: [u8], record: Part, origin: [u8], mut to: acore.SegmentMak
     to.grade(severity, m[a..b])
     at = record.from
     while next_part(m, mut at, record.to)? is .Some(p) { if p.number == 6 && p.wire == LENGTH { add_attribute(m, p, mut to)? } }
+    for attr in res {
+        if attr.whole is .Some(n) { to.whole_if_missing(attr.name, n) }
+        else { to.attribute_if_missing(attr.name, attr.bytes) }
+    }
     if text is .Some(p) {
         if last_part(m, p)? is .Some(x) && x.number == 1 { to.text(m[x.from..x.to]) } else {
             if last_part(m, p)? is .Some(x) && (x.number == 6 || x.number == 4) { name_inner(m, x, b"", Origin {}, mut to, MAX_DEPTH)?; to.other(b"_msg") }

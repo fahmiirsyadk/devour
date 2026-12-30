@@ -224,6 +224,16 @@ priv fn SegmentMaker.numbers_kept(m: SegmentMaker) -> u64 {
     n
 }
 
+pub fn SegmentMaker.attribute_if_missing(mut m: SegmentMaker, name: [u8], value: [u8]) {
+    for i in 0..m.columns.len() { if m.columns[i].name.view_of().eq(name) { if m.columns[i].row == m.rows { return }; break } }
+    m.attribute(name, value)
+}
+
+pub fn SegmentMaker.whole_if_missing(mut m: SegmentMaker, name: [u8], value: i64) {
+    for i in 0..m.columns.len() { if m.columns[i].name.view_of().eq(name) { if m.columns[i].row == m.rows { return }; break } }
+    m.whole(name, value)
+}
+
 pub fn SegmentMaker.whole(mut m: SegmentMaker, name: [u8], value: i64) {
     let row = m.rows - 1
     if m.guess < m.columns.len() && m.columns[m.guess].making == .Wholes && m.columns[m.guess].row < m.rows && value < 1_000_000_000_000_000_000 && value > -1_000_000_000_000_000_000 && m.columns[m.guess].name.view_of().eq(name) {

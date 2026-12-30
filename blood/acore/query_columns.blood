@@ -354,6 +354,7 @@ fn Segment.pick(s: Segment, f: QueryFilter, loose: bool, mut x: QueryScratch) ->
             if name.view_of().eq(b"event_name") { return .Unknown }
             let source: Option<Source> = if name.view_of().eq(b"service.name") { s.source("service", true) } else {
                 for n in s.others { if n == name { return .Unknown } }
+                if s.has(name) { return .Unknown }
                 if s.more_others { .None } else { .Some(.Nothing) }
             }
             let is: Test = if like.is_empty() { .Same(same.clone()) } else { .Like(like[0].clone()) }
