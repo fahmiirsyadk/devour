@@ -57,6 +57,7 @@ priv enum Form {
     Journald,
     Datadog,
     Splunk,
+    Zipkin,
     Sentry,
 }
 
@@ -407,6 +408,12 @@ priv fn accept_head(rx: [u8], head: http.RequestHead, config: ServerConfig, keep
         if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
         return Accepted { signal: .Logs, encoding: .Json, gzip: gzip_or_plain(rx, head)?, keep, form: .Splunk }
     }
+    if path.eq(b"/api/v2/spans") || path.eq(b"/insert/zipkin/api/v2/spans") {
+        if !(head.method is .Post) { fail Refused { status: 405, message: "use POST" } }
+        if !authorized(rx, head, config.key) { fail Refused { status: 401, message: WRONG_KEY } }
+        if !head.chunked && head.content_length > config.max_body { fail too_large(config) }
+        return Accepted { signal: .Traces, encoding: .Json, gzip: gzip_or_plain(rx, head)?, keep, form: .Zipkin }
+    }
     let form: Form = if path.eq(b"/api/v1/write") { .RemoteWrite } else if path.eq(b"/loki/api/v1/push") { .Loki } else { .Otlp }
     if form != Form.Otlp { return accept_push(rx, head, config, form, keep)? }
     let signal: acore.Signal = if path.eq(b"/v1/traces") {
@@ -505,6 +512,7 @@ priv fn finish(mut peer: Peer, config: ServerConfig, request: Accepted, stopping
         .Err(r) => .Some(r),
     }
     if refused is .None && (request.form is .RemoteWrite | .Loki) { return no_content(mut peer, config, request.keep && !stopping, now, false) }
+    if refused is .None && request.form is .Zipkin { return accepted_empty(mut peer, config, request.keep && !stopping, now) }
     answer(mut peer, config, request.encoding, move refused, false, request.keep && !stopping, now)
 }
 
@@ -555,6 +563,7 @@ priv fn store(request: Accepted, move body: std.bytes.Bytes, config: ServerConfi
     if request.form != Form.Otlp {
         let pushed = match (request.form, request.snappy) {
             (.RemoteWrite, _) => from_remote_write(content, config.max_body)?,
+            (.Zipkin, _) => from_zipkin(content, config.max_body)?,
             (_, true) => from_loki(content, config.max_body)?,
             (_, false) => from_loki_json(content, config.max_body)?,
         }
@@ -648,6 +657,14 @@ priv fn status_body(encoding: acore.Encoding, message: Option<str>) -> std.bytes
 }
 
 /// The answer to a push that was stored.
+priv fn accepted_empty(mut peer: Peer, config: ServerConfig, keep: bool, now: http.Now) {
+    let w = http.begin_response(mut peer.conn.tx, 202, now.date)
+    if !keep { let _ = http.push_header(mut peer.conn.tx, w, "connection", "close") }
+    let _ = http.push_header(mut peer.conn.tx, w, "content-length", "0")
+    http.finish_headers(mut peer.conn.tx, move w)
+    answered(mut peer, config, keep, now)
+}
+
 priv fn no_content(mut peer: Peer, config: ServerConfig, keep: bool, now: http.Now, asked_first: bool) {
     let w = http.begin_response(mut peer.conn.tx, 204, now.date)
     put_origin(mut peer, config, w)

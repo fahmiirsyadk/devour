@@ -1,0 +1,52 @@
+namespace aingest
+
+test "H38 over HTTP: Zipkin v2 trace ingest, gzip, auth, remoteEndpoint, and error tags" {
+    let open = test_config(65_536)?
+    let closed = ServerConfig.new(std.sys.SocketAddr.localhost(0), .Some(KeyHash.of(b"secret")), 65_536, 4, 100)?
+    let payload = std.bytes.of_str("[{\"traceId\":\"4bf92f3577b34da6\",\"id\":\"00f067aa0ba902b7\",\"name\":\"GET /pay\",\"kind\":\"SERVER\",\"timestamp\":1798500000000000,\"duration\":45000,\"localEndpoint\":{\"serviceName\":\"api\"},\"tags\":{\"http.method\":\"GET\"}},{\"traceId\":\"4bf92f3577b34da6\",\"id\":\"05e3ac9a4f6e3b90\",\"parentId\":\"00f067aa0ba902b7\",\"name\":\"SELECT\",\"kind\":\"CLIENT\",\"timestamp\":1798500000005000,\"duration\":12000,\"localEndpoint\":{\"serviceName\":\"api\"},\"remoteEndpoint\":{\"serviceName\":\"postgres\",\"ipv4\":\"10.0.0.9\"},\"tags\":{\"error\":\"timeout\"},\"annotations\":[{\"timestamp\":1798500000010000,\"value\":\"retry\"}]}]")[..].to_vec()
+    let taken = std.sync.Mutex.new(Taken {})
+    let batches = provide { Fake(taken), At42 } {
+        let configs = [open, closed]
+        for (keyed, path, headers, body, want, stored) in [
+            (false, "/api/v2/spans", "", payload.clone(), "202", true),
+            (false, "/insert/zipkin/api/v2/spans", "content-encoding: gzip\r\n", std.compress.gzip.compress(payload.clone()), "202", true),
+            (true, "/api/v2/spans", "", payload.clone(), "401", false),
+            (true, "/api/v2/spans", "authorization: Bearer secret\r\n", payload.clone(), "202", true),
+            (false, "/api/v2/spans", "", std.bytes.of_str("not json")[..].to_vec(), "400", false),
+        ] {
+            let config = configs[if keyed { 1 } else { 0 }]
+            let (peer, before) = (open_peer(config, 0), taken.with { mut t => t.batches.len() })
+            feed(mut peer, config, std.bytes.of_str("POST $path HTTP/1.1\r\nhost: x\r\n${headers}content-length: ${body.len()}\r\n\r\n"), 1)
+            if peer.conn.tx.is_empty() { feed(mut peer, config, body, 1) }
+            let resp = sent_text(peer)
+            if !resp.contains("HTTP/1.1 $want ") { std.test.fail_msg("$path $headers: got $resp, want $want") }
+            assert "$path ${taken.with { mut t => t.batches.len() } - before}" == "$path ${if stored { 1u64 } else { 0u64 }}"
+        }
+        taken.with { mut t => t.batches.clone() }
+    }
+    let _ = std.sync.Mutex.into_inner(move taken)
+    let spans = read_spans(.Protobuf, batches[0].body, Filter {})?
+    assert spans.len() == 2
+    assert spans[0].trace_id == "00000000000000004bf92f3577b34da6"
+    assert spans[0].service == "api" && spans[0].kind == 2 && spans[0].took_ns() == 45_000_000 && spans[0].status == 0
+    assert spans[1].parent_id == "00f067aa0ba902b7" && spans[1].kind == 3 && spans[1].status == 2 && spans[1].status_message == "timeout"
+    assert spans[1].events.len() == 1 && spans[1].events[0].name == "retry"
+    let has_peer = false
+    for a in spans[1].attributes { if a.key == "peer.service" && a.value.text == "postgres" { has_peer = true } }
+    assert has_peer
+}
+
+test "H38 R9: arbitrary bytes to Zipkin v2 never crash and produce valid OTLP" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let ran: u64 = 0
+    for _ in 0u64..80 {
+        let len = r.below(96)
+        let bytes: Vec<u8> = []
+        for _ in 0..len { bytes.push(r.below(256).to_u8()) }
+        if (try from_zipkin(bytes, 65_536)) is .Ok(Pushed { body, records, .. }) && records > 0 {
+            check(.Traces, .Protobuf, body.view_of())?
+        }
+        ran += 1
+    }
+    assert ran == 80
+}

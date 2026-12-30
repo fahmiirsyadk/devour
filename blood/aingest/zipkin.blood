@@ -1,0 +1,172 @@
+/// Zipkin v2 JSON trace ingest transcoded to OTLP Protobuf (SPEC H38).
+namespace aingest
+
+priv fn zipkin_hex_bytes(text: str, want_bytes: u64) -> Option<Vec<u8>> {
+    let b = std.bytes.of_str(text)
+    let len = b.len()
+    if len == 0 || len > want_bytes * 2 || len % 2 != 0 { return .None }
+    let out: Vec<u8> = Vec.filled<u8>(want_bytes, 0u8)
+    let pad = want_bytes - len / 2
+    for i in 0..len / 2 {
+        let hi = hex_nibble(b[i * 2])?
+        let lo = hex_nibble(b[i * 2 + 1])?
+        out[pad + i] = (hi << 4) | lo
+    }
+    .Some(out)
+}
+
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) }
+    else { .None }
+}
+
+priv fn zipkin_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => { let n: Option<u64> = try std.num.parse_u64(value.text); n }
+        .Str { value } => { let n: Option<u64> = try std.num.parse_u64(value); n }
+        _ => .None
+    }
+}
+
+priv fn zipkin_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        .Number { value } => .Some(value.text.clone())
+        .Bool { value } => .Some(if value { "true" } else { "false" })
+        _ => .None
+    }
+}
+
+priv fn zipkin_kind(name: str) -> u64 {
+    match std.text.ascii_upper_str(name) {
+        "SERVER" => 2
+        "CLIENT" => 3
+        "PRODUCER" => 4
+        "CONSUMER" => 5
+        _ => 1
+    }
+}
+
+priv fn zipkin_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    if (try obj.get(key)) is .Ok(v) { .Some(v) } else { .None }
+}
+
+priv fn zipkin_put_attr(mut out: std.bytes.Bytes, field_no: u32, key: str, value: str) {
+    if key == "" { return }
+    let kv = std.bytes.Bytes.new()
+    put_bytes(mut kv, 1, std.bytes.of_str(key))
+    let av = std.bytes.Bytes.new()
+    put_bytes(mut av, 1, std.bytes.of_str(value))
+    put_bytes(mut kv, 2, av)
+    put_bytes(mut out, field_no, kv)
+}
+
+priv struct ZipkinGroup { service: str, spans: std.bytes.Bytes }
+
+pub fn from_zipkin(m: [u8], limit: u64) -> Pushed fails { Refused } {
+    if m.len == 0 { return Pushed { body: std.bytes.Bytes.new(), records: 0, left_out: .None } }
+    let root = try { std.json.decode_value_bytes(m, 32)? } catch { _ => fail Refused { status: 400, message: "not valid Zipkin JSON" } }
+    let .List { items } = root else { fail Refused { status: 400, message: "Zipkin payload must be a JSON array of spans" } }
+    let groups: Vec<ZipkinGroup> = []
+    let records: u64 = 0
+    for item_i in 0..items.len() {
+        let item = items[item_i]
+        if !(item is .Object { .. }) { continue }
+        let trace_text = if zipkin_field(item, "traceId") is .Some(v) { zipkin_str(v) ?? "" } else { "" }
+        let span_text = if zipkin_field(item, "id") is .Some(v) { zipkin_str(v) ?? "" } else { "" }
+        let .Some(trace_id) = zipkin_hex_bytes(trace_text, 16) else { continue }
+        let .Some(span_id) = zipkin_hex_bytes(span_text, 8) else { continue }
+        let parent_id: Option<Vec<u8>> = if zipkin_field(item, "parentId") is .Some(v) {
+            if zipkin_str(v) is .Some(pt) { zipkin_hex_bytes(pt, 8) } else { .None }
+        } else { .None }
+        let name = if zipkin_field(item, "name") is .Some(v) { zipkin_str(v) ?? "" } else { "" }
+        let kind: u64 = if zipkin_field(item, "kind") is .Some(v) { zipkin_kind(zipkin_str(v) ?? "") } else { 1 }
+        let start_us: u64 = if zipkin_field(item, "timestamp") is .Some(v) { zipkin_u64(v) ?? 0 } else { 0 }
+        let dur_us: u64 = if zipkin_field(item, "duration") is .Some(v) { zipkin_u64(v) ?? 0 } else { 0 }
+        let start_ns = start_us.saturating_mul(1_000)
+        let end_ns = start_us.saturating_add(dur_us).saturating_mul(1_000)
+
+        let service = "unknown_service"
+        if zipkin_field(item, "localEndpoint") is .Some(ep) && ep is .Object { .. } {
+            if zipkin_field(ep, "serviceName") is .Some(sv) {
+                let s = zipkin_str(sv) ?? ""
+                if s != "" { service = s }
+            }
+        }
+
+        let span = std.bytes.Bytes.new()
+        put_bytes(mut span, 1, trace_id)
+        put_bytes(mut span, 2, span_id)
+        if parent_id is .Some(pid) { put_bytes(mut span, 4, pid) }
+        put_bytes(mut span, 5, std.bytes.of_str(name))
+        put_number(mut span, 6, kind)
+        put_fixed(mut span, 7, start_ns)
+        put_fixed(mut span, 8, end_ns)
+
+        let (failed, err_msg, has_peer, has_addr): (bool, str, bool, bool) = (false, "", false, false)
+        if zipkin_field(item, "tags") is .Some(tags) && tags is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let val = zipkin_str(values[i]) ?? ""
+                if k == "peer.service" { has_peer = true }
+                if k == "server.address" { has_addr = true }
+                if k == "error" { failed = true; if err_msg == "" { err_msg = val.clone() } }
+                if k == "otel.status_code" && std.text.ascii_upper_str(val) == "ERROR" { failed = true }
+                zipkin_put_attr(mut span, 9, k, val)
+            }
+        }
+        if zipkin_field(item, "remoteEndpoint") is .Some(rep) && rep is .Object { .. } {
+            if !has_peer && zipkin_field(rep, "serviceName") is .Some(rv) {
+                let rs = zipkin_str(rv) ?? ""
+                if rs != "" { zipkin_put_attr(mut span, 9, "peer.service", rs) }
+            }
+            if !has_addr {
+                let addr = if zipkin_field(rep, "ipv4") is .Some(v) { zipkin_str(v) ?? "" } else { "" }
+                if addr == "" && zipkin_field(rep, "ipv6") is .Some(v) { addr = zipkin_str(v) ?? "" }
+                if addr != "" { zipkin_put_attr(mut span, 9, "server.address", addr) }
+            }
+        }
+        if zipkin_field(item, "annotations") is .Some(anns) && anns is .List { items: ann_items } {
+            for ai in 0..ann_items.len() {
+                let a = ann_items[ai]
+                if !(a is .Object { .. }) { continue }
+                let ev = std.bytes.Bytes.new()
+                let at_us: u64 = if zipkin_field(a, "timestamp") is .Some(v) { zipkin_u64(v) ?? 0 } else { 0 }
+                let ev_name = if zipkin_field(a, "value") is .Some(v) { zipkin_str(v) ?? "" } else { "" }
+                put_fixed(mut ev, 1, at_us.saturating_mul(1_000))
+                put_bytes(mut ev, 2, std.bytes.of_str(ev_name))
+                put_bytes(mut span, 11, ev)
+            }
+        }
+        if failed {
+            let st = std.bytes.Bytes.new()
+            if err_msg != "" { put_bytes(mut st, 2, std.bytes.of_str(err_msg)) }
+            put_number(mut st, 3, 2)
+            put_bytes(mut span, 15, st)
+        }
+
+        let g_idx: Option<u64> = .None
+        for i in 0..groups.len() { if groups[i].service == service { g_idx = .Some(i); break } }
+        let idx = if g_idx is .Some(i) { i } else {
+            groups.push(ZipkinGroup { service: service.clone(), spans: std.bytes.Bytes.new() })
+            groups.len() - 1
+        }
+        put_bytes(mut groups[idx].spans, 2, span)
+        records += 1
+        if groups[idx].spans.len() > limit { fail Refused { status: 413, message: "Zipkin trace body exceeds max_body" } }
+    }
+
+    let out = std.bytes.Bytes.new()
+    for g in groups {
+        let res = std.bytes.Bytes.new()
+        zipkin_put_attr(mut res, 1, "service.name", g.service)
+        let rs = std.bytes.Bytes.new()
+        put_bytes(mut rs, 1, res)
+        put_bytes(mut rs, 2, g.spans)
+        put_bytes(mut out, 1, rs)
+        if out.len() > limit { fail Refused { status: 413, message: "Zipkin trace body exceeds max_body" } }
+    }
+    Pushed { body: move out, records, left_out: .None }
+}

@@ -507,6 +507,12 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   `/insert/splunk/services/collector/event`, taking one or more JSON event objects (`time`, `host`, `source`,
   `sourcetype`, `index`, `event`, `fields`), with `gzip` or plain, H5 auth (`Authorization: Splunk <key>` or
   `Authorization: Bearer <key>`), and H32 overrides. Answers `200 {"text":"Success","code":0}`.
+- **H38** Zipkin v2 traces at `POST /api/v2/spans` and `POST /insert/zipkin/api/v2/spans`, taking a JSON array of
+  Zipkin v2 span objects (`traceId`, `id`, `parentId`, `name`, `kind`, `timestamp`, `duration`, `localEndpoint`,
+  `remoteEndpoint`, `tags`, `annotations`), with `gzip` or plain, H5 auth, H4 body limit, G1 masking, and H20 trace
+  sampling. 64-bit `traceId` values are left-padded with zeros to 128 bits, microsecond times are converted to
+  nanoseconds, `tags.error` marks status error, and `remoteEndpoint` maps to `peer.service`/`server.address`.
+  Answers `202 Accepted`.
   - What shippers ask first is answered as by Elasticsearch 8.9: `GET /insert/elasticsearch`, `_license`, and `{}` for
     `_ilm/policy`, `_index_template`, `_ingest`, `_nodes`, `_rollup` and `logstash`.
 - **H34** `--syslog` (C21) listens for syslog on UDP and TCP, and `--syslog-unix <path>` listens on a local Unix-domain
