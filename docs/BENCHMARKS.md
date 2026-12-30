@@ -15,7 +15,7 @@ averages of two runs in turns, and of seven for Devour, five of them just before
 | Peak memory, without file cache | 10 MiB | 1,956 MiB | 534 MiB | 1,224 MiB | 1,323 MiB |
 | CPU for each span | 4.5 µs | 76 µs | 52 µs | 61 µs | 245 µs |
 | Disk for each span | 49 bytes | 139–223 bytes | 61 bytes | 170–213 bytes | 360 bytes |
-| Size of the program (0.2.0) | 8.8 MB | 115 MB | 25 MB | 523 MB | 114 MB |
+| Size of the program (0.2.1) | 8.8 MB | 115 MB | 25 MB | 523 MB | 114 MB |
 
 How to read it:
 
@@ -71,13 +71,13 @@ Before, an entry was made of each span and then left out, and the notes were rea
 
 ### The service map
 
-`devour map` of 0.2.1 beside 0.2.0, on 31 December 2026 with other programs running, so the times vary by a third. The answers are the
-same, except that a map that is cut now says so:
+The released programs of 0.2.0 and 0.2.1 for Linux x86-64 in turns, on 31 December 2026: medians of five, with other programs
+running, so the times vary by a third. Except for the new names, the maps are the same.
 
-| Stored | Time | Before | Peak memory | Before |
+| Stored | 0.2.0 | 0.2.1 | Peak memory of 0.2.0 | Of 0.2.1 |
 |---|---|---|---|---|
-| 13 minutes of the demo shop: small requests in JSON | 0.9 s | 2.9 to 4.3 s | 17 MiB | 21 MiB |
-| 199,680 spans in 390 requests in Protobuf | 0.55 s | 1.7 s | 33 MiB | 73 MiB |
+| 13 minutes of the demo shop: small requests in JSON | 4.3 s | 1.2 s | 19 MiB | 13 MiB |
+| 199,680 spans in 390 requests in Protobuf | 2.9 s | 0.86 s | 50 MiB | 27 MiB |
 
 Before, each batch took two searches of its own, and each span became an entry with all its text and attributes.
 
@@ -276,11 +276,11 @@ The released programs on the machines of GitHub, while logs pour in as fast as t
 | Peak memory | 21 MiB | 12 MiB |
 | Peak memory, with an alert | 31 MiB | 15 MiB |
 
-| Size of the release | 0.1.2 | 0.1.3 | 0.2.0 |
-|---|---|---|---|
-| Linux x86-64 | 7,216,640 bytes | 7,391,456 bytes (+2.4%) | 8,817,536 bytes (+19.3%) |
-| Linux arm64 | 6,206,896 bytes | 6,322,960 bytes (+1.9%) | 7,528,872 bytes (+19.1%) |
-| macOS arm64 | 6,579,071 bytes | 6,647,327 bytes (+1.0%) | 7,903,823 bytes (+18.9%) |
+| Size of the release | 0.1.2 | 0.1.3 | 0.2.0 | 0.2.1 |
+|---|---|---|---|---|
+| Linux x86-64 | 7,216,640 bytes | 7,391,456 bytes (+2.4%) | 8,817,536 bytes (+19.3%) | 8,815,680 bytes |
+| Linux arm64 | 6,206,896 bytes | 6,322,960 bytes (+1.9%) | 7,528,872 bytes (+19.1%) | 7,527,208 bytes |
+| macOS arm64 | 6,579,071 bytes | 6,647,327 bytes (+1.0%) | 7,903,823 bytes (+18.9%) | 7,903,855 bytes |
 
 ## Size of the program
 

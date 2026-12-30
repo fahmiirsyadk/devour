@@ -5,7 +5,7 @@ written.
 
 ## Shipped in v0.2.1
 
-- **A quicker service map (`D28`, `S10`):** about a quarter of the time and at most half the memory; `db.system.name` and `service.peer.name`; a map that is cut says so.
+- **A quicker service map (`D28`, `S10`):** less than a third of the time, and less memory; `db.system.name` and `service.peer.name`; a map that is cut says so.
 
 ## Shipped in v0.2.0
 
