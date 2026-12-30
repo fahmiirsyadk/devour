@@ -12,7 +12,7 @@ OPTIONS:
   --api-key-hash <hex>   require Authorization: Bearer <key> (SHA-256 hex from `devour key`)
   --cors-origin <origin> allow one exact http(s):// origin for custom frontends (requires --api-key-hash)
 
-Endpoints: GET /api/{services,service,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,status,state,events}
+Endpoints: GET /api/{services,service,map,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,status,state,events}
 
 It can be used while `devour serve` runs. It listens on 127.0.0.1 only and has no login:
 whoever can use this computer can read everything. From another computer, use SSH or a
@@ -210,6 +210,7 @@ priv fn web_document(what: str, query: str, data_dir: str, trace_cache: TraceCac
             if o.filter.service.is_none() { fail BadOption { message: "service is needed" } }
             .Some(detail_document(o)?.0)
         }
+        "map" => .Some(map_document(web_options(query, .Services, data_dir, true)?)?)
         "deploys" => .Some(deploys_document(web_options(query, .Services, data_dir, true)?)?)
         "errors" => .Some(web_errors(query, data_dir)?)
         "lens" => .Some(lens_document(web_options(query, .Services, data_dir, false)?)?)

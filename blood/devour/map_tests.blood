@@ -1,0 +1,41 @@
+namespace devour
+
+test "D28 R9: devour map builds cross-service and external dependency edges from stored traces" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-map")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let now = wall_now()
+        let t_start = now.ms * 1_000_000
+        let body = "{\"resourceSpans\":["
+        body.push("{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"web\"}}]},\"scopeSpans\":[{\"spans\":[")
+        body.push("{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"0000000000000001\",\"name\":\"GET /pay\",\"kind\":2,\"startTimeUnixNano\":\"$t_start\",\"endTimeUnixNano\":\"${t_start + 40_000_000}\"}")
+        body.push("]}]},")
+        body.push("{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}}]},\"scopeSpans\":[{\"spans\":[")
+        body.push("{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"0000000000000002\",\"parentSpanId\":\"0000000000000001\",\"name\":\"charge\",\"kind\":2,\"startTimeUnixNano\":\"$t_start\",\"endTimeUnixNano\":\"${t_start + 25_000_000}\",\"status\":{\"code\":2}},")
+        body.push("{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"0000000000000003\",\"parentSpanId\":\"0000000000000002\",\"name\":\"SELECT\",\"kind\":3,\"startTimeUnixNano\":\"$t_start\",\"endTimeUnixNano\":\"${t_start + 5_000_000}\",\"attributes\":[{\"key\":\"db.system\",\"value\":{\"stringValue\":\"postgres\"}}]}")
+        body.push("]}]}")
+        body.push("]}")
+        let store = astore.SqliteStore.open(dir)?
+        defer astore.SqliteStore.close(move store)
+        let batches: Vec<acore.Batch> = [acore.Batch { received_at: now, signal: .Traces, encoding: .Json, body: std.bytes.of_str(body) }]
+        store.write(mut batches)?
+
+        let full = find_service_map(ReadOptions { data_dir: dir.clone() })?
+        assert full.map.edges.len() == 2 && !full.map.truncated
+        let has_web_api = false
+        let has_api_pg = false
+        for e in full.map.edges {
+            if e.from == "web" && e.to == "api" && !e.external && e.calls == 1 && e.errors == 1 { has_web_api = true }
+            if e.from == "api" && e.to == "postgres" && e.external && e.calls == 1 && e.errors == 0 { has_api_pg = true }
+        }
+        assert has_web_api && has_api_pg
+
+        let only_web = find_service_map(ReadOptions { data_dir: dir.clone(), filter: aingest.Filter { service: .Some("web") } })?
+        assert only_web.map.edges.len() == 1 && only_web.map.edges[0].from == "web" && only_web.map.edges[0].to == "api"
+
+        let doc = std.text.from_utf8_lossy(map_document(ReadOptions { data_dir: dir })?)
+        assert doc.contains("\"from\":\"web\",\"to\":\"api\",\"external\":false,\"calls\":1,\"errors\":1")
+        assert doc.contains("\"from\":\"api\",\"to\":\"postgres\",\"external\":true,\"calls\":1,\"errors\":0")
+    }
+}

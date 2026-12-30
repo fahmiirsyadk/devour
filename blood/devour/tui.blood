@@ -145,6 +145,9 @@ pub struct Tui {
     pub profile_span: Option<str> = .None,
     /// How the services did in the last 15 minutes.
     pub services: Option<Services> = .None,
+    /// Service dependency map overlay in the services view (T29).
+    pub show_map: bool = false,
+    pub service_map: Option<acore.ServiceMap> = .None,
     /// Only this service, in the lists.
     pub service: Option<str> = .None,
     /// Only this environment, in all views but uptime (T17).
@@ -278,6 +281,7 @@ pub fn Tui.on_key(mut t: Tui, code: u32, ctrl: bool) -> Act {
     if is_key(code, '?') { t.help = true; return .Nothing }
     if t.wide_key(code) is .Some(act) { return act }
     if code == terminal.KEY_ESCAPE || code == terminal.KEY_BACKSPACE || code == terminal.KEY_LEFT {
+        if t.show_map { t.show_map = false; return .Nothing }
         if !t.pages.is_empty() { let _ = try t.pages.pop(); return .Nothing }
         if code == terminal.KEY_ESCAPE && t.view == .Profiles && (t.profile_span.is_some() || t.profile_trace.is_some()) { t.profile_span = .None; t.profile_trace = .None; return .Reload }
         if code == terminal.KEY_ESCAPE && t.view == .Logs && t.query != "" { t.query = ""; return .Reload }
@@ -292,6 +296,7 @@ pub fn Tui.on_key(mut t: Tui, code: u32, ctrl: bool) -> Act {
     let view: Option<View> = if is_key(code, '1') { .Some(.Logs) } else if is_key(code, '2') { .Some(.Spans) } else if is_key(code, '3') { .Some(.Metrics) } else if is_key(code, '4') { .Some(.Uptime) } else if is_key(code, '5') { .Some(.Services) } else if is_key(code, '6') { .Some(.Errors) } else if is_key(code, '7') { .Some(.Profiles) } else { .None }
     if view is .Some(v) {
         t.pages.clear()
+        t.show_map = false
         if v == t.view { return .Nothing }
         t.view = v
         t.rows = []
@@ -321,6 +326,7 @@ pub fn Tui.on_key(mut t: Tui, code: u32, ctrl: bool) -> Act {
         if is_key(code, 'l') { t.turn_libraries(); return .Nothing }
         return if is_key(code, 'f') { t.only_this() } else { .Nothing }
     }
+    if t.view == .Services && is_key(code, 'd') { t.show_map = !t.show_map; return if t.show_map { .Reload } else { .Nothing } }
     if t.view == .Uptime || t.view == .Services { return .Nothing }
     if is_key(code, 'a') && t.view == .Metrics { t.added_up = !t.added_up; return .Reload }
     if is_key(code, 'o') && t.view == .Profiles { t.profile_sort = if t.profile_sort is .SelfFirst { .TotalFirst } else { .SelfFirst }; return .Reload }
@@ -474,6 +480,7 @@ pub fn Tui.paint(mut t: Tui, mut g: terminal.Grid) {
     }
     t.paint_head(mut g)
     if t.help { paint_help(mut g) }
+    else if t.show_map { t.paint_map(mut g) }
     else if t.pages.len() > 0 { t.paint_top_page(mut g) }
     else if t.layout().wide { t.paint_panels(mut g) }
     else if t.view == .Metrics { t.paint_metrics(mut g) }
@@ -533,6 +540,7 @@ priv fn Tui.paint_foot(t: Tui, mut g: terminal.Grid) {
     if t.problem != "" { put(mut g, 1, y, g.cols - 1, "cannot read: ${t.problem}", style(.Bad, false)); return }
     let marks = if t.group_here() is .Some((_, of)) { if of.done { "u: open again   " } else { "r: resolve   i: ignore   " } } else { "" }
     let keys = if t.help { "any key: back" }
+        else if t.show_map { "d / Esc: back   q: quit" }
         else if t.pages.len() > 0 {
             if marks != "" { "${marks}n p: next, previous   Enter: whole trace   Esc: back   q: quit" } else
             if t.pages.len() == 1 && t.pages[0].row is .Some(r) && r.trace_id != "" { "n p: next, previous   Enter: whole trace   f: only this   Esc: back   q: quit" }
@@ -541,7 +549,7 @@ priv fn Tui.paint_foot(t: Tui, mut g: terminal.Grid) {
             else if t.pages[t.pages.len() - 1].trace.is_some() { "Enter: open   p: CPU profile   Esc: back   q: quit" }
             else { "Esc: back   q: quit" }
         } else if t.view == .Uptime { "?: keys   q: quit" }
-        else if t.view == .Services { "Enter: in detail   ${if t.can_filter() { "f: filter   " } else { "" }}m: compare by   ?: keys   q: quit" }
+        else if t.view == .Services { "Enter: in detail   d: map   ${if t.can_filter() { "f: filter   " } else { "" }}m: compare by   ?: keys   q: quit" }
         else if t.view == .Metrics { "Enter: chart   a: ${if t.added_up { "every series" } else { "add up" }}   ${if t.can_filter() { "f: filter   " } else { "" }}/: search   ?: keys   q: quit" }
         else if t.view == .Profiles { "o: sort by ${if t.profile_sort is .SelfFirst { "total" } else { "self" }}   /: search   ${if t.profile_span.is_some() || t.profile_trace.is_some() { "Esc: all profiles   " } else { "" }}?: keys   q: quit" }
         else if t.layout().wide { "↑↓: choose   Enter: open   ${marks}f: filter   /: search   ?: all keys   q: quit" }
@@ -888,6 +896,36 @@ pub fn took_text(ns: u64) -> str {
     else { "${us / 1_000_000}.${us / 100_000 % 10}${us / 10_000 % 10} s" }
 }
 
+priv fn Tui.paint_map(t: Tui, mut g: terminal.Grid) {
+    let y: u64 = 2
+    let cols = g.cols
+    let rows = g.rows
+    if rows < 6 || cols < 30 { return }
+    let .Some(m) = t.service_map else {
+        put(mut g, 2, y, cols - 2, "Loading service map...", style(.Soft, false))
+        return
+    }
+    let selected: Option<str> = if t.services is .Some(s) && t.cursor < s.rows.len() { .Some(s.rows[t.cursor].total.service.clone()) } else { .None }
+    let title = if selected is .Some(svc) { "Service map for $svc (${m.edges.len()} total edges, ${m.spans} spans)" } else { "Service map (${m.services} nodes, ${m.edges.len()} edges, ${m.spans} spans)" }
+    put(mut g, 2, y, cols - 2, title, style(.Bold, false))
+    y += 2
+    put(mut g, 2, y, cols - 2, "${map_pad_right("CALLER", 20)}  ${map_pad_right("CALLEE", 22)}  ${map_pad_left("CALLS", 8)}  ${map_pad_left("ERR%", 6)}  ${map_pad_left("P95", 7)}", style(.Soft, false))
+    y += 1
+    let shown: u64 = 0
+    for e in m.edges {
+        if selected is .Some(svc) && e.from != svc && e.to != svc { continue }
+        if y + 2 >= rows { break }
+        let to_label = if e.external { "${e.to} (ext)" } else { e.to.clone() }
+        let line = "${map_pad_right(plain(e.from), 20)}  ${map_pad_right(plain(to_label), 22)}  ${map_pad_left("${e.calls}", 8)}  ${map_pad_left(err_pct_text(e.errors, e.calls), 6)}  ${map_pad_left("${e.p95_ms} ms", 7)}"
+        put(mut g, 2, y, cols - 2, line, style(if e.errors > 0 { .Bad } else { .Usual }, false))
+        y += 1
+        shown += 1
+    }
+    if shown == 0 {
+        put(mut g, 2, y, cols - 2, "No cross-service dependencies in this time window.", style(.Soft, false))
+    }
+}
+
 priv fn paint_help(mut g: terminal.Grid) {
     let y: u64 = 2
     let from = TUI_HELP.find("KEYS:") ?? 0
@@ -1096,7 +1134,19 @@ priv fn load_list(mut t: Tui, data_dir: str) -> str needs { std.sys.Fs, std.sys.
         t.next_environment(all)
     }
     o.filter.environment = t.environment.clone()
-    if t.view == .Services { o.since = t.since_range(); let s = find_services_with_times(o)?; t.stopped = s.stopped; t.more = false; t.show_services(s); load_detail(mut t, o)?; return "" }
+    if t.view == .Services {
+        o.since = t.since_range()
+        let s = find_services_with_times(o)?
+        t.stopped = s.stopped
+        t.more = false
+        t.show_services(s)
+        if t.show_map {
+            let mo = ReadOptions { data_dir: o.data_dir.clone(), since: o.since, until_at: o.until_at, until: o.until, filter: aingest.Filter { environment: o.filter.environment.clone() } }
+            t.service_map = .Some(find_service_map(mo)?.map)
+        }
+        load_detail(mut t, o)?
+        return ""
+    }
     if t.search != "" { o.filter.contains = .Some(t.search.clone()); o.filter.search_attributes = true }
     if t.layout().wide { load_beside(mut t, o)? }
     o.filter.service = t.service.clone()

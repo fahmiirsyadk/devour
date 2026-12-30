@@ -69,7 +69,7 @@ Checked on 29 December 2026. Devour's column comes from [SPEC.md](../SPEC.md), [
 | Trace search by tag and duration | Yes | n/a | Yes |
 | Trace search by structure (child spans, errors) | Yes (`--child`, `--child-error`) | n/a | ? |
 | Critical path of a trace | Yes | n/a | ? |
-| Service dependency or service map | No (roadmap, "later") | n/a | Yes (one hop; deep dependency graph) |
+| Service dependency or service map | Yes (`devour map`, `/api/map`, TUI `d`, D28/T29) | n/a | Yes (one hop; deep dependency graph) |
 | Service-level metrics from traces (RED) | Yes (`devour services`) | n/a | Yes (SPM, off by default) |
 | Error groups with stack traces | Yes (K1, K7, K8) | n/a | No |
 | SLOs and error budgets | Yes (`devour slo`) | n/a | No |

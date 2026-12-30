@@ -1,0 +1,153 @@
+/// Service dependency graph from stored spans (SPEC D28).
+namespace acore
+
+pub const MAX_MAP_SPANS: u64 = 200_000
+pub const MAX_MAP_EDGES: u64 = 512
+
+pub struct MapSpan {
+    pub trace_id: str,
+    pub span_id: str,
+    pub parent_id: str,
+    pub service: str,
+    /// OTLP SpanKind: 3 is CLIENT.
+    pub kind: u64,
+    pub error: bool,
+    pub took_ns: u64,
+    /// External peer target (peer.service, db.system, or server.address) for CLIENT spans.
+    pub peer: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct MapEdge {
+    pub from: str,
+    pub to: str,
+    pub external: bool,
+    pub calls: u64,
+    pub errors: u64,
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+}
+
+pub struct ServiceMap {
+    pub edges: Vec<MapEdge>,
+    pub services: u64,
+    pub spans: u64,
+    pub truncated: bool,
+}
+
+priv struct EdgeAccum {
+    from: str,
+    to: str,
+    external: bool,
+    calls: u64,
+    errors: u64,
+    took: Vec<u64>,
+}
+
+pub struct ServiceMapBuilder {
+    priv spans: Vec<MapSpan>,
+    priv max_spans: u64,
+    priv max_edges: u64,
+    priv truncated: bool,
+}
+
+pub fn ServiceMapBuilder.new(max_spans: u64 = MAX_MAP_SPANS, max_edges: u64 = MAX_MAP_EDGES) -> ServiceMapBuilder {
+    ServiceMapBuilder { spans: [], max_spans, max_edges, truncated: false }
+}
+
+pub fn ServiceMapBuilder.add(mut b: ServiceMapBuilder, s: MapSpan) {
+    if b.spans.len() >= b.max_spans { b.truncated = true; return }
+    b.spans.push(s.clone())
+}
+
+pub fn ServiceMapBuilder.is_full(b: ServiceMapBuilder) -> bool { b.spans.len() >= b.max_spans }
+
+priv fn span_order(a: MapSpan, b: MapSpan) -> std.Ordering {
+    let t = std.bytes.cmp(std.bytes.of_str(a.trace_id), std.bytes.of_str(b.trace_id))
+    if !(t is .Equal) { return t }
+    std.bytes.cmp(std.bytes.of_str(a.span_id), std.bytes.of_str(b.span_id))
+}
+
+priv fn find_span(spans: Vec<MapSpan>, start: u64, end: u64, wanted: str) -> Option<u64> {
+    let (lo, hi) = (start, end)
+    let wb = std.bytes.of_str(wanted)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match std.bytes.cmp(std.bytes.of_str(spans[mid].span_id), wb) {
+            .Equal => return .Some(mid)
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+priv fn add_edge(mut acc: Vec<EdgeAccum>, max_edges: u64, mut truncated: bool, from: str, to: str, external: bool, error: bool, took_ns: u64) {
+    let found: Option<u64> = .None
+    for i in 0..acc.len() {
+        if acc[i].from == from && acc[i].to == to && acc[i].external == external { found = .Some(i); break }
+    }
+    let idx = if found is .Some(i) { i } else {
+        if acc.len() >= max_edges { truncated = true; return }
+        acc.push(EdgeAccum { from: from.clone(), to: to.clone(), external, calls: 0, errors: 0, took: Vec.filled<u64>(BUCKETS, 0u64) })
+        acc.len() - 1
+    }
+    acc[idx].calls += 1
+    if error { acc[idx].errors += 1 }
+    acc[idx].took[bucket_of(took_ns)] += 1
+}
+
+priv fn edge_order(a: MapEdge, b: MapEdge) -> std.Ordering {
+    if a.calls != b.calls { return if a.calls > b.calls { .Less } else { .Greater } }
+    let f = std.bytes.cmp(std.bytes.of_str(a.from), std.bytes.of_str(b.from))
+    if !(f is .Equal) { return f }
+    let t = std.bytes.cmp(std.bytes.of_str(a.to), std.bytes.of_str(b.to))
+    if !(t is .Equal) { return t }
+    if a.external == b.external { .Equal } else if !a.external { .Less } else { .Greater }
+}
+
+pub fn ServiceMapBuilder.finish(mut b: ServiceMapBuilder, only_service: Option<str> = .None) -> ServiceMap {
+    let total_spans = b.spans.len()
+    b.spans.sort_by { x, y => span_order(x, y) }
+    let acc: Vec<EdgeAccum> = []
+    let truncated = b.truncated
+    let start: u64 = 0
+    while start < b.spans.len() {
+        let trace = b.spans[start].trace_id.clone()
+        let end = start + 1
+        while end < b.spans.len() && b.spans[end].trace_id == trace { end += 1 }
+        if trace != "" {
+            let has_remote_child: Vec<bool> = Vec.filled<bool>(end - start, false)
+            for i in start..end {
+                let child = b.spans[i]
+                if child.parent_id == "" || child.service == "" { continue }
+                if find_span(b.spans, start, end, child.parent_id) is .Some(p) {
+                    let parent = b.spans[p]
+                    if parent.service != "" && parent.service != child.service {
+                        has_remote_child[p - start] = true
+                        add_edge(mut acc, b.max_edges, mut truncated, parent.service, child.service, false, child.error, child.took_ns)
+                    }
+                }
+            }
+            for i in start..end {
+                let s = b.spans[i]
+                if s.kind == 3 && !has_remote_child[i - start] && s.service != "" && s.peer != "" && s.peer != s.service {
+                    add_edge(mut acc, b.max_edges, mut truncated, s.service, s.peer, true, s.error, s.took_ns)
+                }
+            }
+        }
+        start = end
+    }
+    let edges: Vec<MapEdge> = []
+    let nodes: Vec<str> = []
+    for e in acc {
+        if only_service is .Some(svc) && e.from != svc && e.to != svc { continue }
+        if !nodes.contains(e.from) { nodes.push(e.from.clone()) }
+        if !nodes.contains(e.to) { nodes.push(e.to.clone()) }
+        let p50_ms = (took_at_most(e.took, 0.5) ?? 0) / 1_000_000
+        let p95_ms = (took_at_most(e.took, 0.95) ?? 0) / 1_000_000
+        edges.push(MapEdge { from: e.from.clone(), to: e.to.clone(), external: e.external, calls: e.calls, errors: e.errors, p50_ms, p95_ms })
+    }
+    edges.sort_by { x, y => edge_order(x, y) }
+    ServiceMap { edges, services: nodes.len(), spans: total_spans, truncated }
+}

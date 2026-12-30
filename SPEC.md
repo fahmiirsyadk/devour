@@ -682,6 +682,16 @@ share the rest, the latter at most half of it.
     beginning of the first one, and `every_ms` the length.
   - A log is in the step in which it was *received* (D11), so the steps of a group add up to its count.
   - At most 240 steps. More are refused, and the message names the shortest duration that fits.
+- **D28** `devour map` (also `GET /api/map`) builds the service dependency graph (`caller -> callee`) from stored spans
+  received in the time window (default last 15 minutes; `--since`, `--until`, `--service`, `--env`, `--data-dir`, `--json`).
+  - Within each trace, every span whose `parent_id` matches a span from another service records a call
+    `parent.service -> child.service` with its duration and error status (`status == 2`).
+  - A `CLIENT` span (`kind == 3`) that has no child span from another service and carries `peer.service`, `db.system`, or
+    `server.address` records an external edge `span.service -> target` (`external: true`).
+  - Each edge aggregates `calls`, `errors`, `p50_ms`, and `p95_ms` (upper bounds via `took_at_most`). At most 200,000 spans
+    and 512 edges are tracked in memory; if exceeded, `truncated` is `true`.
+  - Edges are ordered by `calls` descending, then `from` and `to` ascending. With `--service <name>`, only edges where
+    `from == name` or `to == name` are returned.
 
 ### Queries (`devour query`)
 
@@ -863,6 +873,9 @@ For people and agents who have only the program, without its website.
   within the TUI search timeout (T4), shows up to 500 matching rows (newest at the bottom for timestamped log
   rows), and refreshes live as new logs arrive (T3). An invalid or too-large query shows its error on screen
   without crashing. `Esc` clears the query, and the active query is shown in the filter summary.
+- **T29** In the services view, `d` toggles a service dependency map overlay (D28) showing upstream callers and
+  downstream callees (`calls`, `err%`, `p95`) for the selected service (or all edges if none is selected). `Esc`
+  or `d` closes it.
 
 ### HTTP JSON API (`devour web`)
 
@@ -883,8 +896,8 @@ For processing data elsewhere, or for your own frontend.
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`,
   and `Cache-Control: no-store`.
 - **B4** The API is `GET
-  /api/{services,service,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,status,state,events}`.
-  - `logs`, `spans`, `service`, `deploys`, `errors`, `count`, `profiles` and `uptime` equal `--json` (D1 to D6, D14 to D16, D24, D26, K1).
+  /api/{services,service,map,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,status,state,events}`.
+  - `logs`, `spans`, `service`, `map`, `deploys`, `errors`, `count`, `profiles` and `uptime` equal `--json` (D1 to D6, D14 to D16, D24, D26, D28, K1).
   - Telemetry and errors accept `env` (D14), `/api/service` requires `service`, and `/api/errors` accepts
     `all=yes|no`, or `id`, alone or with `since`, for one group (K8). A wrong, unknown or repeated parameter gets 400 with a reason; only `where` may repeat (D25).
   - `limit` is 1 to 1,000 (default 200), and a list is at most 4 MiB. A search stops after 3 seconds between two

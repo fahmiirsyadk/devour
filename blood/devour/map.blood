@@ -1,0 +1,157 @@
+/// `devour map` and `GET /api/map`: service dependency graph from stored spans (SPEC D28).
+namespace devour
+
+pub const MAP_HELP: str = "Show which services call which, with call counts, error rates and latency.
+
+USAGE: devour map [options]
+
+OPTIONS:
+  --since, --until <..>  what was received from then on (default 15m), or before: 15m, 2h or
+                         7d ago, or a time in UTC such as 2026-12-24T07:00
+  --service <name>       only edges involving this service
+  --env <name>           only this environment; an empty name is data without one
+  --data-dir <directory> default devour-data
+  --json                 one JSON document instead of text
+
+Edges are built from parent-child spans across services, plus CLIENT spans with peer.service,
+db.system or server.address. It can be used while `devour serve` runs.
+"
+
+priv const MAP_DEFAULT_MS: u64 = 900_000
+
+pub struct MapResult {
+    pub map: acore.ServiceMap,
+    pub since: acore.Millis,
+    pub until: acore.Millis,
+    pub stopped: bool = false,
+    pub damaged: u64 = 0,
+}
+
+priv fn peer_of(attrs: Vec<aingest.Attribute>) -> str {
+    let (db, host): (str, str) = ("", "")
+    for a in attrs {
+        if a.key == "peer.service" && a.value.text != "" { return a.value.text.clone() }
+        if a.key == "db.system" && db == "" && a.value.text != "" { db = a.value.text.clone() }
+        if a.key == "server.address" && host == "" && a.value.text != "" { host = a.value.text.clone() }
+    }
+    if db != "" { db } else { host }
+}
+
+pub fn find_service_map(o: ReadOptions) -> MapResult needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let until = o.until_at ?? wall_now()
+    let since = o.since ?? acore.Millis { ms: until.ms.saturating_sub(MAP_DEFAULT_MS) }
+    if since.ms > until.ms { since = until }
+    let builder = acore.ServiceMapBuilder.new()
+    let (stopped, damaged): (bool, u64) = (false, 0)
+    if !stored_or_none(o.data_dir)?.is_empty() {
+        let bounds = ReadOptions { data_dir: o.data_dir.clone(), day: o.day, since: .Some(since), until_at: .Some(until), until: o.until }
+        let days = days_of(bounds)?
+        let filter = aingest.Filter { environment: o.filter.environment.clone() }
+        let want = acore.Want { environment: o.filter.environment.clone() }
+        let unpacker = acore.Unpacker.new()
+        for day in days {
+            match (try read_map_day(o.data_dir, day, bounds, filter, want, mut unpacker, mut builder, mut stopped, mut damaged)) {
+                .Ok(_) => ()
+                .Err(e) => if !disappeared(o.data_dir, day) { fail e }
+            }
+            if stopped || builder.is_full() { break }
+        }
+    }
+    let map = builder.finish(o.filter.service)
+    MapResult { map, since, until, stopped, damaged }
+}
+
+priv fn read_map_day(data_dir: str, day: acore.Day, bounds: ReadOptions, filter: aingest.Filter, want: acore.Want, mut unpacker: acore.Unpacker, mut builder: acore.ServiceMapBuilder, mut stopped: bool, mut damaged: u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(data_dir, day)?
+    defer reader.close()
+    let before = start_of(mut reader, bounds)?
+    while reader.previous_with(.Traces, before, .None, want)? is .Some(batch) {
+        if is_too_old(batch, bounds) { break }
+        if builder.is_full() { break }
+        if bounds.until is .Some(t) && std.sys.Clock.now() >= t { stopped = true; break }
+        before = batch.id
+        let spans = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { damaged += 1; continue } }
+        for s in spans {
+            let peer = if s.kind == 3 { peer_of(s.attributes) } else { "" }
+            builder.add(acore.MapSpan {
+                trace_id: s.trace_id.clone(),
+                span_id: s.span_id.clone(),
+                parent_id: s.parent_id.clone(),
+                service: s.service.clone(),
+                kind: s.kind,
+                error: s.status == 2,
+                took_ns: s.took_ns(),
+                peer,
+            })
+            if builder.is_full() { break }
+        }
+    }
+}
+
+pub fn map_document(o: ReadOptions) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let r = find_service_map(o)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"since_ms\":${r.since.ms},\"until_ms\":${r.until.ms},\"services\":${r.map.services},\"spans\":${r.map.spans},\"truncated\":${r.map.truncated},\"stopped_early\":${r.stopped},\"unreadable_batches\":${r.damaged},\"edges\":[")
+    for i in 0..r.map.edges.len() {
+        let e = r.map.edges[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"from\":")
+        std.json.push_str(mut out, e.from)
+        out.push_str(",\"to\":")
+        std.json.push_str(mut out, e.to)
+        out.push_str(",\"external\":${e.external},\"calls\":${e.calls},\"errors\":${e.errors},\"p50_ms\":${e.p50_ms},\"p95_ms\":${e.p95_ms}}")
+    }
+    out.push_str("]}")
+    out
+}
+
+priv fn err_pct_text(errors: u64, calls: u64) -> str {
+    if calls == 0 || errors == 0 { return "0.0%" }
+    let tenths = (errors * 1_000 + calls / 2) / calls
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+priv fn map_pad_right(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn map_pad_left(text: str, width: u64) -> str {
+    let out = ""
+    while out.len() + text.len() < width { out.push(" ") }
+    out.push(text)
+    out
+}
+
+pub fn map_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for a in args { if a == "--help" { say(MAP_HELP.trim_end()); return 0 } }
+    let o = try { parse_read(args, .Services, wall_now())? } catch {
+        e => { std.sys.Stdio.eprintln("devour map: ${e.message}\nRun `devour map --help`."); return 2 }
+    }
+    if json {
+        let doc = try { map_document(o)? } catch { e => { std.sys.Stdio.eprintln("devour map: ${e.message()}"); return 1 } }
+        let _ = try std.sys.Stdio.write_out(doc)
+        say("")
+        return 0
+    }
+    let r = try { find_service_map(o)? } catch { e => { std.sys.Stdio.eprintln("devour map: ${e.message()}"); return 1 } }
+    if r.map.edges.is_empty() {
+        say("No service dependencies in this time window (${r.map.spans} spans).")
+        return 0
+    }
+    let (w_from, w_to): (u64, u64) = (6, 6)
+    for e in r.map.edges {
+        let to_label = if e.external { "${e.to} (ext)" } else { e.to.clone() }
+        if e.from.len() > w_from { w_from = e.from.len() }
+        if to_label.len() > w_to { w_to = to_label.len() }
+    }
+    say("Service map (${r.map.services} nodes, ${r.map.edges.len()} edges, ${r.map.spans} spans${if r.map.truncated { ", truncated" } else { "" }}${if r.stopped { ", stopped early" } else { "" }}):")
+    say("")
+    say("${map_pad_right("CALLER", w_from)}  ${map_pad_right("CALLEE", w_to)}  ${map_pad_left("CALLS", 8)}  ${map_pad_left("ERR%", 6)}  ${map_pad_left("P50", 7)}  ${map_pad_left("P95", 7)}")
+    for e in r.map.edges {
+        let to_label = if e.external { "${e.to} (ext)" } else { e.to.clone() }
+        say("${map_pad_right(plain(e.from), w_from)}  ${map_pad_right(plain(to_label), w_to)}  ${map_pad_left("${e.calls}", 8)}  ${map_pad_left(err_pct_text(e.errors, e.calls), 6)}  ${map_pad_left("${e.p50_ms} ms", 7)}  ${map_pad_left("${e.p95_ms} ms", 7)}")
+    }
+    0
+}

@@ -270,3 +270,23 @@ test "T28 T3 T5: LogsQL query in TUI filters live logs, handles stats, errors, a
         assert s[33].contains("cannot read:")
     }
 }
+
+test "T29: pressing d in services view toggles service dependency map overlay" {
+    let t = devour.Tui.new(100, 24)
+    t.view = .Services
+    t.intro = false
+    assert !t.show_map
+    assert t.on_key('d', false) is .Reload
+    assert t.show_map
+    t.service_map = .Some(acore.ServiceMap {
+        edges: [acore.MapEdge { from: "web", to: "api", external: false, calls: 42, errors: 2, p50_ms: 10, p95_ms: 55 }],
+        services: 2,
+        spans: 84,
+        truncated: false,
+    })
+    let s = screen(mut t, 100, 24)
+    let joined = std.text.join(s, "\n")
+    assert joined.contains("web") && joined.contains("api") && joined.contains("42") && joined.contains("55 ms")
+    assert t.on_key(terminal.KEY_ESCAPE, false) is .Nothing
+    assert !t.show_map
+}

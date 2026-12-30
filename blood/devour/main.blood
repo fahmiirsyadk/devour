@@ -239,6 +239,7 @@ COMMANDS:
   serve     receive OpenTelemetry data and store it (see `devour serve --help`)
   services  show how each service does (see `devour services --help`)
   service   show one service in detail (see `devour service --help`)
+  map       show which services call which (see `devour map --help`)
   deploys   show when new versions began (see `devour deploys --help`)
   logs      show stored logs (see `devour logs --help`)
   patterns  cluster similar logs into patterns (see `devour patterns --help`)
@@ -287,6 +288,7 @@ pub fn main() -> u8 {
             "serve" => serve(args.view_of()[1..]),
             "services" => services_command(args.view_of()[1..], json),
             "service" => service_command(args.view_of()[1..], json),
+            "map" => map_command(args.view_of()[1..], json),
             "deploys" => deploys_command(args.view_of()[1..], json),
             "logs" => read_command(.Logs, args.view_of()[1..], json),
             "patterns" => patterns_command(args.view_of()[1..], json),
