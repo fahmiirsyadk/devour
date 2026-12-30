@@ -51,6 +51,7 @@ priv fn with_normal(dir: str, count: u64) needs { std.sys.Fs, std.sys.Random, st
     let path = std.path.join(dir, astore.partition_file_name(acore.Day { n: (TIME_MS / 86_400_000).to_u32() }))
     let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail Failed { text: bsqlite.error_text(e) } }
     defer bsqlite.Database.close(move db)
+    try { db.seed_random()? } catch { e => fail Failed { text: bsqlite.error_text(e) } }
     let n: u64 = 1
     while count == 0 || n < count {
         try { insert_normal(mut db, n)? } catch { e => fail Failed { text: bsqlite.error_text(e) } }

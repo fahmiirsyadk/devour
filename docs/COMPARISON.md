@@ -32,7 +32,7 @@ Checked on 29 December 2026. Devour's column comes from [SPEC.md](../SPEC.md), [
 | Loki push | Yes | Yes (native) | No |
 | JSON lines | Yes | ? | No |
 | Elasticsearch bulk | Yes | No | No |
-| Syslog (RFC 3164 and 5424, CEF) | Yes (UDP and TCP; no TLS) | ? | No |
+| Syslog (RFC 3164 and 5424, CEF) | Yes (UDP, TCP and Unix stream sockets; no TLS) | ? | No |
 | Zipkin v1 and v2 | No | ? | Yes |
 | Sentry SDK (errors, logs, traces, sessions, feedback, check-ins) | Yes | No | No |
 | Browser pages (with their own key and allowed sites) | Yes | ? | ? |
@@ -49,7 +49,7 @@ Checked on 29 December 2026. Devour's column comes from [SPEC.md](../SPEC.md), [
 | Single binary, no separate database | Yes (7.4 MB) | Yes (monolithic mode) | Yes, but needs a storage backend |
 | Time-based retention | Yes (`--retention-days`, by days that hold data) | Yes (global and per stream, off by default) | ? |
 | Retention per service or per stream | No | Yes (`retention_stream`, label selectors) | ? |
-| Retention by disk space | No | ? | ? |
+| Retention by disk space | Yes (`--retention-mb`, R9) | ? | ? |
 | Delete single logs | No | ? | ? |
 | Snapshots or consistent backups | Partly (a closed day is whole in its `.db`, S18) | ? | ? |
 | Cluster, replication, high availability | No (*by design*: one machine) | Yes | Yes (with distributed backends) |
@@ -62,7 +62,7 @@ Checked on 29 December 2026. Devour's column comes from [SPEC.md](../SPEC.md), [
 | Logs query language | LogsQL, except storage details, see [LOGSQL.md](LOGSQL.md) | LogQL | n/a |
 | Metric queries | `devour metrics`, sums by attribute and points only | Yes (metric queries over logs) | n/a |
 | Live tail of logs | Yes (`devour tui`, `/api/events`) | ? | n/a |
-| Live tail of a query | No | ? | n/a |
+| Live tail of a query | Yes (`devour query --follow`, Y15; `devour tui --query`, T28) | ? | n/a |
 | Facets and field values | Yes (`facets`, `field_names`, `field_values`) | ? | n/a |
 | Context around a log (stream context) | Yes | ? | n/a |
 | Log patterns (similar lines grouped) | Yes (`devour patterns`) | ? (`pattern` parser only) | n/a |
@@ -81,7 +81,7 @@ Checked on 29 December 2026. Devour's column comes from [SPEC.md](../SPEC.md), [
 | Feature | Devour | Loki | Jaeger |
 |---|---|---|---|
 | Alerts on logs (count over a window) | Yes (W1) | Yes (ruler, Alloy) | No |
-| Alerts on a query | No | ? | No |
+| Alerts on a query | Yes (W14, LogsQL query rules) | ? | No |
 | Alerts on metrics | Yes (W2) | ? | No |
 | Alerts on errors (new groups) | Yes (W10) | No | No |
 | Alerts on requests (rate, errors, latency) | Yes (W9) | No | No |
