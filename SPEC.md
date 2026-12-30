@@ -683,7 +683,7 @@ share the rest, the latter at most half of it.
   - Counts come from columns (S14) and notes (S12) where these are enough, and else from the batches, of which only what is
     asked for is read and checked. So a batch that was damaged later is not always noticed.
 - **D27** With `--every <duration>` (`every` over HTTP and MCP) each group of D26 also has `counts`, and with `--sum` its
-  `sums`, one for each step of that length. *Not built yet.*
+  `sums`, one for each step of that length.
   - Steps begin at multiples of the duration since 1970, so a chart does not shift when it is read again. `from_ms` is the
     beginning of the first one, and `every_ms` the length.
   - A log is in the step in which it was *received* (D11), so the steps of a group add up to its count.
@@ -911,7 +911,7 @@ For processing data elsewhere, or for your own frontend.
   - Up to `--threads` requests (1 to 8, default 4) are answered at once. All threads end on `SIGINT` or
     `SIGTERM`, or if one fails.
 - **B6** `/api/state` reflects newly stored data as soon as it is on disk so clients can poll cheaply. It names the
-  `version` of Devour (*not built yet*), so that a client can tell whether it fits.
+  `version` of Devour, so that a client can tell whether it fits.
 - **B7** A folder that does not exist counts as empty.
 - **B8** `GET /api/status` returns a minimal public uptime summary (`overall`, `checks` with `name`, `state`,
   `uptime_24h`, `uptime_30d`, `active_incidents`, `updated_ms`) with no internal URLs, reasons, logs, traces,

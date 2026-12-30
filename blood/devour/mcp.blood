@@ -73,11 +73,12 @@ priv const SPAN_ARG: (str, str, str, str) = ("span_id", "--span", "string", "Onl
 priv const BY_ARG: (str, str, str, str) = ("by", "--by", "string", "A group for each value of these attributes, at most 4, such as status,method; service, environment, version and severity are those of the log itself")
 priv const QUERY_ARG: (str, str, str, str) = ("query", "--query", "string", "In LogsQL: a filter, then pipes, such as: service:shop _time:1h error | stats by (http.route) count() as n | sort by (n desc)")
 priv const TOTAL_ARG: (str, str, str, str) = ("sum", "--sum", "string", "Also add up this attribute, with its smallest, largest and average")
+priv const EVERY_ARG: (str, str, str, str) = ("every", "--every", "string", "Time step for counts and sums per group, such as 1m, 5m or 1h (at most 240 steps)")
 
 priv fn make_arg(spec: (str, str, str, str)) -> Arg { Arg { name: spec.0.clone(), option: spec.1.clone(), kind: spec.2.clone(), about: spec.3.clone() } }
 
 priv fn make_args(ids: [u8]) -> Vec<Arg> {
-    [if id == 15 { make_arg(NAME_ARG) } else if id == 16 { make_arg(GROUP_ARG) } else if id == 17 { make_arg(SUM_ARG) } else if id == 18 { make_arg(TYPE_ARG) } else if id == 19 { make_arg(SORT_ARG) } else if id == 20 { make_arg(SPAN_ARG) } else if id == 21 { make_arg(BY_ARG) } else if id == 22 { make_arg(TOTAL_ARG) } else if id == 23 { make_arg(QUERY_ARG) } else { make_arg(ARGS[id.to_u64()]) } for id in ids]
+    [if id == 15 { make_arg(NAME_ARG) } else if id == 16 { make_arg(GROUP_ARG) } else if id == 17 { make_arg(SUM_ARG) } else if id == 18 { make_arg(TYPE_ARG) } else if id == 19 { make_arg(SORT_ARG) } else if id == 20 { make_arg(SPAN_ARG) } else if id == 21 { make_arg(BY_ARG) } else if id == 22 { make_arg(TOTAL_ARG) } else if id == 23 { make_arg(QUERY_ARG) } else if id == 24 { make_arg(EVERY_ARG) } else { make_arg(ARGS[id.to_u64()]) } for id in ids]
 }
 
 priv fn make_tool(name: str, title: str, about: str, ids: [u8], required: str = "") -> Tool {
@@ -92,9 +93,10 @@ priv fn tools() -> Vec<Tool> {
         make_tool("get_error_group", "One error in detail", "One group of errors: how often it came by the hour, and last_event, the span or log of the last time, with exception.stacktrace and the other attributes. Find id with list_error_groups, and look at last_trace_id with get_trace.", [16, 4], "id"),
         make_tool("list_services", "Services", "How each service did in a stretch of time, by default the last 15 minutes: requests per second, how many failed, how long the fastest 50, 95 and 99 percent took at most, and its logs. A good place to begin.", [0, 1, 4, 5]),
         make_tool("get_service", "One service in detail", "The operations of one service, and the databases, queues and services that it calls, by default in the last 15 minutes: requests, failures, how long the fastest 50, 95 and 99 percent took at most, and the part of the time. Those that took the most time in all come first. With stopped_early it counts from since_ms on. Find names with list_services.", [0, 1, 4, 5, 6], "service"),
+        make_tool("service_map", "Service dependency map", "Shows which services call which from stored spans, by default in the last 15 minutes, with call counts, error counts, p50_ms and p95_ms.", [0, 1, 4, 5]),
         make_tool("search_logs", "Search logs", "Searches stored logs and returns the newest that match, in order of time.", [0, 1, 8, 9, 7, 3, 2, 4, 5, 6]),
         make_tool("list_log_patterns", "Log patterns", "Clusters similar logs into normalized patterns, most frequent first, by default of the last hour.", [0, 1, 9, 4, 5, 6]),
-        make_tool("count_logs", "Count logs", "Counts the logs that match, by default of the last hour, in groups by attributes, and adds up a number that they have. Use it for how many and how much, in place of reading them all.", [21, 22, 3, 0, 1, 8, 9, 7, 2, 4, 5, 6]),
+        make_tool("count_logs", "Count logs", "Counts the logs that match, by default of the last hour, in groups by attributes, and adds up a number that they have. Use it for how many and how much, in place of reading them all.", [21, 22, 24, 3, 0, 1, 8, 9, 7, 2, 4, 5, 6]),
         make_tool("query_logs", "Query logs", "Searches, transforms and counts logs with LogsQL, the language of VictoriaLogs. A log has _msg, _time, severity_text, trace_id and its attributes. What is not supported is refused with its name. With stopped_early the rows hold only from since_ms on.", [23, 2, 4, 5, 6], "query"),
         make_tool("search_traces", "Search spans", "Searches the spans of all traces and returns the newest that match, in order of time. Use get_trace for a whole trace.", [0, 1, 10, 11, 12, 2, 4, 5, 6]),
         make_tool("get_trace", "One trace", "The spans and the logs of one trace, in order of time. A parent_id names the span that started another.", [7, 2, 4, 5, 6], "trace_id"),
@@ -341,7 +343,10 @@ priv fn counted(m: Mcp, tool: Tool, options: Vec<str>) -> Vec<u8> needs { std.sy
     o.max_bytes = MAX_LIST
     let open = OpenDays.new(false)
     defer open.release()
-    try { counted_document(o, asked, mut open)?.into_vec() } catch { e => fail BadOption { message: "cannot read the stored data: ${e.message()}" } }
+    try { counted_document(o, asked, mut open)?.into_vec() } catch {
+        BadOption { message } => fail BadOption { message: in_words(tool, message) },
+        e => fail BadOption { message: "cannot read the stored data: ${e.message()}" },
+    }
 }
 
 priv fn queried(m: Mcp, tool: Tool, options: Vec<str>) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadOption } {
@@ -376,7 +381,7 @@ priv fn call(m: Mcp, tool: Tool, given: std.json.Value) -> Vec<u8> needs { std.s
     }
     if tool.name == "count_logs" { return counted(m, tool, options)? }
     if tool.name == "query_logs" { return queried(m, tool, options)? }
-    let what: What = match tool.name { "search_logs" | "list_log_patterns" => .Logs, "list_metrics" | "get_metric" => .Metrics, "list_services" | "get_service" | "list_deploys" => .Services, _ => .Spans }
+    let what: What = match tool.name { "search_logs" | "list_log_patterns" => .Logs, "list_metrics" | "get_metric" => .Metrics, "list_services" | "get_service" | "service_map" | "list_deploys" => .Services, _ => .Spans }
     let o = try { parse_read(options, what, wall_now())? } catch { e => fail BadOption { message: in_words(tool, e.message) } }
     o.data_dir = m.data_dir.clone()
     if !options.contains("--limit") { o.limit = 20 }
@@ -397,6 +402,7 @@ priv fn call(m: Mcp, tool: Tool, given: std.json.Value) -> Vec<u8> needs { std.s
             }
             "list_services" => out.push_bytes(services_document(o, false)?),
             "get_service" => out.push_bytes(detail_document(o)?.0),
+            "service_map" => out.push_bytes(map_document(o)?),
             "list_deploys" => out.push_bytes(deploys_document(o)?),
             "list_error_groups" => out.push_bytes(errors_document(m.data_dir, o.since ?? acore.Millis { ms: wall_now().ms.saturating_sub(86_400_000) }, o.filter.service, o.filter.environment, false, o.limit)?),
             "uptime_status" => out.push_bytes(uptime_document(m.data_dir, true, .None)?.0),

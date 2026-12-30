@@ -350,8 +350,10 @@ priv fn Tape.trace(mut t: Tape, mut term: Term) needs { pty.PtySys, std.os.Libc,
 }
 
 priv fn Tape.services(mut t: Tape, mut term: Term) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Failed } {
-    t.scene("Services", "Which service is in trouble, since which version, and which call it waits for.")
+    t.scene("Services", "Which service is in trouble, since which version, and its dependency map.")
     t.answered(mut term, "5", "5", "REQUESTS", 1_700)?
+    t.answered(mut term, "d", "d", "CALLER", 2_000)?
+    t.press(mut term, "d", "d", 600)
     t.choose(mut term, "j", "pay 2")?
     t.watch(mut term, 700)
     t.answered(mut term, ENTER, "Enter", "OPERATIONS", 4_200)?
@@ -405,7 +407,7 @@ priv fn Tape.commands(mut t: Tape, mut term: Term, wide: bool) needs { pty.PtySy
     t.scene("Commands", "Every view is a command too, with exit codes and JSON for scripts.")
     t.look(mut term)
     t.watch(mut term, 500)
-    let all: Vec<(str, str)> = if wide { [("devour errors", "BankTimeout"), ("devour deploys", "2.4.0"), ("devour slo --uptime uptime.json", "checkout works")] } else { [("devour deploys", "2.4.0"), ("devour slo --uptime uptime.json", "checkout")] }
+    let all: Vec<(str, str)> = if wide { [("devour errors", "BankTimeout"), ("devour map", "Service map"), ("devour deploys", "2.4.0"), ("devour slo --uptime uptime.json", "checkout works")] } else { [("devour map", "Service map"), ("devour deploys", "2.4.0"), ("devour slo --uptime uptime.json", "checkout")] }
     for (line, want) in all {
         t.typed(mut term, line)
         t.watch(mut term, 250)
@@ -467,6 +469,7 @@ priv fn Tape.agent(mut t: Tape, program: str, folder: str) needs { std.sys.Proce
         errdefer a.kill()
         let groups = a.used(mut t, mut p, "list_error_groups", "{}", "") { v => [("  ${padded(text_at(g, "service"), 6)} ${padded(text_at(g, "count"), 5)} ${if text_at(g, "kind") == "" { "" } else { "${text_at(g, "kind")}: " }}${text_at(g, "message")}", 3) for g in items_at(v, "groups")] }?
         let _ = a.used(mut t, mut p, "list_deploys", "{}", "") { v => [("  ${padded(text_at(d, "service"), 6)} ${text_at(d, "before")} to ${text_at(d, "version")}, ${text_at(d, "text")}", 0) for d in items_at(v, "deploys")] }?
+        let _ = a.used(mut t, mut p, "service_map", "{}", "") { v => [("  ${padded(text_at(e, "from"), 6)} -> ${padded(text_at(e, "to"), 14)} ${text_at(e, "calls")} calls, ${text_at(e, "errors")} err", if text_at(e, "errors") != "0" { 3 } else { 0 }) for e in items_at(v, "edges")] }?
         let id = text_at(groups, "groups.0.last_trace_id")
         let _ = a.used(mut t, mut p, "get_trace", "{\"trace_id\":${quoted(id)}}", "${id[0..8]}...") { v => found_spans(v) }?
         let _ = a.used(mut t, mut p, "list_incidents", "{}", "") { v => [("  ${if text_at(x, "check") == "null" { text_at(x, "alert") } else { text_at(x, "check") }}: ${text_at(x, "reason")}", 3) for x in items_at(v, "incidents")] }?

@@ -41,11 +41,13 @@ devour mcp            # Read-only MCP server over stdio (or --port for Streamabl
 
 - OTLP HTTP: `POST /v1/logs`, `POST /v1/traces`, `POST /v1/metrics` (Protobuf or JSON, gzip)
 - OTLP gRPC: `127.0.0.1:4317`
+- Zipkin v2 JSON traces: `POST /api/v2/spans` and `POST /insert/zipkin/api/v2/spans` (plain or gzip, `202 Accepted`)
 - Prometheus remote write 1.0: `POST /api/v1/write` (Protobuf + Snappy)
 - Loki push: `POST /loki/api/v1/push` (JSON or Protobuf + Snappy)
 - JSON lines: `POST /insert/jsonline?_msg_field=message&_time_field=time&_stream_fields=host`
 - Elasticsearch bulk: `POST /insert/elasticsearch/_bulk` (same parameters)
-- Syslog over UDP and TCP: `--syslog <host:port>`; from other machines also `--syslog-from <networks>`; `--syslog-offset 7h` for times without a zone
+- Journald export: `POST /insert/journald`, Datadog logs: `POST /api/v2/logs`, Splunk HEC: `POST /services/collector/event`
+- Syslog over UDP, TCP, and Unix socket: `--syslog <host:port>`, `--syslog-unix <path>`; from other machines also `--syslog-from <networks>`; `--syslog-offset 7h` for times without a zone
 - Sentry SDKs: DSN `http://<key>@<host>:4318/<any number>` (errors, logs, traces, metrics, sessions, feedback, and check-ins as heartbeats; gzip or Brotli)
 - Web pages: allow their site with `--browser-origin https://shop.example`; source maps go into `<data-dir>/source-maps`
 - Cron heartbeat: `POST /heartbeat/<id>` and `POST /heartbeat/<id>/fail`
@@ -68,8 +70,10 @@ devour mcp            # Read-only MCP server over stdio (or --port for Streamabl
 
 - `devour logs [--service S] [--severity L] [--contains T] [--trace ID] [--where K=V]` (`--where` also takes `!=`, `>=`, `<=`, `>`, `<`, and may repeat)
 - `devour patterns [--service S] [--since 1h]` (clusters similar logs into `<*>` templates)
-- `devour count [--by A,B] [--sum N] [--where 'status>=400']` (counts logs in groups, adds up a number)
+- `devour count [--by A,B] [--sum N] [--every 5m] [--where 'status>=400']` (counts logs in groups, adds up a number, optional time-bucketed steps up to 240)
+- `devour query '<LogsQL>' [--follow]` (LogsQL pipes and live tailing)
 - `devour spans [--service S] [--errors yes] [--slower-than-ms MS] [--trace ID] [--child T] [--child-error yes]` (`--trace --json` includes `critical_path`)
+- `devour map [--service S] [--since 15m]` (service dependency graph: caller -> callee, calls, error rate, P50/P95)
 - `devour export --day YYYY-MM-DD [--signal logs|spans|metrics|all] [--service S] [--env E]` (streams NDJSON)
 - `devour slo --uptime <uptime.json> [--json]` (availability & latency SLOs, error budget remaining, burn rate)
 - `devour metrics [--name M] [--points yes] [--sum-by route,method] [--since 6h]`
@@ -86,8 +90,8 @@ devour mcp            # Read-only MCP server over stdio (or --port for Streamabl
 
 Listens on `127.0.0.1:4319` (`--threads 1..=8`, default 4; optional `--api-key-hash` and `--cors-origin`):
 
-- `GET /api/services`, `GET /api/service?service=<name>`, `GET /api/deploys`
-- `GET /api/logs`, `GET /api/patterns`, `GET /api/count`, `GET /api/spans`, `GET /api/series`, `GET /api/errors`, `GET /api/errors?id=<id>` (one group with its stack trace)
+- `GET /api/services`, `GET /api/service?service=<name>`, `GET /api/map`, `GET /api/deploys`
+- `GET /api/logs`, `GET /api/patterns`, `GET /api/count` (supports `every=`), `GET /api/spans`, `GET /api/series`, `GET /api/errors`, `GET /api/errors?id=<id>` (one group with its stack trace)
 - `GET /api/lens`, `GET /api/story?from=<ms>&to=<ms>`
 - `GET /api/uptime`, `GET /api/status` (minimal public status summary, no internal URLs or logs)
 - `GET /api/state`, `GET /api/events?after=<day>/<id>&wait_ms=<0..=15000>` (long-poll live updates)
@@ -95,7 +99,7 @@ Listens on `127.0.0.1:4319` (`--threads 1..=8`, default 4; optional `--api-key-h
 ## MCP Server (`devour mcp`)
 
 Read-only Model Context Protocol server over stdio or Streamable HTTP (`--port <p>` -> `POST /mcp`).
-17 tools: `list_services`, `get_service`, `list_errors`, `list_error_groups`, `get_error_group` (with the stack trace), `search_logs`, `list_log_patterns`, `count_logs`, `query_logs` (LogsQL), `search_traces`, `get_trace` (with `critical_path`), `list_metrics`, `get_metric`, `get_profiles`, `list_deploys`, `uptime_status`, `list_incidents`.
+18 tools: `list_services`, `get_service`, `service_map`, `list_errors`, `list_error_groups`, `get_error_group` (with the stack trace), `search_logs`, `list_log_patterns`, `count_logs` (supports `every`), `query_logs` (LogsQL), `search_traces`, `get_trace` (with `critical_path`), `list_metrics`, `get_metric`, `get_profiles`, `list_deploys`, `uptime_status`, `list_incidents`.
 
 ## Uptime, Alerts & Quiet Hours (`uptime.json`)
 

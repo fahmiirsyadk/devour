@@ -2,7 +2,7 @@
 namespace checks
 
 priv const META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
-priv const TOOLS: [str; 17] = ["list_errors", "list_error_groups", "get_error_group", "list_services", "get_service", "search_logs", "list_log_patterns", "count_logs", "query_logs", "search_traces", "get_trace", "list_metrics", "get_metric", "get_profiles", "list_deploys", "uptime_status", "list_incidents"]
+priv const TOOLS: [str; 18] = ["list_errors", "list_error_groups", "get_error_group", "list_services", "get_service", "service_map", "search_logs", "list_log_patterns", "count_logs", "query_logs", "search_traces", "get_trace", "list_metrics", "get_metric", "get_profiles", "list_deploys", "uptime_status", "list_incidents"]
 const T1: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 priv const T2: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 priv const GOOD: str = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{$META}}"

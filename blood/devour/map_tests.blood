@@ -34,8 +34,15 @@ test "D28 R9: devour map builds cross-service and external dependency edges from
         let only_web = find_service_map(ReadOptions { data_dir: dir.clone(), filter: aingest.Filter { service: .Some("web") } })?
         assert only_web.map.edges.len() == 1 && only_web.map.edges[0].from == "web" && only_web.map.edges[0].to == "api"
 
-        let doc = std.text.from_utf8_lossy(map_document(ReadOptions { data_dir: dir })?)
+        let doc = std.text.from_utf8_lossy(map_document(ReadOptions { data_dir: dir.clone() })?)
         assert doc.contains("\"from\":\"web\",\"to\":\"api\",\"external\":false,\"calls\":1,\"errors\":1")
         assert doc.contains("\"from\":\"api\",\"to\":\"postgres\",\"external\":true,\"calls\":1,\"errors\":0")
+
+        // B6: /api/state includes version
+        let st_buf = std.bytes.Bytes.new()
+        st_buf.push_byte('{')
+        push_state_fields(mut st_buf, "1", [])
+        let st = st_buf.into_str_lossy()
+        assert st.contains("\"version\":\"$VERSION\"")
     }
 }

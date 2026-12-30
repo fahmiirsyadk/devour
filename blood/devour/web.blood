@@ -273,7 +273,7 @@ priv fn web_options(query: str, what: What, data_dir: str, allow_limit: bool) ->
 priv fn web_count(query: str, data_dir: str, mut open: OpenDays) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadOption, astore.StoreError } {
     let (rest, own): (str, Vec<str>) = ("", [])
     for part in query.split("&") {
-        if !part.starts_with("by=") && !part.starts_with("sum=") { if rest != "" { rest.push("&") }; rest.push(part); continue }
+        if !part.starts_with("by=") && !part.starts_with("sum=") && !part.starts_with("every=") { if rest != "" { rest.push("&") }; rest.push(part); continue }
         let pairs = try { http.parse_query_pairs(part)? } catch { _ => fail BadOption { message: "damaged parameters" } }
         for (key, value) in pairs { own.push("--$key"); own.push(value.clone()) }
     }
@@ -369,7 +369,7 @@ priv fn newest_state(data_dir: str, cache: TraceCache) -> (str, Vec<acore.Day>) 
 priv fn push_state_fields(mut out: std.bytes.Bytes, newest: str, days: Vec<acore.Day>) needs { std.sys.Clock } {
     out.push_str("\"newest\":\"$newest\",\"days\":[")
     for i in 0..days.len() { if i > 0 { out.push_byte(',') }; out.push_str("\"${days[i].iso()}\"") }
-    out.push_str("],\"now_ms\":${wall_now().ms}}")
+    out.push_str("],\"now_ms\":${wall_now().ms},\"version\":\"$VERSION\"}")
 }
 
 /// Changes when anything new is stored, and which days there are, newest first.

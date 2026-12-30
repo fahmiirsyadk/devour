@@ -116,6 +116,7 @@ priv struct Page {
     /// The name of a service, of which `Tui.detail` is shown (T19).
     priv service: Option<str> = .None,
     priv cursor: u64 = 0,
+    priv collapsed: Vec<str> = [],
 }
 
 /// What the caller has to do after an event.
@@ -307,10 +308,27 @@ pub fn Tui.on_key(mut t: Tui, code: u32, ctrl: bool) -> Act {
         return .Reload
     }
     if !t.pages.is_empty() {
-        let top_page = t.pages[t.pages.len() - 1].clone()
+        let last_idx = t.pages.len() - 1
+        let top_page = t.pages[last_idx].clone()
+        if code == 0x20 && top_page.trace is .Some(trace) {
+            let (vis_idx, _) = visible_trace_bars(trace.bars, top_page.collapsed)
+            if top_page.cursor < vis_idx.len() {
+                let bi = vis_idx[top_page.cursor]
+                let id = trace.bars[bi].span_id.clone()
+                if id != "" && bi + 1 < trace.bars.len() && trace.bars[bi + 1].depth > trace.bars[bi].depth {
+                    let next: Vec<str> = []
+                    let removed = false
+                    for c in top_page.collapsed { if c == id { removed = true } else { next.push(c.clone()) } }
+                    if !removed { next.push(id) }
+                    t.pages[last_idx].collapsed = move next
+                }
+            }
+            return .Nothing
+        }
         if is_key(code, 'p') && top_page.trace is .Some(trace) {
-            if top_page.cursor < trace.bars.len() {
-                let bar = trace.bars[top_page.cursor].clone()
+            let (vis_idx, _) = visible_trace_bars(trace.bars, top_page.collapsed)
+            if top_page.cursor < vis_idx.len() {
+                let bar = trace.bars[vis_idx[top_page.cursor]].clone()
                 t.profile_trace = .Some(trace.id.clone())
                 t.profile_span = if bar.span_id != "" { .Some(bar.span_id.clone()) } else { .None }
                 t.pages.clear()
@@ -398,7 +416,7 @@ fn Tui.moved(mut t: Tui, code: u32) -> bool {
 
 /// How many lines one can move over.
 priv fn page_len(p: Page, cols: u64, rows: u64) -> u64 {
-    if p.trace is .Some(t) { return t.bars.len() + t.logs.len() }
+    if p.trace is .Some(t) { let (vis_idx, _) = visible_trace_bars(t.bars, p.collapsed); return vis_idx.len() + t.logs.len() }
     if p.row is .Some(r) { return entry_text(r, entry_width(cols, rows)).lines.len() }
     0
 }
@@ -546,7 +564,7 @@ priv fn Tui.paint_foot(t: Tui, mut g: terminal.Grid) {
             if t.pages.len() == 1 && t.pages[0].row is .Some(r) && r.trace_id != "" { "n p: next, previous   Enter: whole trace   f: only this   Esc: back   q: quit" }
             else if t.pages[t.pages.len() - 1].row.is_some() { "n p: next, previous   f: only this   Esc: back   q: quit" }
             else if t.pages[t.pages.len() - 1].service.is_some() { "Enter: its spans   t: time   v: environment   Esc: back   q: quit" }
-            else if t.pages[t.pages.len() - 1].trace.is_some() { "Enter: open   p: CPU profile   Esc: back   q: quit" }
+            else if t.pages[t.pages.len() - 1].trace.is_some() { "Enter: open   Space: fold   p: CPU profile   Esc: back   q: quit" }
             else { "Esc: back   q: quit" }
         } else if t.view == .Uptime { "?: keys   q: quit" }
         else if t.view == .Services { "Enter: in detail   d: map   ${if t.can_filter() { "f: filter   " } else { "" }}m: compare by   ?: keys   q: quit" }
@@ -783,7 +801,8 @@ priv fn paint_page(p: Page, mut g: terminal.Grid) {
         let b = t.bars[top_own.index].clone()
         put(mut g, 1, 2, g.cols, "Most own time in ${b.row.text} (${b.row.service}): ${took_text(top_own.own_ns)} (${top_own.permille / 10}.${top_own.permille % 10}%).", style(.Soft, false))
     }
-    let len = t.bars.len() + t.logs.len()
+    let (vis_idx, hidden) = visible_trace_bars(t.bars, p.collapsed)
+    let len = vis_idx.len() + t.logs.len()
     if len == 0 { put(mut g, 1, 4, g.cols, "Nothing of this trace is stored any more.", style(.Soft, false)); return }
     let (begin, end) = span_of(t.bars)
     let names = std.num.min(g.cols * 45 / 100, 60)
@@ -808,15 +827,17 @@ priv fn paint_page(p: Page, mut g: terminal.Grid) {
     let top = scrolled(0, p.cursor, vis, len)
     for i in 0..std.num.min(vis, len - top) {
         let at = top + i
-        if at < t.bars.len() { paint_bar(mut g, 4 + i, t.bars[at], begin, end, at == p.cursor, prefixes[at], critical[at]) }
-        else { paint_trace_log(mut g, 4 + i, t.logs[at - t.bars.len()], begin, end, at == p.cursor) }
+        if at < vis_idx.len() {
+            let bi = vis_idx[at]
+            paint_bar(mut g, 4 + i, t.bars[bi], begin, end, at == p.cursor, prefixes[bi], critical[bi], hidden[at])
+        } else { paint_trace_log(mut g, 4 + i, t.logs[at - vis_idx.len()], begin, end, at == p.cursor) }
     }
     if g.cols >= WIDE_COLS && g.rows >= 24 {
         let sy = g.rows - 10
         put_rule(mut g, sy)
         let mid = g.cols / 2
-        let chosen_row = if p.cursor < t.bars.len() { t.bars[p.cursor].row.clone() }
-            else if p.cursor - t.bars.len() < t.logs.len() { t.logs[p.cursor - t.bars.len()].row.clone() }
+        let chosen_row = if p.cursor < vis_idx.len() { t.bars[vis_idx[p.cursor]].row.clone() }
+            else if p.cursor - vis_idx.len() < t.logs.len() { t.logs[p.cursor - vis_idx.len()].row.clone() }
             else { Row { time: "", mark: "", bad: false, service: "", text: "", trace_id: "", fields: [] } }
         put(mut g, 1, sy + 1, mid - 2, chosen_row.text, style(if chosen_row.bad { .Bad } else { .Bold }, false))
         right(mut g, mid - 2, sy + 1, "item ${p.cursor + 1} of $len", style(.Soft, false))
@@ -897,14 +918,38 @@ priv fn put_thin_bar(mut g: terminal.Grid, x: u64, y: u64, end: u64, width: u64,
     }
 }
 
-priv fn paint_bar(mut g: terminal.Grid, y: u64, b: Bar, begin: u64, end: u64, chosen: bool, prefix: str = "", critical: bool = true) {
+priv fn visible_trace_bars(bars: Vec<Bar>, collapsed: Vec<str>) -> (Vec<u64>, Vec<u64>) {
+    let (indices, hidden): (Vec<u64>, Vec<u64>) = ([], [])
+    let i: u64 = 0
+    while i < bars.len() {
+        let b = bars[i]
+        let is_folded = b.span_id != "" && collapsed.contains(b.span_id)
+        if is_folded {
+            let skip: u64 = 0
+            let k = i + 1
+            while k < bars.len() && bars[k].depth > b.depth { skip += 1; k += 1 }
+            indices.push(i)
+            hidden.push(skip)
+            i = k
+        } else {
+            indices.push(i)
+            hidden.push(0)
+            i += 1
+        }
+    }
+    (indices, hidden)
+}
+
+priv fn paint_bar(mut g: terminal.Grid, y: u64, b: Bar, begin: u64, end: u64, chosen: bool, prefix: str = "", critical: bool = true, hidden: u64 = 0) {
     let cols = g.cols
     if chosen { put_chosen(mut g, y, cols) }
     // Name, how long, and when: about half of the screen for the bars.
     let names = std.num.min(cols * 45 / 100, 60)
     let x = if prefix != "" { put_to(mut g, 1, y, std.num.min(1 + names / 2, names), prefix, style(.Soft, chosen)) } else { 1u64 }
     let name_ink: Ink = if b.row.bad { .Bad } else if critical { .Bold } else { .Usual }
-    x = put_to(mut g, x, y, names, if b.row.bad { "! ${b.row.text}" } else { b.row.text }, style(name_ink, chosen)) + 1
+    let label = if b.row.bad { "! ${b.row.text}" } else { b.row.text.clone() }
+    let shown = if hidden > 0 { "▸ $label (+$hidden)" } else { label }
+    x = put_to(mut g, x, y, names, shown, style(name_ink, chosen)) + 1
     put(mut g, x, y, names, b.row.service, style(.Soft, chosen))
     let took = took_text(b.took_ns)
     let right_col = names + 11

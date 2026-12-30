@@ -9,6 +9,8 @@ OPTIONS:
                          status,method; service, environment, version and severity are
                          those of the log itself
   --sum <name>           also add up this attribute, with its smallest, largest and average
+  --every <duration>     also count (and sum) in time steps of this length, such as 1m or 5m
+                         (at most 240 steps)
   --where <key>=<value>  only with this attribute; also !=, >=, <=, > and <, in quotes for the
                          shell, and more than once: all must hold
   --contains <text>      only logs with this text in the message
@@ -29,11 +31,16 @@ could not be read.
 
 priv const COUNT_DEFAULT_MS: u64 = 3_600_000
 priv const COUNT_DEFAULT_LIMIT: u64 = 50
+priv const MAX_COUNT_STEPS: u64 = 240
 
-priv struct CountAsked { priv by: Vec<str> = [], priv sum: Option<str> = .None }
+priv struct CountAsked { priv by: Vec<str> = [], priv sum: Option<str> = .None, priv every_ms: Option<u64> = .None }
 
 priv struct Counted {
     priv groups: Vec<acore.CountGroup> = [],
+    priv step_counts: Vec<Vec<u64>> = [],
+    priv step_sums: Vec<Vec<f64>> = [],
+    priv from_ms: Option<u64> = .None,
+    priv every_ms: Option<u64> = .None,
     priv kinds: u64 = 0,
     priv total: u64 = 0,
     priv other: u64 = 0,
@@ -43,13 +50,20 @@ priv struct Counted {
 }
 
 priv fn count_asked(options: Vec<str>, mut rest: Vec<str>) -> CountAsked fails { BadOption } {
-    let (by, sum): (Option<Vec<str>>, Option<str>) = (.None, .None)
+    let (by, sum, every_ms): (Option<Vec<str>>, Option<str>, Option<u64>) = (.None, .None, .None)
     let i: u64 = 0
     while i < options.len() {
         let name = options[i].clone()
-        if (name != "--by" && name != "--sum") || i + 1 == options.len() { rest.push(name.clone()); i += 1; if name != "--json" && i < options.len() { rest.push(options[i].clone()); i += 1 }; continue }
+        if (name != "--by" && name != "--sum" && name != "--every") || i + 1 == options.len() { rest.push(name.clone()); i += 1; if name != "--json" && i < options.len() { rest.push(options[i].clone()); i += 1 }; continue }
         let value = options[i + 1].clone()
         i += 2
+        if name == "--every" {
+            if every_ms.is_some() { fail BadOption { message: "--every is given twice" } }
+            let .Some(ns) = acore.parse_span(std.bytes.of_str(value.trim())) else { fail BadOption { message: "--every $value: not a duration such as 1m, 5m or 1h" } }
+            if ns < 1_000_000_000.0 { fail BadOption { message: "--every $value: must be at least 1s" } }
+            every_ms = .Some((ns / 1_000_000.0).to_u64())
+            continue
+        }
         if name == "--sum" {
             if sum.is_some() { fail BadOption { message: "--sum is given twice" } }
             if value.trim() == "" { fail BadOption { message: "--sum needs the name of an attribute" } }
@@ -65,14 +79,28 @@ priv fn count_asked(options: Vec<str>, mut rest: Vec<str>) -> CountAsked fails {
         }
         by = .Some(names)
     }
-    CountAsked { by: by ?? [], sum }
+    CountAsked { by: by ?? [], sum, every_ms }
+}
+
+priv fn step_window(o: ReadOptions, every_ms: u64) -> (u64, u64) needs { std.sys.Clock } fails { BadOption } {
+    let until_ms = (o.until_at ?? wall_now()).ms
+    let since_ms = (o.since ?? acore.Millis { ms: until_ms.saturating_sub(COUNT_DEFAULT_MS) }).ms
+    let from_ms = (since_ms / every_ms) * every_ms
+    let end_step = until_ms / every_ms
+    let n_steps = end_step.saturating_sub(from_ms / every_ms) + 1
+    if n_steps > MAX_COUNT_STEPS {
+        let min_s = std.num.max((until_ms.saturating_sub(since_ms) / (MAX_COUNT_STEPS - 1) + 999) / 1_000, 1)
+        let shortest = if min_s >= 3_600 { "${(min_s + 3_599) / 3_600}h" } else if min_s >= 60 { "${(min_s + 59) / 60}m" } else { "${min_s}s" }
+        fail BadOption { message: "--every gives $n_steps steps (at most $MAX_COUNT_STEPS); use at least $shortest" }
+    }
+    (from_ms, n_steps)
 }
 
 priv fn with_count_defaults(mut o: ReadOptions) needs { std.sys.Clock } {
     if o.since.is_none() && o.until_at.is_none() && o.day.is_none() { o.since = .Some(acore.Millis { ms: wall_now().ms.saturating_sub(COUNT_DEFAULT_MS) }) }
 }
 
-priv struct Counting { priv logs: acore.LogCount, priv scan: aingest.LogScan, priv plan: Option<acore.CountPlan>, priv unpacker: acore.Unpacker, priv before: i64, priv over: bool }
+priv struct Counting { priv logs: acore.LogCount, priv steps: Vec<Option<acore.LogCount>> = [], priv from_ms: u64 = 0, priv every_ms: u64 = 0, priv scan: aingest.LogScan, priv plan: Option<acore.CountPlan>, priv unpacker: acore.Unpacker, priv before: i64, priv over: bool }
 
 priv const BATCHES_AT_ONCE: u64 = 32
 priv const BYTES_AT_ONCE: u64 = 1_048_576
@@ -103,8 +131,29 @@ priv fn Counting.batches(mut c: Counting, mut out: Counted, mut x: OpenDay, o: R
         let apart: Vec<Option<acore.CountRows>> = if some.len() < 4 { [.None for _ in some] } else { std.tasks.par_map_dynamic(some, 1) { b => rows_apart(b, scan) } }
         for i in 0..some.len() {
             out.since = .Some(some[i].received_at)
-            if apart[i] is .Some(rows) { c.logs.add(rows); continue }
-            try { c.scan.count(encoding_of_batch(some[i])?, body_of(mut c.unpacker, some[i])?, mut c.logs)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => out.damaged += 1 }
+            let step: Option<u64> = if c.every_ms > 0 && !c.steps.is_empty() {
+                .Some(std.num.min(some[i].received_at.ms.saturating_sub(c.from_ms) / c.every_ms, c.steps.len() - 1))
+            } else { .None }
+            if apart[i] is .Some(rows) {
+                c.logs.add(rows)
+                if step is .Some(s) {
+                    let lc = std.mem.replace(mut c.steps[s], .None) ?? acore.LogCount.new(std.sys.Clock.now())
+                    lc.add(rows)
+                    c.steps[s] = .Some(move lc)
+                }
+                continue
+            }
+            if step is .Some(s) {
+                let lc = std.mem.replace(mut c.steps[s], .None) ?? acore.LogCount.new(std.sys.Clock.now())
+                try {
+                    let rows = c.scan.rows_in(encoding_of_batch(some[i])?, body_of(mut c.unpacker, some[i])?)?
+                    c.logs.add(rows)
+                    lc.add(rows)
+                } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => out.damaged += 1 }
+                c.steps[s] = .Some(move lc)
+            } else {
+                try { c.scan.count(encoding_of_batch(some[i])?, body_of(mut c.unpacker, some[i])?, mut c.logs)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => out.damaged += 1 }
+            }
         }
     }
     if read > KEPT_OPEN { x.heavy = true }
@@ -245,23 +294,28 @@ priv fn count_notes(o: ReadOptions, by: Vec<str>) -> Option<acore.LogCount> need
     if how.partly || how.stopped { .None } else { .Some(move c) }
 }
 
-priv fn count_logs(o: ReadOptions, asked: CountAsked) -> Counted needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
+priv fn count_logs(o: ReadOptions, asked: CountAsked) -> Counted needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError, BadOption } {
     let open = OpenDays.new(false)
     defer open.release()
     count_with(mut open, o, asked)?
 }
 
-priv fn count_with(mut open: OpenDays, o: ReadOptions, asked: CountAsked) -> Counted needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
-    if is_noted(o, asked) && !has_columns(o)? && count_notes(o, asked.by)? is .Some(c) {
+priv fn count_with(mut open: OpenDays, o: ReadOptions, asked: CountAsked) -> Counted needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError, BadOption } {
+    let (from_ms, n_steps, every_ms): (u64, u64, u64) = if asked.every_ms is .Some(ms) {
+        let (f, n) = step_window(o, ms)?
+        (f, n, ms)
+    } else { (0, 0, 0) }
+    if every_ms == 0 && is_noted(o, asked) && !has_columns(o)? && count_notes(o, asked.by)? is .Some(c) {
         let (total, other, (groups, kinds)) = (c.total(), c.other(), c.into_groups())
         return Counted { total, other, since: o.since, groups, kinds }
     }
-    let out = Counted {}
-    let plan: Option<acore.CountPlan> = if o.filter.trace_id.is_some() { .None } else { .Some(acore.CountPlan {
+    let out = Counted { from_ms: if every_ms > 0 { .Some(from_ms) } else { .None }, every_ms: asked.every_ms }
+    let plan: Option<acore.CountPlan> = if every_ms > 0 || o.filter.trace_id.is_some() { .None } else { .Some(acore.CountPlan {
         conditions: o.filter.conditions.clone(), contains: if o.filter.contains is .Some(t) { .Some(std.bytes.of_str(t)) } else { .None }, severity: o.filter.severity,
         service: o.filter.service.clone(), environment: o.filter.environment.clone(), by: asked.by.clone(), sum: asked.sum.clone(),
     }) }
-    let c = Counting { logs: acore.LogCount.new(std.sys.Clock.now()), scan: aingest.LogScan.new(o.filter, asked.by, asked.sum), plan, unpacker: acore.Unpacker.new(), before: 0, over: false }
+    let steps: Vec<Option<acore.LogCount>> = [.None for _ in 0..n_steps]
+    let c = Counting { logs: acore.LogCount.new(std.sys.Clock.now()), steps, from_ms, every_ms, scan: aingest.LogScan.new(o.filter, asked.by, asked.sum), plan, unpacker: acore.Unpacker.new(), before: 0, over: false }
     for day in days_of(o)? {
         match (try c.day(mut open, mut out, o, day)) {
             .Ok(_) => ()
@@ -270,12 +324,32 @@ priv fn count_with(mut open: OpenDays, o: ReadOptions, asked: CountAsked) -> Cou
         if out.stopped { break }
     }
     if out.stopped { if out.since.is_none() { out.since = .Some(wall_now()) } } else { out.since = o.since }
-    let Counting { logs, .. } = move c
+    let Counting { logs, steps: done_steps, .. } = move c
     out.total = logs.total()
     out.other = logs.other()
     let (groups, kinds) = logs.into_groups()
     out.groups = move groups
     out.kinds = kinds
+    if n_steps > 0 {
+        let sc: Vec<Vec<u64>> = [Vec.filled<u64>(n_steps, 0u64) for _ in out.groups]
+        let ss: Vec<Vec<f64>> = [Vec.filled<f64>(n_steps, 0.0) for _ in out.groups]
+        for s in 0..n_steps {
+            if std.mem.replace(mut done_steps[s], .None) is .Some(lc) {
+                let (sg, _) = lc.into_groups()
+                for one in sg {
+                    for gi in 0..out.groups.len() {
+                        if out.groups[gi].values == one.values {
+                            sc[gi][s] = one.count
+                            if one.sum.numbers() > 0 { ss[gi][s] = one.sum.total().real() }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        out.step_counts = move sc
+        out.step_sums = move ss
+    }
     out
 }
 
@@ -283,7 +357,7 @@ priv fn number_json(n: acore.Number) -> aingest.AttributeValue {
     if n.whole() is .Some(w) { aingest.AttributeValue { text: "$w", quoted: false } } else { aingest.float_value(n.real()) }
 }
 
-priv fn put_count_group(mut out: std.bytes.Bytes, g: acore.CountGroup, asked: CountAsked) {
+priv fn put_count_group(mut out: std.bytes.Bytes, g: acore.CountGroup, asked: CountAsked, counts: [u64], sums: [f64]) {
     out.push_str("{\"values\":{")
     for i in 0..g.values.len() {
         if i > 0 { out.push_byte(',') }
@@ -302,6 +376,16 @@ priv fn put_count_group(mut out: std.bytes.Bytes, g: acore.CountGroup, asked: Co
             if g.sum.average() is .Some(a) { out.push_str(",\"avg\":"); put_attribute_value(mut out, aingest.float_value(a)) }
         }
     }
+    if !counts.is_empty() {
+        out.push_str(",\"counts\":[")
+        for i in 0..counts.len() { if i > 0 { out.push_byte(',') }; out.push_u64(counts[i]) }
+        out.push_byte(']')
+        if asked.sum.is_some() {
+            out.push_str(",\"sums\":[")
+            for i in 0..sums.len() { if i > 0 { out.push_byte(',') }; put_attribute_value(mut out, aingest.float_value(sums[i])) }
+            out.push_byte(']')
+        }
+    }
     out.push_byte('}')
 }
 
@@ -311,12 +395,18 @@ priv fn count_document(found: Counted, asked: CountAsked, limit: u64, max_bytes:
     for i in 0..asked.by.len() { if i > 0 { out.push_byte(',') }; std.json.push_str(mut out, asked.by[i]) }
     out.push_str("],\"sum_of\":")
     if asked.sum is .Some(name) { std.json.push_str(mut out, name) } else { out.push_str("null") }
+    if found.from_ms is .Some(f) && found.every_ms is .Some(ev) { out.push_str(",\"from_ms\":$f,\"every_ms\":$ev") }
     out.push_str(",\"groups\":[")
     let (shown, used) = (0u64, 0u64)
-    for g in found.groups {
+    for gi in 0..found.groups.len() {
+        let g = found.groups[gi]
         if shown == limit { break }
         let one = std.bytes.Bytes.new()
-        put_count_group(mut one, g, asked)
+        let empty_u: [u64; 0] = []
+        let empty_f: [f64; 0] = []
+        let sc: [u64] = if gi < found.step_counts.len() { found.step_counts[gi].view_of() } else { empty_u[..] }
+        let ss: [f64] = if gi < found.step_sums.len() { found.step_sums[gi].view_of() } else { empty_f[..] }
+        put_count_group(mut one, g, asked, sc, ss)
         if used + one.len() + 1 > max_bytes { break }
         used += one.len() + 1
         if shown > 0 { out.push_byte(',') }
@@ -327,7 +417,7 @@ priv fn count_document(found: Counted, asked: CountAsked, limit: u64, max_bytes:
     out
 }
 
-priv fn counted_document(o: ReadOptions, asked: CountAsked, mut open: OpenDays) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
+priv fn counted_document(o: ReadOptions, asked: CountAsked, mut open: OpenDays) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError, BadOption } {
     let opts = o.clone()
     with_count_defaults(mut opts)
     count_document(count_with(mut open, opts, asked)?, asked, opts.limit, opts.max_bytes)
@@ -376,7 +466,10 @@ priv fn count_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys
     if o.limit > acore.MAX_COUNT_GROUPS { std.sys.Stdio.eprintln("devour count: --limit ${o.limit} is outside 1..=${acore.MAX_COUNT_GROUPS}"); return 2 }
     if no_folder("count", o.data_dir) { return 1 }
     with_count_defaults(mut o)
-    let found = try { count_logs(o, asked)? } catch { e => { std.sys.Stdio.eprintln("devour count: ${e.message()}"); return 1 } }
+    let found = try { count_logs(o, asked)? } catch {
+        BadOption { message } => { std.sys.Stdio.eprintln("devour count: $message\nRun `devour count --help`."); return 2 }
+        e => { std.sys.Stdio.eprintln("devour count: ${e.message()}"); return 1 }
+    }
     if json { say(count_document(found, asked, o.limit, o.max_bytes).into_str_lossy()) }
     else if found.total == 0 { say("no logs that fit in this time range") }
     else {

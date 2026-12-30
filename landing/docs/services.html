@@ -45,6 +45,12 @@ service pay               0.1711/s  10.39%  393 ms   589 ms   655 ms   97%
 database postgresql shop  0.17/s    0.00%   7.6 ms   12.2 ms  12.2 ms  2%</pre>
 <p><code>TIME</code> is the part of the time of the whole list, and the largest comes first, so the first line is the best place to make something faster. It takes the same options as <code>devour services</code>, and <code>--limit</code> for how many lines. In the terminal view, press <code>Enter</code> on a service. The names come from the attributes of OpenTelemetry, such as <code>http.route</code>, <code>db.system.name</code> and <code>peer.service</code>.</p>
 
+<h3 id="services-map">Service dependency map</h3>
+<p><code>devour map</code> builds the caller &rarr; callee dependency graph from stored traces (including external targets from <code>CLIENT</code> spans with <code>peer.service</code>, <code>db.system</code> or <code>server.address</code>), with call counts, error rate, P50 and P95 latency:</p>
+<pre>devour map --since 15m
+devour map --service payments --json</pre>
+<p>Also available at <code>GET /api/map</code>, via MCP (<code>service_map</code>), and in <code>devour tui</code> by pressing <code>d</code> in the services view.</p>
+
 <h3 id="services-deploys">Environments and deploys</h3>
 <p>Say where your application runs and which version it is. OpenTelemetry has two attributes for that:</p>
 <pre>export OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=production,service.version=2.4.1"</pre>

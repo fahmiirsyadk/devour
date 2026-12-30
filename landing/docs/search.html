@@ -54,10 +54,10 @@ devour spans --trace 0af7651916cd43dd8448eb211c80319c --json</pre>
 devour patterns --service pay --json</pre>
 
 <h3 id="search-count">Count logs</h3>
-<p><code>devour count</code> counts the logs that match, in groups by attributes, and adds up a number that they have:</p>
+<p><code>devour count</code> counts the logs that match, in groups by attributes, adds up a number that they have, and optionally buckets each group into time steps with <code>--every</code> (at most 240 steps):</p>
 <pre>devour count --by status,method
-devour count --by route --sum bytes --where 'status&gt;=400'</pre>
-<p>It is also at <code>GET /api/count</code>, and agents have it as <code>count_logs</code>.</p>
+devour count --by route --sum bytes --every 5m --where 'status&gt;=400'</pre>
+<p>It is also at <code>GET /api/count</code>, and agents have it as <code>count_logs</code>. For full LogsQL queries and live tailing, use <code>devour query</code> (and <code>devour query --follow</code>).</p>
 
 <h3 id="search-exit">Exit codes</h3>
 <table>

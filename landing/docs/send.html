@@ -12,7 +12,9 @@
 <tr><td>Loki push</td><td><code>http://127.0.0.1:4318</code></td><td><code>/loki/api/v1/push</code></td></tr>
 <tr><td>JSON lines</td><td><code>http://127.0.0.1:4318</code></td><td><code>/insert/jsonline</code></td></tr>
 <tr><td>Elasticsearch bulk</td><td><code>http://127.0.0.1:4318</code></td><td><code>/insert/elasticsearch/_bulk</code></td></tr>
-<tr><td>Syslog</td><td>your choice, with <code>--syslog</code></td><td>UDP and TCP</td></tr>
+<tr><td>Journald / Datadog / Splunk HEC</td><td><code>http://127.0.0.1:4318</code></td><td><code>/insert/journald</code>, <code>/api/v2/logs</code>, <code>/services/collector/event</code></td></tr>
+<tr><td>Zipkin v2 traces</td><td><code>http://127.0.0.1:4318</code></td><td><code>/api/v2/spans</code></td></tr>
+<tr><td>Syslog</td><td><code>--syslog</code> or <code>--syslog-unix</code></td><td>UDP, TCP, and Unix stream socket</td></tr>
 <tr><td>Sentry SDKs</td><td><code>http://127.0.0.1:4318</code></td><td><code>/api/&lt;project&gt;/envelope/</code></td></tr>
 </tbody>
 </table>
@@ -71,8 +73,15 @@ service:
 <p>Filebeat, Logstash and Fluentd use the address <code>http://127.0.0.1:4318/insert/elasticsearch</code>, with <code>_msg_field=message</code> and <code>_time_field=@timestamp</code>.</p>
 
 <h3 id="send-syslog">Syslog: rsyslog, syslog-ng and routers</h3>
-<pre>devour serve --syslog 0.0.0.0:514 --syslog-from 10.0.0.0/8 --syslog-offset 7h</pre>
-<p>Devour listens on UDP and TCP. Syslog has no key, so name the networks that may send. The offset is the zone of times that do not say it. Tested with <code>logger</code> of util-linux.</p>
+<pre>devour serve --syslog 0.0.0.0:514 --syslog-from 10.0.0.0/8 --syslog-offset 7h
+devour serve --syslog-unix /run/devour-syslog.sock</pre>
+<p>Devour listens on UDP, TCP, and local Unix stream sockets (mode <code>0660</code>). Syslog over the network has no key, so name the networks that may send with <code>--syslog-from</code>. The offset is the zone of times that do not say it. Tested with <code>logger</code> of util-linux.</p>
+
+<h3 id="send-zipkin">Zipkin v2 traces</h3>
+<pre>curl -i -X POST http://127.0.0.1:4318/api/v2/spans \
+  -H "Content-Type: application/json" \
+  --data '[{"traceId":"4bf92f3577b34da6","id":"00f067aa0ba902b7","name":"GET /pay","kind":"SERVER","timestamp":1798500000000000,"duration":45000,"localEndpoint":{"serviceName":"api"}}]'</pre>
+<p>Accepts Zipkin v2 JSON arrays (plain or <code>gzip</code>) at <code>/api/v2/spans</code> and <code>/insert/zipkin/api/v2/spans</code>, answering <code>202 Accepted</code>. <code>remoteEndpoint</code> maps to <code>peer.service</code>/<code>server.address</code> so external dependencies appear in <code>devour map</code>.</p>
 
 <h3 id="send-sentry">Sentry SDKs</h3>
 <p>Change only the DSN. The project can be any number:</p>

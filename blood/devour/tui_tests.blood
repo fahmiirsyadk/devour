@@ -308,4 +308,13 @@ test "T11: trace waterfall renders tree connectors, timeline ruler ticks, and cr
     // Timeline midpoint ruler & vertical guide ticks
     assert lines[3].contains("50.0 ms") || lines[3].contains("50 ms")
     assert all.contains("┆")
+    // Space folds and unfolds subtree on span s3 (charge -> SELECT)
+    assert t.on_key(terminal.KEY_DOWN, false) is .Nothing
+    assert t.on_key(terminal.KEY_DOWN, false) is .Nothing
+    assert t.on_key(0x20, false) is .Nothing
+    let folded = std.text.join(screen(mut t, 120, 26), "\n")
+    assert folded.contains("▸ charge (+1)") && !folded.contains("└─SELECT")
+    assert t.on_key(0x20, false) is .Nothing
+    let unfolded = std.text.join(screen(mut t, 120, 26), "\n")
+    assert unfolded.contains("└─SELECT")
 }

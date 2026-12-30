@@ -101,7 +101,7 @@ priv fn made_logs(mut r: std.rand.Rng, rows: u64) -> str {
     "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"${["shop", "pay"][r.below(2)]}\"}}]},\"scopeLogs\":[{\"logRecords\":[${std.text.join(records, ",")}]}]}]}"
 }
 
-priv fn same_answers(mut r: std.rand.Rng, mut open: OpenDays, dir: str, rounds: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { astore.StoreError, acore.BadCondition } {
+priv fn same_answers(mut r: std.rand.Rng, mut open: OpenDays, dir: str, rounds: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { astore.StoreError, acore.BadCondition, BadOption } {
     let found = 0u64
     let now = wall_now().ms
     for _ in 0..rounds {
@@ -159,5 +159,36 @@ test "S14 S15 D26 R5 R6: columns change no count, whatever happens to their file
             found += same_answers(mut r, mut open, tmp.path(), 12)?
         }
         assert found > 40 && sealed > 2
+    }
+}
+
+test "D27: count --every produces time-bucketed counts and sums, and refuses >240 steps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-count-every")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let base = (wall_now().ms / 60_000) * 60_000 - 120_000
+        let b1: [acore.Batch; 2] = [
+            acore.Batch { received_at: acore.Millis { ms: base + 1_000 }, signal: .Logs, encoding: .Json, body: std.bytes.of_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\"ok\"},\"attributes\":[{\"key\":\"bytes\",\"value\":{\"intValue\":\"100\"}}]},{\"body\":{\"stringValue\":\"ok2\"},\"attributes\":[{\"key\":\"bytes\",\"value\":{\"intValue\":\"200\"}}]}]}]}]}") },
+            acore.Batch { received_at: acore.Millis { ms: base + 65_000 }, signal: .Logs, encoding: .Json, body: std.bytes.of_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\"ok3\"},\"attributes\":[{\"key\":\"bytes\",\"value\":{\"intValue\":\"50\"}}]}]}]}]}") },
+        ]
+        store.write(mut b1)?
+        let o = ReadOptions { data_dir: tmp.path().clone(), since: .Some(acore.Millis { ms: base }), until_at: .Some(acore.Millis { ms: base + 120_000 }) }
+        let asked = CountAsked { by: ["service"], sum: .Some("bytes"), every_ms: .Some(60_000) }
+        let res = count_logs(o, asked)?
+        assert res.from_ms == .Some(base) && res.every_ms == .Some(60_000)
+        assert res.groups.len() == 1 && res.groups[0].count == 3
+        assert res.step_counts.len() == 1 && res.step_counts[0].len() == 3
+        assert res.step_counts[0][0] == 2 && res.step_counts[0][1] == 1 && res.step_counts[0][2] == 0
+        assert res.step_sums[0][0] == 300.0 && res.step_sums[0][1] == 50.0
+        let doc = count_document(res, asked, 50, 65_536).into_str_lossy()
+        assert doc.contains("\"from_ms\":$base,\"every_ms\":60000") && doc.contains("\"counts\":[2,1,0]") && (doc.contains("\"sums\":[300,50,0]") || doc.contains("\"sums\":[300.0,50.0,0.0]"))
+
+        // >240 steps is refused with shortest duration hint.
+        let too_fine = CountAsked { by: [], sum: .None, every_ms: .Some(1_000) }
+        let o_long = ReadOptions { data_dir: tmp.path().clone(), since: .Some(acore.Millis { ms: base }), until_at: .Some(acore.Millis { ms: base + 3_600_000 }) }
+        let err_msg: Option<str> = try { let _ = count_logs(o_long, too_fine)?; .None } catch { BadOption { message } => .Some(message), e => fail e }
+        assert err_msg is .Some(msg) && msg.contains("240") && msg.contains("use at least")
     }
 }
