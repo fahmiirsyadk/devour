@@ -211,7 +211,7 @@ priv fn pass_on(from: std.os.Fd, to: std.os.Fd) -> Option<bool> needs { std.sys.
 }
 
 /// Sends one letter to `port`, with a login.
-priv fn send_letter(port: u16, cover: str) -> Option<str> needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
+priv fn send_letter(port: u16, cover: str) -> Option<str> needs { http.Client, tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
     let c = try { awatch.Config.parse(std.bytes.of_str("{\"checks\":[{\"name\":\"a\",\"tcp\":\"a.example:1\"}],\"allow_private_addresses\":true,\"notify\":[{\"type\":\"email\",\"server\":\"localhost:$port\",\"tls\":\"$cover\",\"user\":\"u\",\"password\":\"s3cret\",\"from\":\"devour@a.example\",\"to\":[\"x@b.example\"]}]}"))? } catch { e => fail Failed { message: e.message.clone() } }
     let now = acore.Millis { ms: wall_ns() / 1_000_000 }
     c.destinations[0].send(acore.Notice { check: "shop", since: now, until: .None, reason: "status 503" }, now)
@@ -231,7 +231,7 @@ priv fn clerk(mut c: Child, starttls: bool) -> str needs { std.sys.Clock } fails
     said
 }
 
-priv fn letters_in_tls(root: str) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.TlsRoots.TestControl, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+priv fn letters_in_tls(root: str) needs { http.Client, tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.TlsRoots.TestControl, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     for (cover, manner, trusted, want) in [("implicit", Manner.Good, true, ""), ("starttls", Manner.Good, true, ""), ("implicit", Manner.Good, false, "certificate not trusted"), ("starttls", Manner.Good, false, "certificate not trusted"),
         ("starttls", Manner.NoOffer, true, "the mail server does not offer STARTTLS"), ("starttls", Manner.Refuses, true, "the mail server refused STARTTLS with 454"), ("starttls", Manner.SpeaksEarly, true, "the mail server spoke before TLS began")] {
         let place = "$cover ${std.text.show(manner)} $trusted"
@@ -247,7 +247,7 @@ priv fn letters_in_tls(root: str) needs { http.Client, std.sys.Dns, std.sys.Net,
 }
 
 /// What the sender said about it, and what the client said before TLS and in it.
-priv fn one_letter(mut c: Child, inner: u16, cover: str, manner: Manner, want: str) -> (str, str, str) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Failed } {
+priv fn one_letter(mut c: Child, inner: u16, cover: str, manner: Manner, want: str) -> (str, str, str) needs { http.Client, tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Failed } {
     // It serves one after the other, so nobody may knock before.
     pause(400)
     let start = cover == "starttls"
@@ -264,7 +264,7 @@ priv fn one_letter(mut c: Child, inner: u16, cover: str, manner: Manner, want: s
     (got? ?? "", plain, inside?)
 }
 
-pub fn check_notices(program: str, root: str) -> bool needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn check_notices(program: str, root: str) -> bool needs { http.Client, tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let made = told("certificates of openssl", try {
         certificates(root)?
         openssl(["req", "-x509", "-key", "$root/leaf.key", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-days", "30", "-out", "$root/self.pem"])?

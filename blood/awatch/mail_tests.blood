@@ -71,7 +71,7 @@ priv fn field(v: std.json.Value, name: str) -> str {
 test "N6: each goes to its own address, and only 2xx counts" {
     for (one, url) in [("{\"type\":\"telegram\",\"token\":\"1:x\",\"chat\":\"-100\"}", "https://api.telegram.org/bot1:x/sendMessage"), ("{\"type\":\"pagerduty\",\"key\":\"k\"}", "https://events.pagerduty.com/v2/enqueue"),
         ("{\"type\":\"telegram\",\"token\":\"1:x\",\"chat\":\"-100\",\"url\":\"https://own.example/\"}", "https://own.example/bot1:x/sendMessage")] {
-        provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
             for status in [202u16, 400] {
                 http.ClientStubCtrl.set_default_reply(.Some(.Ok { status }))
                 assert first(one)?.send(down("a"), acore.Millis { ms: 0 }).is_none() == (status == 202)

@@ -199,7 +199,7 @@ priv fn doctor_command(args: [str], json: bool) -> u8 needs { std.sys.Host, std.
             _ => { std.sys.Stdio.eprintln("devour doctor: ${if name == "--data-dir" { "$name needs a value" } else { "unknown option $name" }}\nRun `devour doctor --help`."); return 2 }
         }
     }
-    let all = provide { http.DnsLookup } { provide { http.Client.Reactor(awatch.client_config(true)) } { examine(data_dir, send) } }
+    let all = provide { tls.Unaudited, http.DnsLookup } { provide { http.Client.Reactor(awatch.client_config(true)) } { examine(data_dir, send) } }
     let printed = (try std.sys.Stdio.write_out(std.bytes.of_str(if json { findings_json(all) } else { findings_text(all) }))).is_ok()
     for f in all { if !f.good() { return 1 } }
     if printed { 0 } else { 1 }

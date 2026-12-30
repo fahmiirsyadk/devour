@@ -145,7 +145,7 @@ priv fn Watch.judge_beats(w: Watch, o: Watch, config: awatch.Config) needs { std
 /// Runs until `Watch.stop`. First tells `opened` whether what was stored could be
 /// read: `None`, or what is wrong. Then nothing is checked, because an incident that
 /// is open would be reported again (E5).
-pub fn Watch.run_for(w: Watch, o: Watch, config: awatch.Config, data_dir: str, opened: std.sync.Channel<Option<str>>) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn Watch.run_for(w: Watch, o: Watch, config: awatch.Config, data_dir: str, opened: std.sync.Channel<Option<str>>) needs { http.Client, tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let recording = fork { w.record(o, config, data_dir, opened) }
         let sending = fork { w.send_all(config, 0) }
@@ -199,7 +199,7 @@ priv fn Watch.look_again_and_again(w: Watch, config: awatch.Config, i: u64) need
 }
 
 /// A sender for each destination from `i` on. Ends when `outbox` is closed or `quit` is set.
-priv fn Watch.send_all(w: Watch, config: awatch.Config, i: u64) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn Watch.send_all(w: Watch, config: awatch.Config, i: u64) needs { http.Client, tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if i == config.destinations.len() { return }
     scope {
         let sending = fork { w.send_again_and_again(config) }
@@ -209,7 +209,7 @@ priv fn Watch.send_all(w: Watch, config: awatch.Config, i: u64) needs { http.Cli
 }
 
 /// Sends one notice after the other, to whichever destination it is for.
-priv fn Watch.send_again_and_again(w: Watch, config: awatch.Config) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Clock, std.sys.Stdio } {
+priv fn Watch.send_again_and_again(w: Watch, config: awatch.Config) needs { http.Client, tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Clock, std.sys.Stdio } {
     loop {
         let notice = w.outbox.recv() ?? { return }
         for d in config.destinations {
@@ -221,7 +221,7 @@ priv fn Watch.send_again_and_again(w: Watch, config: awatch.Config) needs { http
 }
 
 /// Whether it was given up (N2). `None` when the server stops first.
-priv fn Watch.send_one(w: Watch, d: awatch.Destination, notice: acore.Notice) -> Option<bool> needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Clock, std.sys.Stdio } {
+priv fn Watch.send_one(w: Watch, d: awatch.Destination, notice: acore.Notice) -> Option<bool> needs { http.Client, tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Clock, std.sys.Stdio } {
     let failures: u32 = 0
     let begun = std.sys.Clock.now()
     while d.send(notice, wall_now()) is .Some(why) {

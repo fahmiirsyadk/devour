@@ -175,12 +175,12 @@ priv fn header_text(text: str) -> str {
 }
 
 /// One attempt. `None` when the server took it for everybody, otherwise why not.
-fn Mail.send(m: Mail, n: acore.Notice, now: acore.Millis) -> Option<str> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+fn Mail.send(m: Mail, n: acore.Notice, now: acore.Millis) -> Option<str> needs { tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let letter = Letter.new(m.clone(), m.letter(n, now))
     match (try m.deliver(mut letter, std.sys.Clock.now() + MAIL_MS * 1_000_000)) { .Ok(_) => .None, .Err(e) => .Some(e.why.clone()) }
 }
 
-priv fn Mail.deliver(m: Mail, mut letter: Letter, deadline: u64) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Unreached } {
+priv fn Mail.deliver(m: Mail, mut letter: Letter, deadline: u64) needs { tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Unreached } {
     let fd = dial(m.host, m.port, m.allow_private, deadline)?
     if m.cover != Cover.Whole {
         let plain = try m.speak_plainly(fd, mut letter, deadline)
@@ -220,13 +220,14 @@ priv fn next_reply(mut input: std.bytes.Bytes) -> Option<(u32, Vec<str>)> fails 
 }
 
 /// The certificate must be valid for the name in the settings.
-priv fn Mail.cover_up(m: Mail, move fd: std.os.Fd, deadline: u64) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Unreached } {
+priv fn Mail.cover_up(m: Mail, move fd: std.os.Fd, deadline: u64) -> tls.io.Stream needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Unreached } {
     let made = try {
         let name = try { tls.ServerName.parse(m.host)? } catch { _ => fail Unreached { why: "bad address" } }
         (name, trusted()?, fresh_seed()?)
     }
     let (server_name, roots, seed) = match move made { .Ok(x) => move x, .Err(e) => { std.sys.Net.close_quiet(move fd); fail e } }
-    loop (hs: tls.io.Handshake = tls.io.Handshake.client_manual(tls.ClientConfig { server_name, roots }, move fd, seed, std.sys.Clock.wall())) {
+    let first_hs = try { tls.io.Handshake.client_manual(tls.ClientConfig { server_name, roots }, move fd, seed, std.sys.Clock.wall())? } catch { e => fail Unreached { why: why_tls(e) } }
+    loop (hs: tls.io.Handshake = first_hs) {
         match move (try { hs.advance()? } catch { e => fail Unreached { why: why_tls(e) } }) {
             .Open { stream } => break stream
             .Waiting { hs: next } => {
@@ -238,7 +239,7 @@ priv fn Mail.cover_up(m: Mail, move fd: std.os.Fd, deadline: u64) -> tls.io.Stre
     }
 }
 
-priv fn speak_covered(move s: tls.io.Stream, mut letter: Letter, first: str, deadline: u64) -> (tls.io.Stream, Result<(), Unreached>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn speak_covered(move s: tls.io.Stream, mut letter: Letter, first: str, deadline: u64) -> (tls.io.Stream, Result<(), Unreached>) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let input = std.bytes.Bytes.new()
     let output = std.bytes.Bytes.new()
     output.push_str(first)

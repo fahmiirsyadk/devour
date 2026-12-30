@@ -23,7 +23,7 @@ priv fn sent_to(first: u16, then: u16, after_ms: i64, wait_ms: u64) -> (Result<(
 
 test "H8: a sender that meets a full queue sends again until there is room" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { http.DnsLookup, http.ClientFetch(LOCAL) } {
+        provide { tls.Disabled, http.DnsLookup, http.ClientFetch(LOCAL) } {
             let (result, asked) = sent_to(429, 200, 150, 5_000)
             assert result is .Ok(_)
             assert asked > 1
@@ -33,7 +33,7 @@ test "H8: a sender that meets a full queue sends again until there is room" {
 
 test "H8: a sender gives up when the queue stays full" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { http.DnsLookup, http.ClientFetch(LOCAL) } {
+        provide { tls.Disabled, http.DnsLookup, http.ClientFetch(LOCAL) } {
             let (result, asked) = sent_to(429, 429, 0, 200)
             let .Err(e) = result else { assert false; return }
             assert e.message == "/v1/logs still answered 429 after 200 ms"
@@ -44,7 +44,7 @@ test "H8: a sender gives up when the queue stays full" {
 
 test "H8: any other answer stops the sender at once" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { http.DnsLookup, http.ClientFetch(LOCAL) } {
+        provide { tls.Disabled, http.DnsLookup, http.ClientFetch(LOCAL) } {
             let (result, asked) = sent_to(400, 400, 0, 5_000)
             let .Err(e) = result else { assert false; return }
             assert e.message == "/v1/logs answered 400"

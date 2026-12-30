@@ -37,7 +37,7 @@ devour doctor
 **Setting it up with an AI agent?** Let it install Devour and run `devour guide`. That is all it needs: how to run it as a service, send data, check that it arrives, and find errors.
 
 <details>
-<summary>Or build from source (Linux x86-64, Blood 0.0.26)</summary>
+<summary>Or build from source (Linux x86-64, Blood 0.0.28)</summary>
 
 ```bash
 cd blood

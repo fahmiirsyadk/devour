@@ -10,7 +10,7 @@ pub const GIVE_UP_MS: u64 = 86_400_000
 pub const TRY_AT_LEAST_MS: u64 = 3_600_000
 
 /// One attempt. `None` when the destination took it, otherwise why not.
-pub fn Destination.send(d: Destination, n: acore.Notice, now: acore.Millis) -> Option<str> needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub fn Destination.send(d: Destination, n: acore.Notice, now: acore.Millis) -> Option<str> needs { http.Client, tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if d.kind is .Email(mail) { return mail.send(n, now) }
     let request = http.ClientRequest.post(d.url)
         .with_timeout(http.ClientTimeout { connect_ms: SEND_MS, headers_ms: SEND_MS, total_ms: SEND_MS, idle_ms: SEND_MS })

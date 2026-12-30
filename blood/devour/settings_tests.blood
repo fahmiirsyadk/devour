@@ -22,7 +22,7 @@ test "U14: new settings hold while it runs, and wrong ones change nothing" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (dir, file) = (tmp.path().clone(), "${tmp.path()}/uptime.json")
         put_text_file(file, settings_text("first", ""))?
-        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
             answers(503, 200)
             let queue = devour.IngestQueue.within(4, acore.OverflowPolicy.Reject, devour.Room {})?
             defer queue.release()
@@ -66,7 +66,7 @@ test "U14 N1 E5 R10: settings that change at any moment tell an incident once, a
         let (dir, file) = (tmp.path().clone(), "${tmp.path()}/uptime.json")
         let job = ",{\"name\":\"nightly\",\"heartbeat\":\"job\",\"every_seconds\":86400,\"fail_after\":1}"
         put_text_file(file, settings_text("site", job))?
-        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
             answers(503, 200)
             let queue = devour.IngestQueue.within(4, acore.OverflowPolicy.Reject, devour.Room {})?
             defer queue.release()
@@ -106,7 +106,7 @@ test "N10: quiet hours hold from the first moment, and only for their destinatio
         let tmp = std.r#test.TempDir.with_prefix("devour-quiet")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path().clone()
-        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
             answers(503, 200)
             let minute = std.sys.Clock.wall().ns.to_u64() / 60_000_000_000 % 1_440
             let at = [(minute + 1_380) % 1_440, (minute + 60) % 1_440]

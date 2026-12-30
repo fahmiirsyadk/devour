@@ -35,7 +35,7 @@ pub fn main() -> u8 {
         let program = std.sys.Fs.resolve(args[1]) ?? { std.sys.Stdio.eprintln("no program ${args[1]}"); return 2 }
         let root = std.os.temp_dir("/tmp", "devour-checks") ?? { std.sys.Stdio.eprintln("no temporary folder"); return 2 }
         defer { let _ = try std.os.remove_all(root) }
-        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true, ..http.ClientFetchConfig.default() }) } {
+        provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true, ..http.ClientFetchConfig.default() }) } {
             let good = match args[0] {
                 "alerts" => check_alerts(program, root),
                 "cli" => check_cli(program, root),

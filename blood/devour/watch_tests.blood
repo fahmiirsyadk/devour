@@ -42,7 +42,7 @@ test "I1 I3 N1 E5: down once, also after a restart, and recovered with the first
         let tmp = std.r#test.TempDir.with_prefix("devour-watch")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path().clone()
-        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
             answers(503, 200)
             for turn in 0u64..2 {
                 let config = uptime_config(true)?
@@ -83,7 +83,7 @@ test "N1 N2: a webhook that fails gets the same notice again, before the next on
         let tmp = std.r#test.TempDir.with_prefix("devour-hook")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path().clone()
-        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
             answers(503, 500)
             let config = uptime_config(true)?
             let watch = devour.Watch.new()
@@ -111,7 +111,7 @@ test "N2 E5: what was not sent is sent after a restart" {
         let tmp = std.r#test.TempDir.with_prefix("devour-unsent")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path().clone()
-        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
             for hook in [500u16, 200] {
                 answers(503, hook)
                 let config = uptime_config(true)?
@@ -142,7 +142,7 @@ test "U7: a storage that fails does not stop the checks or the notices" {
         let tmp = std.r#test.TempDir.with_prefix("devour-broken")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = std.path.join(tmp.path(), "data")
-        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
             answers(200, 200)
             let config = uptime_config(true)?
             let watch = devour.Watch.new()
@@ -176,7 +176,7 @@ test "U11 U12: a job that does not report is late, again and again, until it rep
         let tmp = std.r#test.TempDir.with_prefix("devour-job")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path().clone()
-        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
             answers(200, 200)
             let config = awatch.Config.parse(std.bytes.of_str("{\"checks\":[{\"name\":\"job\",\"heartbeat\":\"j\",\"every_seconds\":60,\"grace_seconds\":0}],\"webhook\":{\"url\":\"$HOOK\"}}"))?
             config.targets[0].every_ms = 1_500 // no test waits a minute
@@ -214,7 +214,7 @@ test "L2 U7: a hanging uptime.db write is reported as stalled, holds notices, an
         let tmp = std.r#test.TempDir.with_prefix("devour-hang-uptime")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path().clone()
-        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
             answers(200, 200)
             let config = awatch.Config.parse(std.bytes.of_str("{\"checks\":[{\"name\":\"a\",\"url\":\"$SITE\",\"every_seconds\":1,\"timeout_ms\":500,\"fail_after\":1,\"recover_after\":1}],\"webhook\":{\"url\":\"$HOOK\"}}"))?
             let watch = devour.Watch.new()

@@ -4,6 +4,6 @@ Package {
         Dep { name: "acore", source: .Path { path: "../acore" }, caps: [] }
         Dep { name: "aingest", source: .Path { path: "../aingest" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "astore", source: .Path { path: "../astore" }, caps: [.Clock, .Fs, .Random, .Stdio] }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

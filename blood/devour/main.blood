@@ -101,13 +101,13 @@ priv fn hear_syslog(ear: Option<aingest.SyslogEar>, stopper: aingest.Stopper, qu
     done.lost == 0
 }
 
-priv fn check_uptime(watch: Watch, settings: Option<Settings>, data_dir: str, opened: std.sync.Channel<Option<str>>, queue: IngestQueue, pages: Pages) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn check_uptime(watch: Watch, settings: Option<Settings>, data_dir: str, opened: std.sync.Channel<Option<str>>, queue: IngestQueue, pages: Pages) needs { http.Client, tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(s) = settings else { let _ = opened.try_send(.None); watch.finish(); return }
     watch.keep_watching(s, data_dir, opened, queue, pages)
 }
 
 /// Returns the exit code.
-priv fn run(options: Options, settings: Option<Settings>) -> u8 needs { http.Client, std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Failed } {
+priv fn run(options: Options, settings: Option<Settings>) -> u8 needs { http.Client, tls.Tls, std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Failed } {
     let queue = IngestQueue.within(options.queue, options.overflow, options.room) ?? { fail Failed { message: "queue" } }
     defer queue.release()
     let writer = Writer.new(options.batch) ?? { fail Failed { message: "batch" } }
@@ -202,7 +202,7 @@ priv fn serve(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.L
     }
     let private = uptime is .Some(s) && s.config.allow_private
     // Out here, because a task cannot make layers that use the system.
-    provide { http.DnsLookup } {
+    provide { tls.Unaudited, http.DnsLookup } {
         provide { http.Client.Reactor(awatch.client_config(private)) } {
             try { run(options, uptime)? } catch { e => { std.sys.Stdio.eprintln("devour serve: ${e.message}"); 1 } }
         }

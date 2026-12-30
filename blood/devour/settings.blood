@@ -19,7 +19,7 @@ priv fn Settings.of(file: str, data: [u8]) -> Settings fails { Unusable } {
 
 pub struct Pages { pub limit: u64, pub hide: bool, pub secret_names: Vec<str> }
 
-pub fn Watch.keep_watching(w: Watch, first: Settings, data_dir: str, opened: std.sync.Channel<Option<str>>, queue: IngestQueue, pages: Pages) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn Watch.keep_watching(w: Watch, first: Settings, data_dir: str, opened: std.sync.Channel<Option<str>>, queue: IngestQueue, pages: Pages) needs { http.Client, tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let now = first.clone()
     let started = false
     loop {

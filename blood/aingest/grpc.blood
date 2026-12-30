@@ -177,13 +177,13 @@ priv fn call_of(id: u32, headers: Vec<http.H2Field>, config: ServerConfig) -> Ca
     let gzip = match http.h2.grpc_encoding(field_of(headers, "grpc-encoding")) {
         .Gzip => true,
         .Identity => false,
-        .Unsupported => field_of(headers, "grpc-encoding").len() > 0 && { fail Refused { status: 415, message: "use gzip or no compression" } },
+        _ => field_of(headers, "grpc-encoding").len() > 0 && { fail Refused { status: 415, message: "use gzip or no compression" } },
     }
     Call { id, signal, gzip, until_ms: 0 }
 }
 
 priv fn Grpc.begin(mut g: Grpc, id: u32, headers: Vec<http.H2Field>, end: bool, config: ServerConfig, stopping: bool, now: http.Now, mut tx: std.bytes.Bytes) needs { Intake, std.sys.Clock } {
-    if http.h2.grpc_content_type(field_of(headers, "content-type"), .AllowBaseSemiOws) is .Unsupported {
+    if http.h2.grpc_content_type(field_of(headers, "content-type")) is .Unsupported {
         // Not gRPC at all, so this must be an answer of HTTP.
         let _ = try g.h2.send_headers(id, [http.H2Field.new(":status", "415")], true, mut tx)
         g.h2.reset(id, .NoError, mut tx)

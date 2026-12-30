@@ -44,7 +44,7 @@ test "long times are short to read" {
 
 test "U1 N1: which answers count as up, and as sent" {
     for (status, want) in [(200u16, true), (204, true), (301, true), (399, true), (400, false), (404, false), (500, false), (503, false)] {
-        provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
             http.ClientStubCtrl.set_default_reply(.Some(.Ok { status }))
             let c = parsed("{\"checks\":[{\"name\":\"a\",\"url\":\"https://a.example\"},{\"name\":\"b\",\"url\":\"https://a.example\",\"expect_status\":404}]}")?
             assert c.targets[0].look() == (if want { Option<str>.None } else { .Some("status $status") })
