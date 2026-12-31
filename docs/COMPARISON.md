@@ -94,7 +94,7 @@ Checked on 29 December 2026. Devour's column comes from [SPEC.md](../SPEC.md), [
 | Feature | Devour | Loki | Jaeger |
 |---|---|---|---|
 | Terminal interface | Yes (`devour tui`, six views) | No | No |
-| Web interface | No (the dashboard X1 is specified, not built) | Through Grafana | Yes |
+| Web interface | Yes, in `dev` (`devour web --dashboard`, X1) | Through Grafana | Yes |
 | Read-only JSON HTTP API | Yes (`devour web`) | Yes | Yes (`/api/v3`, gRPC) |
 | Command-line tool | Yes (`devour`) | ? | ? |
 | MCP server for models | Yes (`devour mcp`) | No | Yes (`/api/ai/mcp`) |

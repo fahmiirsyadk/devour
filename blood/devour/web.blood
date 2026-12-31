@@ -11,8 +11,10 @@ OPTIONS:
   --threads <number>     worker threads, 1 to 8, default 4
   --api-key-hash <hex>   require Authorization: Bearer <key> (SHA-256 hex from `devour key`)
   --cors-origin <origin> allow one exact http(s):// origin for custom frontends (requires --api-key-hash)
+  --dashboard <folder>   also show the dashboard in this folder, at /
+  --uptime <file>        the settings with `slos`, for /api/slo
 
-Endpoints: GET /api/{services,service,map,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,status,state,events}
+Endpoints: GET /api/{services,service,map,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,slo,status,state,events}
 
 It can be used while `devour serve` runs. It listens on 127.0.0.1 only and has no login:
 whoever can use this computer can read everything. From another computer, use SSH or a
@@ -40,6 +42,8 @@ pub struct WebConfig {
     pub data_dir: str,
     pub key: Option<aingest.KeyHash> = .None,
     pub cors_origin: Option<str> = .None,
+    pub pages: Option<Shelf> = .None,
+    pub settings: Option<str> = .None,
 }
 
 priv enum ApiApp {
@@ -63,6 +67,7 @@ priv layer Api(app: ApiApp, cache: TraceCache, own: WorkerState, stop: std.sync.
             .Web(config) => {
                 b.add(.Get, "/api/{what}", 0)?
                 if config.cors_origin.is_some() { b.add(.Options, "/api/{what}", 1)? }
+                if config.pages.is_some() { b.add(.Get, "/", 2)?; b.add(.Get, "/{name}", 3)?; b.add(.Get, "/{folder}/{name}", 4)? }
             }
             .Mcp(_) => b.add(.Post, "/mcp", 0)?
         }
@@ -71,6 +76,7 @@ priv layer Api(app: ApiApp, cache: TraceCache, own: WorkerState, stop: std.sync.
         match app {
             .Mcp(config) => .Reply(handle_mcp_http(req, config))
             .Web(config) => {
+                if page_for(req, config) is .Some(page) { return .Reply(page.clone()) }
                 let answer = if refusal_of(req, config) is .Some(no) { no.clone() }
                     else if req.param(0) == .Some("events") {
                         match begin_events(meta.request_id, req, config.data_dir, cache, own.waits) {
@@ -90,6 +96,13 @@ priv layer Api(app: ApiApp, cache: TraceCache, own: WorkerState, stop: std.sync.
         }
     }
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { own.waits.with { mut w => w.forget(meta.request_id) } }
+}
+
+priv fn page_for(req: http.Request, config: WebConfig) -> Option<http.Response> {
+    if req.route_id < 2 || !is_local(req.header("host") ?? "") || http.unmatched_response(req).is_some() { return .None }
+    let .Some(pages) = config.pages else { return .None }
+    let name = if req.route_id == 2 { "" } else if req.route_id == 3 { req.param(0) ?? "" } else { "${req.param(0) ?? ""}/${req.param(1) ?? ""}" }
+    pages.answer(name, req.header("accept-encoding") ?? "")
 }
 
 priv fn bearer_matches(auth: str, expected: aingest.KeyHash) -> bool {
@@ -172,7 +185,7 @@ priv fn json(status: u16, move body: std.bytes.Bytes) -> http.Response { http.Re
 
 priv fn answer_to(req: http.Request, config: WebConfig, cache: TraceCache, mut open: OpenDays) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let query = std.text.from_utf8_lossy(req.query())
-    let made = try { web_document(req.param(0) ?? "", query, config.data_dir, cache, mut open)? } catch {
+    let made = try { web_document(if req.route_id < 2 { req.param(0) ?? "" } else { "" }, query, config, cache, mut open)? } catch {
         BadOption { message } => return refused(400, message)
         e => return refused(500, e.message())
     }
@@ -180,7 +193,8 @@ priv fn answer_to(req: http.Request, config: WebConfig, cache: TraceCache, mut o
 }
 
 /// The JSON for `/api/<what>?<query>`, or `None` when there is no such thing.
-priv fn web_document(what: str, query: str, data_dir: str, trace_cache: TraceCache, mut open: OpenDays) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadOption, astore.StoreError } {
+priv fn web_document(what: str, query: str, config: WebConfig, trace_cache: TraceCache, mut open: OpenDays) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadOption, astore.StoreError } {
+    let data_dir = config.data_dir.clone()
     match what {
         "logs" => {
             let o = web_options(query, .Logs, data_dir, true)?
@@ -219,6 +233,7 @@ priv fn web_document(what: str, query: str, data_dir: str, trace_cache: TraceCac
             .Some(story_document(web_options(rest, .Services, data_dir, false)?, from, to)?)
         }
         "uptime" => { no_options(query)?; .Some(uptime_document(data_dir, true, .Some(100))?.0) }
+        "slo" => { no_options(query)?; .Some(slo_document(data_dir, config.settings, std.sys.Clock.now() + WEB_SEARCH_NS)?) }
         "status" => { no_options(query)?; .Some(status_document(data_dir)?) }
         "state" => { no_options(query)?; .Some(state_document(data_dir, trace_cache)?) }
         _ => .None
@@ -253,7 +268,7 @@ priv fn web_options(query: str, what: What, data_dir: str, allow_limit: bool) ->
     let options: Vec<str> = []
     let limited = false
     for (key, value) in pairs {
-        let fits = match key { "service" | "env" | "since" | "until" => true, "limit" => allow_limit, "contains" | "day" => what != .Services, "trace" | "where" => what == .Logs || what == .Spans, "severity" => what == .Logs, "errors" | "slower_than_ms" => what == .Spans, "name" | "sum_by" => what == .Metrics, _ => false }
+        let fits = match key { "service" | "env" | "since" | "until" => true, "limit" => allow_limit, "contains" | "day" => what != .Services, "trace" | "where" => what == .Logs || what == .Spans, "severity" => what == .Logs, "errors" | "slower_than_ms" | "roots" => what == .Spans, "name" | "sum_by" => what == .Metrics, _ => false }
         if !fits { fail BadOption { message: "unknown parameter $key" } }
         let option = "--${key.replace("_", "-")}"
         for n in 0..options.len() { if n % 2 == 0 && options[n] == option && key != "where" { fail BadOption { message: "$key is given twice" } } }
@@ -431,11 +446,12 @@ priv fn web_command(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let (data_dir, port, threads) = ("devour-data", 4_319u64, WEB_DEFAULT_THREADS)
     let key: Option<aingest.KeyHash> = .None
     let cors_origin: Option<str> = .None
+    let (pages, settings): (Option<Shelf>, Option<str>) = (.None, .None)
     let i: u64 = 0
     while i < args.len {
         let name = args[i].clone()
         if name == "--help" { say(WEB_HELP.trim_end()); return 0 }
-        let known = name == "--data-dir" || name == "--port" || name == "--threads" || name == "--api-key-hash" || name == "--cors-origin"
+        let known = name == "--data-dir" || name == "--port" || name == "--threads" || name == "--api-key-hash" || name == "--cors-origin" || name == "--dashboard" || name == "--uptime"
         if !known || i + 1 == args.len {
             std.sys.Stdio.eprintln("devour web: ${if known { "$name needs a value" } else { "unknown option $name" }}\nRun `devour web --help`.")
             return 2
@@ -449,6 +465,10 @@ priv fn web_command(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
             if threads < 1 || threads > WEB_MAX_THREADS { std.sys.Stdio.eprintln("devour web: --threads $val is outside 1..=$WEB_MAX_THREADS"); return 2 }
         } else if name == "--data-dir" {
             data_dir = val
+        } else if name == "--dashboard" {
+            pages = .Some(try { Shelf.read(val)? } catch { e => { std.sys.Stdio.eprintln("devour web: ${e.message}"); return 2 } })
+        } else if name == "--uptime" {
+            settings = .Some(val)
         } else if name == "--api-key-hash" {
             key = .Some(try { aingest.KeyHash.parse(val)? } catch { e => { std.sys.Stdio.eprintln("devour web: --api-key-hash: ${e.message}"); return 2 } })
         } else {
@@ -461,7 +481,7 @@ priv fn web_command(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         std.sys.Stdio.eprintln("devour web: --cors-origin requires --api-key-hash")
         return 2
     }
-    let config = WebConfig { data_dir, key, cors_origin }
+    let config = WebConfig { data_dir, key, cors_origin, pages, settings }
     try { serve_http_app(.Web(config), port.to_u16(), threads, "")?; 0 } catch {
         std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("devour web: $path: ${std.sys.IoKind.message(kind)}"); 1 }
     }

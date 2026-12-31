@@ -3,6 +3,15 @@
 What comes next, in order. Nothing here is a promise. A feature enters [SPEC.md](SPEC.md) before its code is
 written.
 
+## In `dev`, not released
+
+- **A dashboard for the browser (`X1`–`X15`):** nine views, a heatmap that answers what differs in a marked part, and your own panels,
+  in `dashboard/`. `devour web --dashboard <folder>` shows it (`B10`). Its files are not in a release yet.
+- **One entry for each trace (`D29`):** `devour spans --roots yes`, over HTTP and MCP too.
+- **Objectives over HTTP (`B11`):** `GET /api/slo`.
+- **Counting over time from the columns (`D27`):** `devour count --every` no longer reads the logs themselves, and the steps of a small group add up to its
+  count.
+
 ## Shipped in v0.2.1
 
 - **A quicker service map (`D28`, `S10`):** less than a third of the time, and less memory; `db.system.name` and `service.peer.name`; a map that is cut says so.
@@ -46,10 +55,7 @@ written.
 
 ## 1. A daily overview
 
-- **Web dashboard (`X1`–`X11`, `L10`):** static files in `dashboard/` that read the JSON API. In this order:
-  1. connecting, overview, services, errors, logs and spans;
-  2. metrics, profiles and uptime;
-  3. your own panels (`X9`).
+- **The dashboard in a release,** so that nobody needs to build it, and flame graphs in it, which need stacks from `/api/profiles`.
 - **Dashboards** in the terminal, kept as files.
 - **Alerts on anomalies,** compared with the same hour and weekday.
 - **Container & filesystem metrics** alongside built-in CPU, memory, load, disk I/O, and network.

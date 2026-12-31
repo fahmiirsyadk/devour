@@ -142,3 +142,177 @@ test "T3: search_attributes matches attribute keys and values in logs and spans"
     assert read_logs(.Json, json, Filter { contains: .Some("502"), search_attributes: true })?.len() == 1
     assert read_logs(.Json, json, Filter { contains: .Some("absent"), search_attributes: true })?.len() == 0
 }
+@derive(Copy)
+priv struct Sent {
+    trace: u8,
+    span: u8,
+    first: u8,
+    second: u8,
+    name: u8,
+    status: u8,
+    start: u64,
+    took: u64,
+}
+
+priv fn sent_spans(mut r: std.rand.Rng) -> Vec<Sent> {
+    let out: Vec<Sent> = []
+    for _ in 0..r.below(40) {
+        out.push(Sent { trace: r.below(3).to_u8(), span: 1 + r.below(3).to_u8(), first: r.below(5).to_u8(), second: r.below(5).to_u8(), name: r.below(3).to_u8(), status: r.below(3).to_u8(), start: r.below(1_000), took: r.below(900) })
+    }
+    out
+}
+
+priv fn sent_parent(s: Sent) -> u8 { if s.second != 0 { s.second } else { s.first } }
+
+priv fn sent_hex(p: u8) -> str { if p <= 1 { "" } else { std.text.repeat("0${p}", 8) } }
+
+priv fn sent_field(number: u32, content: [u8]) -> std.bytes.Bytes {
+    let one = std.bytes.Bytes.new()
+    put_bytes(mut one, number, content)
+    one
+}
+
+priv fn sent_fixed(number: u32, value: u64) -> std.bytes.Bytes {
+    let one = std.bytes.Bytes.new()
+    one.push_byte(((number << 3) | 1).to_u8())
+    for i in 0u32..8 { one.push_byte(((value >> (8 * i)) & 255).to_u8()) }
+    one
+}
+
+priv fn sent_parents(mut out: std.bytes.Bytes, s: Sent) {
+    for p in [s.first, s.second] {
+        if p == 1 { put_bytes(mut out, 4, Vec.filled<u8>(0, 0u8)) }
+        if p > 1 { put_bytes(mut out, 4, Vec.filled<u8>(8, p)) }
+    }
+}
+
+priv fn sent_parents_json(mut out: Vec<str>, s: Sent) {
+    for p in [s.first, s.second] {
+        if p != 0 {
+            let parent = sent_hex(p)
+            out.push("\"parentSpanId\":\"${parent}\"")
+        }
+    }
+}
+
+priv fn sent_proto(spans: [Sent], mut r: std.rand.Rng) -> std.bytes.Bytes {
+    let (group, scope) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for s in spans {
+        let fields: Vec<std.bytes.Bytes> = []
+        fields.push(sent_field(1, Vec.filled<u8>(16, s.trace)))
+        fields.push(sent_field(2, Vec.filled<u8>(8, s.span)))
+        fields.push(sent_field(5, std.bytes.of_str("n${s.name}")))
+        fields.push(sent_fixed(7, s.start))
+        fields.push(sent_fixed(8, s.start + s.took))
+        if s.status > 0 { fields.push(sent_field(15, [0x18, s.status])) }
+        for i in 0..fields.len() { fields.swap(i, r.below(fields.len())) }
+        let n = fields.len()
+        let cut = r.below(n + 1)
+        let at: u64 = 0
+        let span = std.bytes.Bytes.new()
+        for one in fields {
+            if at == cut { sent_parents(mut span, s) }
+            at += 1
+            span.push_bytes(one)
+        }
+        if cut == n { sent_parents(mut span, s) }
+        put_bytes(mut scope, 2, span)
+    }
+    put_bytes(mut group, 2, scope)
+    let all = std.bytes.Bytes.new()
+    put_bytes(mut all, 1, group)
+    all
+}
+
+priv fn sent_json(spans: [Sent], mut r: std.rand.Rng) -> str {
+    let items: Vec<str> = []
+    for s in spans {
+        let fields: Vec<str> = []
+        let trace = std.text.repeat("0${s.trace}", 16)
+        fields.push("\"traceId\":\"${trace}\"")
+        let span = std.text.repeat("0${s.span}", 8)
+        fields.push("\"spanId\":\"${span}\"")
+        let name = "n${s.name}"
+        fields.push("\"name\":\"${name}\"")
+        fields.push("\"startTimeUnixNano\":\"${s.start}\"")
+        fields.push("\"endTimeUnixNano\":\"${s.start + s.took}\"")
+        if s.status > 0 { fields.push("\"status\":{\"code\":${s.status}}") }
+        for i in 0..fields.len() { fields.swap(i, r.below(fields.len())) }
+        let n = fields.len()
+        let cut = r.below(n + 1)
+        let at: u64 = 0
+        let ordered: Vec<str> = []
+        for f in fields {
+            if at == cut { sent_parents_json(mut ordered, s) }
+            at += 1
+            ordered.push(f.clone())
+        }
+        if cut == n { sent_parents_json(mut ordered, s) }
+        let body = std.text.join(ordered, ",")
+        items.push("{${body}}")
+    }
+    let scope = std.text.join(items, ",")
+    "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[${scope}]}]}]}"
+}
+
+priv fn sent_line(s: Sent) -> str {
+    let trace = std.text.repeat("0${s.trace}", 16)
+    let span = std.text.repeat("0${s.span}", 8)
+    "${trace}|${span}|${sent_hex(sent_parent(s))}|n${s.name}|${s.status}"
+}
+
+priv fn sent_keeps(s: Sent, roots: bool, errors: bool, took: u64, contains: Option<str>) -> bool {
+    if roots && sent_hex(sent_parent(s)) != "" { return false }
+    if errors && s.status != 2 { return false }
+    if s.took < took { return false }
+    if contains is .Some(part) && !"n${s.name}".contains(part) { return false }
+    true
+}
+
+priv fn sent_seen(e: SpanEntry) -> str { "${e.trace_id}|${e.span_id}|${e.parent_id}|${e.name}|${e.status}" }
+
+priv fn sent_read(encoding: acore.Encoding, body: [u8], spans: [Sent], roots: bool, errors: bool, took: u64, contains: Option<str>) -> (Vec<str>, Vec<str>) fails { Invalid } {
+    let f = Filter { roots, errors, took_ns: took, contains: contains.clone() }
+    let got = [sent_seen(e) for e in read_spans(encoding, body, f)?]
+    let want = [sent_line(s) for s in spans if sent_keeps(s, roots, errors, took, contains)]
+    (got, want)
+}
+
+test "D29: roots keep the spans without a parent, as protobuf and as JSON, and agree with filtering by hand" {
+    let (kept, roots_kept, flipped): (u64, u64, u64) = (0, 0, 0)
+    for seed in 0u64..300 {
+        let r = std.rand.seeded(seed)
+        let spans = sent_spans(mut r)
+        let (a, b) = (std.rand.seeded(seed + 1), std.rand.seeded(seed + 2))
+        let proto = sent_proto(spans, mut a)
+        let json = std.bytes.of_str(sent_json(spans, mut b))
+        for s in spans {
+            if s.first != 0 && s.second != 0 && (s.first <= 1) != (s.second <= 1) { flipped += 1 }
+        }
+        for _ in 0..6 {
+            let roots = r.below(4) > 0
+            let errors = r.below(3) == 0
+            let took = [0u64, 0, 400, 880][r.below(4)]
+            let contains: Option<str> = .None
+            if r.below(3) == 0 { contains = .Some(["n1", "n", "zz"][r.below(3)].clone()) }
+            let (got, want) = sent_read(.Protobuf, proto, spans, roots, errors, took, contains)?
+            assert got == want
+            let (json_got, json_want) = sent_read(.Json, json, spans, roots, errors, took, contains)?
+            assert json_got == got && json_want == want
+            kept += want.len()
+            if roots { roots_kept += want.len() }
+        }
+    }
+    assert kept > 2_000 && roots_kept > 300 && flipped > 150
+}
+test "D29: the last parent field counts, and no roots keeps all five spans" {
+    let body = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"A","traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0000000000000001"},{"name":"B","traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0000000000000002","parentSpanId":"0000000000000001"},{"name":"C","traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0000000000000003","parentSpanId":"0000000000000001","parentSpanId":""},{"name":"D","traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0000000000000004","parentSpanId":"","parentSpanId":"0000000000000001"},{"name":"E","traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0000000000000005","parentSpanId":"","parentSpanId":""}]}]}]}"#
+    assert std.text.join([s.name.clone() for s in read_spans(.Json, body, Filter { roots: true })?], ",") == "A,C,E"
+    assert std.text.join([s.name.clone() for s in read_spans(.Json, body, Filter {})?], ",") == "A,B,C,D,E"
+    assert read_spans(.Json, body, Filter { roots: true, errors: true })?.len() == 0
+    let fixed = [Sent { trace: 1, span: 1, first: 0, second: 0, name: 0, status: 0, start: 0, took: 5 }, Sent { trace: 1, span: 2, first: 2, second: 0, name: 1, status: 0, start: 0, took: 5 }, Sent { trace: 1, span: 3, first: 2, second: 1, name: 2, status: 0, start: 0, took: 5 }, Sent { trace: 1, span: 4, first: 1, second: 2, name: 3, status: 0, start: 0, took: 5 }, Sent { trace: 1, span: 5, first: 1, second: 1, name: 4, status: 0, start: 0, took: 5 }]
+    let r = std.rand.seeded(7)
+    let proto = sent_proto(fixed, mut r)
+    assert std.text.join([s.name.clone() for s in read_spans(.Protobuf, proto, Filter { roots: true })?], ",") == "n0,n2,n4"
+    assert read_spans(.Protobuf, proto, Filter {})?.len() == 5
+}

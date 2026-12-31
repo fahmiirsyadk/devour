@@ -48,7 +48,7 @@ several regions.
 | `awatch` | network checks, webhooks, scraping of `/metrics` | Yes |
 | `devour` | the program: commands, views, wiring | Yes |
 
-The dashboard (X1) is not one of them: it is a package of its own in `dashboard/`, and runs in the browser.
+The dashboard (X1) is not one of them: it is a workspace of its own in `dashboard/`, and runs in the browser.
 
 Every decision, such as when an incident opens or what retention deletes, is made in `acore`. The
 other packages only translate between the outside world and the core.
@@ -687,7 +687,8 @@ share the rest, the latter at most half of it.
   `sums`, one for each step of that length.
   - Steps begin at multiples of the duration since 1970, so a chart does not shift when it is read again. `from_ms` is the
     beginning of the first one, and `every_ms` the length.
-  - A log is in the step in which it was *received* (D11), so the steps of a group add up to its count.
+  - A log is in the step in which it was *received* (D11), so the steps of a group add up to its count. They come from the columns (S14) as
+    in D26, cut where a step begins.
   - At most 240 steps. More are refused, and the message names the shortest duration that fits.
 - **D28** `devour map` (also `GET /api/map`) builds the service dependency graph (`caller -> callee`) from stored spans
   received in the time window (default last 15 minutes; `--since`, `--until`, `--service`, `--env`, `--data-dir`, `--json`).
@@ -701,6 +702,9 @@ share the rest, the latter at most half of it.
   - The newest spans are kept. Of two with the same trace and ID, the one that was read first is the parent.
   - Edges are ordered by `calls` descending, then `from` and `to` ascending. With `--service <name>`, only edges where
     `from == name` or `to == name` are returned.
+
+- **D29** `devour spans --roots yes` (`roots=yes` over HTTP, `roots_only` over MCP) keeps only spans without a `parent_id`: one for
+  each trace, unless its sender lost it. It goes with every other filter.
 
 ### Queries (`devour query`)
 
@@ -907,7 +911,7 @@ For processing data elsewhere, or for your own frontend.
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`,
   and `Cache-Control: no-store`.
 - **B4** The API is `GET
-  /api/{services,service,map,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,status,state,events}`.
+  /api/{services,service,map,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,slo,status,state,events}`.
   - `logs`, `spans`, `service`, `map`, `deploys`, `errors`, `count`, `profiles` and `uptime` equal `--json` (D1 to D6, D14 to D16, D24, D26, D28, K1).
   - Telemetry and errors accept `env` (D14), `/api/service` requires `service`, and `/api/errors` accepts
     `all=yes|no`, or `id`, alone or with `since`, for one group (K8). A wrong, unknown or repeated parameter gets 400 with a reason; only `where` may repeat (D25).
@@ -928,17 +932,26 @@ For processing data elsewhere, or for your own frontend.
     disk at most every 100 ms, however many wait.
   - At most three quarters of the connections of a thread may wait. More get 503 with `Retry-After: 1`.
   - At the end of the program, those that wait are answered with `changed: false`.
+- **B10** `--dashboard <folder>` also shows the dashboard (X1) at `/`, on the same port, so it needs no `--cors-origin`.
+  - Its files are read once, at the start: at most 64 files of known kinds, 8 MiB together, one folder deep. Anything else,
+    such as a link, or a folder without `index.html`, ends the program with a reason. Names that begin with a dot are left out. A request
+    never opens a file.
+  - The files hold no data, so they need no key and a link from another site opens them. `Host` is checked as in B2, and `/api` keeps
+    every rule.
+  - They carry their own policy: scripts, styles, fonts and requests only from here. Names with a hash may be kept for a year, the others are
+    asked for again. `gzip` is sent to who takes it.
+- **B11** `GET /api/slo` equals `devour slo --json` (D21) for the settings in `--uptime <file>`, read again each time. Without the option
+  the list is empty. After 3 seconds the rest is left out, and `partial` is `true`.
 
 ### Dashboard (`dashboard/`)
 
-For browsers, written in Blood with blood-web: plain static files that any web server can send. *Not built yet.* The first
-version has no logins, changes nothing in Devour, and has no query language.
+For browsers, written in Blood with blood-web: plain static files that any web server can send, or `devour web` itself (B10). It has no
+logins, and changes nothing in Devour. How it is built is in [dashboard/docs/ARCHITECTURE.md](dashboard/docs/ARCHITECTURE.md).
 
-- **X1** It is its own package, and gets data only from the HTTP JSON API. Devour and the website build without it. It loads
-  nothing from other sites, and sends requests only to the address that the person entered.
-- **X2** To connect, a person enters the address and the key of `devour web` (B2). It asks `/api/state` and says what is
-  wrong: a wrong key, a version of Devour that is too old (B6), or no answer. For no answer it shows the
-  `--cors-origin` that this page needs.
+- **X1** It is its own workspace, and gets data only from the HTTP JSON API. Devour and the website build without it, and a change in it
+  starts no workflow. It loads nothing from other sites, and sends requests only to the address that the person entered.
+- **X2** It asks `/api/state` where it came from. If Devour is not there, or wants a key, a person enters the address and the key of
+  `devour web` (B2). It says what is wrong: a wrong key, a version of Devour that is too old (B6), or no answer.
   - Plain `http://` is refused, except to `localhost`, `127.0.0.1` and `[::1]`.
 - **X3** The key stays in the memory of the tab. Only when the person asks for it is it kept in the browser, until they
   choose to forget it. It is never in a URL, a title, an exported file or a message.
@@ -946,36 +959,49 @@ version has no logins, changes nothing in Devour, and has no query language.
 
   | View | Shows | From |
   |---|---|---|
-  | Overview | services with their trouble first, newest errors, deploys, and checks that are down | `services`, `errors`, `deploys`, `uptime` |
-  | Services | requests, part failed, p50, p95 and p99 over time; one service with its operations and calls | `services`, `service`, `lens`, `story` |
+  | Overview | what is wrong in one sentence, requests, failures and p95 with their course, services with their trouble first, the services with the most errors, deploys | `services`, `lens`, `errors`, `deploys`, `uptime` |
+  | Services | who calls whom; one service with its operations and calls | `services`, `service`, `map`, `lens` |
   | Errors | groups by the hour; one with its stack trace and last trace | `errors` |
-  | Logs | search, levels over time, patterns, and groups by attribute | `logs`, `patterns`, `count` |
-  | Spans | search; one trace as bars with its critical path and logs | `spans`, `logs` |
+  | Logs | search and LogsQL, levels over time, patterns, and groups by attribute | `logs`, `patterns`, `count`, `query` |
+  | Traces | search; one trace as bars with its critical path and logs | `spans`, `logs`, `lens` |
   | Metrics | series as charts, added up by attribute | `series` |
   | Profiles | functions by CPU, for a service, a trace or a span | `profiles` |
-  | Uptime | checks, alerts and incidents | `uptime` |
+  | Uptime | checks, alerts, objectives and incidents | `uptime`, `slo` |
+  | Dashboards | panels of your own (X9) | `count`, `logs`, `series`, `query`, `lens`, `uptime` |
 
 - **X5** Service, environment and time hold in every view, except that uptime has none of them. The view and its filters are in the
-  part of the address after `#`, which no server sees. Reloading, going back and opening a copied address show the
-  same.
+  query of the address. Reloading, going back and opening a copied address show the same. A server that only sends the files sees that
+  query when the page is loaded, so with B10 it reaches nobody but Devour.
 - **X6** While the tab is visible and the time has no end, it waits for new data (B9) and reads again what is on screen, at
-  most every 2 seconds. A person can pause it, and an opened entry never moves.
+  most every 2 seconds. A person can pause it, and an opened entry never moves. Only a pause and a Devour that does not answer are shown.
   - One request waits, and at most 3 others run at once. When a filter changes, older ones are cancelled, and a late
     answer is never shown.
 - **X7** It never shows less than it knows as if it were all: `stopped_early`, `more`, `other_count`, `partly_counted` and
   `unreadable_batches` are said beside the data. The newest step of a chart is marked while it is not complete.
   - When reading fails, the old data stays, with its age and the reason. An empty view says why.
+  - An answer without a field that must be there is an error, and is never read as zero or empty.
 - **X8** Text from outside is only ever text: never markup, a style or a link. Control characters and marks that
   reverse direction show as in D4. Times in nanoseconds, IDs and whole numbers of 64 bits are exact.
-- **X9** A person can make dashboards of panels. A panel is a count (D26, D27) or a metric (D23) with its filters, drawn as
-  lines, bars, one number or a table.
-  - At most 20 dashboards with 24 panels each. They are kept in the browser, and go in and out as one JSON file.
-  - A file that is damaged, too large or has unknown fields is refused whole, and changes nothing.
+- **X9** A person can make dashboards of panels. Each source has its own looks, and no other is taken:
+  - logs: bars, lines, area, number, ranking, table, log lines; a metric (D23): the same without log lines;
+    LogsQL (Y1): table, ranking, number; requests (D13): heatmap, p95 as a line, number; uptime: incidents of a day; a note.
+  - At most 20 dashboards with 24 panels each. They are kept in the browser, and go in and out as one JSON text.
+  - A text that is damaged, too large or has unknown fields is refused whole, and changes nothing.
 - **X10** Everything works with the keyboard alone, from 360 pixels of width, in light and dark, and with contrast as in WCAG 2.2
   AA. Color is never the only sign, each chart also has its numbers as a table, and nothing moves with
   `prefers-reduced-motion`.
-- **X11** Limits: 200 rows in a list, 20 lines and 240 steps in a chart, 4 MiB for one answer, and at most 300 KB to load,
-  compressed. More rows or lines are counted and said.
+- **X11** Limits: 200 rows in a list, 20 lines and 240 steps in a chart, 4 MiB for one answer, and at most 400 KB to load,
+  compressed with gzip. `dashboard/tools/site` refuses more. More rows or lines are counted and said.
+- **X12** A picture is data that one place paints, in flat shapes and the colors of the theme, at most 24,000 in one picture. A line is cut where
+  a value is missing. A day of a check has 48 slots: with an incident, without one, or not known.
+- **X13** Dragging across a chart chooses that time. Dragging across the heatmap of durations asks what differs there (D13).
+- **X14** Every view is built from the same layers, and none knows another. `blood check` and `dashboard/tools/rules` refuse the opposite.
+- **X15** One trace is a tree. Each span stands below its parent, with lines that show whose child it is, and folds with all below it, whose number
+  is said.
+  - A bar is solid where the span itself works, and pale where one of its children runs. Its own time is the sum of the solid parts.
+  - The critical path (D19) or only the failures can be shown. The spans above them stay, so that each still has its place.
+  - Each service has one color. A failed span has a sign, and opened it shows its error first.
+  - Four or more like spans in a row, with nothing below them, stand as one row with their number, and spread when a person asks.
 
 ### MCP (`devour mcp`)
 
@@ -1142,7 +1168,8 @@ and longer requests. F1 and F3 are not built yet (batch-level tail-aware samplin
   `wait_ms`, unless another request keeps its thread busy.
 - **L10** The dashboard shows new data at most 3 seconds after it can be read, while its tab is visible and no search takes
   longer. A request without an answer for 10 seconds, or 20 for one that waits, is cancelled and said (X7). It tries
-  again after 1 second, then twice as long each time, at most 30, also when `devour web` was started again.
+  again after 1 second, then twice as long each time, at most 30, also when `devour web` was started again. What Devour
+  refuses (400 to 499) waits 30 seconds.
 
 - **L11** A syslog message is offered to the queue at most a second after its last byte came. With 256 connections, the one that was
   silent longest is closed for a new one.

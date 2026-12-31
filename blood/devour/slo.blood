@@ -13,11 +13,12 @@ OPTIONS:
 Exit code is 3 when any SLO has exhausted its error budget (remaining < 0%).
 "
 
-priv fn eval_one_slo(data_dir: str, spec: acore.SloSpec, now: acore.Millis) -> (acore.SloReport, bool) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+priv fn eval_one_slo(data_dir: str, spec: acore.SloSpec, now: acore.Millis, until: Option<u64> = .None) -> (acore.SloReport, bool) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let window_ms = spec.window_days.saturating_mul(86_400_000)
     let since = acore.Millis { ms: now.ms.saturating_sub(window_ms) }
     let o = ReadOptions {
         data_dir: data_dir.clone(),
+        until,
         filter: aingest.Filter { service: .Some(spec.service.clone()), environment: spec.environment.clone() },
     }
     let (good, total): (u64, u64) = (0, 0)
@@ -26,7 +27,7 @@ priv fn eval_one_slo(data_dir: str, spec: acore.SloSpec, now: acore.Millis) -> (
         good = good.saturating_add(g)
         total = total.saturating_add(tot)
     }?
-    (acore.evaluate_slo(good, total, spec.target_percent), walked.partly)
+    (acore.evaluate_slo(good, total, spec.target_percent), walked.partly || walked.stopped)
 }
 
 priv fn fmt_pct(v: f64) -> str {
@@ -39,6 +40,35 @@ priv fn fmt_pct(v: f64) -> str {
 priv fn fmt_burn(v: f64) -> str {
     let hundredths = (v * 100.0 + 0.5).to_u64()
     "${hundredths / 100}.${if hundredths % 100 < 10 { "0" } else { "" }}${hundredths % 100}x"
+}
+
+priv fn slo_json(results: Vec<(acore.SloSpec, acore.SloReport, bool)>, now: acore.Millis) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"slos\":[")
+    for idx in 0..results.len() {
+        let (s, r, partly) = results[idx].clone()
+        if idx > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        put_field(mut out, "name", s.name)
+        put_field(mut out, "service", s.service)
+        if s.environment is .Some(env) { put_field(mut out, "environment", env) }
+        out.push_str("\"target_percent\":${s.target_percent},\"window_days\":${s.window_days},")
+        if s.latency_ms is .Some(ms) { out.push_str("\"latency_ms\":$ms,") }
+        out.push_str("\"good\":${r.good},\"total\":${r.total},\"sli_percent\":${r.sli_percent},\"budget_remaining_percent\":${r.budget_remaining_percent},\"burn_rate\":${r.burn_rate},\"partial\":$partly}")
+    }
+    out.push_str("],\"now_ms\":${now.ms}}")
+    out
+}
+
+fn slo_document(data_dir: str, settings: Option<str>, until: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
+    let now = wall_now()
+    let results: Vec<(acore.SloSpec, acore.SloReport, bool)> = []
+    if settings is .Some(path) {
+        let raw = try { std.sys.Fs.read(path)? } catch { e => fail BadOption { message: io_text(e) } }
+        let config = try { awatch.Config.parse(raw)? } catch { e => fail BadOption { message: "$path: ${e.message}" } }
+        if !without_data(data_dir)? { for s in config.slos { let (report, partly) = eval_one_slo(data_dir, s, now, .Some(until))?; results.push((s.clone(), report, partly)) } }
+    }
+    slo_json(results, now)
 }
 
 priv fn slo_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -79,20 +109,8 @@ priv fn slo_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.C
         results.push((s.clone(), rep, partly))
     }
     if json {
-        let out = std.bytes.Bytes.new()
-        out.push_str("{\"slos\":[")
-        for idx in 0..results.len() {
-            let (s, r, partly) = results[idx].clone()
-            if idx > 0 { out.push_byte(',') }
-            out.push_byte('{')
-            put_field(mut out, "name", s.name)
-            put_field(mut out, "service", s.service)
-            if s.environment is .Some(env) { put_field(mut out, "environment", env) }
-            out.push_str("\"target_percent\":${s.target_percent},\"window_days\":${s.window_days},")
-            if s.latency_ms is .Some(ms) { out.push_str("\"latency_ms\":$ms,") }
-            out.push_str("\"good\":${r.good},\"total\":${r.total},\"sli_percent\":${r.sli_percent},\"budget_remaining_percent\":${r.budget_remaining_percent},\"burn_rate\":${r.burn_rate},\"partial\":$partly}")
-        }
-        out.push_str("],\"now_ms\":${now.ms}}\n")
+        let out = slo_json(results, now)
+        out.push_byte('\n')
         std.sys.Stdio.write_out(out) ?? ()
     } else if results.is_empty() {
         say("no slos configured in $path")

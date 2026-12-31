@@ -64,6 +64,7 @@ priv const ARGS: [(str, str, str, str); 15] = [
     ("limit", "--limit", "integer", "How many series at most, 1 to 200, default 20"),
 ]
 
+priv const ROOTS_ARG: (str, str, str, str) = ("roots_only", "--roots", "boolean", "Only spans without a parent: one for each trace")
 priv const NAME_ARG: (str, str, str, str) = ("name", "--name", "string", "The whole name of the metric")
 priv const SUM_ARG: (str, str, str, str) = ("sum_by", "--sum-by", "string", "Add up the series that have the same values of these attributes, such as route,method; an empty text adds up all of a metric")
 priv const GROUP_ARG: (str, str, str, str) = ("id", "--id", "string", "The id of the group, or how it begins")
@@ -78,7 +79,7 @@ priv const EVERY_ARG: (str, str, str, str) = ("every", "--every", "string", "Tim
 priv fn make_arg(spec: (str, str, str, str)) -> Arg { Arg { name: spec.0.clone(), option: spec.1.clone(), kind: spec.2.clone(), about: spec.3.clone() } }
 
 priv fn make_args(ids: [u8]) -> Vec<Arg> {
-    [if id == 15 { make_arg(NAME_ARG) } else if id == 16 { make_arg(GROUP_ARG) } else if id == 17 { make_arg(SUM_ARG) } else if id == 18 { make_arg(TYPE_ARG) } else if id == 19 { make_arg(SORT_ARG) } else if id == 20 { make_arg(SPAN_ARG) } else if id == 21 { make_arg(BY_ARG) } else if id == 22 { make_arg(TOTAL_ARG) } else if id == 23 { make_arg(QUERY_ARG) } else if id == 24 { make_arg(EVERY_ARG) } else { make_arg(ARGS[id.to_u64()]) } for id in ids]
+    [if id == 15 { make_arg(NAME_ARG) } else if id == 16 { make_arg(GROUP_ARG) } else if id == 17 { make_arg(SUM_ARG) } else if id == 18 { make_arg(TYPE_ARG) } else if id == 19 { make_arg(SORT_ARG) } else if id == 20 { make_arg(SPAN_ARG) } else if id == 21 { make_arg(BY_ARG) } else if id == 22 { make_arg(TOTAL_ARG) } else if id == 23 { make_arg(QUERY_ARG) } else if id == 24 { make_arg(EVERY_ARG) } else if id == 25 { make_arg(ROOTS_ARG) } else { make_arg(ARGS[id.to_u64()]) } for id in ids]
 }
 
 priv fn make_tool(name: str, title: str, about: str, ids: [u8], required: str = "") -> Tool {
@@ -98,7 +99,7 @@ priv fn tools() -> Vec<Tool> {
         make_tool("list_log_patterns", "Log patterns", "Clusters similar logs into normalized patterns, most frequent first, by default of the last hour.", [0, 1, 9, 4, 5, 6]),
         make_tool("count_logs", "Count logs", "Counts the logs that match, by default of the last hour, in groups by attributes, and adds up a number that they have. Use it for how many and how much, in place of reading them all.", [21, 22, 24, 3, 0, 1, 8, 9, 7, 2, 4, 5, 6]),
         make_tool("query_logs", "Query logs", "Searches, transforms and counts logs with LogsQL, the language of VictoriaLogs. A log has _msg, _time, severity_text, trace_id and its attributes. What is not supported is refused with its name. With stopped_early the rows hold only from since_ms on.", [23, 2, 4, 5, 6], "query"),
-        make_tool("search_traces", "Search spans", "Searches the spans of all traces and returns the newest that match, in order of time. Use get_trace for a whole trace.", [0, 1, 10, 11, 12, 2, 4, 5, 6]),
+        make_tool("search_traces", "Search spans", "Searches the spans of all traces and returns the newest that match, in order of time. Use get_trace for a whole trace.", [0, 1, 10, 11, 12, 25, 2, 4, 5, 6]),
         make_tool("get_trace", "One trace", "The spans and the logs of one trace, in order of time. A parent_id names the span that started another.", [7, 2, 4, 5, 6], "trace_id"),
         make_tool("list_metrics", "Metrics now", "The newest value of every metric series that reported in the last hour, by name. per_second is how fast a growing sum grows; p95_at_most and the like are upper bounds from a histogram, and exemplar names a trace.", [0, 1, 13, 17, 2, 4, 5, 14]),
         make_tool("get_metric", "One metric over time", "The newest points of one metric, in order of time, for all its series. Find its name with list_metrics.", [15, 0, 1, 2, 4, 5, 6], "name"),

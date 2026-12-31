@@ -75,7 +75,7 @@ To trim noisy traffic before queuing, pass `--drop-logs-below <debug|info|warn|e
 | `devour services` | requests per second, failures, p50, p95 and p99 of each service |
 | `devour service <name>` | one service in detail: its operations, and the databases, queues and services it calls |
 | `devour deploys` | when new versions began, and whether they fail more or are slower than the one before |
-| `devour logs`, `devour spans` | matching logs or spans. `--trace <id>` shows one trace (`critical_path` in `--json`); `--child <text>` and `--child-error yes` search traces by structure. `--where 'status>=400'` compares an attribute, and may repeat |
+| `devour logs`, `devour spans` | matching logs or spans. `--trace <id>` shows one trace (`critical_path` in `--json`); `--roots yes` keeps one entry for each trace; `--child <text>` and `--child-error yes` search traces by structure. `--where 'status>=400'` compares an attribute, and may repeat |
 | `devour export` | stream one UTC day of logs, spans and metrics as NDJSON (`--day YYYY-MM-DD`) for DuckDB, Parquet, or S3 |
 | `devour patterns` | similar log lines grouped into `<*>` templates, sorted by count |
 | `devour count` | how many logs match, in groups with `--by status,method`, and the sum of a number with `--sum bytes` |
@@ -85,7 +85,8 @@ To trim noisy traffic before queuing, pass `--drop-logs-below <debug|info|warn|e
 | `devour errors` | errors in groups. `<id>` shows one with its stack trace, and `--resolve <id>` marks it as fixed until it is `back` |
 | `devour uptime` | checks, alerts and the last incidents |
 | `devour slo` | evaluate availability and latency SLOs (`"slos"` in `uptime.json`), remaining error budget, and burn rate |
-| `devour web` | read-only HTTP JSON API (`GET /api/{services,service,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,status,state,events}`) on `http://127.0.0.1:4319` |
+| `devour web` | read-only HTTP JSON API (`GET /api/{services,service,map,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,slo,status,state,events}`) on `http://127.0.0.1:4319` |
+| `devour web --dashboard <folder>` | the dashboard in the browser, at the same address. [How to build it](../dashboard/README.md) |
 
 `--since 2h` and `--until` choose a time in most of them, and `--env production` an environment. All can run while `devour serve` does.
 

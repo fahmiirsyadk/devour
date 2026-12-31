@@ -1,0 +1,68 @@
+namespace devour
+
+priv const MOST_FILES: u64 = 64
+priv const MOST_BYTES: u64 = 8_388_608
+priv const DEEPEST_FOLDER: u64 = 2
+priv const PAGE_POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+priv const KINDS: [(str, str); 9] = [(".woff2", "font/woff2"), (".html", "text/html; charset=utf-8"), (".js", "text/javascript; charset=utf-8"), (".css", "text/css; charset=utf-8"), (".wasm", "application/wasm"), (".svg", "image/svg+xml"), (".txt", "text/plain; charset=utf-8"), (".md", "text/markdown; charset=utf-8"), (".json", "application/json")]
+
+pub struct PageFile { pub name: str, pub kind: str, pub whole: Vec<u8>, pub packed: Vec<u8> }
+
+pub struct Shelf { pub files: Vec<PageFile> }
+
+priv fn kind_of(name: str) -> Option<str> { for (end, kind) in KINDS { if name.ends_with(end) { return .Some(kind.clone()) } }; .None }
+
+pub fn Shelf.read(folder: str) -> Shelf needs { std.sys.Fs } fails { BadOption } {
+    let pages = Shelf { files: [] }
+    let total: u64 = 0
+    take_folder(mut pages, mut total, folder, "", 0)?
+    if pages.find("index.html").is_none() { fail BadOption { message: "--dashboard $folder: there is no index.html" } }
+    pages
+}
+
+priv fn take_folder(mut pages: Shelf, mut total: u64, folder: str, inside: str, depth: u64) needs { std.sys.Fs } fails { BadOption } {
+    let all = try { std.sys.Fs.list(if inside == "" { folder } else { "$folder/$inside" })? } catch { e => fail BadOption { message: "--dashboard: ${io_text(e)}" } }
+    for e in all {
+        let name = if inside == "" { e.name.clone() } else { "$inside/${e.name}" }
+        if e.name.starts_with(".") { continue }
+        if e.kind is .Dir {
+            if depth + 1 >= DEEPEST_FOLDER { fail BadOption { message: "--dashboard: $name is nested too deep" } }
+            take_folder(mut pages, mut total, folder, name, depth + 1)?
+            continue
+        }
+        if !(e.kind is .File) { fail BadOption { message: "--dashboard: $name is no ordinary file" } }
+        let .Some(kind) = kind_of(name) else { fail BadOption { message: "--dashboard: $name is of a kind that a dashboard does not have" } }
+        if pages.files.len() >= MOST_FILES { fail BadOption { message: "--dashboard: more than $MOST_FILES files" } }
+        let size = try { std.sys.Fs.stat("$folder/$name")?.len } catch { e => fail BadOption { message: "--dashboard: ${io_text(e)}" } }
+        if total.saturating_add(size) > MOST_BYTES { fail BadOption { message: "--dashboard: more than $MOST_BYTES bytes" } }
+        let whole = try { std.sys.Fs.read("$folder/$name")? } catch { e => fail BadOption { message: "--dashboard: ${io_text(e)}" } }
+        total += whole.len()
+        if total > MOST_BYTES { fail BadOption { message: "--dashboard: more than $MOST_BYTES bytes" } }
+        let packed = std.compress.gzip.compress(whole)
+        if packed.len() * 10 > whole.len() * 9 { packed = [] }
+        pages.files.push(PageFile { name, kind, whole, packed })
+    }
+}
+
+pub fn Shelf.find(p: Shelf, name: str) -> Option<u64> { for i in 0..p.files.len() { if p.files[i].name == name { return .Some(i) } }; .None }
+
+pub fn takes_gzip(accept: str) -> bool {
+    for part in accept.split(",") {
+        let words = std.text.ascii_lower_str(part).split(";")
+        if words[0].trim() != "gzip" { continue }
+        for i in 1..words.len() { let w = words[i].replace(" ", ""); if w == "q=0" || w == "q=0.0" || w == "q=0.00" || w == "q=0.000" { return false } }
+        return true
+    }
+    false
+}
+
+priv fn never_changes(name: str) -> bool { let parts = name.split("/"); for part in parts { let words = part.split("."); if words.len() >= 2 && words[1].len() == 12 && is_hex_text(words[1]) { return true } }; false }
+
+pub fn Shelf.answer(p: Shelf, name: str, accept: str) -> Option<http.Response> {
+    let .Some(i) = p.find(if name == "" { "index.html" } else { name }) else { return .None }
+    let small = !p.files[i].packed.is_empty() && takes_gzip(accept)
+    let r = http.Response.bytes(200, if small { p.files[i].packed.clone() } else { p.files[i].whole.clone() }).with_content_type(p.files[i].kind)
+    if small { r = r.with_header("content-encoding", "gzip") }
+    for (key, value) in [("content-security-policy", PAGE_POLICY.clone()), ("x-content-type-options", "nosniff"), ("referrer-policy", "no-referrer"), ("cross-origin-resource-policy", "same-origin"), ("vary", "Accept-Encoding"), ("cache-control", if never_changes(p.files[i].name) { "public, max-age=31536000, immutable" } else { "no-cache" })] { r = r.with_header(key, value) }
+    .Some(r)
+}

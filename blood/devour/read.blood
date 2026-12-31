@@ -17,6 +17,7 @@ USAGE: devour spans [options]
 OPTIONS:
   --contains <text>      only spans with this text in the name
   --errors yes           only failed spans
+  --roots yes            only spans without a parent: one for each trace
   --slower-than-ms <ms>  only spans that took this long or longer
   --child <text>         only spans with a descendant whose name or service contains <text>
   --child-error yes      only spans with a failed descendant in the same trace
@@ -111,6 +112,10 @@ priv fn parse_read(args: [str], what: What, now: acore.Millis) -> ReadOptions fa
             "--errors" if what == .Spans => {
                 if value != "yes" { fail BadOption { message: "--errors $value: only `yes` is possible" } }
                 o.filter.errors = true
+            }
+            "--roots" if what == .Spans => {
+                if value != "yes" { fail BadOption { message: "--roots $value: only `yes` is possible" } }
+                o.filter.roots = true
             }
             "--slower-than-ms" if what == .Spans => {
                 let ms = number(name, value)?

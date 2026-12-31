@@ -1,0 +1,150 @@
+namespace devour
+
+priv const PAGE_TEXT: str = "<!doctype html><title>devour</title><script src=\"js.0123456789ab/a.js\"></script>"
+priv const CSS_TEXT: str = "body { color: black }"
+priv const JS_TEXT: str = "console.log(1)"
+
+priv fn write_file(path: str, size: u64, byte: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, Vec.filled<u8>(size, byte))?
+}
+
+priv fn good_folder(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$root/$name"
+    std.sys.Fs.make_dir_all("$dir/js.0123456789ab")?
+    std.sys.Fs.write("$dir/index.html", std.bytes.of_str(PAGE_TEXT)[..].to_vec())?
+    std.sys.Fs.write("$dir/look.0123456789ab.css", std.bytes.of_str(CSS_TEXT)[..].to_vec())?
+    std.sys.Fs.write("$dir/js.0123456789ab/a.js", std.bytes.of_str(JS_TEXT)[..].to_vec())?
+    std.sys.Fs.write("$dir/js.0123456789ab/a.woff2", [119, 79, 70, 50])?
+    dir
+}
+
+priv fn reason_of(dir: str) -> str needs { std.sys.Fs } {
+    try { let _ = Shelf.read(dir)?; "" } catch { BadOption { message } => message }
+}
+
+priv fn response_body(r: http.Response) -> Vec<u8> {
+    match r.body {
+        .Bytes(b) => b.clone(),
+        .Text(t) => std.bytes.of_str(t),
+        _ => [],
+    }
+}
+
+test "B10: a good folder is read, and its page and files answer with their headers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = good_folder(tmp.path(), "good")?
+        let shelf = Shelf.read(dir)?
+        assert shelf.files.len() == 4
+        let .Some(page) = shelf.answer("", "") else { assert false; return }
+        assert page.status == 200 && response_body(page) == std.bytes.of_str(PAGE_TEXT)[..].to_vec()
+        assert page.header("content-type") == .Some("text/html; charset=utf-8")
+        assert page.header("cache-control") == .Some("no-cache")
+        assert page.header("x-content-type-options") == .Some("nosniff")
+        assert page.header("cross-origin-resource-policy") == .Some("same-origin")
+        let policy = page.header("content-security-policy") ?? ""
+        assert policy.contains("default-src 'none'") && policy.contains("script-src 'self'") && policy.contains("frame-ancestors 'none'")
+        let .Some(css) = shelf.answer("look.0123456789ab.css", "") else { assert false; return }
+        assert css.header("content-type") == .Some("text/css; charset=utf-8")
+        assert css.header("cache-control") == .Some("public, max-age=31536000, immutable")
+        let .Some(js) = shelf.answer("js.0123456789ab/a.js", "") else { assert false; return }
+        assert js.header("content-type") == .Some("text/javascript; charset=utf-8")
+        assert js.header("cache-control") == .Some("public, max-age=31536000, immutable")
+        let .Some(font) = shelf.answer("js.0123456789ab/a.woff2", "gzip") else { assert false; return }
+        assert font.header("content-type") == .Some("font/woff2") && font.header("content-encoding").is_none() && policy.contains("font-src 'self'")
+    }
+}
+
+test "B10: a folder that breaks a limit is refused with the reason, and one at the limit is read" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-dash-no")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/none")?
+        write_file("$root/none/style.css", 9, 1)?
+        assert reason_of("$root/none").contains("there is no index.html")
+        let bad_kind = good_folder(root, "kind")?
+        write_file("$bad_kind/tool.exe", 4, 1)?
+        assert reason_of(bad_kind).contains("a dashboard does not have")
+        let link = good_folder(root, "link")?
+        std.sys.Fs.symlink("index.html", "$link/alias.html")?
+        assert reason_of(link).contains("no ordinary file")
+        let outside = good_folder(root, "outside")?
+        let linked_folder = good_folder(root, "linked-folder")?
+        std.sys.Fs.symlink(outside, "$linked_folder/lib")?
+        assert reason_of(linked_folder).contains("no ordinary file")
+        let deep = good_folder(root, "deep")?
+        std.sys.Fs.make_dir_all("$deep/a/b")?
+        write_file("$deep/a/b/c.js", 3, 1)?
+        assert reason_of(deep).contains("nested too deep")
+        let one = good_folder(root, "one")?
+        std.sys.Fs.make_dir_all("$one/a")?
+        write_file("$one/a/b.js", 3, 1)?
+        assert reason_of(one) == ""
+        let most = good_folder(root, "most")?
+        for i in 0..60 { write_file("$most/f$i.txt", 1, 65)? }
+        assert Shelf.read(most)?.files.len() == 64
+        let many = good_folder(root, "many")?
+        for i in 0..61 { write_file("$many/f$i.txt", 1, 65)? }
+        assert reason_of(many).contains("more than 64 files")
+        let used = std.bytes.of_str(PAGE_TEXT).len() + std.bytes.of_str(CSS_TEXT).len() + std.bytes.of_str(JS_TEXT).len() + 4
+        let full = good_folder(root, "full")?
+        write_file("$full/big.txt", 8_388_608 - used, 66)?
+        assert reason_of(full) == ""
+        let over = good_folder(root, "over")?
+        write_file("$over/big.txt", 8_388_608 - used + 1, 66)?
+        assert reason_of(over).contains("more than 8388608 bytes")
+    }
+}
+
+test "B10: a name asks only for a file of the folder, and the empty name for index.html" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-dash-names")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let shelf = Shelf.read(good_folder(tmp.path(), "names")?)?
+        assert shelf.answer("", "").is_some() && shelf.answer("index.html", "").is_some()
+        for name in ["../x", "a/../index.html", "index.html/", "./index.html", "/index.html", "missing.css", "js.0123456789ab", "js.0123456789ab/", "index.html?x=1"] {
+            assert shelf.answer(name, "").is_none()
+        }
+    }
+}
+
+test "B10: gzip is sent only to who takes it, and unpacks to the same bytes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-dash-gzip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = good_folder(tmp.path(), "gzip")?
+        let long = std.text.repeat("<p>devour shows the logs of every service</p>", 200)
+        std.sys.Fs.write("$dir/long.txt", std.bytes.of_str(long)[..].to_vec())?
+        std.sys.Fs.write("$dir/tiny.txt", std.bytes.of_str("hi")[..].to_vec())?
+        let shelf = Shelf.read(dir)?
+        for (accept, want) in [("gzip", true), ("br, gzip;q=0.5", true), ("GZIP", true), ("gzip;Q=0", false), ("gzip;q=0", false), ("", false), ("gzipx", false), ("deflate", false)] {
+            assert takes_gzip(accept) == want
+        }
+        let .Some(packed) = shelf.answer("long.txt", "br, gzip;q=0.5") else { assert false; return }
+        assert packed.header("content-encoding") == .Some("gzip") && response_body(packed).len() < long.len() / 2
+        assert std.compress.gzip.decompress(response_body(packed), 10_000_000)? == std.bytes.of_str(long)[..].to_vec()
+        let .Some(plain) = shelf.answer("long.txt", "gzip;q=0") else { assert false; return }
+        assert plain.header("content-encoding").is_none() && response_body(plain) == std.bytes.of_str(long)[..].to_vec()
+        let .Some(tiny) = shelf.answer("tiny.txt", "gzip") else { assert false; return }
+        assert tiny.header("content-encoding").is_none() && response_body(tiny) == std.bytes.of_str("hi")[..].to_vec()
+    }
+}
+
+test "B10: only a name with a 12 digit hexadecimal hash is kept for a year" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-dash-hash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = good_folder(tmp.path(), "hash")?
+        for name in ["app.0123456789.css", "app.0123456789abc.css", "app.0123456789xy.css", "app.0123456789AB.css"] {
+            write_file("$dir/$name", 4, 66)?
+        }
+        let shelf = Shelf.read(dir)?
+        let year = "public, max-age=31536000, immutable"
+        for (name, want) in [("app.0123456789AB.css", year), ("app.0123456789.css", "no-cache"), ("app.0123456789abc.css", "no-cache"), ("app.0123456789xy.css", "no-cache"), ("index.html", "no-cache")] {
+            let .Some(r) = shelf.answer(name, "") else { assert false; return }
+            assert r.header("cache-control") == .Some(want.clone())
+        }
+    }
+}

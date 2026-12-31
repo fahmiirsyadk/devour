@@ -42,6 +42,10 @@ from what its tests can show. Work that is not done yet is not a limitation; it 
   reported (L2, U7).
 - **`dns` checks** look only at addresses and rely on the system resolver timeout.
 
+- **The dashboard shows the query of its address to the server that sends its files** (X5). With `devour web --dashboard` that is Devour itself.
+- **The dashboard asks again for whole answers.** With new data every second, an open tab costs `devour web` the time of three searches at most, every 2
+  seconds. A hidden or paused tab costs nothing.
+
 ## Not planned
 
 - Session replay (Sentry replays and attachments are not stored), product analytics, cloud cost, on-call schedules, mobile
