@@ -46,6 +46,14 @@ test "H31 H33: bad lines are named, and the others are stored" {
     assert (try from_json_lines(b"{\"a\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}", LineWants {}, 60, AT)) is .Err(r) && r.status == 413
 }
 
+test "H37: events that cannot be read are named, and the others are stored" {
+    let some = from_splunk(b"{\"event\":\"a\"} {\"time\":1} {\"event\":\"b\",\"time\":\"soon\"}{\"event\":\"c\"}", LineWants {}, 100_000, AT)?
+    assert some.records == 2 && some.reply == "{\"text\":\"Success\",\"code\":0,\"skipped\":2,\"first\":\"event 2: missing or invalid `event` field\"}"
+    let all = from_splunk(b"{\"event\":\"a\"}", LineWants {}, 100_000, AT)?
+    assert all.records == 1 && all.reply == "{\"text\":\"Success\",\"code\":0}"
+    assert (try from_splunk(b"{\"time\":1}", LineWants {}, 100_000, AT)) is .Err(r) && r.status == 400
+}
+
 priv fn made_object(mut r: std.rand.Rng, prefix: str, depth: u64, mut leaves: Vec<(str, str)>) -> str {
     let parts: Vec<str> = []
     for i in 0..1 + r.below(4) {
@@ -197,14 +205,6 @@ test "H34 L4 R16: syslog waits while the queue is full, and is stored once when 
     let _ = std.sync.Mutex.into_inner(move taken)
 }
 
-test "C21: who may send syslog must be clear" {
-    for (listen, networks, good) in [("127.0.0.1:514", "", true), ("0.0.0.0:514", "", false), ("0.0.0.0:514", "10.0.0.0/8, 192.168.1.7", true), ("0.0.0.0:514", "10.0.0.0/33", false), ("0.0.0.0:514", "10.0.0/8", false), ("[::]:514", "10.0.0.0/8", false), ("[::1]:514", "", true)] {
-        assert "$listen $networks ${(try SyslogConfig.new(std.sys.SocketAddr.parse(listen)?, networks, 0)).is_ok()}" == "$listen $networks $good"
-    }
-    let c = SyslogConfig.new(std.sys.SocketAddr.parse("0.0.0.0:514")?, "10.1.0.0/16,192.168.1.7", 0)?
-    for (ip, good) in [("10.1.2.3", true), ("10.2.2.3", false), ("192.168.1.7", true), ("192.168.1.8", false)] { assert c.takes(std.sys.Ipv4Addr.parse(ip)?.bits()) == good }
-    assert (try SyslogConfig.new(std.sys.SocketAddr.localhost(514), "", 90_000_000_000_000)).is_err()
-}
 test "H34: a datagram is one message, whatever line breaks and lengths are in it" {
     for (packet, want) in [
         ("<11>1 - h app 1 - - crash\n  at foo()\n  at bar()", "<11>1 - h app 1 - - crash\n  at foo()\n  at bar()"),
@@ -228,6 +228,14 @@ test "H34 R9: any bytes are a datagram without a crash" (seed: u64) {
     }
 }
 
+test "C21: who may send syslog must be clear" {
+    for (listen, networks, good) in [("127.0.0.1:514", "", true), ("0.0.0.0:514", "", false), ("0.0.0.0:514", "10.0.0.0/8, 192.168.1.7", true), ("0.0.0.0:514", "10.0.0.0/33", false), ("0.0.0.0:514", "10.0.0/8", false), ("[::]:514", "10.0.0.0/8", false), ("[::1]:514", "", true)] {
+        assert "$listen $networks ${(try SyslogConfig.new(std.sys.SocketAddr.parse(listen)?, networks, 0)).is_ok()}" == "$listen $networks $good"
+    }
+    let c = SyslogConfig.new(std.sys.SocketAddr.parse("0.0.0.0:514")?, "10.1.0.0/16,192.168.1.7", 0)?
+    for (ip, good) in [("10.1.2.3", true), ("10.2.2.3", false), ("192.168.1.7", true), ("192.168.1.8", false)] { assert c.takes(std.sys.Ipv4Addr.parse(ip)?.bits()) == good }
+    assert (try SyslogConfig.new(std.sys.SocketAddr.localhost(514), "", 90_000_000_000_000)).is_err()
+}
 
 test "H35 H36 H37 over HTTP: journald, Datadog, and Splunk HEC" {
     let open = test_config(16_384)?

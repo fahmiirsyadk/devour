@@ -529,12 +529,16 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   `/insert/splunk/services/collector/event`, taking one or more JSON event objects (`time`, `host`, `source`,
   `sourcetype`, `index`, `event`, `fields`), with `gzip` or plain, H5 auth (`Authorization: Splunk <key>` or
   `Authorization: Bearer <key>`), and H32 overrides. Answers `200 {"text":"Success","code":0}`.
+  - An event without `event`, or whose time is unclear, is skipped. The answer then also has `skipped` and the `first` reason,
+    as in H31, or is 400 when no event could be read.
 - **H38** Zipkin v2 traces at `POST /api/v2/spans` and `POST /insert/zipkin/api/v2/spans`, taking a JSON array of
   Zipkin v2 span objects (`traceId`, `id`, `parentId`, `name`, `kind`, `timestamp`, `duration`, `localEndpoint`,
   `remoteEndpoint`, `tags`, `annotations`), with `gzip` or plain, H5 auth, H4 body limit, G1 masking, and H20 trace
   sampling. 64-bit `traceId` values are left-padded with zeros to 128 bits, microsecond times are converted to
   nanoseconds, `tags.error` marks status error, and `remoteEndpoint` maps to `peer.service`/`server.address`.
   Answers `202 Accepted`.
+  - A span whose `traceId` or `id` is not hexadecimal is skipped. The answer then has `skipped` and the `first` reason, or is
+    400 when no span could be read.
   - What shippers ask first is answered as by Elasticsearch 8.9: `GET /insert/elasticsearch`, `_license`, and `{}` for
     `_ilm/policy`, `_index_template`, `_ingest`, `_nodes`, `_rollup` and `logstash`.
 - **H34** `--syslog` (C21) listens for syslog on UDP and TCP, and `--syslog-unix <path>` listens on a local Unix-domain

@@ -548,5 +548,5 @@ priv fn from_splunk(m: [u8], given: LineWants, limit: u64, now: i64) -> Written 
     }
     if l.records == 0 && skipped > 0 { fail Refused { status: 400, message: why } }
     let records = l.records
-    Written { body: done_lines(move l)?, records, reply: "{\"text\":\"Success\",\"code\":0}" }
+    Written { body: done_lines(move l)?, records, reply: "{\"text\":\"Success\",\"code\":0${if skipped == 0 { "" } else { ",\"skipped\":$skipped,\"first\":${json_quoted(why)}" }}}" }
 }

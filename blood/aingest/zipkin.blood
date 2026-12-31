@@ -63,20 +63,21 @@ priv fn zipkin_put_attr(mut out: std.bytes.Bytes, field_no: u32, key: str, value
     put_bytes(mut out, field_no, kv)
 }
 
-/// `now` only makes the order of the services unknown to senders.
-priv fn from_zipkin(m: [u8], limit: u64, now: i64) -> Pushed fails { Refused } {
-    if m.len == 0 { return Pushed { body: std.bytes.Bytes.new(), records: 0, left_out: .None } }
+/// `now` only makes the order of the services unknown to senders. What could not be read is in `reply`,
+/// which is empty when all was.
+priv fn from_zipkin(m: [u8], limit: u64, now: i64) -> Written fails { Refused } {
+    if m.len == 0 { return Written { body: std.bytes.Bytes.new(), records: 0, reply: "" } }
     let root = try { std.json.decode_value_bytes(m, 32)? } catch { _ => fail Refused { status: 400, message: "not valid Zipkin JSON" } }
     let .List { items } = root else { fail Refused { status: 400, message: "Zipkin payload must be a JSON array of spans" } }
     let (services, groups): (acore.KeyTable, Vec<std.bytes.Bytes>) = (acore.KeyTable.new(bits_of(now)), [])
-    let (records, size): (u64, u64) = (0, 0)
+    let (records, skipped, why, size): (u64, u64, str, u64) = (0, 0, "", 0)
     for item_i in 0..items.len() {
         let item = items[item_i]
-        if !(item is .Object { .. }) { continue }
+        if !(item is .Object { .. }) { skipped += 1; if why == "" { why = "span ${item_i + 1}: not a JSON object" }; continue }
         let trace_text = if zipkin_field(item, "traceId") is .Some(v) { zipkin_str(v) ?? "" } else { "" }
         let span_text = if zipkin_field(item, "id") is .Some(v) { zipkin_str(v) ?? "" } else { "" }
-        let .Some(trace_id) = zipkin_hex_bytes(trace_text, 16) else { continue }
-        let .Some(span_id) = zipkin_hex_bytes(span_text, 8) else { continue }
+        let .Some(trace_id) = zipkin_hex_bytes(trace_text, 16) else { skipped += 1; if why == "" { why = "span ${item_i + 1}: the `traceId` is not understood" }; continue }
+        let .Some(span_id) = zipkin_hex_bytes(span_text, 8) else { skipped += 1; if why == "" { why = "span ${item_i + 1}: the `id` is not understood" }; continue }
         let parent_id: Option<Vec<u8>> = if zipkin_field(item, "parentId") is .Some(v) {
             if zipkin_str(v) is .Some(pt) { zipkin_hex_bytes(pt, 8) } else { .None }
         } else { .None }
@@ -153,6 +154,7 @@ priv fn from_zipkin(m: [u8], limit: u64, now: i64) -> Pushed fails { Refused } {
         size += span.len()
         if size > limit { fail Refused { status: 413, message: "Zipkin trace body exceeds max_body" } }
     }
+    if records == 0 && skipped > 0 { fail Refused { status: 400, message: why } }
 
     let out = std.bytes.Bytes.new()
     for i in 0..groups.len() {
@@ -164,5 +166,5 @@ priv fn from_zipkin(m: [u8], limit: u64, now: i64) -> Pushed fails { Refused } {
         put_bytes(mut out, 1, rs)
         if out.len() > limit { fail Refused { status: 413, message: "Zipkin trace body exceeds max_body" } }
     }
-    Pushed { body: move out, records, left_out: .None }
+    Written { body: move out, records, reply: if skipped == 0 { "" } else { "{\"skipped\":$skipped,\"first\":${json_quoted(why)}}" } }
 }
