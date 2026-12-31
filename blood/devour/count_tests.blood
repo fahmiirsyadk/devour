@@ -113,17 +113,20 @@ priv fn same_answers(mut r: std.rand.Rng, mut open: OpenDays, dir: str, rounds: 
         o.filter.severity = [0u64, 0, 9][r.below(3)]
         for _ in 0..r.below(3) { o.filter.conditions.push(acore.Condition.parse(["n>=300", "n<700", "way=w1", "way!=w2", "id=i7", "host=10.0.1.7", "host!=10.0.2.9", "id!=i40"][r.below(8)])?) }
         let asked = CountAsked { by: [n.clone() for n in ["way", "severity,way", "service", "", "host", "n", "id"][r.below(7)].split(",") if n != ""], sum: if r.below(2) == 0 { .Some("n") } else { .None } }
+        if r.below(2) == 0 { asked.every_ms = .Some([1_000u64, 1_300, 2_000, 60_000][r.below(4)]); o.since = .Some(acore.Millis { ms: now - r.below(9_000) }); o.until_at = .Some(o.until_at ?? acore.Millis { ms: now }) }
         let slow = o.clone()
         slow.filter.trace_id = .Some("")
         let (x, y) = (count_with(mut open, o, asked)?, count_logs(slow, asked)?)
         assert x.total == y.total && x.other == y.other && x.damaged == y.damaged && x.groups.len() == y.groups.len() && x.kinds == y.kinds
         for i in 0..x.groups.len() { assert x.groups[i].values == y.groups[i].values && x.groups[i].count == y.groups[i].count && x.groups[i].sum.total().whole() == y.groups[i].sum.total().whole() }
+        assert x.from_ms == y.from_ms && x.step_counts == y.step_counts && x.step_sums == y.step_sums
+        for i in 0..x.step_counts.len() { let sum = 0u64; for n in x.step_counts[i] { sum += n }; assert sum == x.groups[i].count }
         if x.total > 0 { found += 1 }
     }
     found
 }
 
-test "S14 S15 D26 R5 R6: columns change no count, whatever happens to their file" (seed: u64) {
+test "S14 S15 D26 D27 R5 R6: columns change no count, whatever happens to their file" (seed: u64) {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("devour-columns")?
         defer std.r#test.TempDir.close_quiet(move tmp)

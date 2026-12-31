@@ -131,9 +131,7 @@ priv fn Counting.batches(mut c: Counting, mut out: Counted, mut x: OpenDay, o: R
         let apart: Vec<Option<acore.CountRows>> = if some.len() < 4 { [.None for _ in some] } else { std.tasks.par_map_dynamic(some, 1) { b => rows_apart(b, scan) } }
         for i in 0..some.len() {
             out.since = .Some(some[i].received_at)
-            let step: Option<u64> = if c.every_ms > 0 && !c.steps.is_empty() {
-                .Some(std.num.min(some[i].received_at.ms.saturating_sub(c.from_ms) / c.every_ms, c.steps.len() - 1))
-            } else { .None }
+            let step: Option<u64> = if c.pace() is .Some(p) { .Some(p.step(some[i].received_at)) } else { .None }
             if apart[i] is .Some(rows) {
                 c.logs.add(rows)
                 if step is .Some(s) {
@@ -192,14 +190,66 @@ priv fn needs_reading(f: astore.ColumnsFile, plan: acore.CountPlan, x: Share) ->
     work_of(s, plan, x) is .Some(w) && !w.places().is_empty()
 }
 
+@derive(Copy)
+priv struct Pace { priv from_ms: u64, priv every_ms: u64, priv steps: u64 }
+
+priv fn Pace.step(p: Pace, at: acore.Millis) -> u64 { std.num.min(at.ms.saturating_sub(p.from_ms) / p.every_ms, p.steps - 1) }
+
+priv fn Counting.pace(c: Counting) -> Option<Pace> { if c.every_ms > 0 && !c.steps.is_empty() { .Some(Pace { from_ms: c.from_ms, every_ms: c.every_ms, steps: c.steps.len() }) } else { .None } }
+
+priv fn cut_by_step(s: acore.Segment, x: Share, p: Pace) -> Vec<(u64, u64, u64)> {
+    let (out, at): (Vec<(u64, u64, u64)>, u64) = ([], 0)
+    for b in s.batches {
+        let (from, to) = (at, at + b.rows)
+        at = to
+        if from == to || from < x.from || to > x.to { continue }
+        let (step, last) = (p.step(b.received_at), out.len())
+        if last > 0 && out[last - 1].0 == step && out[last - 1].2 == from { out[last - 1].2 = to } else { out.push((step, from, to)) }
+    }
+    out
+}
+
+priv fn stepped_work(s: acore.Segment, plan: acore.CountPlan, x: Share, p: Pace) -> Option<Vec<(u64, acore.SegmentWork)>> {
+    let out: Vec<(u64, acore.SegmentWork)> = []
+    for (step, from, to) in cut_by_step(s, x, p) {
+        let .Some(w) = work_of(s, plan, Share { i: x.i, from, to, before: x.before, after: x.after, over: x.over }) else { return .None }
+        out.push((step, w.clone()))
+    }
+    .Some(out)
+}
+
+priv fn count_stepped(f: astore.ColumnsFile, plan: acore.CountPlan, x: Share, p: Pace, mut into: Vec<(u64, acore.GroupList)>) -> bool needs { std.sys.Fs } {
+    let work: Option<Vec<(u64, acore.SegmentWork)>> = if f.segments[x.i].kept is .Some(s) { stepped_work(s, plan, x, p) } else if f.segment(x.i) is .Some(s) { stepped_work(s, plan, x, p) } else { .None }
+    let .Some(parts) = work else { return false }
+    let places: Vec<acore.ColumnPlace> = []
+    for (_, w) in parts { for q in w.places() { if !places.contains(q) { places.push(q) } } }
+    let data = f.data(x.i, places) ?? { return false }
+    if !data.is_sound() { return false }
+    let done: Vec<(u64, acore.GroupList)> = []
+    for (step, w) in parts {
+        let list = acore.GroupList.new()
+        if !w.add_to(data, mut list) { return false }
+        done.push((step, move list))
+    }
+    into.append_move(move done)
+    true
+}
+
+priv fn Counting.take_step(mut c: Counting, step: u64, list: acore.GroupList) needs { std.sys.Clock } {
+    let lc = std.mem.replace(mut c.steps[step], .None) ?? acore.LogCount.new(std.sys.Clock.now())
+    list.join(mut lc)
+    c.steps[step] = .Some(move lc)
+}
+
 priv const LANES_AT_ONCE: u64 = 8
 
-priv struct Lane { priv list: acore.GroupList, priv failed: Vec<u64> }
+priv struct Lane { priv list: acore.GroupList, priv stepped: Vec<(u64, acore.GroupList)> = [], priv failed: Vec<u64> }
 
-priv fn count_lane(f: astore.ColumnsFile, plan: acore.CountPlan, all: Vec<Share>, first: u64, lanes: u64) -> Lane needs { std.sys.Fs } {
+priv fn count_lane(f: astore.ColumnsFile, plan: acore.CountPlan, pace: Option<Pace>, all: Vec<Share>, first: u64, lanes: u64) -> Lane needs { std.sys.Fs } {
     let (out, k) = (Lane { list: acore.GroupList.new(), failed: [] }, first)
     while k < all.len() {
-        if !count_share(f, plan, all[k], mut out.list) { out.failed.push(k) }
+        let good = if pace is .Some(p) { count_stepped(f, plan, all[k], p, mut out.stepped) } else { count_share(f, plan, all[k], mut out.list) }
+        if !good { out.failed.push(k) }
         k += lanes
     }
     out
@@ -208,9 +258,12 @@ priv fn count_lane(f: astore.ColumnsFile, plan: acore.CountPlan, all: Vec<Share>
 priv fn Counting.shares(mut c: Counting, mut out: Counted, mut x: OpenDay, o: ReadOptions, all: Vec<Share>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { astore.StoreError } {
     let .Some(plan) = c.plan.clone() else { return }
     let lanes = if all.len() > 1 && needs_reading(x.files[0], plan, all[0]) { std.num.min(all.len(), LANES_AT_ONCE) } else { 1 }
-    let firsts: Vec<u64> = [i for i in 0..lanes]
-    let done: Vec<Lane> = if lanes > 1 { std.tasks.par_map_dynamic(firsts, 1) { i => count_lane(x.files[0], plan, all, i, lanes) } } else { [count_lane(x.files[0], plan, all, 0, 1)] }
-    for lane in done { lane.list.join(mut c.logs) }
+    let (firsts, pace): (Vec<u64>, Option<Pace>) = ([i for i in 0..lanes], c.pace())
+    let done: Vec<Lane> = if lanes > 1 { std.tasks.par_map_dynamic(firsts, 1) { i => count_lane(x.files[0], plan, pace, all, i, lanes) } } else { [count_lane(x.files[0], plan, pace, all, 0, 1)] }
+    for lane in done {
+        lane.list.join(mut c.logs)
+        for (step, list) in lane.stepped { list.join(mut c.logs); c.take_step(step, list) }
+    }
     for lane in done {
         for k in lane.failed {
             c.before = all[k].before
@@ -310,7 +363,7 @@ priv fn count_with(mut open: OpenDays, o: ReadOptions, asked: CountAsked) -> Cou
         return Counted { total, other, since: o.since, groups, kinds }
     }
     let out = Counted { from_ms: if every_ms > 0 { .Some(from_ms) } else { .None }, every_ms: asked.every_ms }
-    let plan: Option<acore.CountPlan> = if every_ms > 0 || o.filter.trace_id.is_some() { .None } else { .Some(acore.CountPlan {
+    let plan: Option<acore.CountPlan> = if o.filter.trace_id.is_some() { .None } else { .Some(acore.CountPlan {
         conditions: o.filter.conditions.clone(), contains: if o.filter.contains is .Some(t) { .Some(std.bytes.of_str(t)) } else { .None }, severity: o.filter.severity,
         service: o.filter.service.clone(), environment: o.filter.environment.clone(), by: asked.by.clone(), sum: asked.sum.clone(),
     }) }
@@ -333,16 +386,14 @@ priv fn count_with(mut open: OpenDays, o: ReadOptions, asked: CountAsked) -> Cou
     if n_steps > 0 {
         let sc: Vec<Vec<u64>> = [Vec.filled<u64>(n_steps, 0u64) for _ in out.groups]
         let ss: Vec<Vec<f64>> = [Vec.filled<f64>(n_steps, 0.0) for _ in out.groups]
+        let names: Vec<(Vec<Option<str>>, u64)> = [(out.groups[i].values.clone(), i) for i in 0..out.groups.len()]
+        names.sort()
         for s in 0..n_steps {
             if std.mem.replace(mut done_steps[s], .None) is .Some(lc) {
-                let (sg, _) = lc.into_groups()
-                for one in sg {
-                    for gi in 0..out.groups.len() {
-                        if out.groups[gi].values == one.values {
-                            sc[gi][s] = one.count
-                            if one.sum.numbers() > 0 { ss[gi][s] = one.sum.total().real() }
-                            break
-                        }
+                lc.each() { values, count, sum =>
+                    if place_in(names, values) is .Some(gi) {
+                        sc[gi][s] += count
+                        if sum.numbers() > 0 { ss[gi][s] += sum.total().real() }
                     }
                 }
             }
@@ -351,6 +402,12 @@ priv fn count_with(mut open: OpenDays, o: ReadOptions, asked: CountAsked) -> Cou
         out.step_sums = move ss
     }
     out
+}
+
+priv fn place_in(names: Vec<(Vec<Option<str>>, u64)>, values: Vec<Option<str>>) -> Option<u64> {
+    let (lo, hi) = (0u64, names.len())
+    while lo < hi { let mid = (lo + hi) / 2; if std.Ord.cmp(names[mid].0, values) == std.Ordering.Less { lo = mid + 1 } else { hi = mid } }
+    if lo < names.len() && names[lo].0 == values { .Some(names[lo].1) } else { .None }
 }
 
 priv fn number_json(n: acore.Number) -> aingest.AttributeValue {
