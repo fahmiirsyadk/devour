@@ -379,6 +379,8 @@ priv fn check_of(mut j: Json, at: u64) -> Check {
     }
 }
 
+priv fn firing_of(mut j: Json, at: u64) -> Firing { Firing { subject: j.text(at, "subject"), reason: j.text(at, "reason"), since_ms: j.need_number(at, "since_ms") } }
+
 priv fn alert_of(mut j: Json, at: u64) -> Alert {
     Alert {
         alert: j.need_text(at, "alert"),
@@ -387,6 +389,7 @@ priv fn alert_of(mut j: Json, at: u64) -> Alert {
         last_look_ms: j.maybe_number(at, "last_look_ms"),
         firing_since_ms: j.maybe_number(at, "firing_since_ms"),
         paused_until_ms: j.maybe_number(at, "paused_until_ms"),
+        firing: [firing_of(mut j, q) for q in j.items(at, "firing", false)],
     }
 }
 
@@ -394,6 +397,7 @@ priv fn incident_of(mut j: Json, at: u64) -> Incident {
     Incident {
         check: j.text(at, "check"),
         alert: j.text(at, "alert"),
+        subject: j.text(at, "subject"),
         reason: j.text(at, "reason"),
         since_ms: j.need_number(at, "since_ms"),
         until_ms: j.maybe_number(at, "until_ms"),

@@ -36,7 +36,7 @@ priv fn alerts<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx
             for i in 0..all.len() {
                 let a = all[i].clone()
                 kit.row(mut v, "a$i") { v =>
-                    kit.cell_of(mut v, "table__strong") { v => v.text(calc.safe(a.alert)); if a.reason != "" { v.div(class: "uptime__reason") { v => v.text(calc.safe(a.reason)) } } }
+                    kit.cell_of(mut v, "table__strong") { v => v.text(calc.safe(a.alert)); for line in reason_lines(a) { v.div(class: "uptime__reason") { v => v.text(line) } } }
                     kit.cell_of(mut v, "") { v => kit.status(mut v, alert_state(a.state), calc.safe(a.state)) }
                     kit.cell_of(mut v, "table__small") { v => blocks.day_history(mut v, cx, past, a.alert, a.last_look_ms) }
                     kit.cell(mut v, stamp_text(a.firing_since_ms), "table__small table__time")

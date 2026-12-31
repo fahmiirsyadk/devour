@@ -121,10 +121,15 @@ pub fn Tally.part_up(t: Tally) -> Option<f64> { if t.up + t.failed == 0 { .None 
 pub struct Check { pub check: str, pub state: str, pub reason: str = "", pub last_check_ms: Option<u64> = .None, pub answer_ms: Option<u64> = .None, pub down_since_ms: Option<u64> = .None, pub last_24_hours: Tally = Tally {}, pub last_30_days: Tally = Tally {}, pub paused_until_ms: Option<u64> = .None }
 
 @derive(std.Eq, std.Show, std.Default)
-pub struct Alert { pub alert: str, pub state: str, pub reason: str = "", pub last_look_ms: Option<u64> = .None, pub firing_since_ms: Option<u64> = .None, pub paused_until_ms: Option<u64> = .None }
+pub struct Firing { pub subject: str = "", pub reason: str = "", pub since_ms: u64 }
+
+pub fn Firing.named(f: Firing) -> bool { f.subject != "" }
 
 @derive(std.Eq, std.Show, std.Default)
-pub struct Incident { pub check: str = "", pub alert: str = "", pub reason: str = "", pub since_ms: u64, pub until_ms: Option<u64> = .None }
+pub struct Alert { pub alert: str, pub state: str, pub reason: str = "", pub last_look_ms: Option<u64> = .None, pub firing_since_ms: Option<u64> = .None, pub paused_until_ms: Option<u64> = .None, pub firing: Vec<Firing> = [] }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Incident { pub check: str = "", pub alert: str = "", pub subject: str = "", pub reason: str = "", pub since_ms: u64, pub until_ms: Option<u64> = .None }
 
 @derive(std.Eq, std.Show, std.Default)
 pub struct Uptime { pub checks: Vec<Check>, pub alerts: Vec<Alert>, pub incidents: Vec<Incident>, pub notices_waiting: u64 }

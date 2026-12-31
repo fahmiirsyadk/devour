@@ -33,3 +33,12 @@ test "B4: a profiles answer that counts damaged batches reads them" {
     let .Ok(.Profiles(p)) = try { read(.Profiles, std.bytes.of_str(text))? } else { assert false; return }
     assert p.damaged == 2
 }
+
+test "W15 B4: what fires is read for each thing, and an answer of an older Devour is read too" {
+    let text = "{\"checks\":[],\"alerts\":[{\"alert\":\"a\",\"state\":\"firing\",\"reason\":\"r\",\"last_look_ms\":9,\"firing_since_ms\":5,\"paused_until_ms\":null,\"firing\":[{\"subject\":\"shop\",\"reason\":\"r\",\"since_ms\":5},{\"subject\":\"pay\",\"reason\":\"q\",\"since_ms\":7}]}],\"incidents\":[{\"alert\":\"a\",\"subject\":\"pay\",\"reason\":\"q\",\"since_ms\":7,\"until_ms\":null}],\"notices_waiting\":0}"
+    let .Ok(.Uptime(u)) = try { read(.Uptime, std.bytes.of_str(text))? } else { assert false; return }
+    assert u.alerts[0].firing == [Firing { subject: "shop", reason: "r", since_ms: 5 }, Firing { subject: "pay", reason: "q", since_ms: 7 }] && u.incidents[0].subject == "pay"
+    let old = "{\"checks\":[],\"alerts\":[{\"alert\":\"a\",\"state\":\"ok\"}],\"incidents\":[{\"alert\":\"a\",\"reason\":\"\",\"since_ms\":7,\"until_ms\":8}],\"notices_waiting\":0}"
+    let .Ok(.Uptime(o)) = try { read(.Uptime, std.bytes.of_str(old))? } else { assert false; return }
+    assert o.alerts[0].firing.is_empty() && o.incidents[0].subject == ""
+}

@@ -111,8 +111,16 @@ pub fn incident_word(since_ms: u64, until_ms: Option<u64>) -> str {
     }
 }
 
+pub fn subject_name(subject: str) -> str { if subject == REST { THE_OTHERS } else { calc.safe(subject) } }
+
+pub fn reason_lines(a: wire.Alert) -> Vec<str> {
+    let each = ["${subject_name(f.subject)} since ${calc.stamp(f.since_ms)}: ${calc.safe(f.reason)}" for f in a.firing if f.named()]
+    if each.is_empty() && a.reason != "" { [calc.safe(a.reason)] } else { each }
+}
+
 pub fn incident_name(i: wire.Incident) -> str {
-    if i.check != "" { calc.safe(i.check) } else if i.alert != "" { calc.safe(i.alert) } else { UNNAMED }
+    let name = if i.check != "" { calc.safe(i.check) } else if i.alert != "" { calc.safe(i.alert) } else { UNNAMED }
+    if i.subject == "" { name } else { "$name · ${subject_name(i.subject)}" }
 }
 
 pub fn incident_row(i: wire.Incident) -> kit.Happening {
