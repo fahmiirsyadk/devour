@@ -544,6 +544,7 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   - Messages are gathered for at most a second, then stored as one batch. Syslog has no answer: what is lost while the queue
     is full or in a crash is not sent again. On TCP the sender waits instead.
 - **H35** Of a log from H31, H33 or H34, `service.name` is the first of `service.name`, `service_name`, `service`, `app`, `application`,
+  - Over UDP a datagram is one message with all its line breaks (RFC 5426), so a stack trace stays whole.
   `app_name`, `kubernetes.container.name` and `container_name`, else `unknown_service`.
   - The level is `level`, `log.level`, `detected_level` or `severity`, else as in H14. The numbers 10 to 60 of pino are levels too.
   - A valid `trace_id` or `trace.id` is its trace, and `span_id` or `span.id` its span. H4 to H8, G1 and `gzip` hold as elsewhere, and any

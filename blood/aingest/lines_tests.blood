@@ -205,6 +205,29 @@ test "C21: who may send syslog must be clear" {
     for (ip, good) in [("10.1.2.3", true), ("10.2.2.3", false), ("192.168.1.7", true), ("192.168.1.8", false)] { assert c.takes(std.sys.Ipv4Addr.parse(ip)?.bits()) == good }
     assert (try SyslogConfig.new(std.sys.SocketAddr.localhost(514), "", 90_000_000_000_000)).is_err()
 }
+test "H34: a datagram is one message, whatever line breaks and lengths are in it" {
+    for (packet, want) in [
+        ("<11>1 - h app 1 - - crash\n  at foo()\n  at bar()", "<11>1 - h app 1 - - crash\n  at foo()\n  at bar()"),
+        ("<11>one\n<11>two\n", "<11>one\n<11>two"), ("\n\n<11>one\r\n\0", "<11>one"), ("one\n\ntwo", "one\n\ntwo"),
+        ("8 <11>four", "<11>four"), ("9 <11>four\n", "<11>four"), ("7 <11>four", "7 <11>four"), ("80 <11>four", "80 <11>four"), ("12 apples", "12 apples"),
+        ("", ""), ("\n", ""), ("5", "5"), ("5 ", "5 "), ("5 <", "5 <"),
+    ] {
+        let m = std.bytes.of_str(packet)
+        let (a, b) = datagram(m)
+        assert "${std.text.from_utf8_lossy(m.view_of()[a..b])}|" == "$want|"
+    }
+}
+
+test "H34 R9: any bytes are a datagram without a crash" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let signs = "0123456789 <>\n\r\0a"
+    for _ in 0u64..2_000 {
+        let m: Vec<u8> = [signs.byte(r.below(signs.len())) for _ in 0..r.below(16)]
+        let (a, b) = datagram(m)
+        assert a <= b && b <= m.len()
+    }
+}
+
 
 test "H35 H36 H37 over HTTP: journald, Datadog, and Splunk HEC" {
     let open = test_config(16_384)?

@@ -68,6 +68,18 @@ priv fn frames(m: [u8], ended: bool) -> (Vec<(u64, u64)>, u64, bool) {
     (out, at, true)
 }
 
+/// H34: a datagram is one message, with all its line breaks (RFC 5426). Those around it are not
+/// part of it, and neither is its length, when a sender puts that in front as on TCP.
+priv fn datagram(m: [u8]) -> (u64, u64) {
+    let (from, to) = (0u64, m.len)
+    while from < to && m[from] == '\n' { from += 1 }
+    while to > from && (m[to - 1] == '\n' || m[to - 1] == '\r' || m[to - 1] == 0) { to -= 1 }
+    let (i, n) = (from, 0u64)
+    while i < to && i < from + 9 && m[i] >= '0' && m[i] <= '9' { n = n * 10 + (m[i] - '0').to_u64(); i += 1 }
+    if i > from && i + 1 < to && m[i] == ' ' && m[i + 1] == '<' && n >= to - i - 1 && n <= m.len - i - 1 { from = i + 1 }
+    (from, to)
+}
+
 priv fn put_syslog(mut line: Line, m: [u8], offset: i64, now: i64) {
     line.text.clear()
     line.cells.clear()
@@ -234,9 +246,8 @@ priv fn hear_packets(e: SyslogEar, mut l: SyslogLoop, now_ms: u64) needs { std.s
         let .Ok(info) = try std.sys.Net.recv_from(fd, mut l.packet, 65_536) else { return }
         let known = match info.addr.ip() { .V4(ip) => e.config.takes(ip.bits()), .V6(_) => e.config.from.is_empty() }
         if !known { l.refused += 1; continue }
-        let (found, _, _) = frames(l.packet, true)
-        let now = wall_ns()
-        for (a, b) in found { gather_syslog(mut l.heard, l.packet.view_of()[a..b], e.config, e.server.max_body, now_ms, now) }
+        let (a, b) = datagram(l.packet)
+        gather_syslog(mut l.heard, l.packet.view_of()[a..b], e.config, e.server.max_body, now_ms, wall_ns())
     }
 }
 
