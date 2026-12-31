@@ -3,6 +3,8 @@ namespace aingest
 priv struct LineWants {
     priv time: Vec<str> = ["_time"], priv message: Vec<str> = [], priv stream: Vec<str> = [], priv ignore: Vec<str> = [],
     priv decolor: Vec<str> = [], priv whole: Vec<str> = [], priv extra: Vec<(str, str)> = [],
+    /// Whether `status` is a level, as Datadog has it (H36). Elsewhere it is mostly that of HTTP.
+    priv status: bool = false,
 }
 
 @derive(Copy, std.Eq)
@@ -102,7 +104,7 @@ priv fn plain_json(m: [u8]) -> Vec<u8> {
 }
 
 priv const SERVICE_FIELDS: [str; 10] = ["service.name", "service_name", "service", "app", "application", "app_name", "kubernetes.container.name", "container_name", "_SYSTEMD_UNIT", "SYSLOG_IDENTIFIER"]
-priv const LEVEL_FIELDS: [str; 5] = ["level", "log.level", "detected_level", "severity", "status"]
+priv const LEVEL_FIELDS: [str; 4] = ["level", "log.level", "detected_level", "severity"]
 
 priv struct LineGroup { priv resource: std.bytes.Bytes, priv scope: std.bytes.Bytes }
 
@@ -119,7 +121,7 @@ priv fn role_of(name: [u8], w: LineWants) -> Role {
     let message = rank_in(name, w.message)
     if message == NO_RANK && name.eq(b"_msg") { message = NO_RANK - 1 }
     let id: u32 = if name.eq(b"trace_id") || name.eq(b"trace.id") { 9 } else if name.eq(b"span_id") || name.eq(b"span.id") { 10 } else { 0 }
-    Role { name: name.to_vec(), time: rank_in(name, w.time), message, service: rank_in(name, SERVICE_FIELDS), level: rank_in(name, LEVEL_FIELDS), dropped: own || extra || listed_name(name, w.ignore), streams: w.stream.contains(std.text.from_utf8_lossy(name)), labels: name.eq(b"_stream"), id, decolor: listed_name(name, w.decolor) }
+    Role { name: name.to_vec(), time: rank_in(name, w.time), message, service: rank_in(name, SERVICE_FIELDS), level: if w.status && name.eq(b"status") { LEVEL_FIELDS.len } else { rank_in(name, LEVEL_FIELDS) }, dropped: own || extra || listed_name(name, w.ignore), streams: w.stream.contains(std.text.from_utf8_lossy(name)), labels: name.eq(b"_stream"), id, decolor: listed_name(name, w.decolor) }
 }
 
 priv struct LineLogs { priv wants: LineWants, priv places: acore.KeyTable, priv groups: Vec<LineGroup>, priv limit: u64, priv size: u64, priv records: u64, priv now: i64, priv resource: std.bytes.Bytes, priv record: std.bytes.Bytes, priv taken: Vec<bool>, priv streamed: Vec<bool>, priv roles: Vec<Role> }
@@ -449,6 +451,7 @@ priv fn from_journald(m: [u8], given: LineWants, limit: u64, now: i64) -> Writte
 priv fn from_datadog(m: [u8], given: LineWants, limit: u64, now: i64) -> Written fails { Refused } {
     let wants = given.clone()
     if wants.time == ["_time"] { wants.time = ["timestamp", "date", "_time"] }
+    wants.status = true
     if wants.message.is_empty() { wants.message = ["message", "msg", "_msg"] }
     let trimmed = m.trim_ascii()
     if trimmed.len == 0 { return Written { body: std.bytes.Bytes.new(), records: 0, reply: "{}" } }

@@ -551,6 +551,7 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
 
 C19 sets the most memory that ingest uses for telemetry, and `serve` prints it at the start. Three bodies (C7) for each
 server thread, two for the writer and 16 KiB for each connection are set aside. The queue (Q5) and arriving bodies (H18)
+    `status` is one only from Datadog (H36): elsewhere it is mostly that of an HTTP answer, or of an order.
 share the rest, the latter at most half of it.
 
 ### Covering secrets
