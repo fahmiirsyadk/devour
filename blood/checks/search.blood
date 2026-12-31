@@ -322,6 +322,30 @@ priv fn failed_below(program: str, folder: str) needs { http.Client, std.sys.Pro
     }
 }
 
+/// D28, H38: ten calls of `pay`, of which Zipkin sends both halves with one id. D21: each took 260 ms.
+priv fn halves_and_limits(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let s = Server.start(program, folder)?
+    {
+        errdefer s.kill()
+        for i in 0u64..10 {
+            let (trace, call, at) = (std.enc.hex_str(std.rand.stream_bytes(i + 1, 16)), "22222222222222${10 + i}", wall_ns() / 1_000)
+            let half = "\"traceId\":\"$trace\",\"id\":\"$call\",\"parentId\":\"1111111111111111\",\"timestamp\":$at,\"duration\":260000"
+            let web = "{$half,\"kind\":\"CLIENT\",\"localEndpoint\":{\"serviceName\":\"web\"},\"remoteEndpoint\":{\"serviceName\":\"pay\"}},{\"traceId\":\"$trace\",\"id\":\"1111111111111111\",\"timestamp\":$at,\"duration\":300000,\"kind\":\"SERVER\",\"localEndpoint\":{\"serviceName\":\"web\"}}"
+            let pay = "{$half,\"kind\":\"SERVER\",\"shared\":true,\"localEndpoint\":{\"serviceName\":\"pay\"}}"
+            for sent in if i % 2 == 0 { [web, pay] } else { [pay, web] } { must(post(s.url, "/api/v2/spans", "[$sent]")? == 202, "H38: a half")? }
+        }
+    }
+    s.end()?
+    let map = asked(program, folder, "map")?
+    must(all_at(map, "edges", "calls") == ["10"] && text_at(map, "edges.0.from") == "web" && text_at(map, "edges.0.to") == "pay" && text_at(map, "edges.0.external") == "false", "D28: ${cut(std.text.show(map))}")?
+    let settings = "$folder-slo.json"
+    std.sys.Fs.write(settings, std.bytes.of_str("{\"slos\":[{\"name\":\"near\",\"service\":\"pay\",\"target_percent\":99,\"latency_ms\":250},{\"name\":\"far\",\"service\":\"pay\",\"target_percent\":99,\"latency_ms\":300}]}")) ?? { fail Failed { message: "no settings" } }
+    let slos = parsed(run(program, ["slo", "--json", "--uptime", settings.clone(), "--data-dir", folder.clone()], .None)?.out)?
+    must(all_at(slos, "slos", "good") == ["0", "10"] && all_at(slos, "slos", "unclear") == ["10", "0"], "D21: ${cut(std.text.show(slos))}")?
+    let words = run(program, ["slo", "--uptime", settings, "--data-dir", folder.clone()], .None)?
+    must(words.code == 3 && words.out.contains("near: 10 of 10 requests took 245.76 to 262.14 ms, too near to 250 ms to tell, and count as too slow") && !words.out.contains("far: "), "D21: ${words.code} ${cut(words.out)}")?
+}
+
 pub fn check_search(program: str, root: str) -> bool needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let a = told("searches and services, against going through everything", try alike(program, "$root/search"))
     let b = told("wrong times", try wrong_times(program, "$root/search"))
@@ -330,5 +354,6 @@ pub fn check_search(program: str, root: str) -> bool needs { http.Client, std.sy
     let e = told("no table is read whole", try few_reads(program, "$root/ends"))
     let f = told("the critical path of a whole trace", try whole_path(program, "$root/path"))
     let g = told("spans with a failed one below them", try failed_below(program, "$root/below"))
-    a && b && c && d && e && f && g
+    let h = told("both halves of a call, and requests near a limit", try halves_and_limits(program, "$root/halves"))
+    a && b && c && d && e && f && g && h
 }

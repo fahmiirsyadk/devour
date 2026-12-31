@@ -264,20 +264,32 @@ priv fn other_senders(program: str, root: str) needs { std.sys.Net, std.sys.Proc
         must(said == "{\"skipped\":1,\"first\":\"line 2: not a JSON object\"}200", "H31: $said")?
         let said = curl(["-w", "%{http_code}", "-H", "content-type: application/x-ndjson", "--data-binary", "{\"index\":{\"_index\":\"x\"}}\n{\"message\":\"bulk one\",\"@timestamp\":\"2026-01-02T03:04:05.678Z\",\"service.name\":\"till\"}\n", "$url/insert/elasticsearch/_bulk?_msg_field=message&_time_field=@timestamp"])?
         must(said == "{\"took\":0,\"errors\":false,\"items\":[{\"index\":{\"status\":201}}]}200", "H33: $said")?
+        let said = curl(["-w", "%{http_code}", "--data-binary", "{\"_msg\":\"level=error no money\",\"service\":\"till\",\"status\":500}", "$url/insert/jsonline"])?
+        must(said == "{}200", "H35: $said")?
+        let said = curl(["-w", "%{http_code}", "--data-binary", "{\"event\":\"hec one\"}{\"time\":1}", "$url/services/collector/event"])?
+        must(said == "{\"text\":\"Success\",\"code\":0,\"skipped\":1,\"first\":\"event 2: missing or invalid `event` field\"}200", "H37: $said")?
+        let good = "{\"traceId\":\"4bf92f3577b34da6\",\"id\":\"00f067aa0ba902b7\"}"
+        for (sent, want) in [("[$good]", "202"), ("[$good,{\"traceId\":\"x\"}]", "{\"skipped\":1,\"first\":\"span 2: the `traceId` is not understood\"}202"), ("[{\"traceId\":\"4bf92f3577b34da6\",\"id\":\"none\"}]", "{\"message\":\"span 1: the `id` is not understood\"}400")] {
+            let said = curl(["-w", "%{http_code}", "-H", "content-type: application/json", "--data-binary", sent.clone(), "$url/api/v2/spans"])?
+            must(said == want, "H38: $sent: $said")?
+        }
         must(curl(["$url/insert/elasticsearch/"])? == "{\"version\":{\"number\":\"8.9.0\"}}", "H33: the version")?
-        send_syslog(at, ["<11>Jan  2 10:00:00 gate sshd[77]: packet $i" for i in 0..20], "<14>Jan  2 10:00:00 gate cron: stream one\n51 <12>1 2026-01-02T03:00:00Z gate app - - - two\nlines")?
+        let packets = ["<11>Jan  2 10:00:00 gate sshd[77]: packet $i" for i in 0..20]
+        packets.push("<11>Jan  2 10:00:00 gate crash: it broke\n  at foo()\n  at bar()\n")
+        send_syslog(at, packets, "<14>Jan  2 10:00:00 gate cron: stream one\n51 <12>1 2026-01-02T03:00:00Z gate app - - - two\nlines")?
         pause(1_300)
         let seen = run(program, ["query", "--data-dir", folder.clone(), "hostname:gate | count() c"], .None)?
-        must(seen.out.trim() == "{\"c\":\"22\"}", "L11: ${cut(seen.out)} ${cut(seen.err)}")?
+        must(seen.out.trim() == "{\"c\":\"23\"}", "L11: ${cut(seen.out)} ${cut(seen.err)}")?
         many_senders(at)?
         send_syslog(at, ["<11>Jan  2 10:00:00 gate last: at the end"], "")?
         pause(150)
         c.signal(15)
     }
     let r = c.end()?
-    must(r.code == 0 && r.out.contains("syslog: 323 messages") && r.out.contains("lost 0"), "E4: ${cut(r.out)} ${cut(r.err)}")?
+    must(r.code == 0 && r.out.contains("syslog: 324 messages") && r.out.contains("lost 0"), "E4: ${cut(r.out)} ${cut(r.err)}")?
     for (query, want) in [("ms:=12 | fields _msg, ms, log.level, severity_text, _stream", "{\"_msg\":\"line one\",\"ms\":\"12\",\"log.level\":\"error\",\"severity_text\":\"error\",\"_stream\":\"{service.name=\\\"till\\\"}\"}"), ("bulk | fields _time, service.name", "{\"_time\":\"2026-01-02T03:04:05.678Z\",\"service.name\":\"till\"}"),
-        ("app_name:sshd | stats by (proc_id, level, service.name) count() c", "{\"proc_id\":\"77\",\"level\":\"error\",\"service.name\":\"sshd\",\"c\":\"20\"}"), ("app_name:app hostname:gate | fields _msg", "{\"_msg\":\"two\\nlines\"}"), ("stream | extract \"-<day>\" from _time | fields day", "{\"day\":\"01-02T03:00:00Z\"}"), ("hostname:crowd | count_uniq(_msg) c", "{\"c\":\"300\"}"), ("\"at the end\" | count() c", "{\"c\":\"1\"}")] {
+        ("app_name:sshd | stats by (proc_id, level, service.name) count() c", "{\"proc_id\":\"77\",\"level\":\"error\",\"service.name\":\"sshd\",\"c\":\"20\"}"), ("app_name:crash | fields _msg, severity_number", "{\"_msg\":\"it broke\\n  at foo()\\n  at bar()\",\"severity_number\":\"17\"}"), ("status:=500 | fields severity_text", "{\"severity_text\":\"error\"}"), ("ms:=12 | rename ms as a, a as b | fields a, b", "{\"b\":\"12\"}"),
+        ("app_name:app hostname:gate | fields _msg", "{\"_msg\":\"two\\nlines\"}"), ("stream | extract \"-<day>\" from _time | fields day", "{\"day\":\"01-02T03:00:00Z\"}"), ("hostname:crowd | count_uniq(_msg) c", "{\"c\":\"300\"}"), ("\"at the end\" | count() c", "{\"c\":\"1\"}")] {
         let got = run(program, ["query", "--data-dir", folder.clone(), query.clone()], .None)?
         must(got.out.trim() == want, "H31 H33 H34: $query: ${cut(got.out)} ${cut(got.err)}, not $want")?
     }
