@@ -1,30 +1,61 @@
-/// Tests for structured trace descendant search (SPEC D22).
+/// Tests for the search by what is below a span (SPEC D22).
 namespace acore
 
-test "D22: has_matching_descendant matches direct children, grandchildren, and guards cycles" {
-    let trace: Vec<StructSpan> = [
-        StructSpan { span_id: "root", parent_id: "", name: "POST /checkout", service: "shop", error: false },
-        StructSpan { span_id: "pay", parent_id: "root", name: "charge card", service: "pay", error: false },
-        StructSpan { span_id: "db", parent_id: "pay", name: "SELECT orders", service: "postgres", error: true },
-        StructSpan { span_id: "other", parent_id: "root", name: "send email", service: "mail", error: false },
-    ]
-    // Root has failed grandchild in postgres.
-    assert has_matching_descendant(trace.view_of(), "root", .Some("postgres"), true)
-    assert has_matching_descendant(trace.view_of(), "root", .Some("SELECT"), true)
-    assert has_matching_descendant(trace.view_of(), "root", .None, true)
-    // `other` branch has no failed descendant.
-    assert !has_matching_descendant(trace.view_of(), "other", .None, true)
-    // `root` has a mail descendant, but it did not fail.
-    assert has_matching_descendant(trace.view_of(), "root", .Some("mail"), false)
-    assert !has_matching_descendant(trace.view_of(), "root", .Some("mail"), true)
-    // Self does not count as its own descendant.
-    assert !has_matching_descendant(trace.view_of(), "db", .None, true)
+priv fn a_part(id: str, parent: str, wanted: bool) -> StructSpan { StructSpan { span_id: id.clone(), parent_id: parent.clone(), wanted } }
 
-    // Cycle safety: must terminate cleanly.
-    let cyclic: Vec<StructSpan> = [
-        StructSpan { span_id: "a", parent_id: "b", name: "loop", service: "s", error: true },
-        StructSpan { span_id: "b", parent_id: "a", name: "loop", service: "s", error: true },
-    ]
-    assert has_matching_descendant(cyclic.view_of(), "a", .None, true)
-    assert !has_matching_descendant(cyclic.view_of(), "missing", .None, true)
+test "D22: above_wanted marks parents and grandparents, not siblings, and ends in a circle" {
+    let trace: Vec<StructSpan> = [a_part("root", "", false), a_part("pay", "root", false), a_part("db", "pay", true), a_part("other", "root", false)]
+    assert above_wanted(trace) == ["pay", "root"]
+    trace[2].wanted = false
+    assert above_wanted(trace).is_empty()
+    trace[3].wanted = true
+    assert above_wanted(trace) == ["root"]
+    // Each is above the other one, but not above itself.
+    assert above_wanted([a_part("a", "b", true), a_part("b", "a", false)]) == ["b"]
+    assert above_wanted([a_part("a", "b", true), a_part("b", "a", true)]) == ["a", "b"]
+    assert above_wanted([a_part("a", "a", true)]).is_empty()
+    assert above_wanted([]).is_empty()
+}
+
+test "D22: a wanted span counts up to 64 levels below" {
+    let chain: Vec<StructSpan> = [a_part("s${100 + i}", if i == 0 { "" } else { "s${99 + i}" }, i == 80) for i in 0u64..81]
+    let above = above_wanted(chain)
+    assert above.len() == 64 && above[0] == "s116" && above[63] == "s179"
+    for i in 0u64..81 { assert is_in_order(above, "s${100 + i}") == (i >= 16 && i < 80) }
+}
+
+/// By trying each pair, and following the parents by going through the list.
+priv fn above_by_hand(spans: Vec<StructSpan>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in spans {
+        let found = false
+        for w in spans {
+            if !w.wanted || w.span_id == a.span_id { continue }
+            let next = w.parent_id.clone()
+            for _ in 0u64..64 {
+                if next == a.span_id { found = true; break }
+                let up = ""
+                for s in spans { if s.span_id == next { up = s.parent_id.clone(); break } }
+                if up == "" { break }
+                next = up
+            }
+        }
+        if found && !out.contains(a.span_id) { out.push(a.span_id.clone()) }
+    }
+    out.sort()
+    out
+}
+
+test "D22 R5 R6 R7: above_wanted agrees with following each parent by hand" (seed: u64) {
+    let (r, planted) = (std.rand.seeded(seed), 0u64)
+    for _ in 0u64..60 {
+        let n = 1 + r.below(14)
+        // Also parents that are not there, and circles.
+        let spans: Vec<StructSpan> = [a_part("s$i", if r.below(4) == 0 { "" } else { "s${r.below(n + 1)}" }, r.below(4) == 0) for i in 0..n]
+        let want = above_by_hand(spans)
+        assert above_wanted(spans) == want
+        for i in 0..n { assert is_in_order(want, "s$i") == want.contains("s$i") }
+        for s in spans { if s.wanted && !want.contains(s.span_id) { planted += 1 } }
+    }
+    assert planted > 20
 }

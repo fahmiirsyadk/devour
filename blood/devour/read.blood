@@ -203,9 +203,14 @@ priv fn add_logs(mut found: Found<aingest.LogEntry>, o: ReadOptions, day: acore.
 }
 
 priv fn find_spans(o: ReadOptions) -> Found<aingest.SpanEntry> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let above = Above.new()
+    find_spans_above(o, mut above)?
+}
+
+priv fn find_spans_above(o: ReadOptions, mut above: Above) -> Found<aingest.SpanEntry> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let found: Found<aingest.SpanEntry> = Found {}
     for day in days_of(o)? {
-        match (try add_spans(mut found, o, day)) {
+        match (try add_spans(mut found, o, day, mut above)) {
             .Ok(_) => ()
             // Retention may delete a day at any moment (D6).
             .Err(e) => if !disappeared(o.data_dir, day) { fail e }
@@ -213,57 +218,20 @@ priv fn find_spans(o: ReadOptions) -> Found<aingest.SpanEntry> needs { std.sys.F
         if found.more { break }
     }
     acore.put_in_order(mut found.entries, acore.order_of([e.start_ns for e in found.entries]))
-    if o.child_contains.is_some() || o.child_error {
-        filter_by_descendant(mut found, o)?
-    }
+    if above.cut { found.more = true }
     found
 }
 
-/// Filters candidate spans to those with a matching descendant in their trace (SPEC D22).
-priv fn filter_by_descendant(mut found: Found<aingest.SpanEntry>, o: ReadOptions) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
-    let cache: Map<str, Vec<acore.StructSpan>> = Map.new<str, Vec<acore.StructSpan>>()
-    let kept: Vec<aingest.SpanEntry> = []
-    for e in move std.mem.take(mut found.entries) {
-        if e.trace_id.is_empty() || e.span_id.is_empty() { continue }
-        let trace_spans = match cache.get_cloned(e.trace_id) {
-            .Some(s) => s
-            .None => {
-                let q = ReadOptions {
-                    data_dir: o.data_dir.clone(),
-                    day: o.day,
-                    limit: 2_000,
-                    filter: aingest.Filter { trace_id: .Some(e.trace_id.clone()) },
-                    since: o.since,
-                    until_at: o.until_at,
-                    until: o.until,
-                }
-                let got = find_spans(q)?
-                let slim = [acore.StructSpan {
-                    span_id: s.span_id.clone(),
-                    parent_id: s.parent_id.clone(),
-                    name: s.name.clone(),
-                    service: s.service.clone(),
-                    error: s.status == 2,
-                } for s in got.entries]
-                let _ = cache.insert(e.trace_id.clone(), slim.clone())
-                slim
-            }
-        }
-        if acore.has_matching_descendant(trace_spans.view_of(), e.span_id, o.child_contains, o.child_error) {
-            kept.push(move e)
-        }
-    }
-    found.entries = move kept
-}
-
-priv fn decode_span_batch(mut unpacker: acore.Unpacker, batch: astore.Stored, day: acore.Day, o: ReadOptions, mut found: Found<aingest.SpanEntry>) {
+priv fn decode_span_batch(mut unpacker: acore.Unpacker, batch: astore.Stored, day: acore.Day, o: ReadOptions, mut found: Found<aingest.SpanEntry>, mut above: Above) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let read = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { found.damaged += 1; return } }
     acore.put_in_order(mut read, acore.order_of([acore.last_first(e.start_ns) for e in read]))
     for i in 0..read.len() { read[i].stored = .Some((day, batch.id)) }
+    // Before they are counted against the limit (D3, D22).
+    if looks_below(o) { read = Above.those_above(mut above, move read, o, mut found)? }
     for e in move read { if found.entries.len() < o.limit { found.entries.push(move e) } else { found.more = true } }
 }
 
-priv fn add_spans(mut found: Found<aingest.SpanEntry>, o: ReadOptions, day: acore.Day) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+priv fn add_spans(mut found: Found<aingest.SpanEntry>, o: ReadOptions, day: acore.Day, mut above: Above) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let reader = astore.Reader.open(o.data_dir, day)?
     defer reader.close()
     let (trace, want, unpacker) = (trace_of(o.filter), want_of(o.filter), acore.Unpacker.new())
@@ -273,7 +241,8 @@ priv fn add_spans(mut found: Found<aingest.SpanEntry>, o: ReadOptions, day: acor
         if found.entries.len() >= o.limit { found.more = true; break }
         if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
         before = batch.id
-        decode_span_batch(mut unpacker, batch, day, o, mut found)
+        decode_span_batch(mut unpacker, batch, day, o, mut found, mut above)?
+        if found.stopped { break }
     }
 }
 

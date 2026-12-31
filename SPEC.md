@@ -678,6 +678,9 @@ share the rest, the latter at most half of it.
 - **D22** `devour spans --child <text>` keeps only spans with a descendant in the same trace, up to 64 levels
   below, whose name or service contains the text. `--child-error yes` keeps only those with a failed descendant.
   Both can be combined with any other filter.
+  - The limit counts the spans that have such a descendant (D3), however many others came after them. A descendant counts
+    when it was received in the asked time.
+  - Of one trace the newest 100,000 spans are looked at. If it has more, `more` is `true`.
 - **D24** `devour profiles` shows the functions using the most CPU (or another `sample_type` chosen with
   `--type`) in the time range (default: the last hour, or `--since`/`--until`/`--day`), filtered by
   `--service`, `--env`, `--trace`, `--span`, `--type`, and `--contains`.

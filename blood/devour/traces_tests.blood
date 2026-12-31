@@ -1,4 +1,4 @@
-/// The critical path of whole traces (SPEC D19).
+/// The critical path of whole traces (SPEC D19), and the search by what is below a span (D22).
 namespace devour
 
 priv const FIRST_DAY: u64 = 20_000
@@ -21,6 +21,145 @@ priv fn sent_batch(all: Vec<SentSpan>, batch: u64, at: acore.Millis) -> acore.Ba
 }
 
 priv fn batch_time(batch: u64, batches: u64) -> acore.Millis { acore.Millis { ms: (FIRST_DAY + batch * 3 / (batches + 1)) * DAY_MS + batch * 1_000 } }
+
+/// D22 by hand: from each wanted span up, by going through the list.
+priv fn has_wanted_below(all: Vec<SentSpan>, s: SentSpan, o: ReadOptions, first: u64) -> bool {
+    for w in all {
+        if w.trace != s.trace || w.id == s.id || w.batch < first { continue }
+        if o.child_error && !w.failed { continue }
+        if o.child_contains is .Some(part) && !w.name.contains(part) && !w.service.contains(part) { continue }
+        let next = w.parent
+        while next is .Some(id) {
+            if id == s.id { return true }
+            next = .None
+            for p in all { if p.trace == w.trace && p.id == id && p.batch >= first { next = p.parent } }
+        }
+    }
+    false
+}
+
+/// All that fit, the last received first.
+priv fn wanted_by_hand(all: Vec<SentSpan>, o: ReadOptions, first: u64, batches: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for back in 0..batches {
+        let here: Vec<(u64, u64)> = [(all[i].start, i) for i in 0..all.len() if all[i].batch == batches - back && all[i].batch >= first]
+        here.sort()
+        for k in 0..here.len() {
+            let s = all[here[here.len() - 1 - k].1].clone()
+            if (o.filter.errors && !s.failed) || (o.filter.roots && s.parent.is_some()) || (o.filter.service is .Some(v) && v != s.service) { continue }
+            if has_wanted_below(all, s, o, first) { out.push(id_text(s.id)) }
+        }
+    }
+    out
+}
+
+priv fn random_traces(mut r: std.rand.Rng, batches: u64, traces: u64, rare: u64) -> Vec<SentSpan> {
+    let (all, id): (Vec<SentSpan>, u64) = ([], 0)
+    for t in 0..traces {
+        let begin = all.len()
+        for i in 0..1 + r.below(5) {
+            let parent: Option<u64> = if i == 0 { .None } else { .Some(all[begin + r.below(i)].id) }
+            all.push(SentSpan { batch: 1 + r.below(batches), trace: t, id, parent, name: if r.below(rare) == 0 { "SELECT" } else { "work" }, service: ["shop", "pay", "db"][r.below(3)].clone(), failed: r.below(rare) == 0, start: 1_000_000 + id, took: 1 + r.below(1_000) })
+            id += 1
+        }
+    }
+    all
+}
+
+test "D22 D3 R5 R6 R7: --child finds the last matches that there are, as by hand, however many other traces came after" (seed: u64) {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-below")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let (r, batches) = (std.rand.seeded(seed), 24u64)
+        // In some runs hardly any span is wanted, and in others every second one.
+        let rare = [2u64, 12, 150][r.below(3)]
+        let all = random_traces(mut r, batches, 70, rare)
+        for b in 1..batches + 1 { let one: [acore.Batch; 1] = [sent_batch(all, b, batch_time(b, batches))]; store.write(mut one)? }
+        let (halved, forgot) = (0u64, 0u64)
+        for _ in 0u64..14 {
+            let o = ReadOptions { data_dir: tmp.path().clone(), limit: [1u64, 3, 50, 10_000][r.below(4)] }
+            let kind = r.below(4)
+            if kind != 1 { o.child_error = true }
+            if kind == 1 || kind == 3 { o.child_contains = .Some(["SELECT", "db", "nothing"][r.below(3)].clone()) }
+            match r.below(5) { 0 => o.filter.roots = true, 1 => o.filter.errors = true, 2 => o.filter.service = .Some("shop"), _ => () }
+            let first = if r.below(3) == 0 { let b = 1 + r.below(batches); o.since = .Some(batch_time(b, batches)); b } else { 1 }
+            let most = AboveLimits { at_once: 1 + r.below(8), misses: [0u64, 5, 64][r.below(3)], spans: [2u64, 9, 100_000][r.below(3)], remembered: [3u64, 50_000][r.below(2)], listed: [2u64, 1_000_000][r.below(2)] }
+            // One trace has at most 5 spans, so 9 are always enough for one.
+            if most.spans == 2 { most.spans = 6 }
+            let above = Above.new(most)
+            let found = find_spans_above(o, mut above)?
+            let want = wanted_by_hand(all, o, first, batches)
+            let got = [e.span_id.clone() for e in found.entries]
+            got.sort()
+            let shown = [want[i].clone() for i in 0..std.num.min(want.len(), o.limit)]
+            shown.sort()
+            assert got == shown && !found.stopped && found.damaged == 0
+            // `more` may be said too often, but never too seldom.
+            assert found.more || want.len() <= o.limit
+            if most.spans < 10 && most.at_once > 3 { halved += 1 }
+            if most.remembered == 3 { forgot += 1 }
+        }
+        assert halved > 0 && forgot > 0
+    }
+}
+
+test "D22 D3: one failed trace is found behind 200 good ones, and these are not looked up one by one" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-below")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let all: Vec<SentSpan> = []
+        for t in 0u64..201 {
+            all.push(SentSpan { batch: t + 1, trace: t, id: t * 2, parent: .None, name: "GET /", service: "shop", failed: false, start: 1_000 + t, took: 10 })
+            all.push(SentSpan { batch: t + 1, trace: t, id: t * 2 + 1, parent: .Some(t * 2), name: "charge card", service: "pay", failed: t == 0, start: 1_001 + t, took: 5 })
+        }
+        for b in 1u64..202 { let one: [acore.Batch; 1] = [sent_batch(all, b, batch_time(b, 201))]; store.write(mut one)? }
+        for limit in [1u64, 20, 50] {
+            let o = ReadOptions { data_dir: tmp.path().clone(), limit, child_error: true }
+            let above = Above.new()
+            let found = find_spans_above(o, mut above)?
+            assert found.entries.len() == 1 && found.entries[0].span_id == id_text(0) && !found.more
+            // The first 64 and the one that matters, of the 201.
+            assert above.listed == .Some([trace_of(aingest.Filter { trace_id: .Some(trace_text(0)) }) ?? 0]) && above.known.len() == MISSES + 1
+        }
+        // With many matches the first look is enough, and nothing is listed.
+        let above = Above.new()
+        let found = find_spans_above(ReadOptions { data_dir: tmp.path().clone(), limit: 20, child_contains: .Some("charge") }, mut above)?
+        assert found.entries.len() == 20 && found.more && above.listed.is_none() && above.known.len() == 20
+    }
+}
+
+test "D22 M6 R10: a search by what is below that is cut at any moment says so, and shows nothing wrong" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-below")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        let r = std.rand.seeded(5)
+        let all = random_traces(mut r, 12, 40, 6)
+        for b in 1u64..13 { let one: [acore.Batch; 1] = [sent_batch(all, b, batch_time(b, 12))]; store.write(mut one)? }
+        let o = ReadOptions { data_dir: tmp.path().clone(), child_error: true, limit: 1_000 }
+        let want = wanted_by_hand(all, o, 1, 12)
+        assert !want.is_empty()
+        let (cut, whole) = (0u64, 0u64)
+        for ms in 0u64..260 {
+            provide { std.sys.Clock.Test } {
+                std.sys.Clock.Test.reset()
+                std.sys.Clock.Test.advance(std.time.millis(1_000))
+                std.sys.Clock.Test.set_step(std.time.millis(1))
+                o.until = .Some((1_000 + ms) * 1_000_000)
+                let above = Above.new(AboveLimits { at_once: 4, misses: 8 })
+                let found = find_spans_above(o, mut above)?
+                for e in found.entries { assert want.contains(e.span_id) }
+                if found.stopped { cut += 1; assert found.more } else { whole += 1; assert found.entries.len() == want.len() }
+            }
+        }
+        assert cut > 20 && whole > 20
+    }
+}
 
 priv fn path_names(doc: str) -> Vec<str> {
     let v = std.json.decode<std.json.Value>(doc) ?? { return ["not JSON"] }
@@ -54,10 +193,10 @@ test "D19: the critical path is that of the whole trace, whatever the limit and 
         let whole = path_names(std.text.from_utf8_lossy(spans_document(o)?.0))
         assert whole[0] == "slow call" && whole[1] == "GET /checkout" && whole.len() == 32
         for limit in [1u64, 20, 31, 32, 50, 61, 62] {
-            for filter in 0u64..4 {
+            for filter in 0u64..5 {
                 let some = o.clone()
                 some.limit = limit
-                match filter { 1 => some.filter.service = .Some("shop"), 2 => some.filter.contains = .Some("fast"), 3 => some.filter.errors = true, _ => () }
+                match filter { 1 => some.filter.service = .Some("shop"), 2 => some.filter.contains = .Some("fast"), 3 => some.filter.errors = true, 4 => some.child_error = true, _ => () }
                 let doc = std.text.from_utf8_lossy(spans_document(some)?.0)
                 assert path_names(doc) == [whole[i].clone() for i in 0..std.num.min(limit, 32)]
                 assert doc.contains("\"critical_path_rest\":{\"spans\":${32 - std.num.min(limit, 32)},") == (limit < 32) && !doc.contains("left_out")

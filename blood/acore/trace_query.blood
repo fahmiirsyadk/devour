@@ -1,37 +1,40 @@
-/// Pure structural trace predicate: checks whether a span has a matching descendant (SPEC D22).
+/// Which spans of a trace have a wanted span below them (SPEC D22).
 namespace acore
 
 priv const MAX_TRACE_DEPTH: u64 = 64
 
-/// Minimal span metadata needed to evaluate parent-descendant relationships within one trace.
+/// As much of a span as it takes to know what is below what in one trace.
 pub struct StructSpan {
     pub span_id: str,
     pub parent_id: str,
-    pub name: str,
-    pub service: str,
-    pub error: bool,
+    /// Whether it is a span that is looked for.
+    pub wanted: bool,
 }
 
-/// Returns `true` if `ancestor_id` has at least one descendant in `trace_spans` matching
-/// `child_contains` (substring of descendant's `name` or `service`) and `child_error` (if true).
-pub fn has_matching_descendant(trace_spans: [StructSpan], ancestor_id: str, child_contains: Option<str>, child_error: bool) -> bool {
-    if ancestor_id.is_empty() { return false }
-    let parent_by_id: Map<str, str> = Map.new<str, str>()
-    for s in trace_spans {
-        if !s.span_id.is_empty() { let _ = parent_by_id.insert(s.span_id.clone(), s.parent_id.clone()) }
-    }
-    for s in trace_spans {
-        if s.span_id == ancestor_id { continue }
-        if child_error && !s.error { continue }
-        if child_contains is .Some(part) && !s.name.contains(part) && !s.service.contains(part) { continue }
-        // Walk up `parent_id` links up to MAX_TRACE_DEPTH to see if `ancestor_id` is an ancestor.
-        let cur = s.parent_id.clone()
+/// The ids of all spans with a wanted one at most 64 levels below them, in order and each once.
+/// No span is below itself, also when the parents go round in a circle.
+pub fn above_wanted(spans: [StructSpan]) -> Vec<str> {
+    let order = order_of_words([s.span_id.clone() for s in spans])
+    let marked = Vec.filled<bool>(spans.len, false)
+    for s in spans {
+        if !s.wanted { continue }
+        let next = s.parent_id.clone()
         for _ in 0..MAX_TRACE_DEPTH {
-            if cur.is_empty() { break }
-            if cur == ancestor_id { return true }
-            let .Some(next) = parent_by_id.get_cloned(cur) else { break }
-            cur = next
+            if next.is_empty() { break }
+            let (lo, hi): (u64, u64) = (0, spans.len)
+            while lo < hi { let mid = lo + (hi - lo) / 2; if spans[order[mid]].span_id < next { lo = mid + 1 } else { hi = mid } }
+            // What is above a span that is not here is not known either.
+            if lo == spans.len || spans[order[lo]].span_id != next { break }
+            if next != s.span_id { marked[lo] = true }
+            next = spans[order[lo]].parent_id.clone()
         }
     }
-    false
+    [spans[order[k]].span_id.clone() for k in 0..spans.len if marked[k]]
+}
+
+/// Whether `id` is in `ids`, which are in order.
+pub fn is_in_order(ids: Vec<str>, id: str) -> bool {
+    let (lo, hi) = (0u64, ids.len())
+    while lo < hi { let mid = lo + (hi - lo) / 2; if ids[mid] < id { lo = mid + 1 } else { hi = mid } }
+    lo < ids.len() && ids[lo] == id
 }

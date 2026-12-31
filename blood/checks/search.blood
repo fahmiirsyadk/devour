@@ -300,6 +300,28 @@ priv fn whole_path(program: str, folder: str) needs { http.Client, std.sys.Proce
     w.end()?
 }
 
+/// D22: one trace with a failed call, and then 60 good ones.
+priv fn failed_below(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let s = Server.start(program, folder)?
+    {
+        errdefer s.kill()
+        for i in 0u64..61 {
+            let (trace, root) = (std.enc.hex_str(std.rand.stream_bytes(i + 1, 16)), "11111111111111${10 + i}")
+            s.send("/v1/traces", spans("shop", [span(wall_ns(), 30, "GET /$i", trace, root, "", 0), span(wall_ns(), 10, "charge card", trace, "22222222222222${10 + i}", root, if i == 0 { 2 } else { 0 })]))?
+        }
+    }
+    s.end()?
+    for (options, names, more) in [
+        ("--child-error yes", ["GET /0"][..].to_vec(), "false"),
+        ("--child-error yes --limit 1", ["GET /0"][..].to_vec(), "false"),
+        ("--child charge --limit 2", ["GET /59", "GET /60"][..].to_vec(), "true"),
+        ("--child nothing", [], "false"),
+    ] {
+        let answer = parsed(shown(program, folder, "spans $options")?)?
+        must(all_at(answer, "spans", "name") == names && text_at(answer, "more") == more, "D22: $options: ${cut(std.text.show(answer))}")?
+    }
+}
+
 pub fn check_search(program: str, root: str) -> bool needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let a = told("searches and services, against going through everything", try alike(program, "$root/search"))
     let b = told("wrong times", try wrong_times(program, "$root/search"))
@@ -307,5 +329,6 @@ pub fn check_search(program: str, root: str) -> bool needs { http.Client, std.sy
     let d = told("one service in detail", try one_service(program, "$root/detail"))
     let e = told("no table is read whole", try few_reads(program, "$root/ends"))
     let f = told("the critical path of a whole trace", try whole_path(program, "$root/path"))
-    a && b && c && d && e && f
+    let g = told("spans with a failed one below them", try failed_below(program, "$root/below"))
+    a && b && c && d && e && f && g
 }
