@@ -1,0 +1,9 @@
+namespace kit
+
+priv const SCALE_DOC: Doc = Doc {
+    name: "scale",
+    what: "A row of ticks from bad to good, with a mark where the value stands.",
+    when: "A part of something that runs out, such as an error budget, where the zone matters more than the digits.",
+    never: "Without the number beside it, or for values without a known end.",
+    call: "kit.scale(mut v, 0.62, \"62% of the budget is left\", (\"Used up\", \"Whole\"))",
+}

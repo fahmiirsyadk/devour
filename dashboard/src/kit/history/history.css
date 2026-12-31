@@ -1,0 +1,4 @@
+.history { display: flex; gap: 2px; height: 20px; min-width: 120px; }
+.history__slot { flex: 1; min-width: 1px; border-radius: 1px; background: var(--border-strong); opacity: .55; }
+.history__slot--bad { background: var(--danger); opacity: 1; }
+.history__slot--unknown { background: none; box-shadow: inset 0 0 0 1px var(--border-base); opacity: 1; }

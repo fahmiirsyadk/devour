@@ -1,0 +1,54 @@
+namespace blocks
+
+pub fn services_ask(cx: Cx) -> wire.Ask { wire.ask_on(cx.place, .Services, "services") }
+
+pub fn part(n: u64, of: u64) -> f64 { if of == 0 { 0.0 } else { n.to_f64() / of.to_f64() } }
+
+pub fn at_most(ms: Option<f64>) -> str { if ms is .Some(x) { "≤ ${calc.took(x)}" } else { "-" } }
+
+pub fn per_second(x: f64) -> str { "${calc.short(x)}/s" }
+
+pub fn by_trouble(all: Vec<wire.ServiceRow>) -> Vec<u64> {
+    let order = [i for i in 0..all.len()]
+    order.sort_by { a, b =>
+        let (x, y) = (part(all[a].failed, all[a].requests), part(all[b].failed, all[b].requests))
+        if x > y { std.Ordering.Less } else if x < y { std.Ordering.Greater } else { std.Ord.cmp(all[b].requests + all[b].logs, all[a].requests + all[a].logs) }
+    }
+    order
+}
+
+pub fn is_sick(r: wire.ServiceRow) -> bool { r.failed >= 3 && part(r.failed, r.requests) >= 0.01 }
+
+pub fn service_figures(cx: Cx) -> Vec<draw.Figure> {
+    let ask = services_ask(cx)
+    let .Some(all) = cx.feed.services(ask) else { return [] }
+    [draw.Figure { id: "spark-${web.wire_hash(1, r.service)}", rev: cx.feed.rev(ask), shape: .Spark { at: r.requests_by_slot.clone(), bad: r.failed_by_slot.clone() } } for r in all.services if r.requests > 0]
+}
+
+pub fn service_table<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: Cx) {
+    let ask = services_ask(cx)
+    if !guard(mut v, cx, ask) { return }
+    let .Some(all) = cx.feed.services(ask) else { return }
+    if all.services.is_empty() { kit.empty(mut v, "No service sent anything in this time", "Point an OTLP exporter at port 4318, or take a longer time.") { _v => () }; return }
+    kit.table(mut v, "Services", [kit.Column { title: "Service", wide: true }, kit.Column { title: "Trend", small: true }, kit.Column { title: "Rate", number: true }, kit.Column { title: "Failed", number: true }, kit.Column { title: "p50", number: true, small: true }, kit.Column { title: "p95", number: true }, kit.Column { title: "Error logs", number: true, small: true }]) { v =>
+        for i in by_trouble(all.services) {
+            let r = all.services[i].clone()
+            let sick = is_sick(r)
+            kit.row(mut v, r.service) { v =>
+                kit.cell_of(mut v, "table__strong") { v =>
+                    kit.link(mut v, cx.to(.Services, r.service), if r.service == "" { "(no name)" } else { calc.safe(r.service) })
+                    if r.version != "" { v.span(class: "service__version") { v => v.text(calc.safe(r.version)) } }
+                }
+                let id = "spark-${web.wire_hash(1, r.service)}"
+                let said = "${r.requests} requests over time, ${r.failed} failed"
+                kit.cell_of(mut v, "table__small") { v => if r.requests > 0 { kit.figure(mut v, id, said, "figure--spark") } }
+                kit.number(mut v, if r.requests == 0 { "-" } else { per_second(r.requests_per_second) })
+                kit.number(mut v, if r.requests == 0 { "-" } else { calc.percent(part(r.failed, r.requests)) }, sick)
+                v.el("td", class: "table__number table__small") { v => v.text(at_most(r.p50_ms_at_most)) }
+                kit.number(mut v, at_most(r.p95_ms_at_most))
+                v.el("td", class: if r.error_logs > 0 { "table__number table__small table__bad" } else { "table__number table__small" }) { v => v.text(calc.short(r.error_logs.to_f64())) }
+            }
+        }
+    }
+    honest(mut v, Flags { stopped: all.stopped_early, partly: all.partly_counted, damaged: all.unreadable_batches, what: "services" })
+}

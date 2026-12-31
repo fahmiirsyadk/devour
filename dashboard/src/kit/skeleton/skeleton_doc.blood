@@ -1,0 +1,9 @@
+namespace kit
+
+priv const SKELETON_DOC: Doc = Doc {
+    name: "skeleton",
+    what: "Grey rows while an answer is on its way. `blocks.guard` draws it.",
+    when: "The first time that something is read.",
+    never: "Over data that is already there.",
+    call: "kit.skeleton(mut v, 4)",
+}

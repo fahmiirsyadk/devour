@@ -1,0 +1,8 @@
+namespace traces
+
+priv const NOTHING: str = "No traces fit"
+priv const NOTHING_WHY: str = "Nothing in this time and scope matches. Take a filter away, or a longer time."
+priv const GONE: str = "This trace is not here"
+priv const GONE_WHY: str = "No span of it was found in this time. It can be older, or it was never kept."
+priv const NO_LOGS: str = "No logs carry this trace"
+priv const LEGEND: str = "Solid: the span itself works. Pale: one of its children runs. Underlined: the critical path. A number after × means that many spans alike, added up."

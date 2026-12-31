@@ -1,0 +1,6 @@
+namespace kit
+
+pub fn figure<M: std.Storable>(mut v: web.View<M>, id: str, label: str, class: str = "") {
+    let all = "figure $class"
+    v.el("canvas", key: id, id: id, class: all, role: "img", label: label) { _v => () }
+}

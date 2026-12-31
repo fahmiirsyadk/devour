@@ -1,0 +1,19 @@
+namespace kit
+
+pub struct CardOptions { pub key: view str = "", pub note: view str = "", pub class: view str = "", pub href: view str = "", pub flush: bool = false }
+
+pub fn card<M: std.Storable>(mut v: web.View<M>, title: str, o: CardOptions = CardOptions {}, body: (mut web.View<M>) -> ()) {
+    let class = "card ${o.class}"
+    v.section(key: if o.key == "" { title } else { o.key }, class: class, label: title) { v =>
+        v.header(class: "card__head") { v =>
+            v.h2(class: "card__title") { v => v.text(title) }
+            if o.note != "" { v.span(class: "card__note") { v => v.text(o.note) } }
+            if o.href != "" { go(mut v, o.href, title) }
+        }
+        v.div(class: if o.flush { "card__body card__body--flush" } else { "card__body" }) { v => body(mut v) }
+    }
+}
+
+priv fn go<M: std.Storable>(mut v: web.View<M>, href: str, title: str) { let said = "Open $title"; v.link(href, class: "card__go", label: said) { v => icon(mut v, .Go) } }
+
+pub fn tools<M: std.Storable>(mut v: web.View<M>, body: (mut web.View<M>) -> ()) { v.div(class: "card__tools") { v => body(mut v) } }

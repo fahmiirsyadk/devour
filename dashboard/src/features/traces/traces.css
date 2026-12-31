@@ -1,0 +1,70 @@
+.traces__bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.traces__error { display: flex; align-items: center; gap: var(--space-2); color: var(--fg); }
+.traces__error span { overflow-wrap: anywhere; }
+.traces__peek { display: grid; flex: none; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: var(--radius-full); background: var(--bg-button); color: var(--fg-muted); cursor: pointer; }
+.traces__peek .icon { width: 14px; height: 14px; transition: rotate var(--press); }
+.traces__peek--open .icon { rotate: 180deg; }
+.traces__where { margin: 0 0 var(--space-2); color: var(--fg-muted); }
+.traces__acts { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-3) var(--space-4); }
+.table__more .traces__acts, .traces__acts--in { padding-inline: 0; }
+.traces__none { margin: 0; padding: var(--space-2) var(--space-4) var(--space-4); color: var(--fg-muted); }
+.traces__head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: var(--space-2) var(--space-4); padding: 0 var(--space-1); }
+.traces__title { margin: 0; font-size: var(--text-figure); font-weight: var(--weight-strong); line-height: 28px; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.traces__began { margin: 0; color: var(--fg-muted); }
+.traces__top { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
+.traces__shares { display: flex; gap: 2px; height: 10px; }
+.traces__shares i { min-width: 3px; border-radius: 3px; background: var(--tone); box-shadow: var(--shadow-chip-lit); }
+.traces__legend { display: flex; flex-wrap: wrap; gap: 4px var(--space-4); margin: 0; padding: 0; color: var(--fg-muted); list-style: none; }
+.traces__legend li { display: flex; align-items: center; gap: 6px; }
+.traces__legend i { width: 8px; height: 8px; border-radius: 2px; background: var(--tone); }
+.traces__legend b { color: var(--fg); font-weight: var(--weight-strong); }
+.falls { --names: minmax(220px, 36%); --own: 72px; --took: 84px; container-type: inline-size; overflow: hidden; }
+.falls__ruler, .fall__row { display: grid; grid-template-columns: var(--names) minmax(0, 1fr) var(--own) var(--took); }
+.falls__ruler { height: 34px; margin-top: var(--space-2); background: var(--bg-layer-02); color: var(--fg-muted); font-weight: var(--weight-strong); line-height: 34px; }
+.falls__ruler > span:first-child { padding-left: var(--space-4); }
+.falls__ruler div { position: relative; }
+.falls__ruler div span { position: absolute; padding-left: 6px; color: var(--fg-muted); font-size: var(--text-axis); font-weight: var(--weight-body); white-space: nowrap; }
+.falls__ruler div span:last-child { padding: 0 6px 0 0; translate: -100% 0; }
+.fall { --tone: var(--service); --pale: color-mix(in srgb, var(--tone) 32%, transparent); }
+.fall--bad { --tone: var(--danger); }
+.fall--open { background: var(--bg-button); }
+.fall__row { position: relative; height: 34px; }
+.fall__name { position: relative; display: flex; align-items: center; gap: 6px; padding-left: calc(16px + var(--depth) * 18px); overflow: hidden; }
+.fall__lines { position: absolute; top: 0; left: 8px; width: 260px; height: 34px; fill: none; stroke: var(--border-strong); stroke-width: 1.5; stroke-opacity: .5; pointer-events: none; }
+.fall__turn { stroke: var(--above); stroke-linecap: round; stroke-opacity: 1; }
+.fall__fold { position: relative; z-index: 1; display: grid; flex: none; place-items: center; width: 20px; height: 20px; margin-left: -8px; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--fg-muted); }
+button.fall__fold { cursor: pointer; }
+.fall__fold .icon { width: 14px; height: 14px; transition: rotate var(--press); }
+.fall__fold--leaf { color: var(--service); }
+.fall__fold--shut .icon { rotate: -90deg; }
+.fall__fold i { width: 6px; height: 6px; border-radius: var(--radius-full); background: var(--service); }
+.fall__link { display: flex; align-items: center; gap: 6px; color: var(--fg); text-decoration: none; white-space: nowrap; }
+.fall__link::after { content: ""; position: absolute; inset: 0; }
+.fall__link .icon { width: 14px; height: 14px; color: var(--danger); }
+.fall__what { overflow: hidden; font-weight: var(--weight-strong); text-overflow: ellipsis; }
+.fall__service { flex-shrink: 10; overflow: hidden; color: var(--fg-muted); text-overflow: ellipsis; }
+.fall__hidden { position: relative; z-index: 1; flex: none; padding: 0 6px; border: 0; border-radius: var(--radius-full); background: var(--bg-layer-03); color: var(--fg-muted); font-size: var(--text-small); line-height: 18px; }
+button.fall__hidden { cursor: pointer; }
+.fall__track { position: relative; background: linear-gradient(90deg, var(--border-muted) 1px, transparent 1px) 0 0/25% 100%; pointer-events: none; }
+.fall__bar { position: absolute; top: 11px; height: 12px; min-width: 3px; border-radius: 3px; background: var(--tone); }
+.fall__bar::before { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: var(--shadow-chip-lit); }
+.fall--path .fall__bar::after { content: ""; position: absolute; inset: auto 0 -4px; height: 1px; background: var(--fg-muted); }
+.fall__spot { position: absolute; top: 13px; width: 8px; height: 8px; margin-left: -4px; border-radius: 1px; rotate: 45deg; background: var(--fg); box-shadow: 0 0 0 2px var(--bg-layer-01); }
+.fall__own, .fall__took { align-self: center; text-align: right; white-space: nowrap; }
+.fall__own { color: var(--fg-muted); }
+.fall__took { padding-right: var(--space-4); }
+.fall__more { display: grid; gap: var(--space-2); padding: var(--space-2) var(--space-4) var(--space-4) var(--space-6); }
+.falls__legend { margin: 0; padding: var(--space-3) var(--space-4); color: var(--fg-muted); font-size: var(--text-small); }
+@media (hover: hover) { .fall__row:hover { background: var(--bg-button); } button.fall__fold:hover, button.fall__hidden:hover, .traces__peek:hover { background: var(--bg-hover); color: var(--fg); } }
+@media (max-width: 1080px) { .traces__top { grid-template-columns: minmax(0, 1fr); } }
+@container (max-width: 960px) { .falls__ruler div span:nth-child(4) { display: none; } }
+@container (max-width: 720px) {
+  .fall__row { grid-template-columns: minmax(0, 1fr) auto; height: 52px; }
+  .fall__row .fall__name { height: 34px; }
+  .fall__lines, .fall__row .fall__own { display: none; }
+  .fall__track { grid-column: 1 / -1; grid-row: 2; height: 18px; margin: 0 var(--space-4); }
+  .fall__bar { top: 0; height: 8px; }
+  .fall__spot { top: 0; }
+  .falls__ruler { grid-template-columns: minmax(0, 1fr) auto; }
+  .falls__ruler div, .falls__ruler .fall__own { display: none; }
+}

@@ -1,0 +1,112 @@
+namespace app
+
+@derive(Copy, std.Eq, std.Show, std.Default)
+pub enum Link {
+    @std.Default(default)
+    Trying
+    Ready
+    Asking
+}
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Door { pub link: Link = .Trying, pub base: str = "", pub key: str = "", pub keep: bool = false, pub said: str = "", pub version: str = "", pub trying: Option<web.RequestId> = .None }
+
+@derive(std.Eq, std.Show)
+pub struct State {
+    pub cx: blocks.Cx,
+    pub door: Door = Door {},
+    pub live: feed.Live = feed.start_live(),
+    pub rooms: Vec<(str, draw.Room)> = [],
+    pub painted: Vec<(str, u64)> = [],
+    pub tries: Vec<(str, u64)> = [],
+    pub palette: Option<Palette> = .None,
+    pub help: bool = false,
+    pub overview: overview.State,
+    pub services: services.State,
+    pub errors: errors.State,
+    pub logs: logs.State,
+    pub traces: traces.State,
+    pub metrics: metrics.State,
+    pub profiles: profiles.State,
+    pub uptime: uptime.State,
+    pub boards: boards.State,
+}
+
+impl web.Wire for State {
+    fn schema() -> u64 { web.wire_hash(web.FNV_OFFSET, "app.State: read from the address again, never kept") }
+    fn put(_x: Self, mut _out: web.WireOut) {}
+    fn take(mut _src: web.WireIn) -> Self fails { web.WireError } { std.Default.default<State>() }
+}
+
+impl std.Default for State { fn default() -> Self { State { cx: std.Default.default<blocks.Cx>(), overview: std.Default.default<overview.State>(), services: std.Default.default<services.State>(), errors: std.Default.default<errors.State>(), logs: std.Default.default<logs.State>(), traces: std.Default.default<traces.State>(), metrics: std.Default.default<metrics.State>(), profiles: std.Default.default<profiles.State>(), uptime: std.Default.default<uptime.State>(), boards: std.Default.default<boards.State>() } } }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Palette { pub typed: str = "", pub at: u64 = 0 }
+
+pub enum Msg {
+    Went(place.Place)
+    Reply(web.RequestId, Result<web.Response, web.NetError>)
+    Clock(web.ClockEvent)
+    Second
+    Room(str, web.ResizeEvent)
+    Visible(bool)
+    Kept(Option<str>)
+    Look(Option<str>)
+    Boards(Option<str>)
+    Block(blocks.Event)
+    Base(kit.Typing)
+    Key(kit.Typing)
+    Keep(bool)
+    Connect
+    Forget
+    Service(str)
+    Env(str)
+    Range(str)
+    Wider
+    Pause
+    Theme
+    OpenPalette
+    Close
+    Palette(kit.Typing)
+    Choose(u64)
+    Step(bool)
+    Help
+    Search
+    GoTo(place.View)
+    Copied
+    Inner(Inner)
+}
+
+impl blocks.Host for Msg { fn block(move e: blocks.Event) -> Self { .Block(move e) } }
+
+pub fn State.names(s: State) -> (Vec<str>, Vec<str>) {
+    let (services, envs): (Vec<str>, Vec<str>) = ([], [])
+    if s.cx.feed.services(names_ask(s.cx)) is .Some(all) {
+        for r in all.services { services.push(r.service.clone()); for e in r.environments { if !envs.contains(e) { envs.push(e.clone()) } } }
+    }
+    if s.cx.place.service != "" && !services.contains(s.cx.place.service) { services.push(s.cx.place.service.clone()) }
+    if s.cx.place.env is .Some(e) && !envs.contains(e) { envs.push(e.clone()) }
+    services.sort()
+    envs.sort()
+    (services, envs)
+}
+
+priv fn names_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place.of_service("").of_env(.None), .Services, "services").slowly(if cx.place.view == place.View.Overview || cx.place.view == place.View.Services { 2_000 } else { 15_000 }) }
+
+
+pub fn State.trouble(s: State) -> u64 {
+    let n: u64 = 0
+    if s.cx.feed.uptime(blocks.uptime_ask()) is .Some(u) { for c in u.checks { if c.state == "down" { n += 1 } }; for a in u.alerts { if a.state == "firing" { n += 1 } } }
+    n
+}
+
+pub const MOST_TRIES: u64 = 4
+
+pub fn State.tried(s: State, id: str) -> u64 { for (name, n) in s.tries { if name == id { return n } }; 0 }
+
+pub fn State.look_again(mut s: State, id: str) {
+    let n = s.tried(id)
+    if n >= MOST_TRIES { return }
+    s.tries.retain { t => t.0 != id }
+    s.tries.push((id.clone(), n + 1))
+}

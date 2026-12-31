@@ -1,0 +1,6 @@
+namespace services
+
+priv const NO_CALLS: str = "No calls between services"
+priv const NO_CALLS_WHY: str = "A call is seen when a span has a parent in another service, or names a database or a peer."
+priv const NO_WORK: str = "No requests in this time"
+priv const NO_WORK_WHY: str = "This service sent no spans. Its logs may still be there."

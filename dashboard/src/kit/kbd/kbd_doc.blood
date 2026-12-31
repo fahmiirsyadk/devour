@@ -1,0 +1,9 @@
+namespace kit
+
+priv const KBD_DOC: Doc = Doc {
+    name: "kbd",
+    what: "A key of the keyboard.",
+    when: "Beside what the key does.",
+    never: "Values or code, or a key that does nothing here.",
+    call: "kit.kbd(mut v, \"/\")",
+}

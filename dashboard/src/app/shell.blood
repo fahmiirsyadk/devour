@@ -1,0 +1,98 @@
+namespace app
+
+priv const ICONS: [(place.View, kit.Icon); 9] = [(.Overview, .Panels), (.Services, .Nodes), (.Errors, .Bug), (.Logs, .Rows), (.Traces, .Bars), (.Metrics, .Line), (.Profiles, .Flame), (.Uptime, .Pulse), (.Boards, .Grid)]
+
+pub fn draw_app(s: State, mut v: web.View<Msg>) {
+    if s.door.link != Link.Ready { draw_door(s, mut v); return }
+    let wall = s.cx.place.has("wall")
+    v.div(key: "app", class: if wall { "app app--wall" } else { "app" }) { v =>
+        draw_bar(s, wall, mut v)
+        v.div(class: "sheet") { v =>
+            if !wall { draw_side(s, mut v) }
+            let key = "view-${s.cx.place.view.name()}"
+            v.main(key: key, class: "page", label: s.cx.place.view.title()) { v =>
+                draw_crumbs(s, mut v)
+                v.div(class: "page__body") { v => draw_feature(s, mut v) }
+            }
+        }
+        if s.palette is .Some(p) { draw_palette(s, p, mut v) }
+        if s.help { draw_help(s, mut v) }
+    }
+}
+
+priv fn draw_side(s: State, mut v: web.View<Msg>) {
+    let trouble = s.trouble()
+    let said = "$trouble in trouble"
+    v.nav(class: "side", label: "Views") { v =>
+        for (view, which) in ICONS {
+            v.link(s.cx.to(view), class: "side__one") { v =>
+                if view == s.cx.place.view { v.aria(.Current("page")) }
+                kit.icon(mut v, which)
+                v.span(class: "side__name") { v => v.text(view.title()) }
+                if view == place.View.Uptime && trouble > 0 { v.span(class: "side__count", label: said) { v => v.text("$trouble") } }
+            }
+        }
+    }
+}
+
+priv fn draw_crumbs(s: State, mut v: web.View<Msg>) {
+    let p = s.cx.place
+    v.div(class: "crumbs") { v =>
+        v.h1(class: "crumbs__title") { v =>
+            if p.id == "" { v.text(p.view.title()) } else {
+                v.link(s.cx.to(p.view), class: "crumbs__up") { v => v.text(p.view.title()) }
+                kit.icon(mut v, .Right)
+                v.span(class: "crumbs__id") { v => v.text(calc.first_line(calc.safe(p.id), 48)) }
+            }
+        }
+        if p.view != place.View.Uptime && !(p.id != "" && (p.view == place.View.Errors || p.view == place.View.Traces)) { v.span(class: "crumbs__time") { v => v.text("${p.range.words()} · UTC") } }
+    }
+}
+
+priv fn draw_bar(s: State, wall: bool, mut v: web.View<Msg>) {
+    let p = s.cx.place
+    v.header(class: "bar") { v =>
+        v.link(s.cx.to(.Overview), class: "bar__brand", label: "Devour, overview") { v => kit.mark(mut v); v.span { v => v.text("devour") } }
+        if wall { v.span(class: "bar__end") { v => kit.link_button(mut v, s.cx.set("wall", ""), "Leave the wall", .Ghost) }; return }
+        if p.view != place.View.Uptime {
+            v.div(class: "bar__scope") { v =>
+                let (services, envs) = s.names()
+                let (a, b): (Vec<(str, str)>, Vec<(str, str)>) = ([("", "All services")], [("*", "All environments")])
+                for n in services { a.push((n.clone(), calc.safe(n))) }
+                for n in envs { b.push((n.clone(), if n == "" { "No environment" } else { calc.safe(n) })) }
+                kit.select(mut v, "service", "Service", a, p.service) { n => .Service(n.clone()) }
+                if b.len() > 2 || p.env.is_some() { kit.select(mut v, "env", "Environment", b, p.env ?? "*") { n => .Env(n.clone()) } }
+                let ranges: Vec<(str, str)> = [(n.clone(), "Last $n") for (n, _) in calc.RANGES]
+                let now = match p.range { .Last(n) => calc.seconds_words(n), .Between(_, _) => "between" }
+                let known = false
+                for (n, _) in ranges { if n == now { known = true } }
+                if !known { ranges.push((now.clone(), p.range.words())) }
+                kit.select(mut v, "range", "Time", ranges, now) { n => .Range(n.clone()) }
+            }
+        }
+        v.div(class: "bar__end") { v =>
+            if p.range.is_live() && !s.live.on { kit.button(mut v, "resume", "Paused", .Pause, label: "Paused. Follow new data again", icon: .Some(.Play)) }
+            else if s.live.failed_ms.is_some() { kit.badge(mut v, .Bad, "No answer") }
+            kit.button(mut v, "palette", "Search", .OpenPalette, icon: .Some(.Search), keys: "Ctrl K")
+            kit.button(mut v, "theme", "", .Theme, variant: .Ghost, icon: .Some(if s.cx.dark { .Sun } else { .Moon }), label: if s.cx.dark { "Light colors" } else { "Dark colors" })
+        }
+    }
+}
+
+priv fn draw_door(s: State, mut v: web.View<Msg>) {
+    v.main(key: "door", class: "door") { v =>
+        kit.mark(mut v, "mark--large")
+        v.h1(class: "door__title") { v => v.text(if s.door.link == Link.Trying { "Looking for Devour" } else { "Where is your Devour?" }) }
+        if s.door.link == Link.Trying { return }
+        if s.door.said != "" { v.p(class: "door__said", role: "alert") { v => v.text(s.door.said) } }
+        v.div(class: "door__form") { v =>
+            kit.input(mut v, "base", "Address", s.door.base, wide: true, hint: "empty for this one, or https://devour.example") { t => .Base(t.clone()) }
+            kit.input(mut v, "key", "Key", s.door.key, wide: true, secret: true, hint: "from devour key") { t => .Key(t.clone()) }
+            v.label(class: "door__keep") { v => v.checkbox("keep", "Keep both in this browser", s.door.keep) { on => .Keep(on) }; v.span(decorative: true) { v => v.text("Keep both in this browser") } }
+            kit.button(mut v, "connect", "Connect", .Connect, variant: .Primary)
+        }
+        v.p(class: "door__why") { v => v.text("The key stays in this tab unless you keep it, and is sent only to the address above.") }
+    }
+}
+
+pub fn app() -> web.App<State, Msg> { web.App.new("app", draw_app, on).on_mount(start).listen(listen) }

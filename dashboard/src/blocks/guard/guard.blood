@@ -1,0 +1,30 @@
+namespace blocks
+
+pub fn guard<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: Cx, ask: wire.Ask) -> bool {
+    match cx.feed.look(ask) {
+        .Shown => true
+        .Old(why, at) => { kit.alert(mut v, .Bad, "$why What you see is from ${calc.ago(at, cx.now_ms)}."); true }
+        .Waiting => { kit.skeleton(mut v, 4); false }
+        .Broken(why) => {
+            kit.empty(mut v, "This could not be read", why) { v => kit.button(mut v, "retry", "Try again", Host.block<M>(.Retry), variant: .Primary) }
+            false
+        }
+    }
+}
+
+pub struct Flags { pub stopped: bool = false, pub more: bool = false, pub shown: u64 = 0, pub what: view str = "entries", pub other: u64 = 0, pub partly: bool = false, pub damaged: u64 = 0, pub since_ms: Option<u64> = .None }
+
+pub fn honest_words(f: Flags) -> Vec<str> {
+    let all: Vec<str> = []
+    if f.stopped { all.push(if f.since_ms is .Some(t) { "The search ran out of time: this holds from ${calc.stamp(t)} on." } else { "The search ran out of time: older ${f.what} are missing." }) }
+    else if f.more { all.push("There are more: these are the newest ${calc.count(f.shown)} ${f.what}.") }
+    if f.other > 0 { all.push("${calc.count(f.other)} other ${f.what} are counted but not named.") }
+    if f.partly { all.push("Some data has no complete count, so the numbers can be too low.") }
+    if f.damaged > 0 { all.push("${calc.count(f.damaged)} damaged ${if f.damaged == 1 { "batch was" } else { "batches were" }} left out.") }
+    all
+}
+
+pub fn honest<M: std.Storable>(mut v: web.View<M>, f: Flags) {
+    let state: kit.State = if f.stopped || f.partly || f.damaged > 0 { .Warn } else { .Off }
+    for text in honest_words(f) { kit.alert(mut v, state, text) }
+}

@@ -1,0 +1,9 @@
+namespace kit
+
+priv const PROGRESS_DOC: Doc = Doc {
+    name: "progress",
+    what: "A flat bar for a part of a whole, with the failed part in red.",
+    when: "Beside its number, to compare rows, or for a budget that is used up.",
+    never: "Without the number, or with percent: both parts go from 0 to 1.",
+    call: "kit.progress(mut v, 0.62, 0.04)",
+}

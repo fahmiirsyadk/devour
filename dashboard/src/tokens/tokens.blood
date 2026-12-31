@@ -1,0 +1,134 @@
+namespace tokens
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8, pub a: u8 }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Theme { Dark, Light }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Role {
+    Deep, Base, Layer1, Layer2, Layer3, Contrast, OnContrast, Button, Hover,
+    BorderMuted, BorderBase, BorderStrong, BorderInput, Input, Focus, FocusHalo,
+    Fg, Muted, Faint,
+    Success, SuccessBg, Warning, WarningBg, Danger, DangerBg, Info, InfoBg,
+    Viz1, Viz2, Viz3, Viz4, Viz5, Viz6, Viz7, Viz8,
+}
+
+pub const ROLES: [(Role, str, u32, u32); 35] = [
+    (.Deep, "bg-deep", 0x080808ff, 0xe9e9e6ff),
+    (.Base, "bg-base", 0x161616ff, 0xf7f7f5ff),
+    (.Layer1, "bg-layer-01", 0x242424ff, 0xffffffff),
+    (.Layer2, "bg-layer-02", 0x2e2e2eff, 0xf1f1eeff),
+    (.Layer3, "bg-layer-03", 0x3a3a3aff, 0xe6e6e2ff),
+    (.Contrast, "bg-contrast", 0x5c5c5cff, 0x1c1c1cff),
+    (.OnContrast, "on-contrast", 0xfafafaff, 0xffffffff),
+    (.Button, "bg-button", 0xffffff0f, 0x0000000a),
+    (.Hover, "bg-hover", 0xffffff1a, 0x0000000f),
+    (.BorderMuted, "border-muted", 0xffffff14, 0x00000014),
+    (.BorderBase, "border-base", 0xffffff1a, 0x0000001a),
+    (.BorderStrong, "border-strong", 0x707070ff, 0x8f8f8aff),
+    (.BorderInput, "border-input", 0xffffff2e, 0x0000002e),
+    (.Input, "bg-input", 0xffffff0f, 0xffffffff),
+    (.Focus, "focus", 0x7aa2ffff, 0x2563d9ff),
+    (.FocusHalo, "focus-halo", 0x7aa2ff40, 0x2563d92e),
+    (.Fg, "fg", 0xfafafaff, 0x151515ff),
+    (.Muted, "fg-muted", 0xaeaeaeff, 0x575757ff),
+    (.Faint, "fg-faint", 0x8c8c8cff, 0x6b6b6bff),
+    (.Success, "success", 0x6bd586ff, 0x1d7a3eff),
+    (.SuccessBg, "success-bg", 0x14361dff, 0xe6f4eaff),
+    (.Warning, "warning", 0xffb935ff, 0x8e6201ff),
+    (.WarningBg, "warning-bg", 0x3e2902ff, 0xfff2deff),
+    (.Danger, "danger", 0xf17760ff, 0xbc3a21ff),
+    (.DangerBg, "danger-bg", 0x461516ff, 0xfdecebff),
+    (.Info, "info", 0x7698fdff, 0x2457c5ff),
+    (.InfoBg, "info-bg", 0x021945ff, 0xe8efffff),
+    (.Viz1, "viz-1", 0x338cedff, 0x257de0ff),
+    (.Viz2, "viz-2", 0xe76624ff, 0xf47230ff),
+    (.Viz3, "viz-3", 0x00a888ff, 0x00b894ff),
+    (.Viz4, "viz-4", 0xd28e05ff, 0xf2a600ff),
+    (.Viz5, "viz-5", 0xe24d8bff, 0xee7facff),
+    (.Viz6, "viz-6", 0x0aac23ff, 0x008a17ff),
+    (.Viz7, "viz-7", 0x9887efff, 0x6a4ce2ff),
+    (.Viz8, "viz-8", 0xeb6263ff, 0xec4647ff),
+]
+
+pub const SERIES: [Role; 8] = [.Viz1, .Viz2, .Viz3, .Viz4, .Viz5, .Viz6, .Viz7, .Viz8]
+
+pub const READ_ON: [(Role, [Role; 5], u64); 10] = [
+    (.Fg, [.Base, .Layer1, .Layer2, .Layer3, .Deep], 5),
+    (.Muted, [.Base, .Layer1, .Layer2, .Layer3, .Deep], 5),
+    (.Faint, [.Base, .Layer1, .Base, .Base, .Base], 2),
+    (.OnContrast, [.Contrast, .Contrast, .Contrast, .Contrast, .Contrast], 1),
+    (.Success, [.Base, .Layer1, .SuccessBg, .Base, .Base], 3),
+    (.Warning, [.Base, .Layer1, .WarningBg, .Base, .Base], 3),
+    (.Danger, [.Base, .Layer1, .DangerBg, .Base, .Base], 3),
+    (.Info, [.Base, .Layer1, .InfoBg, .Base, .Base], 3),
+    (.Fg, [.WarningBg, .DangerBg, .InfoBg, .SuccessBg, .Base], 4),
+    (.Danger, [.Deep, .Deep, .Deep, .Deep, .Deep], 1),
+]
+
+pub const SHADOWS: [(str, str, str); 8] = [
+    ("shadow-button", "0 0 0 .5px #ffffff26,0 1px 1px 0 #0000004d", "0 0 0 .5px #00000024,0 1px 1px 0 #0000000d"),
+    ("shadow-button-contrast", "0 1px 2px 0 #0000004a,0 0 0 1px var(--bg-contrast)", "0 1px 2px 0 #0000004a,0 0 0 1px var(--bg-contrast)"),
+    ("shadow-button-lit", "inset 0 -1px 12px 3px #ffffff1f,inset 0 .5px 1px 0 #ffffff80", "inset 0 -1px 12px 3px #ffffff40,inset 0 .5px 1px 0 #ffffff99"),
+    ("shadow-button-lit-soft", "inset 0 -1px 12px 3px #ffffff0d,inset 0 .5px 1px 0 #ffffff40", "inset 0 -1px 12px 3px #ffffff80,inset 0 .5px 1px 0 #ffffffcc"),
+    ("shadow-chip-lit", "inset 0 -1px 4px 1px #ffffff14,inset 0 .5px .5px 0 #ffffff4d", "none"),
+    ("shadow-card", "0 0 0 1px var(--border-muted)", "0 0 0 1px var(--border-muted)"),
+    ("shadow-popover", "0 0 0 1px var(--border-base),0 8px 24px #0000004d", "0 0 0 1px var(--border-base),0 8px 24px #0000001f"),
+    ("shadow-dialog", "0 0 0 1px var(--border-muted),0 12px 32px -6px #00000066", "0 0 0 1px var(--border-muted),0 12px 32px -6px #0000001f"),
+]
+
+pub const SPACE: [(str, u64); 8] = [("space-1", 4), ("space-2", 8), ("space-3", 12), ("space-4", 16), ("space-6", 24), ("space-8", 32), ("space-12", 48), ("space-16", 64)]
+pub const RADIUS: [(str, u64); 5] = [("radius-xs", 4), ("radius-sm", 6), ("radius-md", 10), ("radius-lg", 14), ("radius-full", 999)]
+pub const CONTROL: [(str, u64); 3] = [("control-sm", 28), ("control-md", 32), ("control-lg", 40)]
+pub const TYPE: [(str, str); 10] = [("text-axis", "11px"), ("text-small", "12px"), ("text-body", "13px"), ("text-briefing", "14px"), ("text-section", "15px"), ("text-figure", "21px"), ("text-figure-xl", "28px"), ("text-touch", "16px"), ("weight-body", "440"), ("weight-strong", "530")]
+pub const MOTION: [(str, str); 3] = [("fast", "120ms ease-out"), ("press", "150ms ease-out"), ("enter", "350ms cubic-bezier(.16,1,.3,1)")]
+pub const FONTS: [(str, str); 2] = [
+    ("font-sans", "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif"),
+    ("font-mono", "\"Geist Mono\", ui-monospace, SFMono-Regular, Menlo, monospace"),
+]
+
+pub fn rgb(hex: u32) -> Rgb { Rgb { r: (hex >> 24).to_u8(), g: ((hex >> 16) & 255).to_u8(), b: ((hex >> 8) & 255).to_u8(), a: (hex & 255).to_u8() } }
+
+pub fn Theme.of(theme: Theme, role: Role) -> Rgb {
+    for (r, _, dark, light) in ROLES { if r == role { return rgb(if theme == Theme.Dark { dark } else { light }) } }
+    rgb(0xff00ffff)
+}
+
+pub fn Role.name(role: Role) -> str {
+    for (r, name, _, _) in ROLES { if r == role { return name.clone() } }
+    ""
+}
+
+pub fn Role.css(role: Role) -> str { "var(--${role.name()})" }
+
+pub fn series(i: u64) -> Role { SERIES[i % SERIES.len] }
+
+priv fn hex2(mut out: str, x: u8) {
+    let digits = "0123456789abcdef"
+    let (hi, lo) = ((x / 16).to_u64(), (x % 16).to_u64())
+    out.push(digits[hi..hi + 1])
+    out.push(digits[lo..lo + 1])
+}
+
+pub fn Rgb.hex(c: Rgb) -> str {
+    let out = "#"
+    hex2(mut out, c.r)
+    hex2(mut out, c.g)
+    hex2(mut out, c.b)
+    if c.a != 255 { hex2(mut out, c.a) }
+    out
+}
+
+priv fn channel(x: u8) -> f64 {
+    let v = x.to_f64() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+pub fn Rgb.light(c: Rgb) -> f64 { 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b) }
+
+pub fn contrast(a: Rgb, b: Rgb) -> f64 {
+    let (x, y) = (a.light(), b.light())
+    if x > y { (x + 0.05) / (y + 0.05) } else { (y + 0.05) / (x + 0.05) }
+}

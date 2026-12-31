@@ -1,0 +1,89 @@
+namespace services
+
+@derive(std.Eq, std.Show)
+pub struct Spot { pub name: str, pub external: bool, pub calls: u64, pub errors: u64, pub p95: Option<f64>, pub rank: u64, pub x: f64, pub y: f64 }
+
+@derive(std.Eq, std.Show)
+pub struct Wire { pub from: u64, pub to: u64, pub calls: u64, pub errors: u64, pub p95: Option<f64> }
+
+pub struct Plan { pub spots: Vec<Spot>, pub wires: Vec<Wire>, pub wide: f64, pub high: f64 }
+
+pub const BOX: (f64, f64) = (168.0, 46.0)
+priv const GAP: (f64, f64) = (92.0, 22.0)
+priv const MOST: u64 = 60
+
+priv fn place_of(mut all: Vec<Spot>, name: str, external: bool) -> Option<u64> {
+    for i in 0..all.len() { if all[i].name == name && all[i].external == external { return .Some(i) } }
+    if all.len() >= MOST { return .None }
+    all.push(Spot { name: name.clone(), external, calls: 0, errors: 0, p95: .None, rank: 0, x: 0.0, y: 0.0 })
+    .Some(all.len() - 1)
+}
+
+pub fn plan(edges: Vec<wire.Edge>) -> Plan {
+    let (spots, wires): (Vec<Spot>, Vec<Wire>) = ([], [])
+    for e in edges {
+        let .Some(a) = place_of(mut spots, e.from, false) else { continue }
+        let .Some(b) = place_of(mut spots, e.to, e.external) else { continue }
+        spots[b].calls += e.calls
+        spots[b].errors += e.errors
+        if e.p95_ms is .Some(p) && p > (spots[b].p95 ?? -1.0) { spots[b].p95 = .Some(p) }
+        wires.push(Wire { from: a, to: b, calls: e.calls, errors: e.errors, p95: e.p95_ms })
+    }
+    let n = spots.len()
+    for _ in 0..std.num.min(n, 12) { for w in wires { if w.from != w.to && spots[w.to].rank <= spots[w.from].rank && spots[w.from].rank + 1 < n { spots[w.to].rank = std.num.min(spots[w.from].rank + 1, 11) } } }
+    let used: Vec<u64> = []
+    for s in spots { if !used.contains(s.rank) { used.push(s.rank) } }
+    used.sort()
+    let tallest: u64 = 1
+    for r in used { let k: u64 = 0; for s in spots { if s.rank == r { k += 1 } }; tallest = std.num.max(tallest, k) }
+    let high = tallest.to_f64() * (BOX.1 + GAP.1) + GAP.1
+    for c in 0..used.len() {
+        let mine = [i for i in 0..n if spots[i].rank == used[c]]
+        let pulls: Vec<(f64, u64)> = []
+        for i in mine { let (sum, k): (f64, f64) = (0.0, 0.0); for w in wires { if w.to == i { sum += spots[w.from].y; k += 1.0 } }; pulls.push((if k > 0.0 { sum / k } else { i.to_f64() }, i)) }
+        pulls.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ord.cmp(a.1, b.1) } }
+        let step = high / mine.len().to_f64()
+        for k in 0..pulls.len() { let i = pulls[k].1; spots[i].x = GAP.1 + c.to_f64() * (BOX.0 + GAP.0); spots[i].y = (k.to_f64() + 0.5) * step }
+    }
+    Plan { spots, wires, wide: used.len().to_f64() * (BOX.0 + GAP.0) - GAP.0 + GAP.1 * 2.0, high }
+}
+
+priv fn draw_net<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, p: Plan) {
+    let most: u64 = 1
+    for w in p.wires { most = std.num.max(most, w.calls) }
+    let said = "${p.spots.len()} services and what they call"
+    v.div(class: "net") { v =>
+        v.el("svg", class: "net__map", role: "group", label: said) { v =>
+            v.attr("viewBox", "0 0 ${calc.fixed(p.wide, 0)} ${calc.fixed(p.high, 0)}")
+            v.attr("width", calc.fixed(p.wide, 0))
+            v.attr("height", calc.fixed(p.high, 0))
+            for w in p.wires {
+                let (a, b) = (p.spots[w.from].clone(), p.spots[w.to].clone())
+                let (x1, x2) = (a.x + BOX.0, b.x)
+                let bend = std.f64.max(std.f64.abs(x2 - x1) * 0.5, 40.0)
+                let thick = 1.0 + 4.0 * std.f64.sqrt(w.calls.to_f64() / most.to_f64())
+                let bad = w.errors > 0 && blocks.part(w.errors, w.calls) >= 0.01
+                v.el("path", class: if bad { "net__wire net__wire--bad" } else { "net__wire" }) { v =>
+                    v.attr("d", "M${calc.fixed(x1, 1)} ${calc.fixed(a.y, 1)}C${calc.fixed(x1 + bend, 1)} ${calc.fixed(a.y, 1)} ${calc.fixed(x2 - bend, 1)} ${calc.fixed(b.y, 1)} ${calc.fixed(x2, 1)} ${calc.fixed(b.y, 1)}")
+                    v.attr("style", "stroke-width:${calc.fixed(thick, 1)}")
+                    v.el("title") { v => v.text(calc.safe("${a.name} calls ${b.name}: ${calc.count(w.calls)} times, ${calc.count(w.errors)} failed, p95 ${blocks.at_most(w.p95)}")) }
+                }
+            }
+            for s in p.spots {
+                let bad = blocks.part(s.errors, s.calls) >= 0.01 && s.errors > 0
+                let class = "net__spot${if bad { " net__spot--bad" } else { "" }}${if s.external { " net__spot--out" } else { "" }}${if s.name == cx.place.id && !s.external { "" } else { "" }}"
+                let key = "${s.name}|${s.external}"
+                v.el("g", key: key, class: class) { v =>
+                    v.attr("transform", "translate(${calc.fixed(s.x, 1)} ${calc.fixed(s.y - BOX.1 / 2.0, 1)})")
+                    if s.external { spot(mut v, s) } else { v.link(cx.to(.Services, s.name)) { v => spot(mut v, s) } }
+                }
+            }
+        }
+    }
+}
+
+priv fn spot<M: std.Storable + std.Clone>(mut v: web.View<M>, s: Spot) {
+    v.el("rect") { v => v.attr("width", "168"); v.attr("height", "46"); v.attr("rx", if s.external { "4" } else { "6" }) }
+    v.el("text", class: "net__name") { v => v.attr("x", "12"); v.attr("y", "19"); v.text(calc.first_line(calc.safe(s.name), 20)) }
+    v.el("text", class: "net__more") { v => v.attr("x", "12"); v.attr("y", "35"); v.text(if s.calls == 0 { "calls the others" } else { "${calc.percent(blocks.part(s.errors, s.calls))} failed  ${blocks.at_most(s.p95)}" }) }
+}

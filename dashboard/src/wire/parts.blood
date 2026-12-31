@@ -1,0 +1,22 @@
+namespace wire
+
+@derive(Copy, std.Eq, std.Show, std.Default)
+pub struct Ns { pub ns: u64 = 0 }
+
+pub fn Ns.ms(n: Ns) -> u64 { n.ns / 1_000_000 }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Pairs { pub all: Vec<(str, str)> = [] }
+
+pub fn Pairs.get(p: Pairs, key: str) -> str { for (k, v) in p.all { if k == key { return v.clone() } }; "" }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Attribute { pub key: str = "", pub value: Loose = Loose {} }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Loose { pub text: str = "" }
+
+@derive(Copy, std.Eq, std.Show, std.Default)
+pub struct Point { pub at_ms: u64 = 0, pub value: Option<f64> = .None }
+
+priv fn attribute_of(mut j: Json, at: u64) -> Attribute { Attribute { key: j.need_text(at, "key"), value: Loose { text: j.loose(at, "value") } } }

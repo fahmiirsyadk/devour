@@ -1,0 +1,32 @@
+namespace rules
+
+priv const HELP: str = "Checks the rules of docs/DESIGN.md that a program can check.
+
+USAGE: rules <dashboard folder>
+"
+
+pub struct Stop { pub message: str }
+
+fn take(folder: str, inside: str, mut out: Vec<File>) needs { std.sys.Fs } fails { Stop } {
+    let all = try { std.sys.Fs.list("$folder/$inside")? } catch { e => fail Stop { message: "$folder/$inside: ${std.sys.IoKind.message(e.kind)}" } }
+    for e in all {
+        let path = "$inside/${e.name}"
+        if e.kind is .Dir { take(folder, path, mut out)?; continue }
+        if !path.ends_with(".blood") && !path.ends_with(".css") { continue }
+        out.push(File { path, text: try { std.text.from_utf8(std.sys.Fs.read("$folder/$path")?)? } catch { _ => fail Stop { message: "$folder/$path cannot be read" } } })
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { std.sys.Stdio.eprintln(HELP.trim_end()); return 2 }
+        let files: Vec<File> = []
+        for inside in ["src", "tools"] { match (try take(args[0], inside, mut files)) { .Ok(_) => (), .Err(e) => { std.sys.Stdio.eprintln("FAIL ${e.message}"); return 2 } } }
+        if files.len() < 50 { std.sys.Stdio.eprintln("FAIL only ${files.len()} files: is this the folder of the dashboard?"); return 2 }
+        let bad = check(files, [d.name.clone() for d in kit.DOCS])
+        for b in bad { std.sys.Stdio.eprintln("${b.rule} ${b.path}${if b.line > 0 { ":${b.line}" } else { "" }}: ${b.why}") }
+        std.sys.Stdio.eprintln("${files.len()} files, ${bad.len()} ${if bad.len() == 1 { "fault" } else { "faults" }}")
+        if bad.is_empty() { 0 } else { 1 }
+    }
+}

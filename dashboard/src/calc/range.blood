@@ -1,0 +1,54 @@
+namespace calc
+
+pub const DAY_MS: u64 = 86_400_000
+pub const MAX_STEPS: u64 = 240
+
+pub const RANGES: [(str, u64); 8] = [("5m", 300), ("15m", 900), ("1h", 3_600), ("3h", 10_800), ("12h", 43_200), ("24h", 86_400), ("3d", 259_200), ("7d", 604_800)]
+
+priv const STEPS: [u64; 19] = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1_800, 3_600, 7_200, 10_800, 21_600, 43_200, 86_400, 172_800]
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Range { Last(u64), Between(u64, u64) }
+
+impl std.Default for Range { fn default() -> Self { .Last(900) } }
+
+pub fn Range.span_ms(r: Range) -> u64 { match r { .Last(s) => s * 1_000, .Between(from, until) => until - from } }
+
+pub fn Range.bounds(r: Range, now_ms: u64) -> (u64, u64) { match r { .Last(s) => (now_ms.saturating_sub(s * 1_000), now_ms), .Between(from, until) => (from, until) } }
+
+pub fn Range.is_live(r: Range) -> bool { r is .Last(_) }
+
+pub fn Range.words(r: Range) -> str {
+    match r {
+        .Last(s) => { for (name, n) in RANGES { if n == s { return "last $name" } }; "last ${seconds_words(s)}" }
+        .Between(from, until) => "${stamp(from)} to ${if from / DAY_MS == until / DAY_MS { clock(until) } else { stamp(until) }}"
+    }
+}
+
+pub fn seconds_words(s: u64) -> str { if s % 86_400 == 0 { "${s / 86_400}d" } else if s % 3_600 == 0 { "${s / 3_600}h" } else if s % 60 == 0 { "${s / 60}m" } else { "${s}s" } }
+
+pub fn parse_seconds(text: str) -> Option<u64> {
+    if text.len() < 2 || text.len() > 8 { return .None }
+    let unit: u64 = match text[text.len() - 1..text.len()] { "s" => 1, "m" => 60, "h" => 3_600, "d" => 86_400, _ => return .None }
+    let n = std.num.parse_u64(text[0..text.len() - 1]) ?? 0
+    if n == 0 || n > 31_536_000 / unit { .None } else { .Some(n * unit) }
+}
+
+pub fn Range.between(a: u64, b: u64) -> Range {
+    let (from, until) = if a < b { (a, b) } else { (b, a) }
+    let (whole, end) = (from / 1_000 * 1_000, (until + 999) / 1_000 * 1_000)
+    .Between(whole, std.num.max(end, whole + 1_000))
+}
+
+pub fn Range.wider(r: Range, now_ms: u64) -> Range {
+    match r {
+        .Last(s) => .Last(std.num.min(s * 2, 2_592_000))
+        .Between(from, until) => { let half = (until - from) / 2; Range.between(from.saturating_sub(half), std.num.min(until + half, std.num.max(now_ms, until))) }
+    }
+}
+
+pub fn step_seconds(span_ms: u64, want: u64) -> u64 {
+    let most = std.num.clamp(want, 1, MAX_STEPS - 1)
+    for s in STEPS { if span_ms / (s * 1_000) <= most { return s } }
+    (span_ms / most / 86_400_000 + 1) * 86_400
+}

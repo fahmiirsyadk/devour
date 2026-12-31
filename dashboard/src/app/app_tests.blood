@@ -1,0 +1,155 @@
+namespace app
+
+priv const NOW: i64 = 1_798_674_451_000
+priv const STATE: str = "{\"newest\":\"2026-12-30/7\",\"days\":[\"2026-12-30\"],\"now_ms\":1798674451000,\"version\":\"0.2.1\"}"
+
+priv fn ok(text: str) -> Result<web.Response, web.NetError> { .Ok(web.Response { status: 200, body: std.bytes.of_str(text) }) }
+
+priv fn opened_at(query: str) -> web.TestApp<State, Msg> fails { std.NotFound } {
+    let t = web.TestApp.new(app(), (), web.Env { now_ms: NOW, path: "/", query: query.clone() })?
+    t.send(.Kept(.None))
+    t
+}
+
+priv fn asked(t: web.TestApp<State, Msg>) -> Vec<str> { [r.url.clone() for (_, r) in t.pending_fetches() if t.state().door.trying.is_some() || r.url != "/api/state"] }
+
+priv fn connected(query: str) -> web.TestApp<State, Msg> fails { std.NotFound } {
+    let t = opened_at(query)?
+    let (id, _) = t.pending_fetches()[0].clone()
+    t.reply(id, ok(STATE))
+    t
+}
+
+test "X2: it looks for Devour where it came from, and asks for a key only when one is needed" {
+    let t = opened_at("")?
+    assert asked(t) == ["/api/state"] && t.state().door.link == Link.Trying
+    let (id, _) = t.pending_fetches()[0].clone()
+    t.reply(id, .Ok(web.Response { status: 401 }))
+    assert t.state().door.link == Link.Asking && t.state().door.said == ""
+    t.send(.Key(.Now("dv_wrong")))
+    t.send(.Connect)
+    let all = t.pending_fetches()
+    let (again, r) = all[all.len() - 1].clone()
+    assert r.headers.contains(("Authorization", "Bearer dv_wrong")) && !r.url.contains("dv_wrong")
+    t.reply(again, .Ok(web.Response { status: 401 }))
+    assert t.state().door.said == "This key is wrong."
+}
+
+test "X2: what is not Devour, or too old, or silent, is named" {
+    for (reply, want) in [(ok("<html>"), "not Devour"), (ok(STATE.replace("0.2.1", "0.1.3")), "needs 0.2.0"), (ok(STATE.replace("\"version\":\"0.2.1\"", "\"old\":1")), "older than 0.2.0"), (.Ok(web.Response { status: 404 }), "error 404"), (.Err(.Offline), "does not answer")] {
+        let t = opened_at("")?
+        let (id, _) = t.pending_fetches()[0].clone()
+        t.reply(id, reply.clone())
+        assert t.state().door.link == Link.Asking && t.state().door.said.contains(want)
+    }
+}
+
+test "X2: plain http goes only to this computer" {
+    for good in ["", "https://a.example", "http://localhost:4319", "http://127.0.0.1", "http://[::1]:4319"] { assert safe_base(good).is_none() }
+    for bad in ["http://a.example", "http://localhost.evil.example", "http://127.0.0.1.evil.example", "ftp://a", "a.example", "javascript:alert(1)", "http://localhost@evil.example"] { assert safe_base(bad).is_some() }
+}
+
+test "X3: the key is in no address, title or page" {
+    let t = connected("?v=logs")?
+    t.send(.Key(.Now("dv_secret")))
+    t.send(.Service("pay"))
+    for (url, _) in t.navigations() { assert !url.contains("dv_secret") }
+    assert !t.render_html().contains("dv_secret")
+}
+
+test "X6: one request waits and at most three others run" {
+    for (view, _, _, _) in place.VIEWS {
+        let t = connected("?v=${view.name()}")?
+        let (waiting, others) = (0u64, 0u64)
+        for url in asked(t) { if url.starts_with("/api/events") { waiting += 1 } else { others += 1 } }
+        assert waiting == 1 && others <= 3
+        t.send(.Visible(false))
+        for id in t.aborted() { let _ = id }
+        assert t.state().live.waiting.is_none()
+    }
+}
+
+test "X5 X13: dragging across a chart becomes an address, and going back shows what was" {
+    let t = connected("?v=logs&service=pay")?
+    t.send(.Block(.Down { id: "logs-volume", at_ms: 1_798_674_000_000, brush: .Zoom }))
+    t.send(.Block(.Move(1_798_674_060_400)))
+    t.send(.Block(.Up(1_798_674_060_400)))
+    let n = t.navigations().len
+    let (url, _) = t.navigations()[n - 1].clone()
+    let to = place.Place.read(url)
+    assert to.service == "pay" && to.range == calc.Range.Between(1_798_674_000_000, 1_798_674_061_000)
+    t.emit_route(url)
+    assert t.state().cx.place == to
+    t.emit_route("/?v=logs&service=pay")
+    assert t.state().cx.place.range == calc.Range.Last(900)
+    t.send(.Block(.Down { id: "traces-lens", at_ms: 1_798_674_000_000, brush: .Mark }))
+    t.send(.Block(.Up(1_798_674_050_000)))
+    let (marked, _) = t.navigations()[t.navigations().len - 1].clone()
+    assert marked.contains("mark=1798674000000-1798674050000") && place.Place.read(marked).range == calc.Range.Last(900)
+}
+
+test "X13: a click is no drag" {
+    let t = connected("?v=logs")?
+    let before = t.navigations().len
+    t.send(.Block(.Down { id: "logs-volume", at_ms: 1_798_674_000_000, brush: .Zoom }))
+    t.send(.Block(.Up(1_798_674_000_300)))
+    assert t.navigations().len == before && t.state().cx.drag.is_none()
+}
+
+test "X10: every view draws without data, with a name for each picture" {
+    for (view, _, title, _) in place.VIEWS {
+        let html = connected("?v=${view.name()}")?.render_html()
+        assert html.contains(title) && html.contains("aria-current=\"page\"")
+        assert !html.contains("<canvas") || html.contains("role=\"img\"")
+    }
+}
+
+test "the palette finds views, traces and words" {
+    let t = connected("")?
+    let trace = "6BE960DED16547FEAC60560C6807CF1A"
+    assert palette_items(t.state(), trace)[0].href.contains("id=6be960ded16547feac60560c6807cf1a")
+    assert palette_items(t.state(), "metr")[0].title == "Metrics"
+    let words = palette_items(t.state(), "zzz order")
+    assert words.len() == 1 && words[0].href.contains("v=logs") && words[0].href.contains("q=zzz+order")
+}
+
+test "a canvas that was replaced is looked for again, but not for ever" {
+    let t = connected("?v=logs")?
+    for _ in 0..20 { t.send(.Room("logs-volume", web.ResizeEvent { width: 0.0, height: 0.0, dpr: 1.0 })) }
+    assert t.state().tried("logs-volume") == MOST_TRIES
+}
+
+test "X7: what Devour refuses is said with its reason, as it comes over HTTP" {
+    let t = connected("?v=logs&ql=bogus")?
+    let done = false
+    for (id, r) in t.pending_fetches() { if r.url.starts_with("/api/query") { t.reply(id, .Ok(web.Response { status: 400, body: std.bytes.of_str("{\"error\":\"there is no pipe `bogus`\"}") })); done = true } }
+    assert done && t.render_html().contains("Devour says: there is no pipe `bogus`.")
+}
+
+test "a picture whose canvas came too late is looked for each second until its size is known, and not while hidden" {
+    let t = connected("?v=logs")?
+    let count = "{\"by\":[\"severity\"],\"sum_of\":null,\"from_ms\":10,\"every_ms\":5,\"groups\":[{\"values\":{\"severity\":\"info\"},\"count\":3,\"counts\":[1,2]}],\"group_count\":1,\"total\":3,\"other_count\":0,\"more\":false,\"since_ms\":12,\"unreadable_batches\":0}"
+    for (id, r) in t.pending_fetches() { if r.url.starts_with("/api/count") { t.reply(id, ok(count)) } }
+    assert t.render_html().contains("id=\"logs-volume\"") && t.state().tried("logs-volume") == 0
+    t.send(.Clock(web.ClockEvent { epoch_ms: NOW + 1_000 }))
+    assert t.state().tried("logs-volume") == 1
+    t.send(.Room("logs-volume", web.ResizeEvent { width: 300.0, height: 96.0, dpr: 1.0 }))
+    t.send(.Clock(web.ClockEvent { epoch_ms: NOW + 2_000 }))
+    assert t.state().tried("logs-volume") == 1 && t.state().painted.len() == 1
+    let u = connected("?v=logs")?
+    for (id, r) in u.pending_fetches() { if r.url.starts_with("/api/count") { u.reply(id, ok(count)) } }
+    u.send(.Visible(false))
+    for i in 0i64..9 { u.send(.Clock(web.ClockEvent { epoch_ms: NOW + i * 1_000 })) }
+    assert u.state().tried("logs-volume") == 0
+}
+
+test "X6: the command menu pauses and follows, and only a pause is shown" {
+    let t = connected("")?
+    assert !t.render_html().contains("Paused")
+    t.send(.OpenPalette)
+    t.send(.Palette(.Now("pause")))
+    t.send(.Palette(.Enter))
+    assert !t.state().live.on && t.state().palette.is_none() && t.render_html().contains("Paused")
+    t.send(.Pause)
+    assert t.state().live.on && !t.render_html().contains("Paused")
+}

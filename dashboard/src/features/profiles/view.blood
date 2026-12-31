@@ -1,0 +1,69 @@
+namespace profiles
+
+pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: State, mut v: web.View<M>) {
+    let sort = sort_word(cx.place.get("sort"))
+    v.div(class: "profiles__bar") { v =>
+        kit.input(mut v, "q", SEARCH, s.typed, wide: true, hint: SEARCH_HINT, id: "search") { t => Host.lift<M>(.Typing(t.clone())) }
+        kit.input(mut v, "type", TYPE, s.kind, mono: true, hint: TYPE_HINT) { t => Host.lift<M>(.Kind(t.clone())) }
+        kit.segmented(mut v, SORT, [
+            kit.Segment { text: OWN, href: cx.set("sort", ""), on: sort != "total" },
+            kit.Segment { text: CALLS, href: cx.set("sort", "total"), on: sort == "total" },
+        ])
+    }
+    if cx.feed.profiles(profiles_ask(cx)) is .Some(got) && got.profiles > 0 { summary(mut v, got) }
+    functions(mut v, cx)
+}
+
+priv fn functions<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let ask = profiles_ask(cx)
+    kit.card(mut v, FUNCTIONS, flush: true) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.profiles(ask) else { return }
+        if got.profiles == 0 {
+            kit.empty(mut v, NOTHING, NOTHING_WHY) { v => kit.link_button(mut v, cx.place.within(calc.Range.Last(86400)).address(), LAST_DAY) }
+            return
+        }
+        if got.functions.is_empty() { kit.empty(mut v, NO_FUNCTIONS, NO_FUNCTIONS_WHY) { _v => () }; return }
+        table(mut v, got)
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, other: got.other_count, what: SAMPLES, damaged: got.damaged })
+    }
+}
+
+priv fn summary<M: std.Storable>(mut v: web.View<M>, got: view wire.Profiles) {
+    kit.stats(mut v) { v =>
+        kit.stat(mut v, PROFILES, calc.count(got.profiles))
+        kit.stat(mut v, "Samples", calc.count(got.samples))
+        kit.stat(mut v, TOTAL, value_text(got.total, got.unit))
+    }
+}
+
+priv fn table<M: std.Storable>(mut v: web.View<M>, got: view wire.Profiles) {
+    kit.table(mut v, FUNCTIONS, [
+        kit.Column { title: FUNCTION, wide: true },
+        kit.Column { title: OWN_SHARE, small: true },
+        kit.Column { title: OWN_VALUE, number: true },
+        kit.Column { title: TOTAL_SHARE, small: true },
+        kit.Column { title: TOTAL_VALUE, number: true },
+        kit.Column { title: SAMPLE_COUNT, number: true },
+    ]) { v =>
+        for i in 0..got.functions.len() {
+            let f = got.functions[i].clone()
+            let key = "f$i"
+            kit.row(mut v, key) { v =>
+                kit.cell_of(mut v, "table__mono table__strong") { v =>
+                    v.text(calc.first_line(calc.safe(f.name), 240))
+                    if f.file != "" { v.div(class: "profiles__file") { v => v.text("${calc.safe(f.file)}:${f.line}") } }
+                }
+                kit.cell_of(mut v, "table__small") { v =>
+                    v.div(class: "profiles__share") { v => kit.progress(mut v, share(f.self_percent)); v.span { v => v.text(calc.percent(share(f.self_percent))) } }
+                }
+                kit.number(mut v, value_text(f.own, got.unit))
+                kit.cell_of(mut v, "table__small") { v =>
+                    v.div(class: "profiles__share") { v => kit.progress(mut v, share(f.total_percent)); v.span { v => v.text(calc.percent(share(f.total_percent))) } }
+                }
+                kit.number(mut v, value_text(f.total, got.unit))
+                kit.number(mut v, calc.count(f.samples))
+            }
+        }
+    }
+}

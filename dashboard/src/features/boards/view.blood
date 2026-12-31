@@ -1,0 +1,156 @@
+namespace boards
+
+pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: State, mut v: web.View<M>) {
+    if s.said != "" { kit.alert(mut v, .Warn, calc.safe(s.said)) }
+    if cx.place.id == "" { list(mut v, cx, s); return }
+    let .Some(i) = s.board(cx.place.id) else { kit.empty(mut v, GONE, GONE_WHY) { v => kit.link_button(mut v, cx.to(.Boards), "All dashboards") }; return }
+    if s.editing is .Some(k) { edit(mut v, cx, s, k < s.all[i].panels.len()); return }
+    let board = s.all[i].clone()
+    if !cx.place.has("wall") { v.div(class: "boards__bar") { v =>
+        kit.button(mut v, "add", "Add a panel", Host.lift<M>(.Edit(.None)), variant: .Primary)
+        let text = write([board.clone()])
+        kit.button(mut v, "copy", if cx.copied == text { "Copied" } else { "Copy as text" }, blocks.Host.block<M>(.Copy(text.clone())))
+        kit.link_button(mut v, cx.set("wall", "yes"), "On the wall")
+        kit.button(mut v, "delete", if s.sure { "Really delete it" } else { "Delete" }, Host.lift<M>(.Delete), variant: .Ghost)
+    } }
+    if board.panels.is_empty() { kit.empty(mut v, NO_PANELS, NO_PANELS_WHY) { _v => () }; return }
+    v.div(class: "boards__grid") { v => for k in 0..board.panels.len() { panel(mut v, cx, s, board.panels[k], k, !cx.place.has("wall")) } }
+}
+
+priv fn list<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State) {
+    v.div(class: "boards__bar") { v =>
+        kit.input(mut v, "name", "New dashboard", s.name, hint: "Checkout") { t => Host.lift<M>(.Name(t.clone())) }
+        kit.button(mut v, "make", "Make it", Host.lift<M>(.Make(false)), variant: .Primary)
+        kit.button(mut v, "starter", "With some panels", Host.lift<M>(.Make(true)))
+        kit.button(mut v, "paste", "Paste one", Host.lift<M>(.Pasting), pressed: .Some(s.pasting))
+        if !s.all.is_empty() { let text = write(s.all); kit.button(mut v, "copy", if cx.copied == text { "Copied" } else { "Copy all as text" }, blocks.Host.block<M>(.Copy(text.clone())), variant: .Ghost) }
+    }
+    if s.pasting { v.div(class: "boards__bar") { v =>
+        kit.input(mut v, "text", "Text", s.paste, wide: true, mono: true, hint: "{\"devour_dashboards\":1,…}") { t => Host.lift<M>(.Paste(t.clone())) }
+        kit.button(mut v, "take", "Take it", Host.lift<M>(.Take), variant: .Primary)
+    } }
+    if s.all.is_empty() { kit.empty(mut v, EMPTY, EMPTY_WHY) { _v => () }; return }
+    v.div(class: "boards__list") { v =>
+        for b in s.all { v.link(cx.to(.Boards, b.name), class: "boards__one") { v => v.span(class: "boards__name") { v => v.text(calc.safe(b.name)) }; v.span(class: "boards__count") { v => v.text("${b.panels.len()} ${if b.panels.len() == 1 { "panel" } else { "panels" }}") } } }
+    }
+}
+
+priv const MOST_RANKS: u64 = 12
+
+priv fn panel<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State, p: Panel, k: u64, tools: bool) {
+    let (class, key, ask) = ("boards__panel boards__panel--${p.wide}", "p$k", p.ask(cx))
+    v.div(key: key, class: class) { v =>
+        kit.card(mut v, calc.safe(p.title), flush: p.look == Look.Table || p.look == Look.List) { v =>
+            if tools { kit.tools(mut v) { v => kit.button(mut v, "edit", "Edit", Host.lift<M>(.Edit(.Some(k))), variant: .Ghost) } }
+            if p.source == Source.Note { v.div(class: "boards__note") { v => for line in p.text.split("\n") { v.p { v => v.text(calc.safe(line)) } } }; return }
+            if !blocks.guard(mut v, cx, ask) { return }
+            let id = "panel-$k"
+            match p.look {
+                .Number => if number_of(p, cx) is .Some(n) { kit.stat(mut v, "", n.text, bad: p.limit != "" && n.value >= (std.num.parse_f64(p.limit) ?? std.f64.MAX), beside: n.beside.clone()) } else { kit.empty(mut v, "Nothing in this time", "") { _v => () } }
+                .Table => rows(mut v, cx, p, ask)
+                .Ranking => ranking(mut v, cx, p)
+                .List => lines(mut v, cx, s, ask)
+                .Heatmap => if cx.feed.lens(ask) is .Some(l) { blocks.heatmap(mut v, cx, l, id, .Zoom) }
+                .History => history(mut v, cx, ask)
+                _ => if chart_of(p, cx, id) is .Some(c) && c.steps() > 0 { blocks.chart(mut v, cx, c) } else { kit.empty(mut v, "Nothing in this time", "") { _v => () } }
+            }
+            whole(mut v, cx, p, ask)
+        }
+    }
+}
+
+priv fn ranking<M: std.Storable>(mut v: web.View<M>, cx: blocks.Cx, p: Panel) {
+    let all = ranks_of(p, cx)
+    if all.is_empty() { kit.empty(mut v, "Nothing in this time", "") { _v => () }; return }
+    let most = std.f64.max(all[0].1, 0.0)
+    kit.ranking(mut v, p.title, [kit.Rank { name: if all[i].0 == "" { "(none)" } else { calc.first_line(calc.safe(all[i].0), 80) }, value: all[i].2.clone(), part: if most > 0.0 { all[i].1 / most } else { 0.0 }, bad: p.level == "error" } for i in 0..std.num.min(all.len(), MOST_RANKS)])
+    if all.len() > MOST_RANKS { kit.alert(mut v, .Off, "${calc.count(all.len() - MOST_RANKS)} smaller ones are not shown.") }
+}
+
+priv fn lines<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State, ask: wire.Ask) {
+    let .Some(got) = cx.feed.logs(ask) else { return }
+    if got.logs.is_empty() { kit.empty(mut v, "No logs fit", "") { _v => () }; return }
+    let class = "${blocks.lines_class(got.logs)} boards__lines"
+    v.ul(class: class) { v => for i in 0..got.logs.len() { let e = got.logs[got.logs.len() - 1 - i].clone(); let id = blocks.line_key(e); let name = "l$id"; blocks.log_line(mut v, cx, name, e, s.open.contains(id), { => Host.lift<M>(.Line(id)) }) { _v => () } } }
+}
+
+priv fn history<M: std.Storable>(mut v: web.View<M>, cx: blocks.Cx, ask: wire.Ask) {
+    let .Some(got) = cx.feed.uptime(ask) else { return }
+    if got.checks.is_empty() && got.alerts.is_empty() { kit.empty(mut v, "No checks or alerts yet", "") { _v => () }; return }
+    v.ul(class: "boards__history") { v =>
+        for c in got.checks { watched(mut v, cx, got.incidents, c.check, c.state, c.state == "down", c.last_check_ms) }
+        for a in got.alerts { watched(mut v, cx, got.incidents, a.alert, a.state, a.state == "firing", a.last_look_ms) }
+    }
+}
+
+priv fn watched<M: std.Storable>(mut v: web.View<M>, cx: blocks.Cx, past: Vec<wire.Incident>, name: str, state: str, bad: bool, looked: Option<u64>) {
+    v.li(key: name) { v =>
+        v.div(class: "boards__watched") { v => v.span { v => v.text(calc.safe(name)) }; kit.badge(mut v, if bad { .Bad } else if state == "up" || state == "ok" { .Good } else { .Off }, calc.safe(state)) }
+        blocks.day_history(mut v, cx, past, name, looked)
+    }
+}
+
+priv fn whole<M: std.Storable>(mut v: web.View<M>, cx: blocks.Cx, p: Panel, ask: wire.Ask) {
+    match p.source {
+        .Logs => if cx.feed.counts(ask) is .Some(c) { blocks.honest(mut v, blocks.Flags { stopped: c.stopped_early, more: c.groups.len() > blocks.MAX_LINES, shown: std.num.min(c.groups.len(), blocks.MAX_LINES), what: "groups", other: c.other_count, damaged: c.unreadable_batches, since_ms: c.since_ms }) } else if cx.feed.logs(ask) is .Some(c) { blocks.honest(mut v, blocks.Flags { stopped: c.stopped_early, more: c.more, shown: c.logs.len(), what: "logs", damaged: c.unreadable_batches }) }
+        .Metric => if cx.feed.series(ask) is .Some(c) { blocks.honest(mut v, blocks.Flags { stopped: c.stopped_early, more: c.more || c.series.len() > 12, shown: std.num.min(c.series.len(), 12), what: "series", damaged: c.unreadable_batches }) }
+        .Query => if cx.feed.rows(ask) is .Some(c) { blocks.honest(mut v, blocks.Flags { stopped: c.stopped_early, more: c.more, shown: c.rows.len(), what: "rows", damaged: c.unreadable_batches, since_ms: c.since_ms }) }
+        .Requests => if cx.feed.lens(ask) is .Some(l) { blocks.honest(mut v, blocks.Flags { stopped: l.stopped_early, partly: l.partly_counted, what: "requests" }) }
+        .Uptime | .Note => ()
+    }
+}
+
+priv fn rows<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, p: Panel, ask: wire.Ask) {
+    let (names, all): (Vec<str>, Vec<Vec<str>>) = ([], [])
+    if cx.feed.rows(ask) is .Some(got) {
+        for r in got.rows { for (k, _) in r.all { if names.len() < 8 && !names.contains(k) { names.push(k.clone()) } } }
+        for r in got.rows { all.push([r.get(n) for n in names]) }
+    } else if cx.feed.counts(ask) is .Some(got) {
+        names = [if p.by == "" { "logs" } else { p.by.clone() }, if p.sum == "" { "count" } else { p.sum.clone() }]
+        for g in got.groups { all.push([g.values.get(p.by), if p.sum == "" { calc.count(g.count) } else { calc.short(g.sum ?? 0.0) }]) }
+    } else if cx.feed.series(ask) is .Some(got) {
+        names = ["series", "newest"]
+        for q in got.series { if q.name == p.text.trim() { all.push([blocks.series_name(q), if blocks.newest(q.points) is .Some(x) { calc.value(x, q.unit) } else { "-" }]) } }
+    }
+    let titles = names.clone()
+    let columns: Vec<kit.Column> = []
+    for t in titles { columns.push(kit.Column { title: t, number: !columns.is_empty(), wide: columns.is_empty() }) }
+    kit.table(mut v, p.title, columns) { v =>
+        for i in 0..std.num.min(all.len(), 50) { let key = "r$i"; kit.row(mut v, key) { v => for k in 0..all[i].len() { if k == 0 { kit.cell(mut v, calc.first_line(calc.safe(if all[i][k] == "" { "(none)" } else { all[i][k] }), 200), "table__mono table__strong") } else { kit.number(mut v, calc.first_line(calc.safe(all[i][k]), 60)) } } } }
+    }
+}
+
+priv fn edit<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State, old: bool) {
+    let d = s.draft
+    kit.card(mut v, if old { "Change this panel" } else { "A new panel" }) { v =>
+        v.div(class: "boards__form") { v =>
+            kit.input(mut v, "title", "Title", d.title, wide: true) { t => Host.lift<M>(.Put(.Title, t.clone())) }
+            v.div(class: "boards__pick", role: "group", label: "From") { v => for (x, _, text, _, _) in SOURCES { let key = "s-$text"; kit.button(mut v, key, text, Host.lift<M>(.Source(x)), pressed: .Some(d.source == x)) } }
+            match d.source {
+                .Logs => {
+                    kit.input(mut v, "text", "With the words", d.text, wide: true, hint: "payment failed") { t => Host.lift<M>(.Put(.Text, t.clone())) }
+                    kit.input(mut v, "filter", "Where", d.filter, wide: true, mono: true, hint: "http.route=/checkout") { t => Host.lift<M>(.Put(.Filter, t.clone())) }
+                    kit.input(mut v, "by", "Group by", d.by, wide: true, mono: true, hint: "severity, service or an attribute") { t => Host.lift<M>(.Put(.By, t.clone())) }
+                    kit.input(mut v, "sum", "Add up", d.sum, wide: true, mono: true, hint: "an attribute with numbers") { t => Host.lift<M>(.Put(.Sum, t.clone())) }
+                    kit.select(mut v, "level", "Level", [("", "all"), ("warn", "warnings and worse"), ("error", "errors")], d.level) { x => Host.lift<M>(.Level(x.clone())) }
+                }
+                .Metric => {
+                    kit.input(mut v, "text", "Name", d.text, wide: true, mono: true, hint: "http.requests") { t => Host.lift<M>(.Put(.Text, t.clone())) }
+                    kit.input(mut v, "by", "Add up by", d.by, wide: true, mono: true, hint: "method; empty shows every series") { t => Host.lift<M>(.Put(.By, t.clone())) }
+                }
+                .Query => kit.input(mut v, "text", "LogsQL", d.text, wide: true, mono: true, hint: "error | stats by (service) count() n") { t => Host.lift<M>(.Put(.Text, t.clone())) }
+                .Note => kit.input(mut v, "text", "Text", d.text, wide: true, long: true, hint: "Who to call, and where the runbook is") { t => Host.lift<M>(.Put(.Text, t.clone())) }
+                .Requests | .Uptime => v.p(class: "boards__about") { v => v.text(if d.source == Source.Requests { "Every request in the scope of the top bar. Lines show p95." } else { "Every check and alert, over the last 24 hours." }) }
+            }
+            v.div(class: "boards__pick", role: "group", label: "Shown as") { v => for (x, _, text) in LOOKS { if !looks_of(d.source).contains(x) { continue }; let key = "l-$text"; kit.button(mut v, key, text, Host.lift<M>(.Look(x)), pressed: .Some(d.look == x)) } }
+            kit.select(mut v, "wide", "Width", [("$w", text.clone()) for (w, text) in WIDTHS], "${d.wide}") { x => Host.lift<M>(.Wide(x.clone())) }
+            if d.look.is_chart() || d.look == Look.Number { kit.input(mut v, "limit", "Red from", d.limit, mono: true, hint: "250") { t => Host.lift<M>(.Put(.Limit, t.clone())) } }
+            v.div(class: "boards__pick") { v =>
+                kit.button(mut v, "save", "Save", Host.lift<M>(.Save), variant: .Primary)
+                kit.button(mut v, "stop", "Leave it as it was", Host.lift<M>(.Stop))
+                if old { kit.button(mut v, "earlier", "Earlier", Host.lift<M>(.Shift(false)), variant: .Ghost); kit.button(mut v, "later", "Later", Host.lift<M>(.Shift(true)), variant: .Ghost); kit.button(mut v, "drop", "Remove", Host.lift<M>(.Drop), variant: .Ghost) }
+            }
+        }
+    }
+    if wrong(d) is .Some(why) { kit.alert(mut v, .Off, why) } else { v.div(key: "grid", class: "boards__grid") { v => panel(mut v, cx, s, d, 0, false) } }
+}

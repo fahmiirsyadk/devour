@@ -1,0 +1,105 @@
+namespace errors
+
+@derive(Copy, std.Eq, std.Show, std.Default)
+pub struct State { pub folded: bool = false }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Msg { Fold(bool) }
+
+pub trait Host { fn lift(move m: Msg) -> Self }
+
+
+pub const HOURS_ID: str = "errors-hours"
+priv const HOURS_LABEL: str = "Errors by hour"
+pub const LIST_LIMIT: str = "200"
+pub const HOUR_MS: u64 = 3_600_000
+pub const HOT_MS: u64 = 300_000
+priv const STACK_KEY: str = "exception.stacktrace"
+
+pub fn shows_all(p: place.Place) -> bool { p.get("all") == "yes" }
+
+pub fn narrowed(p: place.Place) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    if p.service != "" { all.push(("service", p.service.clone())) }
+    if p.env is .Some(env) { all.push(("env", env.clone())) }
+    all
+}
+
+pub fn since_of(p: place.Place) -> (str, str) {
+    match p.range {
+        .Last(s) => ("since", calc.seconds_words(s))
+        .Between(from, _) => ("since", calc.iso(from))
+    }
+}
+
+pub fn list_ask(p: place.Place) -> wire.Ask {
+    let all = narrowed(p)
+    all.push(since_of(p))
+    all.push(("limit", LIST_LIMIT))
+    if shows_all(p) { all.push(("all", "yes")) }
+    wire.ask(.Errors, "errors", all, p.range.is_live())
+}
+
+pub fn group_ask(id: str, live: bool) -> wire.Ask {
+    let all: Vec<(str, str)> = [("id", id.clone())]
+    wire.ask(.Group, "errors", all, live)
+}
+
+pub fn current_ask(cx: blocks.Cx) -> wire.Ask {
+    if cx.place.id == "" { list_ask(cx.place) } else { group_ask(cx.place.id, cx.place.range.is_live()) }
+}
+
+pub fn state_chip(state: str) -> kit.State {
+    match state {
+        "new" => .New
+        "resolved" => .Good
+        "ignored" | "open" => .Off
+        _ => if state == "back" || state.contains("reopen") { .Bad } else { .Warn }
+    }
+}
+
+pub fn is_hot(state: str, last_ms: u64, now_ms: u64) -> bool {
+    let chip = state_chip(state)
+    (chip == kit.State.New || chip == kit.State.Bad) && now_ms.saturating_sub(last_ms) <= HOT_MS
+}
+
+pub fn filled_hours(hours: Vec<wire.Hour>) -> (u64, Vec<u64>) {
+    let counts: Vec<u64> = []
+    if hours.is_empty() { return (0, counts) }
+    let first = hours[0].from_ms
+    let last = first
+    for h in hours { first = std.num.min(first, h.from_ms); last = std.num.max(last, h.from_ms) }
+    let steps = (last - first) / HOUR_MS + 1
+    for _ in 0..steps { counts.push(0) }
+    for h in hours { counts[(h.from_ms - first) / HOUR_MS] += h.count }
+    (first, counts)
+}
+
+pub fn hours_chart(g: wire.Group, now_ms: u64) -> Option<blocks.Chart> {
+    if g.hours.is_empty() { return .None }
+    let (from, counts) = filled_hours(g.hours)
+    let until = from + counts.len() * HOUR_MS
+    let lines: Vec<blocks.Named> = [blocks.Named { name: "errors", role: tokens.Role.Danger, at: blocks.floats(counts) }]
+    .Some(blocks.Chart { id: HOURS_ID, label: HOURS_LABEL, from_ms: from, until_ms: until, lines, bars: true, partial: now_ms < until })
+}
+
+pub fn event_facts(e: wire.Entry) -> Vec<(str, str)> {
+    let facts = blocks.facts_of(e)
+    let all: Vec<(str, str)> = []
+    for (key, value) in facts { if key != STACK_KEY { all.push((key.clone(), value.clone())) } }
+    all
+}
+
+pub fn stack_of(e: wire.Entry) -> str { e.attribute(STACK_KEY) }
+
+pub fn service_of(g: wire.Group) -> str { if g.environment == "" { g.service } else { "${g.service} · ${g.environment}" } }
+
+pub fn asks(cx: blocks.Cx, _s: State) -> Vec<wire.Ask> { [current_ask(cx)] }
+
+pub fn figures(cx: blocks.Cx, _s: State) -> Vec<draw.Figure> {
+    if cx.place.id == "" { return [] }
+    let ask = current_ask(cx)
+    if cx.feed.group(ask) is .Some(g) && hours_chart(g.clone(), cx.now_ms) is .Some(c) { [c.figure(cx.feed.rev(ask))] } else { [] }
+}
+
+pub fn enter(mut _s: State, _cx: blocks.Cx) {}

@@ -1,0 +1,16 @@
+namespace kit
+
+pub struct StatOptions { pub bad: bool = false, pub beside: Vec<(str, str)> = [], pub trend: view str = "", pub said: view str = "", pub href: view str = "" }
+
+pub fn stat<M: std.Storable>(mut v: web.View<M>, label: str, value: str, o: StatOptions = StatOptions {}) {
+    v.div(key: if label == "" { "stat" } else { label }, class: if o.bad { "stat stat--bad" } else { "stat" }) { v =>
+        if label != "" { v.div(class: "stat__label") { v => v.text(label); if o.href != "" { go(mut v, o.href, label) } } }
+        v.div(class: "stat__numbers") { v =>
+            v.span(class: "stat__value") { v => v.text(value) }
+            if !o.beside.is_empty() { v.el("dl", class: "stat__beside") { v => for (name, x) in o.beside { v.el("dt") { v => v.text(name) }; v.el("dd") { v => v.text(x) } } } }
+        }
+        if o.trend != "" { figure(mut v, o.trend, o.said, "stat__trend") }
+    }
+}
+
+pub fn stats<M: std.Storable>(mut v: web.View<M>, body: (mut web.View<M>) -> ()) { v.div(class: "stats") { v => body(mut v) } }

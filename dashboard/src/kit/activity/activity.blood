@@ -1,0 +1,18 @@
+namespace kit
+
+pub struct Happening { pub when: str, pub title: str, pub text: str = "", pub state: State = .Off, pub word: str = "", pub href: str = "" }
+
+pub fn activity<M: std.Storable>(mut v: web.View<M>, label: str, all: Vec<Happening>) {
+    v.ul(class: "activity", label: label) { v =>
+        for h in all {
+            v.li(class: "activity__row") { v =>
+                v.div(class: "activity__what") { v =>
+                    if h.href != "" { v.link(h.href, class: "activity__title link") { v => v.text(h.title) } } else { v.span(class: "activity__title") { v => v.text(h.title) } }
+                    if h.word != "" { badge(mut v, h.state, h.word) }
+                    v.span(class: "activity__when") { v => v.text(h.when) }
+                }
+                if h.text != "" { v.p(class: "activity__text") { v => v.text(h.text) } }
+            }
+        }
+    }
+}

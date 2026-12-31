@@ -1,0 +1,9 @@
+namespace kit
+
+pub fn scale<M: std.Storable>(mut v: web.View<M>, at: f64, label: str, ends: (str, str)) {
+    let k = if at > 0.0 { std.f64.min(at, 1.0) } else { 0.0 }
+    v.div(class: if k < 0.2 { "scale scale--bad" } else if k < 0.5 { "scale scale--warn" } else { "scale" }) { v =>
+        v.div(class: "scale__ticks", role: "img", label: label) { v => v.el("i") { v => v.attr("style", "left:${calc.fixed(k * 100.0, 1)}%") } }
+        v.div(class: "scale__ends", decorative: true) { v => v.span { v => v.text(ends.0) }; v.span { v => v.text(ends.1) } }
+    }
+}

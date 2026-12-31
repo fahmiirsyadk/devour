@@ -1,0 +1,3 @@
+namespace kit
+
+pub fn kbd<M: std.Storable>(mut v: web.View<M>, text: str) { v.el("kbd", class: "kbd") { v => v.text(text) } }

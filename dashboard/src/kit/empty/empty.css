@@ -1,0 +1,5 @@
+.empty { display: grid; justify-items: center; gap: var(--space-1); padding: var(--space-6) var(--space-4) var(--space-8); text-align: center; }
+.empty__title { margin: 0; font-size: var(--text-section); font-weight: var(--weight-strong); }
+.empty__why { max-width: 48ch; margin: 0; color: var(--fg-muted); text-wrap: pretty; }
+.empty__more:not(:empty) { display: flex; gap: var(--space-2); margin-top: var(--space-3); }
+.empty--calm .icon { width: 24px; height: 24px; margin-bottom: var(--space-1); color: var(--success); stroke-width: 1.75; }

@@ -1,0 +1,37 @@
+namespace feed
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Live { pub newest: str = "", pub on: bool = true, pub visible: bool = true, pub waiting: Option<web.RequestId> = .None, pub failed_ms: Option<u64> = .None, pub beats: u64 = 0 }
+
+@derive(std.Eq, std.Show)
+pub enum Turn { Rest, Wait(str), Stop(web.RequestId) }
+
+pub fn Live.turn(l: Live, ranged: bool, locked: bool, now_ms: u64) -> Turn {
+    let should = l.on && l.visible && ranged && !locked
+    if l.waiting is .Some(id) { return if should { .Rest } else { .Stop(id) } }
+    if !should { return .Rest }
+    if l.failed_ms is .Some(t) && now_ms < t + AGAIN_MS { return .Rest }
+    let form = web.Form.new()
+    if l.newest != "" { form.add("after", l.newest) }
+    form.add("wait_ms", "15000")
+    .Wait("events?${form.to_urlencoded()}")
+}
+
+pub fn Live.got(mut l: Live, id: web.RequestId, result: Result<web.Response, web.NetError>, now_ms: u64) -> Option<bool> {
+    if l.waiting != .Some(id) { return .None }
+    l.waiting = .None
+    if result is .Ok(reply) && reply.status == 200 && (try { wire.read_event(reply.body)? }) is .Ok(e) {
+        l.failed_ms = .None
+        let news = e.newest != l.newest
+        l.newest = e.newest.clone()
+        if news { l.beats += 1 }
+        return .Some(news)
+    }
+    l.failed_ms = .Some(now_ms)
+    .Some(false)
+}
+pub fn start_live() -> Live { Live {} }
+
+pub fn whole(move r: Result<web.Response, web.NetError>) -> Result<web.Response, web.NetError> {
+    match move r { .Err(.Status(status, body)) => .Ok(web.Response { status, body: std.bytes.of_str(body) }), x => move x }
+}

@@ -1,0 +1,18 @@
+namespace kit
+
+@derive(Copy, std.Eq, std.Show)
+pub enum State { Good, Bad, Warn, Off, New }
+
+priv fn State.word(s: State) -> str { match s { .Good => " badge--good", .Bad => " badge--bad", .Warn => " badge--warn", .Off => "", .New => " badge--new" } }
+
+pub fn badge<M: std.Storable>(mut v: web.View<M>, state: State, text: str) {
+    let which: Icon = match state { .Good => .Good, .Bad => .Failed, .Warn => .Warn, .Off => .Dash, .New => .Bad }
+    let class = "badge${state.word()}"
+    v.span(class: class) { v => icon(mut v, which); v.text(text) }
+}
+
+pub fn status<M: std.Storable>(mut v: web.View<M>, state: State, text: str) {
+    let which: Icon = match state { .Good => .Check, .Bad => .Close, .Warn => .Warn, .Off => .Dash, .New => .Info }
+    let class = "badge badge--plain${state.word()}"
+    v.span(class: class) { v => v.span(class: "badge__disc") { v => icon(mut v, which) }; v.text(text) }
+}

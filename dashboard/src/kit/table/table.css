@@ -1,0 +1,16 @@
+.table { container-type: inline-size; overflow-x: auto; overscroll-behavior-x: contain; }
+.table table { width: 100%; border-collapse: collapse; }
+.table th { height: 34px; padding: 0 var(--space-4); background: var(--bg-layer-02); color: var(--fg-muted); font-weight: var(--weight-strong); text-align: left; white-space: nowrap; }
+.table td { height: 40px; padding: 6px var(--space-4); color: var(--fg-muted); vertical-align: middle; }
+.table__row + .table__row td, .table__more + .table__row td { border-top: 1px solid var(--border-muted); }
+.table__more td { padding: var(--space-2) var(--space-4) var(--space-4); }
+.table .table__number { color: var(--fg); text-align: right; white-space: nowrap; }
+.table th.table__number { color: var(--fg-muted); }
+.table .table__bad { color: var(--danger); }
+.table .table__wide { width: 100%; }
+.table .table__strong { min-width: 160px; color: var(--fg); font-weight: var(--weight-strong); overflow-wrap: anywhere; }
+.table .table__mono { font-family: var(--font-mono); font-size: var(--text-small); overflow-wrap: anywhere; }
+.table .table__time { white-space: nowrap; }
+@media (hover: hover) { .table__row:hover td { background: var(--bg-button); } }
+@container (max-width: 760px) { .table .table__small { display: none; } }
+@container (max-width: 480px) { .table .table__strong { min-width: 100px; } .table td, .table th { padding-inline: var(--space-2); } .table :is(td, th):first-child { padding-left: var(--space-3); } .table :is(td, th):last-child { padding-right: var(--space-3); } }

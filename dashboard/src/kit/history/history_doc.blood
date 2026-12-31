@@ -1,0 +1,9 @@
+namespace kit
+
+priv const HISTORY_DOC: Doc = Doc {
+    name: "history",
+    what: "A row of equal slots of time: quiet, with an incident, or not known.",
+    when: "Checks and alerts over a day, one row for each. The label says it in words.",
+    never: "Numbers, or a quiet slot called up when nobody looked.",
+    call: "kit.history(mut v, \"bank: 3 of 48 half hours with an incident\", slots)",
+}

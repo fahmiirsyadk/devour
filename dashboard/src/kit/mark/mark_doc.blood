@@ -1,0 +1,9 @@
+namespace kit
+
+priv const MARK_DOC: Doc = Doc {
+    name: "mark",
+    what: "The grin of Devour in one flat color. It drips every seven seconds.",
+    when: "Once in the top bar, and larger where a person connects.",
+    never: "As decoration of data, in another color, or stretched.",
+    call: "kit.mark(mut v, \"mark--large\")",
+}

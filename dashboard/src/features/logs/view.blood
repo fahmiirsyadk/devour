@@ -1,0 +1,129 @@
+namespace logs
+
+pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: State, mut v: web.View<M>) {
+    let tab = tab_of(cx)
+    v.div(class: "logs__bar") { v =>
+        kit.segmented(mut v, "Language", [
+            kit.Segment { text: SEARCH, href: cx.place.set("ql", "").address(), on: tab != Tab.Rows },
+            kit.Segment { text: QUERY, href: cx.place.to(.Logs).set("ql", if tab == Tab.Rows { cx.place.get("ql") } else { "*" }).address(), on: tab == Tab.Rows },
+        ])
+        if tab == Tab.Rows {
+            kit.input(mut v, "ql", QUERY, s.typed, wide: true, mono: true, hint: QUERY_HINT, id: "search") { t => Host.lift<M>(.Typing(t.clone())) }
+        } else {
+            kit.input(mut v, "q", SEARCH, s.typed, wide: true, hint: SEARCH_HINT, id: "search") { t => Host.lift<M>(.Typing(t.clone())) }
+        }
+    }
+    blocks.wheres(mut v, cx)
+    if tab == Tab.Rows { rows(mut v, cx); return }
+    v.div(class: "logs__bar") { v =>
+        levels(mut v, cx)
+        kit.segmented(mut v, "View", [kit.Segment { text: text.clone(), href: cx.set("tab", name), on: tab == t } for (t, name, text) in TABS])
+    }
+    kit.card(mut v, VOLUME) { v =>
+        let ask = volume_ask(cx)
+        if !blocks.guard(mut v, cx, ask) { return }
+        if volume(cx) is .Some(c) { blocks.chart(mut v, cx, c) }
+        if cx.feed.counts(ask) is .Some(got) { blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, since_ms: got.since_ms, other: got.other_count, damaged: got.unreadable_batches, what: "logs" }) }
+    }
+    match tab {
+        .Patterns => patterns(mut v, cx)
+        .Groups => groups(mut v, cx, s)
+        _ => lines(mut v, cx, s)
+    }
+}
+
+priv fn levels<M: std.Storable>(mut v: web.View<M>, cx: blocks.Cx) {
+    let now = cx.place.get("level")
+    let counted = cx.feed.counts(volume_ask(cx))
+    let all: Vec<kit.Segment> = []
+    for (name, text, icon) in LEVELS {
+        let n: Option<u64> = if counted is .Some(c) { .Some(if name == "" { c.total } else { level_total(c, blocks.severity_rank(name)) }) } else { .None }
+        all.push(kit.Segment { text: text.clone(), href: cx.set("level", name), on: now == name, count: n, icon })
+    }
+    kit.segmented(mut v, "Level", all, true)
+}
+
+priv fn lines<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State) {
+    let ask = lines_ask(cx)
+    kit.card(mut v, LINES, note: "newest first", flush: true) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.logs(ask) else { return }
+        if got.logs.is_empty() { kit.empty(mut v, NOTHING, NOTHING_WHY) { v => kit.link_button(mut v, cx.to(.Logs), "Clear the filters") }; return }
+        v.ul(class: blocks.lines_class(got.logs)) { v =>
+            let n = got.logs.len()
+            for i in 0..n {
+                let e = got.logs[n - 1 - i].clone()
+                let id = blocks.line_key(e)
+                let open = s.open.contains(id)
+                v.memo(id, 1 + (if open { 1 } else { 0 }) + web.wire_hash(7, cx.copied) % 1_000 * 2 + (if open { web.wire_hash(9, cx.place.address()) % 100_000 * 4_000 } else { 0 })) { v =>
+                    blocks.log_line(mut v, cx, "l$id", e, open, { => Host.lift<M>(.Toggle(id)) }) { _v => () }
+                }
+            }
+        }
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.more, shown: got.logs.len(), what: "logs", damaged: got.unreadable_batches })
+    }
+}
+
+priv fn patterns<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let ask = patterns_ask(cx)
+    kit.card(mut v, PATTERNS, note: "similar lines, counted together", flush: true) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.patterns(ask) else { return }
+        if got.patterns.is_empty() { kit.empty(mut v, NO_PATTERNS, NOTHING_WHY) { _v => () }; return }
+        let most = got.patterns[0].count
+        kit.table(mut v, PATTERNS, [kit.Column { title: "Pattern", wide: true }, kit.Column { title: "Service", small: true }, kit.Column { title: "Level", small: true }, kit.Column { title: "Share", small: true }, kit.Column { title: "Count", number: true }]) { v =>
+            for i in 0..got.patterns.len() {
+                let p = got.patterns[i].clone()
+                kit.row(mut v, "p$i") { v =>
+                    kit.cell_of(mut v, "table__mono table__strong") { v => kit.link(mut v, cx.place.of_service(p.service).set("tab", "").set("q", longest_word(p.pattern)).address(), calc.first_line(calc.safe(p.pattern), 160)) }
+                    kit.cell(mut v, calc.safe(p.service), "table__small")
+                    kit.cell(mut v, blocks.severity_of(p.severity_max), "table__small")
+                    kit.cell_of(mut v, "table__small") { v => kit.progress(mut v, p.count.to_f64() / std.num.max(most, 1).to_f64(), if p.severity_max >= 17 { 1.0 } else { 0.0 }) }
+                    kit.number(mut v, calc.count(p.count))
+                }
+            }
+        }
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, other: got.other_count, what: "logs", damaged: got.unreadable_batches })
+    }
+}
+
+priv fn longest_word(pattern: str) -> str { let best = ""; for part in pattern.split("<*>") { let t = part.trim(); if t.len() > best.len() { best = t } }; best }
+
+priv fn groups<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State) {
+    let by = cx.place.get("by")
+    kit.card(mut v, GROUPS, note: by, flush: true) { v =>
+        v.div(class: "logs__by") { v => kit.input(mut v, "by", GROUP_LABEL, s.by, hint: GROUP_HINT, mono: true) { t => Host.lift<M>(.Naming(t.clone())) } }
+        if by == "" { return }
+        let ask = groups_ask(cx)
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.counts(ask) else { return }
+        kit.table(mut v, GROUPS, [kit.Column { title: by, wide: true }, kit.Column { title: "Share", small: true }, kit.Column { title: "Count", number: true }]) { v =>
+            for i in 0..got.groups.len() {
+                let g = got.groups[i].clone()
+                let name = g.values.get(by)
+                kit.row(mut v, "g$i") { v =>
+                    kit.cell_of(mut v, "table__mono table__strong") { v => if name == "" { v.text("(none)") } else { kit.link(mut v, cx.place.set("tab", "").set("where", "$by=$name").address(), calc.safe(name)) } }
+                    kit.cell_of(mut v, "table__small") { v => kit.progress(mut v, g.count.to_f64() / std.num.max(got.total, 1).to_f64()) }
+                    kit.number(mut v, calc.count(g.count))
+                }
+            }
+        }
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.more, shown: got.groups.len(), what: "groups", other: got.other_count, damaged: got.unreadable_batches, since_ms: got.since_ms })
+    }
+}
+
+priv fn rows<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let ask = rows_ask(cx)
+    kit.card(mut v, "Answer", note: "LogsQL", flush: true) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.rows(ask) else { return }
+        if got.rows.is_empty() { kit.empty(mut v, NO_ROWS, NO_ROWS_WHY) { _v => () }; return }
+        let names = columns_of(got.rows)
+        kit.table(mut v, "Answer", [kit.Column { title: n } for n in names]) { v =>
+            for i in 0..got.rows.len() {
+                kit.row(mut v, "r$i") { v => for n in names { let text = got.rows[i].get(n); if n == "trace_id" && text != "" { kit.cell_of(mut v, "table__mono") { v => kit.link(mut v, cx.to(.Traces, text), text) } } else { kit.cell(mut v, calc.first_line(calc.safe(text), 300), "table__mono") } } }
+            }
+        }
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.more, shown: got.rows.len(), what: "rows", damaged: got.unreadable_batches, since_ms: got.since_ms })
+    }
+}

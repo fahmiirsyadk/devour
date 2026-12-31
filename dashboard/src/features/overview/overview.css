@@ -1,0 +1,19 @@
+.overview__now { display: grid; gap: var(--space-6); }
+.overview__said { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: var(--space-3) var(--space-6); padding: var(--space-2) var(--space-1) 0; }
+.overview__title { margin: 0; font-size: var(--text-figure); font-weight: var(--weight-strong); line-height: 28px; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.overview__why { max-width: 72ch; margin: 2px 0 0; color: var(--fg-muted); font-size: var(--text-briefing); line-height: 22px; text-wrap: pretty; }
+.overview__grid { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(340px, 1fr); gap: var(--space-2); align-items: start; }
+.overview__side { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+.overview__worst { display: grid; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
+.overview__service { display: flex; align-items: center; gap: 10px; height: 28px; font-weight: var(--weight-strong); }
+.overview__service i { position: relative; flex: none; width: 11px; height: 28px; }
+.overview__service i::before { content: ""; position: absolute; top: 10px; left: 1px; width: 8px; height: 8px; border-radius: var(--radius-full); background: var(--fg); }
+.overview__service i::after { content: ""; position: absolute; top: 22px; bottom: 0; left: 4.25px; width: 1.5px; background: var(--border-strong); opacity: .5; }
+.overview__count { margin-left: auto; color: var(--danger); }
+.overview__error { --tone: var(--danger); display: flex; align-items: center; gap: 0; height: 28px; color: var(--fg-muted); text-decoration: none; }
+.overview__error .icon { width: 14px; height: 14px; margin-right: 8px; color: var(--danger); }
+.overview__error .progress { flex: none; width: 48px; min-width: 0; margin: 0 var(--space-2) 0 var(--space-3); }
+.overview__message { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.overview__times { flex: none; width: 44px; text-align: right; }
+@media (hover: hover) { .overview__error:hover { color: var(--fg); } }
+@media (max-width: 1120px) { .overview__grid { grid-template-columns: minmax(0, 1fr); } }

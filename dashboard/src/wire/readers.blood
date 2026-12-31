@@ -1,0 +1,432 @@
+namespace wire
+
+priv fn state_of(mut j: Json, at: u64) -> State {
+    State {
+        newest: j.need_text(at, "newest"),
+        days: j.texts(at, "days", true),
+        now_ms: j.need_number(at, "now_ms"),
+        version: j.text(at, "version"),
+    }
+}
+
+priv fn event_of(mut j: Json, at: u64) -> Event {
+    Event {
+        changed: j.need_flag(at, "changed"),
+        newest: j.need_text(at, "newest"),
+        now_ms: j.need_number(at, "now_ms"),
+    }
+}
+
+priv fn service_row_of(mut j: Json, at: u64) -> ServiceRow {
+    ServiceRow {
+        service: j.need_text(at, "service"),
+        version: j.text(at, "version"),
+        environments: j.texts(at, "environments", false),
+        requests: j.need_number(at, "requests"),
+        failed: j.need_number(at, "failed"),
+        requests_per_second: j.need_float(at, "requests_per_second"),
+        p50_ms_at_most: j.maybe_float(at, "p50_ms_at_most"),
+        p95_ms_at_most: j.maybe_float(at, "p95_ms_at_most"),
+        p99_ms_at_most: j.maybe_float(at, "p99_ms_at_most"),
+        spans: j.need_number(at, "spans"),
+        logs: j.need_number(at, "logs"),
+        error_logs: j.need_number(at, "error_logs"),
+        metric_points: j.need_number(at, "metric_points"),
+        requests_by_slot: j.numbers(at, "requests_by_slot", false),
+        failed_by_slot: j.numbers(at, "failed_by_slot", false),
+    }
+}
+
+priv fn services_of(mut j: Json, at: u64) -> Services {
+    Services {
+        since_ms: j.need_number(at, "since_ms"),
+        until_ms: j.need_number(at, "until_ms"),
+        services: [service_row_of(mut j, q) for q in j.items(at, "services", true)],
+        slot_ms: j.number(at, "slot_ms"),
+        logs_by_slot: j.numbers(at, "logs_by_slot", false),
+        partly_counted: j.flag(at, "partly_counted"),
+        stopped_early: j.flag(at, "stopped_early"),
+        unreadable_batches: j.number(at, "unreadable_batches"),
+    }
+}
+
+priv fn work_of(mut j: Json, at: u64) -> Work {
+    Work {
+        name: j.text(at, "name"),
+        kind: j.text(at, "kind"),
+        to: j.text(at, "to"),
+        requests: j.need_number(at, "requests"),
+        failed: j.need_number(at, "failed"),
+        requests_per_second: j.need_float(at, "requests_per_second"),
+        p50_ms_at_most: j.maybe_float(at, "p50_ms_at_most"),
+        p95_ms_at_most: j.maybe_float(at, "p95_ms_at_most"),
+        p99_ms_at_most: j.maybe_float(at, "p99_ms_at_most"),
+        took_ms_in_all: j.need_float(at, "took_ms_in_all"),
+        part_of_time: j.need_float(at, "part_of_time"),
+    }
+}
+
+priv fn service_of(mut j: Json, at: u64) -> Service {
+    Service {
+        service: j.need_text(at, "service"),
+        version: j.text(at, "version"),
+        environments: j.texts(at, "environments", false),
+        since_ms: j.need_number(at, "since_ms"),
+        until_ms: j.need_number(at, "until_ms"),
+        operations: [work_of(mut j, q) for q in j.items(at, "operations", true)],
+        operations_not_shown: j.need_number(at, "operations_not_shown"),
+        calls: [work_of(mut j, q) for q in j.items(at, "calls", true)],
+        calls_not_shown: j.need_number(at, "calls_not_shown"),
+        stopped_early: j.flag(at, "stopped_early"),
+        unreadable_batches: j.number(at, "unreadable_batches"),
+    }
+}
+
+priv fn edge_of(mut j: Json, at: u64) -> Edge {
+    Edge {
+        from: j.need_text(at, "from"),
+        to: j.need_text(at, "to"),
+        external: j.need_flag(at, "external"),
+        calls: j.need_number(at, "calls"),
+        errors: j.need_number(at, "errors"),
+        p50_ms: j.maybe_float(at, "p50_ms"),
+        p95_ms: j.maybe_float(at, "p95_ms"),
+    }
+}
+
+priv fn net_of(mut j: Json, at: u64) -> Net {
+    Net {
+        since_ms: j.need_number(at, "since_ms"),
+        until_ms: j.need_number(at, "until_ms"),
+        spans: j.need_number(at, "spans"),
+        truncated: j.need_flag(at, "truncated"),
+        stopped_early: j.need_flag(at, "stopped_early"),
+        unreadable_batches: j.need_number(at, "unreadable_batches"),
+        edges: [edge_of(mut j, q) for q in j.items(at, "edges", true)],
+    }
+}
+
+priv fn deploy_of(mut j: Json, at: u64) -> Deploy {
+    Deploy {
+        at_ms: j.need_number(at, "at_ms"),
+        service: j.need_text(at, "service"),
+        environment: j.text(at, "environment"),
+        version: j.need_text(at, "version"),
+        before: j.text(at, "before"),
+        change: j.text(at, "change"),
+        text: j.text(at, "text"),
+    }
+}
+
+priv fn deploys_of(mut j: Json, at: u64) -> Deploys {
+    Deploys {
+        since_ms: j.need_number(at, "since_ms"),
+        until_ms: j.need_number(at, "until_ms"),
+        deploys: [deploy_of(mut j, q) for q in j.items(at, "deploys", true)],
+        more: j.need_flag(at, "more"),
+    }
+}
+
+priv fn hour_of(mut j: Json, at: u64) -> Hour {
+    Hour {
+        from_ms: j.need_number(at, "from_ms"),
+        count: j.need_number(at, "count"),
+    }
+}
+
+priv fn group_of(mut j: Json, at: u64) -> Group {
+    Group {
+        id: j.need_text(at, "id"),
+        state: j.need_text(at, "state"),
+        service: j.need_text(at, "service"),
+        environment: j.text(at, "environment"),
+        source: j.text(at, "source"),
+        kind: j.text(at, "kind"),
+        message: j.text(at, "message"),
+        last_trace_id: j.text(at, "last_trace_id"),
+        count: j.need_number(at, "count"),
+        total: j.number(at, "total"),
+        first_ms: j.need_number(at, "first_ms"),
+        last_ms: j.need_number(at, "last_ms"),
+        hours: [hour_of(mut j, q) for q in j.items(at, "hours", false)],
+        last_event: if j.object(at, "last_event") is .Some(q) { .Some(entry_of(mut j, q)) } else { .None },
+        stopped_early: j.flag(at, "stopped_early"),
+    }
+}
+
+priv fn errors_of(mut j: Json, at: u64) -> Errors {
+    Errors {
+        since_ms: j.need_number(at, "since_ms"),
+        groups: [group_of(mut j, q) for q in j.items(at, "groups", true)],
+        more: j.need_flag(at, "more"),
+    }
+}
+
+priv fn moment_of(mut j: Json, at: u64) -> Moment {
+    Moment {
+        time_ns: Ns { ns: j.long(at, "time_ns", false) },
+        name: j.text(at, "name"),
+        attributes: [attribute_of(mut j, q) for q in j.items(at, "attributes", false)],
+    }
+}
+
+priv fn entry_of(mut j: Json, at: u64) -> Entry {
+    Entry {
+        time_ns: Ns { ns: j.long(at, "time_ns", false) },
+        severity: j.number(at, "severity"),
+        severity_text: j.text(at, "severity_text"),
+        event: j.text(at, "event"),
+        body: Loose { text: j.loose(at, "body") },
+        start_ns: Ns { ns: j.long(at, "start_ns", false) },
+        end_ns: Ns { ns: j.long(at, "end_ns", false) },
+        name: j.text(at, "name"),
+        kind: j.number(at, "kind"),
+        status: j.number(at, "status"),
+        status_message: j.text(at, "status_message"),
+        service: j.text(at, "service"),
+        environment: j.text(at, "environment"),
+        version: j.text(at, "version"),
+        trace_id: j.text(at, "trace_id"),
+        span_id: j.text(at, "span_id"),
+        parent_id: j.text(at, "parent_id"),
+        attributes: [attribute_of(mut j, q) for q in j.items(at, "attributes", false)],
+        events: [moment_of(mut j, q) for q in j.items(at, "events", false)],
+    }
+}
+
+priv fn logs_of(mut j: Json, at: u64) -> Logs {
+    Logs {
+        logs: [entry_of(mut j, q) for q in j.items(at, "logs", true)],
+        more: j.need_flag(at, "more"),
+        newest_received_ms: j.maybe_number(at, "newest_received_ms"),
+        unreadable_batches: j.number(at, "unreadable_batches"),
+        stopped_early: j.flag(at, "stopped_early"),
+    }
+}
+
+priv fn critical_of(mut j: Json, at: u64) -> Critical {
+    Critical {
+        span_id: j.need_text(at, "span_id"),
+        service: j.text(at, "service"),
+        name: j.text(at, "name"),
+        self_ns: Ns { ns: j.long(at, "self_ns", true) },
+        share: j.text(at, "share"),
+    }
+}
+
+priv fn spans_of(mut j: Json, at: u64) -> Spans {
+    Spans {
+        spans: [entry_of(mut j, q) for q in j.items(at, "spans", true)],
+        more: j.need_flag(at, "more"),
+        unreadable_batches: j.number(at, "unreadable_batches"),
+        stopped_early: j.flag(at, "stopped_early"),
+        critical_path: [critical_of(mut j, q) for q in j.items(at, "critical_path", false)],
+    }
+}
+
+priv fn pattern_of(mut j: Json, at: u64) -> Pattern {
+    Pattern {
+        service: j.need_text(at, "service"),
+        pattern: j.need_text(at, "pattern"),
+        count: j.need_number(at, "count"),
+        severity_max: j.need_number(at, "severity_max"),
+        first_ns: Ns { ns: j.long(at, "first_ns", true) },
+        last_ns: Ns { ns: j.long(at, "last_ns", true) },
+        sample: j.text(at, "sample"),
+    }
+}
+
+priv fn patterns_of(mut j: Json, at: u64) -> Patterns {
+    Patterns {
+        patterns: [pattern_of(mut j, q) for q in j.items(at, "patterns", true)],
+        total_logs: j.need_number(at, "total_logs"),
+        other_count: j.need_number(at, "other_count"),
+        more: j.flag(at, "more"),
+        unreadable_batches: j.number(at, "unreadable_batches"),
+        stopped_early: j.flag(at, "stopped_early"),
+    }
+}
+
+priv fn count_group_of(mut j: Json, at: u64) -> CountGroup {
+    CountGroup {
+        values: j.pairs(at, "values"),
+        count: j.need_number(at, "count"),
+        counts: j.numbers(at, "counts", false),
+        sum: j.maybe_float(at, "sum"),
+        sums: j.maybe_floats(at, "sums"),
+        avg: j.maybe_float(at, "avg"),
+    }
+}
+
+priv fn counts_of(mut j: Json, at: u64) -> Counts {
+    Counts {
+        by: j.texts(at, "by", true),
+        from_ms: j.number(at, "from_ms"),
+        every_ms: j.number(at, "every_ms"),
+        groups: [count_group_of(mut j, q) for q in j.items(at, "groups", true)],
+        group_count: j.need_number(at, "group_count"),
+        total: j.need_number(at, "total"),
+        other_count: j.number(at, "other_count"),
+        more: j.flag(at, "more"),
+        since_ms: j.maybe_number(at, "since_ms"),
+        stopped_early: j.flag(at, "stopped_early"),
+        unreadable_batches: j.number(at, "unreadable_batches"),
+    }
+}
+
+priv fn rows_of(mut j: Json, at: u64) -> Rows {
+    Rows {
+        rows: [j.pairs_of(q) for q in j.items(at, "rows", true)],
+        more: j.need_flag(at, "more"),
+        since_ms: j.maybe_number(at, "since_ms"),
+        stopped_early: j.flag(at, "stopped_early"),
+        unreadable_batches: j.number(at, "unreadable_batches"),
+    }
+}
+
+priv fn lens_of(mut j: Json, at: u64) -> Lens {
+    Lens {
+        since_ms: j.need_number(at, "since_ms"),
+        until_ms: j.need_number(at, "until_ms"),
+        column_ms: j.need_number(at, "column_ms"),
+        columns: j.need_number(at, "columns"),
+        failed_by_column: j.numbers(at, "failed_by_column", true),
+        took: [j.numbers_of(q) for q in j.items(at, "took", true)],
+        failed_took: [j.numbers_of(q) for q in j.items(at, "failed_took", true)],
+        bucket_ms: j.floats(at, "bucket_ms", true),
+        partly_counted: j.flag(at, "partly_counted"),
+        stopped_early: j.flag(at, "stopped_early"),
+    }
+}
+
+priv fn story_of(mut j: Json, at: u64) -> Story {
+    Story {
+        text: j.need_text(at, "text"),
+        service: j.text(at, "service"),
+        bad: j.flag(at, "bad"),
+    }
+}
+
+priv fn series_of(mut j: Json, at: u64) -> Series {
+    Series {
+        name: j.need_text(at, "name"),
+        service: j.need_text(at, "service"),
+        unit: j.text(at, "unit"),
+        description: j.text(at, "description"),
+        type: j.text(at, "type"),
+        shows: j.text(at, "shows"),
+        exemplar_trace_id: j.text(at, "exemplar_trace_id"),
+        points: [j.point(q) for q in j.items(at, "points", true)],
+        attributes: [attribute_of(mut j, q) for q in j.items(at, "attributes", false)],
+    }
+}
+
+priv fn all_series_of(mut j: Json, at: u64) -> AllSeries {
+    AllSeries {
+        series: [series_of(mut j, q) for q in j.items(at, "series", true)],
+        more: j.need_flag(at, "more"),
+        unreadable_batches: j.number(at, "unreadable_batches"),
+        stopped_early: j.flag(at, "stopped_early"),
+    }
+}
+
+priv fn function_of(mut j: Json, at: u64) -> Function {
+    Function {
+        name: j.need_text(at, "name"),
+        file: j.text(at, "file"),
+        line: j.number(at, "line"),
+        own: j.need_number(at, "self"),
+        self_percent: j.float(at, "self_percent"),
+        total: j.need_number(at, "total"),
+        total_percent: j.float(at, "total_percent"),
+        samples: j.number(at, "samples"),
+    }
+}
+
+priv fn profiles_of(mut j: Json, at: u64) -> Profiles {
+    Profiles {
+        sample_type: j.need_text(at, "sample_type"),
+        unit: j.need_text(at, "unit"),
+        profiles: j.need_number(at, "profiles"),
+        samples: j.need_number(at, "samples"),
+        total: j.need_number(at, "total"),
+        functions: [function_of(mut j, q) for q in j.items(at, "functions", true)],
+        other_self: j.need_number(at, "other_self"),
+        other_count: j.need_number(at, "other_count"),
+        stopped_early: j.need_flag(at, "stopped_early"),
+        damaged: j.number(at, "damaged"),
+    }
+}
+
+priv fn tally_of(mut j: Json, at: u64) -> Tally {
+    Tally {
+        up: j.number(at, "up"),
+        failed: j.number(at, "failed"),
+    }
+}
+
+priv fn check_of(mut j: Json, at: u64) -> Check {
+    Check {
+        check: j.need_text(at, "check"),
+        state: j.need_text(at, "state"),
+        reason: j.text(at, "reason"),
+        last_check_ms: j.maybe_number(at, "last_check_ms"),
+        answer_ms: j.maybe_number(at, "answer_ms"),
+        down_since_ms: j.maybe_number(at, "down_since_ms"),
+        last_24_hours: if j.object(at, "last_24_hours") is .Some(q) { tally_of(mut j, q) } else { Tally {} },
+        last_30_days: if j.object(at, "last_30_days") is .Some(q) { tally_of(mut j, q) } else { Tally {} },
+        paused_until_ms: j.maybe_number(at, "paused_until_ms"),
+    }
+}
+
+priv fn alert_of(mut j: Json, at: u64) -> Alert {
+    Alert {
+        alert: j.need_text(at, "alert"),
+        state: j.need_text(at, "state"),
+        reason: j.text(at, "reason"),
+        last_look_ms: j.maybe_number(at, "last_look_ms"),
+        firing_since_ms: j.maybe_number(at, "firing_since_ms"),
+        paused_until_ms: j.maybe_number(at, "paused_until_ms"),
+    }
+}
+
+priv fn incident_of(mut j: Json, at: u64) -> Incident {
+    Incident {
+        check: j.text(at, "check"),
+        alert: j.text(at, "alert"),
+        reason: j.text(at, "reason"),
+        since_ms: j.need_number(at, "since_ms"),
+        until_ms: j.maybe_number(at, "until_ms"),
+    }
+}
+
+priv fn uptime_of(mut j: Json, at: u64) -> Uptime {
+    Uptime {
+        checks: [check_of(mut j, q) for q in j.items(at, "checks", true)],
+        alerts: [alert_of(mut j, q) for q in j.items(at, "alerts", true)],
+        incidents: [incident_of(mut j, q) for q in j.items(at, "incidents", true)],
+        notices_waiting: j.need_number(at, "notices_waiting"),
+    }
+}
+
+priv fn slo_of(mut j: Json, at: u64) -> Slo {
+    Slo {
+        name: j.need_text(at, "name"),
+        service: j.need_text(at, "service"),
+        environment: j.text(at, "environment"),
+        target_percent: j.need_float(at, "target_percent"),
+        window_days: j.need_number(at, "window_days"),
+        latency_ms: j.maybe_number(at, "latency_ms"),
+        good: j.need_number(at, "good"),
+        total: j.need_number(at, "total"),
+        sli_percent: j.need_float(at, "sli_percent"),
+        budget_remaining_percent: j.need_float(at, "budget_remaining_percent"),
+        burn_rate: j.need_float(at, "burn_rate"),
+    }
+}
+
+priv fn slos_of(mut j: Json, at: u64) -> Slos {
+    Slos {
+        slos: [slo_of(mut j, q) for q in j.items(at, "slos", true)],
+    }
+}

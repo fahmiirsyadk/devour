@@ -1,0 +1,10 @@
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        ".blood-web/pkg/web",
+        "src/tokens", "src/calc", "src/place", "src/wire", "src/feed", "src/draw", "src/kit", "src/blocks",
+        "src/features/overview", "src/features/services", "src/features/errors", "src/features/logs", "src/features/traces", "src/features/metrics", "src/features/profiles", "src/features/uptime", "src/features/boards",
+        "src/app", "src/entry",
+        "tools/site", "tools/rules",
+    ]
+}

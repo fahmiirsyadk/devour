@@ -1,0 +1,68 @@
+namespace services
+
+pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, _s: State, mut v: web.View<M>) {
+    if cx.place.id != "" { one(mut v, cx); return }
+    kit.card(mut v, "All services", note: "trouble first", flush: true) { v => blocks.service_table(mut v, cx) }
+    net(mut v, cx)
+}
+
+priv fn net<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let ask = net_ask(cx)
+    kit.card(mut v, "Who calls whom", note: "a thicker line is more calls") { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.net(ask) else { return }
+        if got.edges.is_empty() { kit.empty(mut v, NO_CALLS, NO_CALLS_WHY) { _v => () }; return }
+        draw_net(mut v, cx, plan(got.edges))
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.truncated, shown: got.edges.len(), damaged: got.unreadable_batches, what: "calls" })
+    }
+}
+
+priv fn one<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let at = here(cx)
+    if cx.feed.services(blocks.services_ask(cx)) is .Some(all) {
+        for r in all.services { if r.service == cx.place.id {
+            let its = cx.place.of_service(r.service)
+            kit.stats(mut v) { v =>
+                kit.stat(mut v, "Requests", blocks.per_second(r.requests_per_second), beside: [("In all", calc.short(r.requests.to_f64()))], href: its.to(.Traces).address())
+                kit.stat(mut v, "Failed", calc.percent(blocks.part(r.failed, r.requests)), bad: blocks.is_sick(r), beside: [("Requests", calc.short(r.failed.to_f64()))], href: its.to(.Errors).address())
+                kit.stat(mut v, "Duration, p95", blocks.at_most(r.p95_ms_at_most), beside: [("p99", blocks.at_most(r.p99_ms_at_most)), ("p50", blocks.at_most(r.p50_ms_at_most))])
+                kit.stat(mut v, "Logs", calc.short(r.logs.to_f64()), beside: [("Errors", calc.short(r.error_logs.to_f64()))], href: its.to(.Logs).address())
+            }
+        } }
+    }
+    if rate(cx) is .Some(c) { kit.card(mut v, "Requests") { v => blocks.chart(mut v, cx, c) } }
+    blocks.lens(mut v, at, LENS)
+    let ask = detail_ask(cx)
+    kit.card(mut v, "What it answers", note: "by its part of the time", flush: true) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.service(ask) else { return }
+        if got.operations.is_empty() { kit.empty(mut v, NO_WORK, NO_WORK_WHY) { v => kit.link_button(mut v, cx.place.of_service(cx.place.id).to(.Logs).address(), "Its logs") }; return }
+        work(mut v, at, "Operation", got.operations)
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, other: got.operations_not_shown, damaged: got.unreadable_batches, what: "operations" })
+    }
+    if cx.feed.service(ask) is .Some(got) && !got.calls.is_empty() {
+        kit.card(mut v, "What it calls", note: "databases, queues and other services", flush: true) { v =>
+            work(mut v, at, "Call", got.calls)
+            blocks.honest(mut v, blocks.Flags { other: got.calls_not_shown, what: "calls" })
+        }
+    }
+}
+
+priv fn work<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, what: str, all: Vec<wire.Work>) {
+    kit.table(mut v, what, [kit.Column { title: what, wide: true }, kit.Column { title: "Part of time", small: true }, kit.Column { title: "Rate", number: true }, kit.Column { title: "Failed", number: true }, kit.Column { title: "p50", number: true, small: true }, kit.Column { title: "p95", number: true }, kit.Column { title: "p99", number: true, small: true }]) { v =>
+        for i in 0..all.len() {
+            let w = all[i].clone()
+            let bad = blocks.part(w.failed, w.requests) >= 0.01 && w.failed >= 3
+            let key = "w$i"
+            kit.row(mut v, key) { v =>
+                kit.cell_of(mut v, "table__strong") { v => kit.link(mut v, cx.place.to(.Traces).set("q", w.name).address(), calc.safe(w.name)); if w.to != "" { v.span(class: "service__version") { v => v.text(calc.safe(w.to)) } } }
+                kit.cell_of(mut v, "table__small") { v => kit.progress(mut v, w.part_of_time) }
+                kit.number(mut v, blocks.per_second(w.requests_per_second))
+                kit.number(mut v, calc.percent(blocks.part(w.failed, w.requests)), bad)
+                kit.cell(mut v, blocks.at_most(w.p50_ms_at_most), "table__number table__small")
+                kit.number(mut v, blocks.at_most(w.p95_ms_at_most))
+                kit.cell(mut v, blocks.at_most(w.p99_ms_at_most), "table__number table__small")
+            }
+        }
+    }
+}

@@ -1,0 +1,27 @@
+namespace kit
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Variant { Neutral, Ghost, Primary }
+
+priv fn Variant.class(x: Variant) -> str { match x { .Neutral => "button", .Ghost => "button button--ghost", .Primary => "button button--primary" } }
+
+pub struct ActOptions { pub variant: Variant = .Neutral, pub label: view str = "", pub pressed: Option<bool> = .None, pub disabled: bool = false, pub keys: view str = "", pub icon: Option<Icon> = .None }
+
+pub fn button<M: std.Storable + std.Clone>(mut v: web.View<M>, key: str, text: str, move m: M, o: ActOptions = ActOptions {}) {
+    let class = "${o.variant.class()}${if text == "" { " button--icon" } else { "" }}"
+    v.el("button", key: key, class: class, label: o.label, disabled: o.disabled) { v =>
+        v.attr("type", "button")
+        if o.pressed is .Some(on) { v.aria(.Pressed(on)) }
+        v.on_click(m.clone())
+        if o.icon is .Some(i) { icon(mut v, i) }
+        if text != "" { v.span { v => v.text(text) } }
+        if o.keys != "" { v.el("kbd", class: "kbd") { v => v.text(o.keys) } }
+    }
+}
+
+pub fn link<M: std.Storable>(mut v: web.View<M>, href: str, text: str, class: str = "link") { v.link(href, class: class) { v => v.text(text) } }
+
+pub fn link_button<M: std.Storable>(mut v: web.View<M>, href: str, text: str, variant: Variant = .Neutral) {
+    let class = variant.class()
+    v.link(href, class: class) { v => v.text(text) }
+}

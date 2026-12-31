@@ -1,0 +1,136 @@
+namespace wire
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct State { pub newest: str, pub days: Vec<str>, pub now_ms: u64, pub version: str = "" }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Event { pub changed: bool, pub newest: str, pub now_ms: u64 }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct ServiceRow {
+    pub service: str, pub version: str = "", pub environments: Vec<str> = [],
+    pub requests: u64, pub failed: u64, pub requests_per_second: f64,
+    pub p50_ms_at_most: Option<f64>, pub p95_ms_at_most: Option<f64>, pub p99_ms_at_most: Option<f64>,
+    pub spans: u64, pub logs: u64, pub error_logs: u64, pub metric_points: u64,
+    pub requests_by_slot: Vec<u64> = [], pub failed_by_slot: Vec<u64> = [],
+}
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Services { pub since_ms: u64, pub until_ms: u64, pub services: Vec<ServiceRow>, pub slot_ms: u64 = 0, pub logs_by_slot: Vec<u64> = [], pub partly_counted: bool = false, pub stopped_early: bool = false, pub unreadable_batches: u64 = 0 }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Work {
+    pub name: str = "", pub kind: str = "", pub to: str = "",
+    pub requests: u64, pub failed: u64, pub requests_per_second: f64,
+    pub p50_ms_at_most: Option<f64>, pub p95_ms_at_most: Option<f64>, pub p99_ms_at_most: Option<f64>,
+    pub took_ms_in_all: f64, pub part_of_time: f64,
+}
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Service { pub service: str, pub version: str = "", pub environments: Vec<str> = [], pub since_ms: u64, pub until_ms: u64, pub operations: Vec<Work>, pub operations_not_shown: u64, pub calls: Vec<Work>, pub calls_not_shown: u64, pub stopped_early: bool = false, pub unreadable_batches: u64 = 0 }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Edge { pub from: str, pub to: str, pub external: bool, pub calls: u64, pub errors: u64, pub p50_ms: Option<f64>, pub p95_ms: Option<f64> }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Net { pub since_ms: u64, pub until_ms: u64, pub spans: u64, pub truncated: bool, pub stopped_early: bool, pub unreadable_batches: u64, pub edges: Vec<Edge> }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Deploy { pub at_ms: u64, pub service: str, pub environment: str = "", pub version: str, pub before: str = "", pub change: str = "", pub text: str = "" }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Deploys { pub since_ms: u64, pub until_ms: u64, pub deploys: Vec<Deploy>, pub more: bool }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Hour { pub from_ms: u64, pub count: u64 }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Group {
+    pub id: str, pub state: str, pub service: str, pub environment: str = "", pub source: str = "",
+    pub kind: str = "", pub message: str = "", pub last_trace_id: str = "",
+    pub count: u64, pub total: u64 = 0, pub first_ms: u64, pub last_ms: u64,
+    pub hours: Vec<Hour> = [], pub last_event: Option<Entry> = .None, pub stopped_early: bool = false,
+}
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Errors { pub since_ms: u64, pub groups: Vec<Group>, pub more: bool }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Moment { pub time_ns: Ns = Ns {}, pub name: str = "", pub attributes: Vec<Attribute> = [] }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Entry {
+    pub time_ns: Ns = Ns {}, pub severity: u64 = 0, pub severity_text: str = "", pub event: str = "", pub body: Loose = Loose {},
+    pub start_ns: Ns = Ns {}, pub end_ns: Ns = Ns {}, pub name: str = "", pub kind: u64 = 0, pub status: u64 = 0, pub status_message: str = "",
+    pub service: str = "", pub environment: str = "", pub version: str = "",
+    pub trace_id: str = "", pub span_id: str = "", pub parent_id: str = "",
+    pub attributes: Vec<Attribute> = [], pub events: Vec<Moment> = [],
+}
+
+pub fn Entry.took_ns(e: Entry) -> u64 { e.end_ns.ns.saturating_sub(e.start_ns.ns) }
+pub fn Entry.attribute(e: Entry, key: str) -> str { for a in e.attributes { if a.key == key { return a.value.text.clone() } }; "" }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Logs { pub logs: Vec<Entry>, pub more: bool, pub newest_received_ms: Option<u64> = .None, pub unreadable_batches: u64 = 0, pub stopped_early: bool = false }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Critical { pub span_id: str, pub service: str = "", pub name: str = "", pub self_ns: Ns, pub share: str = "" }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Spans { pub spans: Vec<Entry>, pub more: bool, pub unreadable_batches: u64 = 0, pub stopped_early: bool = false, pub critical_path: Vec<Critical> = [] }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Pattern { pub service: str, pub pattern: str, pub count: u64, pub severity_max: u64, pub first_ns: Ns, pub last_ns: Ns, pub sample: str = "" }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Patterns { pub patterns: Vec<Pattern>, pub total_logs: u64, pub other_count: u64, pub more: bool = false, pub unreadable_batches: u64 = 0, pub stopped_early: bool = false }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct CountGroup { pub values: Pairs, pub count: u64, pub counts: Vec<u64> = [], pub sum: Option<f64> = .None, pub sums: Vec<Option<f64>> = [], pub avg: Option<f64> = .None }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Counts { pub by: Vec<str>, pub from_ms: u64 = 0, pub every_ms: u64 = 0, pub groups: Vec<CountGroup>, pub group_count: u64, pub total: u64, pub other_count: u64 = 0, pub more: bool = false, pub since_ms: Option<u64> = .None, pub stopped_early: bool = false, pub unreadable_batches: u64 = 0 }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Rows { pub rows: Vec<Pairs>, pub more: bool, pub since_ms: Option<u64> = .None, pub stopped_early: bool = false, pub unreadable_batches: u64 = 0 }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Lens { pub since_ms: u64, pub until_ms: u64, pub column_ms: u64, pub columns: u64, pub failed_by_column: Vec<u64>, pub took: Vec<Vec<u64>>, pub failed_took: Vec<Vec<u64>>, pub bucket_ms: Vec<f64>, pub partly_counted: bool = false, pub stopped_early: bool = false }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Story { pub text: str, pub service: str = "", pub bad: bool = false }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Series { pub name: str, pub service: str, pub unit: str = "", pub description: str = "", pub type: str = "", pub shows: str = "", pub exemplar_trace_id: str = "", pub points: Vec<Point>, pub attributes: Vec<Attribute> = [] }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct AllSeries { pub series: Vec<Series>, pub more: bool, pub unreadable_batches: u64 = 0, pub stopped_early: bool = false }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Function { pub name: str, pub file: str = "", pub line: u64 = 0, pub own: u64, pub self_percent: f64 = 0.0, pub total: u64, pub total_percent: f64 = 0.0, pub samples: u64 = 0 }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Profiles { pub sample_type: str, pub unit: str, pub profiles: u64, pub samples: u64, pub total: u64, pub functions: Vec<Function>, pub other_self: u64, pub other_count: u64, pub stopped_early: bool, pub damaged: u64 = 0 }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Tally { pub up: u64 = 0, pub failed: u64 = 0 }
+
+pub fn Tally.part_up(t: Tally) -> Option<f64> { if t.up + t.failed == 0 { .None } else { .Some(t.up.to_f64() / (t.up + t.failed).to_f64()) } }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Check { pub check: str, pub state: str, pub reason: str = "", pub last_check_ms: Option<u64> = .None, pub answer_ms: Option<u64> = .None, pub down_since_ms: Option<u64> = .None, pub last_24_hours: Tally = Tally {}, pub last_30_days: Tally = Tally {}, pub paused_until_ms: Option<u64> = .None }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Alert { pub alert: str, pub state: str, pub reason: str = "", pub last_look_ms: Option<u64> = .None, pub firing_since_ms: Option<u64> = .None, pub paused_until_ms: Option<u64> = .None }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Incident { pub check: str = "", pub alert: str = "", pub reason: str = "", pub since_ms: u64, pub until_ms: Option<u64> = .None }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Uptime { pub checks: Vec<Check>, pub alerts: Vec<Alert>, pub incidents: Vec<Incident>, pub notices_waiting: u64 }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Slo { pub name: str, pub service: str, pub environment: str = "", pub target_percent: f64, pub window_days: u64, pub latency_ms: Option<u64> = .None, pub good: u64, pub total: u64, pub sli_percent: f64, pub budget_remaining_percent: f64, pub burn_rate: f64 }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Slos { pub slos: Vec<Slo> }

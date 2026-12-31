@@ -1,0 +1,44 @@
+namespace profiles
+
+test "D24: a time in nanoseconds reads as time, any other unit as a number" {
+    assert value_text(1_500_000, "nanoseconds") == "1.5 ms"
+    assert value_text(131_000_000, "nanoseconds") == "131 ms"
+    assert value_text(0, "nanoseconds") == "0"
+    assert value_text(1_500, "count") == "1.5k"
+    assert value_text(999, "bytes") == "999"
+}
+
+test "D24: a percent from Devour is shared out as a fraction of one" {
+    assert share(25.0) == 0.25
+    assert calc.percent(share(12.5)) == "12.5%"
+    assert calc.percent(share(0.0)) == "0%"
+}
+
+test "D24: only total is sent as the sort, and anything else means own time" {
+    assert sort_word("total") == "total"
+    assert sort_word("") == ""
+    assert sort_word("self") == ""
+    assert sort_word("TOTAL") == ""
+}
+
+test "D24: the ask carries every address word that Devour takes" {
+    let p = place.Place {}
+    let cx = blocks.Cx { place: p.clone() }
+    assert profiles_ask(cx).kind == .Profiles
+    assert profiles_ask(cx).path == "profiles?since=15m&limit=100"
+    let typed = blocks.Cx { place: p.set("q", "parse request") }
+    assert profiles_ask(typed).path == "profiles?since=15m&contains=parse+request&limit=100"
+    let total = blocks.Cx { place: p.set("sort", "total") }
+    assert profiles_ask(total).path == "profiles?since=15m&sort=total&limit=100"
+    let own = blocks.Cx { place: p.set("sort", "self") }
+    assert profiles_ask(own).path == "profiles?since=15m&limit=100"
+    let typed_type = blocks.Cx { place: p.set("type", "cpu") }
+    assert profiles_ask(typed_type).path == "profiles?since=15m&type=cpu&limit=100"
+    let hour = blocks.Cx { place: p.within(calc.Range.Last(3_600)).of_service("checkout").set("q", "") }
+    assert profiles_ask(hour).path == "profiles?since=1h&service=checkout&limit=100"
+}
+
+test "D24: the ask is one per address, so the view and the feed agree" {
+    let cx = blocks.Cx { place: place.Place {}.set("q", "x") }
+    assert asks(cx, State {}) == [profiles_ask(cx)]
+}

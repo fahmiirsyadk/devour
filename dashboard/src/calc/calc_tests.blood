@@ -1,0 +1,55 @@
+namespace calc
+
+test "times are read back as they were written" {
+    for i in 0u64..2_000 {
+        let ms = (hash(1, i) % 4_000_000_000) * 1_000
+        assert parse_iso(iso(ms)) == .Some(ms)
+    }
+    assert iso(1_798_674_451_000) == "2026-12-30T23:47:31"
+    for bad in ["2026-13-01T00:00", "2026-02-30T00:00:00", "2026-01-01 00:00:00", "", "2026-01-01T24:00:00", "yesterday-at-noon"] { assert parse_iso(bad).is_none() }
+}
+
+test "D27: a chart never asks for more steps than Devour gives" {
+    for i in 0u64..3_000 {
+        let span = hash(2, i) % 31_536_000_000 + 1
+        let step = step_seconds(span, hash(3, i) % 400)
+        assert step > 0 && span / (step * 1_000) + 1 <= MAX_STEPS
+    }
+}
+
+test "numbers are short and never claim more than they hold" {
+    let known: [(f64, str); 10] = [(0.0, "0"), (999.4, "999"), (999.7, "1k"), (1_234.0, "1.23k"), (99_999.0, "100k"), (1_500_000.0, "1.5M"), (12.34, "12.3"), (0.5, "0.5"), (0.00012, "0.0001"), (-1_234.0, "-1.23k")]
+    for (x, want) in known { assert short(x) == want }
+    assert count(1_234_567) == "1,234,567" && count(12) == "12"
+    assert percent(0.99999) == ">99.9%" && percent(0.00001) == "<0.01%" && percent(1.0) == "100%" && percent(0.0) == "0%"
+    assert took(0.25) == "250 µs" && took(131.0) == "131 ms" && took(1_500.0) == "1.5 s" && took(90_000.0) == "1.5 min"
+}
+
+test "X8: text that would steer the page shows its codes" {
+    assert safe("plain\ttext") == "plain\ttext"
+    assert safe("a\u{202e}b") == "a\\u{202e}b"
+    assert safe("a\u{1b}[31m") == "a\\u{1b}[31m"
+    assert safe("ü € 漢") == "ü € 漢"
+}
+
+test "ticks are round, in order and inside" {
+    for i in 0u64..500 {
+        let lo = grain(5, i).to_f64() * 100.0 - 50.0
+        let hi = lo + grain(6, i).to_f64() * 10_000.0 + 0.001
+        let all = ticks(lo, hi, 5)
+        assert !all.is_empty() && all.len() <= 12
+        for k in 0..all.len() { assert all[k] >= lo - 0.01 * (hi - lo) && all[k] <= hi + 0.01 * (hi - lo) }
+        for k in 1..all.len() { assert all[k] > all[k - 1] }
+        assert top_of(hi) >= hi * 0.9999
+    }
+}
+
+test "a range that a person marks holds what was marked" {
+    for i in 0u64..500 {
+        let (a, b) = (1_700_000_000_000 + hash(7, i) % 100_000_000, 1_700_000_000_000 + hash(8, i) % 100_000_000)
+        let (from, until) = Range.between(a, b).bounds(0)
+        assert from <= std.num.min(a, b) && until >= std.num.max(a, b) && until > from
+        assert from % 1_000 == 0 && until % 1_000 == 0
+    }
+}
+

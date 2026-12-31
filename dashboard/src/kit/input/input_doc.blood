@@ -1,0 +1,9 @@
+namespace kit
+
+priv const INPUT_DOC: Doc = Doc {
+    name: "input",
+    what: "A line of text with its label. Enter sends it. With `long` it has several lines.",
+    when: "Searches, LogsQL, names and notes. The label is always there, a hint shows one example.",
+    never: "A hint in place of a label.",
+    call: "kit.input(mut v, \"q\", \"Search\", s.typed, hint: \"order failed\") { t => Host.lift<M>(.Typing(t)) }",
+}

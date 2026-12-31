@@ -1,0 +1,9 @@
+namespace kit
+
+priv const BADGE_DOC: Doc = Doc {
+    name: "badge",
+    what: "A state in three words or fewer, with its icon. `badge` is a lit chip. `status` is the same without a ground, for the rows of a table.",
+    when: "up, down, firing, new, resolved, fails more. In a table `status`, where what is well stays grey.",
+    never: "Numbers, or a word that is not a state.",
+    call: "kit.badge(mut v, .Bad, \"down\")",
+}

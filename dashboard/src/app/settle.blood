@@ -1,0 +1,58 @@
+namespace app
+
+priv const LONGEST_MS: i64 = 10_000
+priv const LONGEST_WAIT_MS: i64 = 20_000
+
+fn State.request(s: State, path: str, most_ms: i64) -> web.Request {
+    let r = web.Request.get("${s.door.base}/api/$path").with_timeout(std.time.millis(most_ms))
+    if s.door.key == "" { r } else { r.with_header("Authorization", "Bearer ${s.door.key}") }
+}
+
+fn State.knock(mut s: State, mut c: web.Cmds<Msg>) {
+    if s.door.trying is .Some(id) { c.abort(id) }
+    s.door.link = .Trying
+    s.door.trying = .Some(c.fetch(s.request("state", LONGEST_MS)))
+}
+
+fn State.settle(mut s: State, mut c: web.Cmds<Msg>) {
+    if s.cx.feed.locked && s.door.link == Link.Ready { s.door.link = .Asking; s.door.said = "The key is no longer right." }
+    let ready = s.door.link == Link.Ready
+    let plan = s.cx.feed.want(if ready { s.asks() } else { [] }, s.cx.now_ms, s.live.on && s.live.visible)
+    for id in plan.stop { c.abort(id) }
+    for at in plan.start { let id = c.fetch(s.request(s.cx.feed.slots[at].ask.path, LONGEST_MS)); s.cx.feed.started(at, id, s.cx.now_ms) }
+    s.cx.feed.tidy()
+    match s.live.turn(s.cx.place.range.is_live(), !ready, s.cx.now_ms) {
+        .Rest => ()
+        .Stop(id) => { c.abort(id); s.live.waiting = .None }
+        .Wait(path) => s.live.waiting = .Some(c.fetch(s.request(path, LONGEST_WAIT_MS)))
+    }
+    s.paint(mut c)
+}
+
+fn State.shown_figures(s: State) -> Vec<draw.Figure> { if s.door.link != Link.Ready { [] } else { [f.clone() for f in s.figures() if f.id != s.cx.numbers] } }
+
+fn State.paint(mut s: State, mut c: web.Cmds<Msg>) {
+    let all = s.shown_figures()
+    let names = [f.id.clone() for f in all]
+    s.rooms.retain { r => names.contains(r.0) }
+    s.painted.retain { p => names.contains(p.0) }
+    for f in all {
+        let room: Option<draw.Room> = .None
+        for (id, r) in s.rooms { if id == f.id { room = .Some(r) } }
+        let .Some(r) = room else { continue }
+        if r.w < 1.0 || r.h < 1.0 { continue }
+        let stamp = web.wire_mix(web.wire_mix(f.rev, (r.w * 16.0).to_u64() * 100_003 + (r.h * 16.0).to_u64()), (r.dpr * 8.0).to_u64() * 2 + (if s.cx.dark { 1 } else { 0 }))
+        let same = false
+        for i in 0..s.painted.len() { if s.painted[i].0 == f.id { same = s.painted[i].1 == stamp; s.painted[i].1 = stamp; if same { break } } }
+        if same { continue }
+        if !names_in(s.painted, f.id) { s.painted.push((f.id.clone(), stamp)) }
+        c.canvas2d("#${f.id}", draw.paint(f.shape, r, if s.cx.dark { .Dark } else { .Light }))
+    }
+}
+
+priv fn names_in(all: Vec<(str, u64)>, id: str) -> bool { for (n, _) in all { if n == id { return true } }; false }
+
+fn State.seek_rooms(mut s: State) {
+    if !s.live.visible { return }
+    for f in s.shown_figures() { let known = false; for (id, _) in s.rooms { if id == f.id { known = true } }; if !known { s.look_again(f.id) } }
+}

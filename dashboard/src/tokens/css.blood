@@ -1,0 +1,20 @@
+namespace tokens
+
+priv fn colors(theme: Theme) -> str {
+    let out = ""
+    for (role, name, _, _) in ROLES { out.push("--$name:${theme.of(role).hex()};") }
+    for (name, dark, light) in SHADOWS { out.push("--$name:${if theme == Theme.Dark { dark } else { light }};") }
+    out
+}
+
+pub fn css() -> str {
+    let out = ":root{color-scheme:dark;${colors(.Dark)}"
+    for (name, px) in SPACE { out.push("--$name:${px}px;") }
+    for (name, px) in RADIUS { out.push("--$name:${px}px;") }
+    for (name, px) in CONTROL { out.push("--$name:${px}px;") }
+    for (name, size) in TYPE { out.push("--$name:$size;") }
+    for (name, value) in MOTION { out.push("--$name:$value;") }
+    for (name, value) in FONTS { out.push("--$name:$value;") }
+    out.push("}\n:root[data-theme=light]{color-scheme:light;${colors(.Light)}}\n")
+    out
+}

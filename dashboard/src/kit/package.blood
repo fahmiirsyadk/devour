@@ -1,0 +1,6 @@
+Package {
+    name: "kit"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "tokens" }, Dep { name: "calc" }, Dep { name: "draw" }, Dep { name: "web" }]
+}

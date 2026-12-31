@@ -1,0 +1,62 @@
+namespace blocks
+
+test "D13: every request of the lens is in one cell, and failed ones are never more" {
+    let l = wire.Lens { since_ms: 0, until_ms: 900_000, column_ms: 5_000, columns: 3, failed_by_column: [0, 2, 0], took: [[70, 5, 71, 1], [], [69, 2, 200, 4]], failed_took: [[70, 2], [], [200, 9]], bucket_ms: [] }
+    let h = heat_of(l)
+    let (all, bad) = (0u64, 0u64)
+    for (_, r, n, b) in h.cells { assert r < h.rows && b <= n; all += n; bad += b }
+    assert all == 12 && h.total == 12 && bad == 6
+    let none = heat_of(wire.Lens { since_ms: 0, until_ms: 1, column_ms: 1, columns: 0, failed_by_column: [], took: [], failed_took: [], bucket_ms: [] })
+    assert none.cells.is_empty() && none.total == 0
+}
+
+test "X7: what is not whole is said" {
+    assert honest_words(Flags {}).is_empty()
+    assert honest_words(Flags { stopped: true, what: "logs" })[0] == "The search ran out of time: older logs are missing."
+    assert honest_words(Flags { more: true, shown: 200, what: "logs" })[0] == "There are more: these are the newest 200 logs."
+    assert honest_words(Flags { other: 3, partly: true, damaged: 1, what: "logs" }).len() == 3
+}
+
+test "X11: a chart of a count has at most 20 lines, and its top is above every step" {
+    let c = wire.Counts { by: ["k"], from_ms: 1_000, every_ms: 10, groups: [wire.CountGroup { values: wire.Pairs { all: [("k", "v$i")] }, count: i, counts: [i, i * 2] } for i in 0u64..40], group_count: 40, total: 780 }
+    let chart = counts_chart("a", "b", c, "k", 1_005)
+    assert chart.lines.len() == 20 && chart.partial && chart.until_ms == 1_020
+    assert chart.top() >= 380.0
+}
+
+test "the filters in the address are added once and taken away one at a time" {
+    let cx: Cx = std.Default.default<Cx>()
+    let one = place.Place.read(cx.and_where("a=1"))
+    let two = Cx { place: place.Place.read((Cx { place: one, feed: feed.none() }).and_where("b>=2 & c")), feed: feed.none() }
+    assert two.wheres() == ["a=1", "b>=2 & c"]
+    assert place.Place.read(two.and_where("a=1")).get("where") == two.place.get("where")
+    assert place.Place.read(two.without_where(0)).get("where") == "b>=2 & c"
+}
+
+test "D13: percentiles of the lens are upper bounds as Devour gives them, for each step too" {
+    let l = wire.Lens { since_ms: 0, until_ms: 3, column_ms: 1, columns: 3, failed_by_column: [0, 0, 0], took: [[0, 90], [], [1, 9, 3, 1]], failed_took: [[], [], []], bucket_ms: [1.0, 2.0, 4.0, 8.0] }
+    let t = took_of(l)
+    assert t.total == 100 && t.p50 == .Some(1.0) && t.p95 == .Some(2.0) && t.p99 == .Some(2.0)
+    assert t.by_column.len() == 3 && t.by_column[0] == .Some(1.0) && t.by_column[1].is_none() && t.by_column[2] == .Some(8.0)
+    assert took_of(wire.Lens { since_ms: 0, until_ms: 1, column_ms: 1, columns: 0, failed_by_column: [], took: [], failed_took: [], bucket_ms: [] }).p95.is_none()
+}
+
+test "U5: a slot is bad only while an incident lasts, and what nobody looked at is not known" {
+    let now = DAY * 3
+    let all: Vec<wire.Incident> = [wire.Incident { check: "bank", since_ms: now - DAY / 2, until_ms: .Some(now - DAY / 4) }, wire.Incident { check: "other", since_ms: 0 }]
+    let slots = slots_of(all, "bank", .Some(now - DAY / 8), now)
+    for i in 0..SLOTS { let want: kit.Slot = if i >= 24 && i <= 36 { .Bad } else if i > 42 { .Unknown } else { .Quiet }; assert slots[i] == want }
+    for s in slots_of(all, "other", .Some(now), now) { assert s == kit.Slot.Bad }
+    for s in slots_of([], "bank", .None, now) { assert s == kit.Slot.Unknown }
+}
+
+test "the list under the pointer has the largest first, and counts the rest" {
+    let c = Chart { id: "a", label: "a", from_ms: 0, until_ms: 10, lines: [Named { name: "n$i", role: .Viz1, at: [if i == 3 { .None } else { .Some(i.to_f64()) }] } for i in 0u64..12] }
+    let (rows, left) = c.tip_rows(0)
+    assert rows.len() == 8 && left == 3 && rows[0].2 == 11.0 && rows[7].2 == 4.0
+}
+
+test "lines are tinted only where there are calm ones to stand out from" {
+    assert lines_class([wire.Entry { severity: 9 }, wire.Entry { severity: 17 }]) == "lines" && lines_class([wire.Entry { severity: 9 }]) == "lines"
+    assert lines_class([wire.Entry { severity: 17 }, wire.Entry { severity: 13 }]) == "lines lines--same"
+}

@@ -1,0 +1,151 @@
+namespace blocks
+
+@derive(std.Eq, std.Show)
+pub struct Named { pub name: str, pub role: tokens.Role, pub at: Vec<Option<f64>>, pub fill: bool = false }
+
+pub struct Chart {
+    pub id: str,
+    pub label: str,
+    pub unit: str = "",
+    pub from_ms: u64,
+    pub until_ms: u64,
+    pub lines: Vec<Named>,
+    pub bars: bool = false,
+    pub marks: Vec<(u64, str)> = [],
+    pub limit: Option<f64> = .None,
+    pub partial: bool = false,
+    pub size: str = "",
+    pub brush: Brush = .Zoom,
+    pub least_top: f64 = 0.0,
+    pub quiet: bool = false,
+}
+
+pub const MAX_LINES: u64 = 20
+priv const MOST_IN_TIP: u64 = 8
+
+pub fn Chart.steps(c: Chart) -> u64 { let n: u64 = 0; for l in c.lines { n = std.num.max(n, l.at.len()) }; n }
+
+pub fn Chart.top(c: Chart) -> f64 {
+    let most = c.least_top
+    if c.limit is .Some(x) { most = std.f64.max(most, x) }
+    if c.bars {
+        for i in 0..c.steps() { let sum: f64 = 0.0; for l in c.lines { if i < l.at.len() { sum += l.at[i] ?? 0.0 } }; most = std.f64.max(most, sum) }
+    } else { for l in c.lines { for x in l.at { most = std.f64.max(most, x ?? 0.0) } } }
+    calc.top_of(most)
+}
+
+priv fn Chart.part(c: Chart, ms: u64) -> f64 { (ms.to_f64() - c.from_ms.to_f64()) / std.num.max(c.until_ms.saturating_sub(c.from_ms), 1).to_f64() }
+
+pub fn Chart.figure(c: Chart, rev: u64) -> draw.Figure {
+    let all = [draw.Line { role: l.role, at: l.at.clone(), fill: l.fill } for l in c.lines]
+    let marks = [c.part(at) for (at, _) in c.marks if at >= c.from_ms && at <= c.until_ms]
+    draw.Figure { id: c.id.clone(), rev, shape: if c.bars { .Bars { all, top: c.top(), marks, limit: c.limit, partial: c.partial } } else { .Lines { all, top: c.top(), marks, limit: c.limit, partial: c.partial } } }
+}
+
+priv fn Chart.step_at(c: Chart, ms: u64) -> u64 { let n = c.steps(); if n == 0 { 0 } else { let k = std.f64.clamp(c.part(ms), 0.0, 1.0); if c.bars { std.num.min((k * n.to_f64()).to_u64(), n - 1) } else { (k * (n - 1).to_f64() + 0.5).to_u64() } } }
+
+priv fn Chart.time_of(c: Chart, step: u64) -> u64 { let n = c.steps(); let span = c.until_ms.saturating_sub(c.from_ms); if c.bars { c.from_ms + span * step / std.num.max(n, 1) } else { c.from_ms + span * step / std.num.max(n.saturating_sub(1), 1) } }
+
+pub fn Chart.tip_rows(c: Chart, step: u64) -> (Vec<(tokens.Role, str, f64)>, u64) {
+    let all: Vec<(tokens.Role, str, f64)> = []
+    for l in c.lines { if step < l.at.len() && l.at[step] is .Some(x) && (!c.bars || x != 0.0) { all.push((l.role, l.name.clone(), x)) } }
+    all.sort_by { a, b => if a.2 > b.2 { std.Ordering.Less } else if a.2 < b.2 { std.Ordering.Greater } else { std.Ord.cmp(a.1, b.1) } }
+    let left = all.len().saturating_sub(MOST_IN_TIP)
+    all.truncate(MOST_IN_TIP)
+    (all, left)
+}
+
+priv fn percent(k: f64) -> str { "${calc.fixed(std.f64.clamp(k, 0.0, 1.0) * 100.0, 2)}%" }
+
+priv fn spot(e: web.PointerEvent, from: u64, wide: u64) -> u64 { from + (std.f32.clamp(e.local_x / std.f32.max(e.width, 1.0), 0.0, 1.0).to_f64() * wide.to_f64()).to_u64() }
+
+pub fn surface<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: Cx, id: str, label: str, class: str, from_ms: u64, until_ms: u64, brush: Brush, more: (mut web.View<M>) -> ()) {
+    let span = until_ms.saturating_sub(from_ms)
+    v.div(class: "chart__stage") { v =>
+        kit.figure(mut v, id, label, class)
+        if cx.drag is .Some(d) && d.id == id && span > 0 {
+            let (a, b) = (std.num.min(d.from_ms, d.to_ms), std.num.max(d.from_ms, d.to_ms))
+            v.div(class: "chart__brush") { v => v.attr("style", "left:${percent((a.to_f64() - from_ms.to_f64()) / span.to_f64())};right:${percent(1.0 - (b.to_f64() - from_ms.to_f64()) / span.to_f64())}") }
+        }
+        if brush == Brush.Mark && cx.drag.is_none() && cx.marked() is .Some(m) && span > 0 && m.0 < until_ms && m.1 > from_ms {
+            v.div(class: "chart__brush") { v => v.attr("style", "left:${percent((m.0.to_f64() - from_ms.to_f64()) / span.to_f64())};right:${percent(1.0 - (m.1.to_f64() - from_ms.to_f64()) / span.to_f64())}") }
+        }
+        if cx.hover_ms is .Some(ms) && ms >= from_ms && ms <= until_ms && span > 0 { v.div(class: "chart__hair") { v => v.attr("style", "left:${percent((ms - from_ms).to_f64() / span.to_f64())}") } }
+        v.div(class: "chart__touch") { v =>
+            v.on(web.POINTER_MOVE) { e => let at = spot(e, from_ms, span); .Some(Host.block<M>(if e.buttons & 1 == 1 { .Move(at) } else { .Hover(id.clone(), at) })) }
+            v.on(web.POINTER_DOWN) { e => if e.button == 0 { .Some(Host.block<M>(.Down { id: id.clone(), at_ms: spot(e, from_ms, span), brush })) } else { .None } }
+            v.on(web.POINTER_UP) { e => .Some(Host.block<M>(.Up(spot(e, from_ms, span)))) }
+            v.on(web.POINTER_LEAVE) { _e => .Some(Host.block<M>(.Leave)) }
+        }
+        more(mut v)
+    }
+}
+
+pub fn time_axis<M: std.Storable>(mut v: web.View<M>, from_ms: u64, until_ms: u64) {
+    v.div(class: "chart__times", decorative: true) { v =>
+        for (at, text) in calc.time_ticks(from_ms, until_ms, 6) {
+            let k = (at - from_ms).to_f64() / std.num.max(until_ms - from_ms, 1).to_f64()
+            if k > 0.03 && k < 0.97 { v.span { v => v.attr("style", "left:${percent(k)}"); v.text(text) } }
+        }
+    }
+}
+
+priv fn tip<M: std.Storable>(mut v: web.View<M>, c: Chart, ms: u64) {
+    let step = c.step_at(ms)
+    let (rows, left) = c.tip_rows(step)
+    let k = c.part(ms)
+    v.div(class: if k > 0.5 { "chart__tip chart__tip--left" } else { "chart__tip" }) { v =>
+        v.attr("style", "left:${percent(k)}")
+        v.span(class: "chart__when") { v => v.text("${calc.stamp(c.time_of(step))} UTC") }
+        for (role, name, x) in rows { v.span(class: "chart__row") { v => v.el("i") { v => v.attr("style", "--swatch:${role.css()}") }; v.span { v => v.text(name) }; v.el("b") { v => v.text(calc.value(x, c.unit)) } } }
+        if rows.is_empty() { v.span { v => v.text(if c.bars { "0" } else { "No value" }) } }
+        if left > 0 { v.span { v => v.text("and $left more") } }
+        for (at, what) in c.marks { if at >= c.time_of(step) && at < c.time_of(step + 1) { v.span { v => v.text("Deploy: ${calc.safe(what)}") } } }
+    }
+}
+
+pub fn chart<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: Cx, c: Chart) {
+    let top = c.top()
+    let key = "chart-${c.id}"
+    v.div(key: key, class: "chart") { v =>
+        if cx.numbers == c.id { numbers(mut v, c) } else {
+            v.div(class: "chart__plot") { v =>
+                surface(mut v, cx, c.id, c.label, c.size, c.from_ms, c.until_ms, c.brush) { v => if cx.hover_id == c.id && cx.drag.is_none() && cx.hover_ms is .Some(ms) && ms >= c.from_ms && ms <= c.until_ms && c.steps() > 0 { tip(mut v, c, ms) } }
+                v.div(class: "chart__values", decorative: true) { v => for t in calc.ticks(0.0, top, 4) { v.span { v => v.attr("style", "bottom:${percent(t / top)}"); v.text(calc.tick(t, c.unit)) } } }
+            }
+            time_axis(mut v, c.from_ms, c.until_ms)
+        }
+        if c.quiet { return }
+        v.div(class: "chart__legend") { v =>
+            for l in c.lines {
+                v.span(class: "chart__name") { v =>
+                    v.el("i") { v => v.attr("style", "--swatch:${l.role.css()}") }
+                    v.span { v => v.text(l.name) }
+                    v.el("b") { v => v.text(if (if c.bars { sum_of(l.at) } else { last_of(l.at) }) is .Some(x) { calc.value(x, c.unit) } else { "-" }) }
+                }
+            }
+            kit.button(mut v, "numbers", if cx.numbers == c.id { "Show chart" } else { "Show table" }, Host.block<M>(.Numbers(if cx.numbers == c.id { "" } else { c.id.clone() })), variant: .Ghost)
+        }
+    }
+}
+
+pub fn sum_of(at: Vec<Option<f64>>) -> Option<f64> { let (sum, known) = (0.0f64, false); for x in at { if x is .Some(v) { sum += v; known = true } }; if known { .Some(sum) } else { .None } }
+
+pub fn last_of(at: Vec<Option<f64>>) -> Option<f64> { for i in 0..at.len() { if at[at.len() - 1 - i].is_some() { return at[at.len() - 1 - i] } }; .None }
+
+priv fn numbers<M: std.Storable>(mut v: web.View<M>, c: Chart) {
+    let columns: Vec<kit.Column> = [kit.Column { title: "Time (UTC)", wide: true }]
+    for l in c.lines { columns.push(kit.Column { title: l.name, number: true }) }
+    v.div(class: "chart__numbers") { v =>
+        kit.table(mut v, c.label, columns) { v =>
+            let n = c.steps()
+            for k in 0..n {
+                let i = n - 1 - k
+                kit.row(mut v, "n$i") { v =>
+                    kit.cell(mut v, calc.stamp(c.time_of(i)))
+                    for l in c.lines { kit.number(mut v, if i < l.at.len() && l.at[i] is .Some(x) { calc.value(x, c.unit) } else { "-" }) }
+                }
+            }
+        }
+    }
+}

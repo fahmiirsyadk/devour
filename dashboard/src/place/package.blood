@@ -1,0 +1,6 @@
+Package {
+    name: "place"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "calc" }, Dep { name: "web" }]
+}

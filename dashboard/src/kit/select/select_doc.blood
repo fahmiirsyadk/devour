@@ -1,0 +1,9 @@
+namespace kit
+
+priv const SELECT_DOC: Doc = Doc {
+    name: "select",
+    what: "One of many names, in the list that the browser gives.",
+    when: "Services, environments, times: names that come from the data.",
+    never: "Two or three fixed choices: use `segmented`.",
+    call: "kit.select(mut v, \"service\", \"Service\", [(\"\", \"all\"), (\"pay\", \"pay\")], cx.place.service) { name => Host.lift<M>(.Service(name)) }",
+}

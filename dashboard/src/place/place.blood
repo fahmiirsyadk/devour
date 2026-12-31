@@ -1,0 +1,119 @@
+namespace place
+
+@derive(Copy, std.Eq, std.Show, std.Default)
+pub enum View {
+    @std.Default(default)
+    Overview
+    Services
+    Errors
+    Logs
+    Traces
+    Metrics
+    Profiles
+    Uptime
+    Boards
+}
+
+pub const VIEWS: [(View, str, str, str); 9] = [
+    (.Overview, "overview", "Overview", "o"),
+    (.Services, "services", "Services", "s"),
+    (.Errors, "errors", "Errors", "e"),
+    (.Logs, "logs", "Logs", "l"),
+    (.Traces, "traces", "Traces", "t"),
+    (.Metrics, "metrics", "Metrics", "m"),
+    (.Profiles, "profiles", "Profiles", "p"),
+    (.Uptime, "uptime", "Uptime", "u"),
+    (.Boards, "boards", "Dashboards", "d"),
+]
+
+pub fn View.name(v: View) -> str { for (w, name, _, _) in VIEWS { if w == v { return name.clone() } }; "" }
+pub fn View.title(v: View) -> str { for (w, _, title, _) in VIEWS { if w == v { return title.clone() } }; "" }
+
+pub const MAX_ADDRESS: u64 = 4_096
+priv const MAX_EXTRA: u64 = 12
+
+@derive(std.Eq, std.Show)
+pub struct Place {
+    pub base: str = "/",
+    pub view: View = .Overview,
+    pub id: str = "",
+    pub service: str = "",
+    pub env: Option<str> = .None,
+    pub range: calc.Range = .Last(900),
+    pub extra: Vec<(str, str)> = [],
+}
+
+impl std.Default for Place { fn default() -> Self { Place {} } }
+
+impl web.Route for Place {
+    fn parse(path: str) -> Option<Self> { .Some(Place.read(path)) }
+    fn href(r: Self) -> str { r.address() }
+}
+
+pub fn Place.read(address: str) -> Place {
+    let p = Place {}
+    let cut = address.find("#") ?? address.len()
+    let end = std.num.min(address.find("?") ?? cut, cut)
+    if end > 0 { p.base = address[0..end].clone() }
+    if end >= cut || cut > MAX_ADDRESS { return p }
+    let query = address[end + 1..cut].clone()
+    let form = web.Form.from_urlencoded(query)
+    for (v, name, _, _) in VIEWS { if form.get("v") is .Some(want) && want == name { p.view = v } }
+    let (from, until): (Option<u64>, Option<u64>) = (.None, .None)
+    for part in query.split("&") {
+        let key = web.percent_decode(part[0..part.find("=") ?? part.len()], true)
+        let value = form.get(key) ?? ""
+        match key {
+            "" | "v" => ()
+            "id" => p.id = value
+            "service" => p.service = value
+            "env" => p.env = .Some(value)
+            "last" => if calc.parse_seconds(value) is .Some(s) { p.range = .Last(s) }
+            "from" => from = calc.parse_iso(value)
+            "until" => until = calc.parse_iso(value)
+            _ => if p.extra.len() < MAX_EXTRA && !p.has(key) { p.extra.push((key, value)) }
+        }
+    }
+    if from is .Some(a) && until is .Some(b) && a < b { p.range = .Between(a, b) }
+    p
+}
+
+pub fn Place.query(p: Place) -> str {
+    let form = web.Form.new()
+    if p.view != View.Overview { form.set("v", p.view.name()) }
+    if p.id != "" { form.set("id", p.id) }
+    if p.service != "" { form.set("service", p.service) }
+    if p.env is .Some(env) { form.set("env", env) }
+    match p.range {
+        .Last(900) => ()
+        .Last(s) => form.set("last", calc.seconds_words(s))
+        .Between(a, b) => { form.set("from", calc.iso(a)); form.set("until", calc.iso(b)) }
+    }
+    for (key, value) in p.extra { form.set(key, value) }
+    form.to_urlencoded()
+}
+
+pub fn Place.address(p: Place) -> str { let q = p.query(); if q == "" { p.base.clone() } else { "${p.base}?$q" } }
+
+pub fn Place.has(p: Place, key: str) -> bool { for (k, _) in p.extra { if k == key { return true } }; false }
+
+pub fn Place.get(p: Place, key: str) -> str { for (k, v) in p.extra { if k == key { return v.clone() } }; "" }
+
+pub fn Place.set(p: Place, key: str, value: str) -> Place {
+    let q = p.clone()
+    q.extra = [(k.clone(), v.clone()) for (k, v) in p.extra if k != key]
+    if value != "" { q.extra.push((key.clone(), value.clone())) }
+    q
+}
+
+pub fn Place.to(p: Place, view: View, id: str = "") -> Place { let q = p.clone(); q.view = view; q.id = id.clone(); q.extra = []; if view == View.Uptime { q.service = ""; q.env = .None }; q }
+
+pub fn Place.open(p: Place, id: str) -> Place { let q = p.clone(); q.id = id.clone(); q }
+
+pub fn Place.of_service(p: Place, service: str) -> Place { let q = p.clone(); q.service = service.clone(); q }
+
+pub fn Place.of_env(p: Place, env: Option<str>) -> Place { let q = p.clone(); q.env = env.clone(); q }
+
+pub fn Place.within(p: Place, range: calc.Range) -> Place { let q = p.clone(); q.range = range; q }
+
+pub fn Place.title(p: Place) -> str { if p.id == "" { "${p.view.title()} · Devour" } else { "${calc.first_line(p.id, 24)} · ${p.view.title()} · Devour" } }

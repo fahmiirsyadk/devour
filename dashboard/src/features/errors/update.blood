@@ -1,0 +1,7 @@
+namespace errors
+
+pub fn on(mut s: State, _cx: blocks.Cx, move m: Msg, mut _c: web.Cmds<Msg>) {
+    match move m {
+        .Fold(folded) => s.folded = folded
+    }
+}

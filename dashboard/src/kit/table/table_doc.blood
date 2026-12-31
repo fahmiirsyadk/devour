@@ -1,0 +1,9 @@
+namespace kit
+
+priv const TABLE_DOC: Doc = Doc {
+    name: "table",
+    what: "Rows of names and numbers. Numbers stand right and in one width.",
+    when: "Lists that a person compares. The first cell is a link when the row opens something.",
+    never: "More than 200 rows (X11), or a click on a row without a link in it.",
+    call: "kit.table(mut v, \"Services\", [kit.Column { title: \"Service\", wide: true }, kit.Column { title: \"p95\", number: true }]) { v => rows }",
+}

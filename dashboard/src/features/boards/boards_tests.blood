@@ -1,0 +1,63 @@
+namespace boards
+
+priv fn some(seed: u64) -> Vec<Board> {
+    let words = ["a", "Ünï “quoted” \\ \n", "http.route", "", "{\"x\":1}"]
+    let out: Vec<Board> = []
+    for i in 0..calc.hash(seed, 1) % 5 {
+        let b = Board { name: "b$i ${words[calc.hash(seed, i + 2) % 5]}" }
+        for k in 0..calc.hash(seed, i + 9) % 6 {
+            let at = i * 100 + k * 10 + 20
+            let p = Panel { title: words[calc.hash(seed, at) % 5].clone(), text: "x${words[calc.hash(seed, at + 1) % 5]}", by: words[calc.hash(seed, at + 2) % 5].clone(), wide: WIDTHS[calc.hash(seed, at + 3) % 5].0, source: SOURCES[calc.hash(seed, at + 4) % 6].0 }
+            let looks = looks_of(p.source)
+            p.look = looks[calc.hash(seed, at + 5) % looks.len()]
+            b.panels.push(p)
+        }
+        out.push(b)
+    }
+    out
+}
+
+priv fn every_kind() -> Vec<Panel> {
+    let all: Vec<Panel> = [Panel { title: "Errors", level: "error", look: .Number, wide: 4, limit: "1" }, Panel { title: "Levels", by: "severity", wide: 8 }]
+    for (source, _, _, _, _) in SOURCES { for look in looks_of(source) { all.push(Panel { title: "p", source, look, text: "x" }) } }
+    all
+}
+
+test "X9: every source has its looks, and no other is taken" {
+    for (source, _, title, _, _) in SOURCES {
+        let good = looks_of(source)
+        assert !good.is_empty()
+        for (look, _, _) in LOOKS { let why = wrong(Panel { title: "p", source, look, text: "x" }); assert why.is_none() == good.contains(look); if why is .Some(w) { assert w.contains(title) } }
+    }
+}
+
+test "X9: dashboards go out and in as the same" {
+    for seed in 0u64..300 {
+        let all = some(seed)
+        let .Ok(back) = try { read(write(all))? } else { assert false; return }
+        assert back == all
+    }
+}
+
+test "X9: a text that is damaged, too large or has unknown fields is refused whole" {
+    let good = write([Board { name: "one", panels: every_kind() }])
+    assert (try { read(good)? }).is_ok()
+    for (from, to) in [("\"name\":", "\"nam\":"), ("\"boards\"", "\"Boards\""), ("\"wide\":8", "\"wide\":5"), ("\"look\":\"bars\"", "\"look\":\"pie\""), ("\"source\":\"query\"", "\"source\":\"shell\""), ("devour_dashboards\":1", "devour_dashboards\":2"), ("\"title\":\"Errors\"", "\"title\":\"Errors\",\"html\":\"<b>\""), ("\"limit\":\"1\"", "\"limit\":\"one\""), ("]}]}", "]}"), ("{\"wide\"", "{\"wide\":8,\"extra\":null,\"wide\"")] { assert good.contains(from) && (try { read(good.replace(from, to))? }).is_err() }
+    for bad in ["", "[]", "null", "{}", "{\"devour_dashboards\":1,\"boards\":{}}"] { assert (try { read(bad)? }).is_err() }
+    assert (try { read(write([Board { name: "b$i" } for i in 0u64..21]))? }).is_err()
+    assert (try { read(write([Board { name: "a", panels: [Panel { title: "t" } for _ in 0..25] }]))? }).is_err()
+    assert (try { read(write([Board { name: "a" }, Board { name: "a" }]))? }).is_err()
+    let long = "x"
+    for _ in 0..19 { long = "$long$long" }
+    assert (try { read(long)? }).is_err()
+}
+
+test "X9: a text that is refused changes nothing" {
+    let s = State { all: some(3), paste: "{\"devour_dashboards\":1,\"boards\":[{\"name\":\"a\",\"panels\":[{}]}]}" }
+    let before = s.all.clone()
+    let c = web.Cmds.new<Msg>()
+    on(mut s, std.Default.default<blocks.Cx>(), .Take, mut c)
+    assert s.all == before && s.said.contains("not taken") && c.host_count() == 0
+}
+
+test "X9: the panels to begin with make sense" { for p in starter() { assert wrong(p).is_none() } }

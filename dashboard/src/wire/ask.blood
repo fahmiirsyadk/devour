@@ -1,0 +1,117 @@
+namespace wire
+
+@derive(Copy, std.Eq, std.Show, std.Default)
+pub enum Kind {
+    @std.Default(default)
+    State
+    Services
+    Service
+    Net
+    Deploys
+    Errors
+    Group
+    Logs
+    Patterns
+    Counts
+    Rows
+    Lens
+    Story
+    Spans
+    Series
+    Profiles
+    Uptime
+    Slos
+}
+
+@derive(std.Eq, std.Show)
+pub enum Answer {
+    State(State)
+    Services(Services)
+    Service(Service)
+    Net(Net)
+    Deploys(Deploys)
+    Errors(Errors)
+    Group(Group)
+    Logs(Logs)
+    Patterns(Patterns)
+    Counts(Counts)
+    Rows(Rows)
+    Lens(Lens)
+    Story(Story)
+    Spans(Spans)
+    Series(AllSeries)
+    Profiles(Profiles)
+    Uptime(Uptime)
+    Slos(Slos)
+}
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Ask { pub kind: Kind = .State, pub path: str = "", pub live: bool = true, pub rest_ms: u64 = 2_000 }
+
+pub struct Unreadable { pub why: str }
+
+priv fn tree(body: [u8]) -> Json fails { Unreadable } { try { Json.read(body)? } catch { e => fail Unreadable { why: "it is no JSON: ${e.format()}" } } }
+
+pub fn read(kind: Kind, body: [u8]) -> Answer fails { Unreadable } {
+    let j = tree(body)?
+    let answer: Answer = match kind {
+        .State => .State(state_of(mut j, 0))
+        .Services => .Services(services_of(mut j, 0))
+        .Service => .Service(service_of(mut j, 0))
+        .Net => .Net(net_of(mut j, 0))
+        .Deploys => .Deploys(deploys_of(mut j, 0))
+        .Errors => .Errors(errors_of(mut j, 0))
+        .Group => .Group(group_of(mut j, 0))
+        .Logs => .Logs(logs_of(mut j, 0))
+        .Patterns => .Patterns(patterns_of(mut j, 0))
+        .Counts => .Counts(counts_of(mut j, 0))
+        .Rows => .Rows(rows_of(mut j, 0))
+        .Lens => .Lens(lens_of(mut j, 0))
+        .Story => .Story(story_of(mut j, 0))
+        .Spans => .Spans(spans_of(mut j, 0))
+        .Series => .Series(all_series_of(mut j, 0))
+        .Profiles => .Profiles(profiles_of(mut j, 0))
+        .Uptime => .Uptime(uptime_of(mut j, 0))
+        .Slos => .Slos(slos_of(mut j, 0))
+    }
+    if j.problem != "" { fail Unreadable { why: j.problem.clone() } }
+    answer
+}
+
+pub fn read_event(body: [u8]) -> Event fails { Unreadable } {
+    let j = tree(body)?
+    let e = event_of(mut j, 0)
+    if j.problem != "" { fail Unreadable { why: j.problem.clone() } }
+    e
+}
+
+pub fn times(p: place.Place) -> Vec<(str, str)> {
+    match p.range {
+        .Last(s) => [("since", calc.seconds_words(s))]
+        .Between(from, until) => [("since", calc.iso(from)), ("until", calc.iso(until))]
+    }
+}
+
+pub fn limits(p: place.Place) -> Vec<(str, str)> {
+    let all = times(p)
+    if p.service != "" { all.push(("service", p.service.clone())) }
+    if p.env is .Some(env) { all.push(("env", env.clone())) }
+    all
+}
+
+pub fn ask(kind: Kind, what: str, all: Vec<(str, str)>, live: bool = true) -> Ask {
+    let form = web.Form.new()
+    for (key, value) in all { form.add(key, value) }
+    let query = form.to_urlencoded()
+    Ask { kind, path: if query == "" { what.clone() } else { "$what?$query" }, live }
+}
+
+pub fn ask_on(p: place.Place, kind: Kind, what: str, more: Vec<(str, str)> = []) -> Ask {
+    let all = limits(p)
+    for (key, value) in more { if value != "" { all.push((key.clone(), value.clone())) } }
+    ask(kind, what, all, p.range.is_live())
+}
+
+pub fn count_step(p: place.Place, want: u64) -> str { calc.seconds_words(calc.step_seconds(p.range.span_ms(), want)) }
+
+pub fn Ask.slowly(a: Ask, rest_ms: u64) -> Ask { let b = a.clone(); b.rest_ms = std.num.max(rest_ms, 2_000); b }

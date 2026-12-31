@@ -1,0 +1,75 @@
+namespace errors
+
+test "T25: missing hours between the first and the last are zero" {
+    let hours: Vec<wire.Hour> = [wire.Hour { from_ms: 36_000_000, count: 4 }, wire.Hour { from_ms: 46_800_000, count: 2 }]
+    let (from, counts) = filled_hours(hours)
+    assert from == 36_000_000
+    assert counts.len() == 4 && counts[0] == 4 && counts[1] == 0 && counts[2] == 0 && counts[3] == 2
+}
+
+test "T25: the order of the hours does not change the chart" {
+    let late: Vec<wire.Hour> = [wire.Hour { from_ms: 46_800_000, count: 2 }, wire.Hour { from_ms: 36_000_000, count: 4 }]
+    let (from, counts) = filled_hours(late)
+    assert from == 36_000_000 && counts.len() == 4 && counts[0] == 4 && counts[3] == 2
+    let none: Vec<wire.Hour> = []
+    let (_, empty) = filled_hours(none)
+    assert empty.is_empty()
+}
+
+test "T25: an hour that is named twice adds up" {
+    let twice: Vec<wire.Hour> = [wire.Hour { from_ms: 0, count: 3 }, wire.Hour { from_ms: 3_600_000, count: 1 }, wire.Hour { from_ms: 0, count: 5 }]
+    let (_, counts) = filled_hours(twice)
+    assert counts.len() == 2 && counts[0] == 8 && counts[1] == 1
+}
+
+test "K5: each state has its chip, and one that came back is bad" {
+    assert state_chip("new") == kit.State.New
+    assert state_chip("open") == kit.State.Off
+    assert state_chip("resolved") == kit.State.Good
+    assert state_chip("ignored") == kit.State.Off
+    assert state_chip("back") == kit.State.Bad
+    assert state_chip("reopened") == kit.State.Bad
+}
+
+test "K5: a new or returned error is marked for five minutes after it was last seen" {
+    let now: u64 = 10_000_000
+    assert is_hot("new", now - 300_000, now)
+    assert !is_hot("new", now - 300_001, now)
+    assert is_hot("back", now, now)
+    assert !is_hot("resolved", now, now)
+    assert !is_hot("open", now, now)
+}
+
+test "X5: the list asks only for what the errors question takes, and never until" {
+    let p = place.Place { service: "pay", env: .Some("production"), range: .Last(3_600) }
+    assert list_ask(p).path == "errors?service=pay&env=production&since=1h&limit=200"
+    assert list_ask(p).kind == wire.Kind.Errors
+    let all = p.set("all", "yes")
+    assert list_ask(all).path == "errors?service=pay&env=production&since=1h&limit=200&all=yes"
+    let fixed = place.Place { range: .Between(1_798_674_000_000, 1_798_677_600_000) }
+    let path = list_ask(fixed).path
+    assert path.contains("since=") && !path.contains("until")
+    assert list_ask(place.Place {}).live
+}
+
+test "K5: one error is asked by its id alone" {
+    let ask = group_ask("59f6ec9c65eb3822", true)
+    assert ask.path == "errors?id=59f6ec9c65eb3822"
+    assert ask.kind == wire.Kind.Group
+}
+
+test "T25: the stack trace is shown apart and not repeated among the facts" {
+    let stack: Vec<wire.Attribute> = [wire.Attribute { key: "order.id", value: wire.Loose { text: "171223" } }, wire.Attribute { key: "exception.stacktrace", value: wire.Loose { text: "at pay.charge" } }]
+    let e = wire.Entry { service: "pay", attributes: stack }
+    assert stack_of(e.clone()) == "at pay.charge"
+    let facts = event_facts(e)
+    for (key, _) in facts.clone() { assert key != "exception.stacktrace" }
+    assert facts.contains(("order.id", "171223"))
+}
+
+test "K1: a service with its environment names both, and without one only the service" {
+    let g = wire.Group { id: "a", state: "new", service: "pay", environment: "production", count: 0, first_ms: 0, last_ms: 0 }
+    assert service_of(g) == "pay · production"
+    let bare = wire.Group { id: "b", state: "new", service: "pay", count: 0, first_ms: 0, last_ms: 0 }
+    assert service_of(bare) == "pay"
+}

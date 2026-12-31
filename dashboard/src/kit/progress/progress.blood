@@ -1,0 +1,6 @@
+namespace kit
+
+pub fn progress<M: std.Storable>(mut v: web.View<M>, part: f64, bad: f64 = 0.0) {
+    let (all, sick) = (if part > 0.0 { std.f64.min(part, 1.0) * 100.0 } else { 0.0 }, if bad > 0.0 { std.f64.min(bad, 1.0) * 100.0 } else { 0.0 })
+    v.span(class: "progress", decorative: true) { v => v.attr("style", "--part:${calc.fixed(all, 1)}%;--bad:${calc.fixed(sick, 1)}%") }
+}

@@ -1,0 +1,9 @@
+namespace kit
+
+priv const BRANCH_DOC: Doc = Doc {
+    name: "branch",
+    what: "The line from a parent to one of its children: a grey trunk that goes on to the next child, and a rounded turn in the color of `--tone`.",
+    when: "Things that belong below another thing, one row for each. The last child ends the trunk.",
+    never: "One level that has no parent, or rows of different heights.",
+    call: "kit.branch(mut v, i + 1 == all.len())",
+}

@@ -1,0 +1,41 @@
+namespace draw
+
+test "X12: a picture has a limited number of shapes, all inside" {
+    let all: Vec<Shape> = [
+        .Lines { all: [Line { role: .Viz1, at: [if i % 7 == 3 { .None } else { .Some((i * 13 % 50).to_f64()) } for i in 0u64..240], fill: true }], top: 40.0, marks: [0.5, 2.0], limit: .Some(20.0), partial: true },
+        .Bars { all: [Line { role: .Viz1, at: [.Some((i % 9).to_f64()) for i in 0u64..240] }, Line { role: .Danger, at: [.Some(1.0) for _ in 0u64..100] }], top: 10.0, marks: [], limit: .Some(50.0), partial: true },
+        .Heat { columns: 180, rows: 40, cells: [(c, c % 40, c, c / 3) for c in 0u64..180], most: 180, marks: [0.1] },
+        .Heat { columns: 200, rows: 200, cells: [(i % 200, i / 200, 5, 2) for i in 0u64..40_000], most: 5, marks: [] },
+        .Spark { at: [i for i in 0u64..60], bad: [i / 10 for i in 0u64..60] },
+        .Spark { at: [0, 1], bad: [9, 9, 9] },
+    ]
+    for shape in all { for (w, h) in [(1_900.0f32, 400.0f32), (320.0, 90.0), (3.0, 3.0), (0.5, 0.5), (0.0, 0.0)] {
+        let k = ink(shape, Room { w, h })
+        assert k.count <= MOST_SHAPES
+        for (_, _, q) in k.rects { for i in 0..q.len() / 4 { assert q[i * 4] >= -0.01 && q[i * 4 + 1] >= -0.01 && q[i * 4 + 3] > 0.0 && q[i * 4 + 1] + q[i * 4 + 3] <= h + 0.02 && q[i * 4] <= w + 0.01 } }
+        if shape is .Lines { all, top, .. } { for run in runs(all[0], top, Room { w, h }) { assert !run.is_empty(); for (x, _) in run { assert x >= 0.0 && x <= w } } }
+    } }
+}
+
+test "the height of a bar is its value, and one that is not zero is seen" {
+    let one: fn(f64) -> f32 = { v => let high: f32 = 0.0; for (role, _, q) in ink(.Bars { all: [Line { role: .Viz1, at: [.Some(v)] }], top: 100.0, marks: [], limit: .None, partial: false }, Room { w: 20.0, h: 200.0 }).rects { if role == tokens.Role.Viz1 { high = q[3] } }; high }
+    assert one(50.0) == 100.0 && one(100.0) == 200.0 && one(0.001) == 1.0 && one(0.0) == 0.0
+}
+
+test "X7: where a value is missing the line is cut, and no value is made up" {
+    let all = runs(Line { role: .Viz1, at: [.Some(1.0), .Some(2.0), .None, .Some(3.0), .None] }, 4.0, Room { w: 100.0, h: 40.0 })
+    assert all.len() == 2 && all[0].len() == 2 && all[1].len() == 1 && all[1][0] == (75.0, 10.0)
+}
+
+test "D13: the failed part of a cell is drawn at its share" {
+    let (good, bad) = (0.0f32, 0.0f32)
+    for (role, _, q) in ink(.Heat { columns: 1, rows: 1, cells: [(0, 0, 100, 25)], most: 100, marks: [] }, Room { w: 3.0, h: 3.0 }).rects { if role == tokens.Role.Danger { bad += q[3] } else { good += q[3] } }
+    assert std.f32.abs(bad - 1.0) < 0.01 && std.f32.abs(good - 2.0) < 0.01
+}
+
+test "X12: a trend and its dot stay inside, also when nothing or only one value is known" {
+    let cases: Vec<Vec<Option<f64>>> = [[], [.None, .None], [.Some(5.0)], [.Some(0.0), .Some(9.0), .None, .Some(3.0)]]
+    for all in cases {
+        for run in trend_runs(all, .Viz1, Room { w: 100.0, h: 40.0 }) { for (x, y) in run { assert x >= 0.0 && x <= 100.0 - DOT && y >= DOT && y <= 40.0 - DOT } }
+    }
+}

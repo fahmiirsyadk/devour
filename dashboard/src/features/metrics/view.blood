@@ -1,0 +1,93 @@
+namespace metrics
+
+pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: State, mut v: web.View<M>) {
+    if cx.place.id == "" {
+        list(mut v, cx, s)
+    } else {
+        one(mut v, cx, s)
+    }
+}
+
+priv fn more_metrics(n: u64) -> str { "${calc.count(n)} more metrics are left out. Search by name to find them." }
+
+priv fn more_rows(n: u64) -> str { "Only the ${calc.count(n)} largest are listed. The rest are counted in the chart's total." }
+
+priv fn value_text(x: Option<f64>, unit: str) -> str { if x is .Some(n) { calc.value(n, unit) } else { "-" } }
+
+priv fn list<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State) {
+    kit.input(mut v, "q", SEARCH, s.typed, wide: true, hint: SEARCH_HINT, id: "search") { t => Host.lift<M>(.Typing(t.clone())) }
+    let ask = list_ask(cx)
+    if !blocks.guard(mut v, cx, ask.clone()) { return }
+    let .Some(got) = cx.feed.series(ask) else { return }
+    if got.series.is_empty() {
+        kit.empty(mut v, NONE, NONE_WHY) { _v => () }
+        return
+    }
+    let page = listing(got.series, cx.place.get("q"))
+    if page.cards.is_empty() {
+        kit.empty(mut v, NO_MATCH, NO_MATCH_WHY) { _v => () }
+        return
+    }
+    v.div(class: "metrics__grid") { v =>
+        for i in 0..page.cards.len() {
+            let key = "card$i"
+            card(mut v, cx, key, page.cards[i].clone())
+        }
+    }
+    blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.more, shown: page.cards.len(), what: "metrics", damaged: got.unreadable_batches })
+    if page.left_out > 0 { kit.alert(mut v, .Warn, more_metrics(page.left_out)) }
+}
+
+priv fn card<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, key: str, c: Card) {
+    kit.card(mut v, calc.first_line(calc.safe(c.name), 80), key: key, note: calc.safe(c.service), href: cx.to(.Metrics, c.name.clone())) { v =>
+        v.div(class: "metrics__figures") { v =>
+            v.span(class: "metrics__newest") { v => v.text(if c.newest is .Some(x) { calc.value(x, c.unit) } else { "-" }) }
+            v.span(class: "metrics__meta") { v => v.text("${calc.count(c.count)} $SERIES_WORD${if c.shows == "" { "" } else { " · ${calc.safe(c.shows)}" }}") }
+        }
+        blocks.chart(mut v, cx, c.chart)
+    }
+}
+
+priv fn one<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State) {
+    let name = cx.place.id.clone()
+    v.div(class: "metrics__bar") { v =>
+        kit.input(mut v, "by", BY_LABEL, s.by, hint: BY_HINT, mono: true, id: "by") { t => Host.lift<M>(.Naming(t.clone())) }
+        kit.link_button(mut v, cx.place.set("by", "").set("sum", "all").address(), ADD_ALL)
+    }
+    kit.card(mut v, calc.first_line(calc.safe(name), 120)) { v =>
+        let ask = one_ask(cx)
+        if !blocks.guard(mut v, cx, ask.clone()) { return }
+        let .Some(got) = cx.feed.series(ask) else { return }
+        let .Some(built) = detail(got.series, cx.place.id.clone()) else {
+            kit.empty(mut v, NO_SERIES, NO_SERIES_WHY) { v => kit.link_button(mut v, cx.to(.Metrics), BACK) }
+            return
+        }
+        blocks.chart(mut v, cx, built.chart)
+        if built.left_out > 0 { kit.alert(mut v, .Warn, more_rows(built.left_out)) }
+        let total = built.order.len()
+        let shown = std.num.min(total, MAX_ROWS)
+        kit.table(mut v, SERIES_TABLE, [kit.Column { title: "Attributes", wide: true }, kit.Column { title: "Service", small: true }, kit.Column { title: "Newest", number: true }, kit.Column { title: "Smallest", number: true }, kit.Column { title: "Largest", number: true }, kit.Column { title: "Average", number: true }, kit.Column { title: "Example", small: true }]) { v =>
+            for k in 0..shown {
+                let i = built.order[k]
+                let key = "s$k"
+                let sum = summary(got.series[i].points)
+                let unit = got.series[i].unit.clone()
+                kit.row(mut v, key) { v =>
+                    kit.cell(mut v, line_name(got.series[i].attributes, got.series[i].service), "table__mono")
+                    kit.cell(mut v, calc.safe(got.series[i].service), "table__small")
+                    kit.number(mut v, value_text(sum.newest, unit.clone()))
+                    kit.number(mut v, value_text(sum.least, unit.clone()))
+                    kit.number(mut v, value_text(sum.most, unit.clone()))
+                    kit.number(mut v, value_text(sum.mean, unit))
+                    if got.series[i].exemplar_trace_id == "" {
+                        kit.cell(mut v, "-", "table__small")
+                    } else {
+                        let trace = got.series[i].exemplar_trace_id.clone()
+                        kit.cell_of(mut v, "table__small") { v => kit.link(mut v, cx.to(.Traces, trace.clone()), calc.first_line(calc.safe(trace), 24), "link") }
+                    }
+                }
+            }
+        }
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.more, shown: shown, what: "series", damaged: got.unreadable_batches })
+    }
+}

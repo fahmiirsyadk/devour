@@ -1,0 +1,9 @@
+namespace kit
+
+priv const STAT_DOC: Doc = Doc {
+    name: "stat",
+    what: "One large number with what it counts, two or three small ones beside it, its course as a line, and an arrow to more.",
+    when: "The two to five numbers that a view is about, together in `kit.stats`.",
+    never: "Numbers that people compare: use a table. Red without a reason that the view also says.",
+    call: "kit.stats(mut v) { v => kit.stat(mut v, \"Duration\", \"≤ 590 ms\", beside: [(\"p99\", \"≤ 1.05 s\")], trend: \"took\", said: \"p95 over time\") }",
+}

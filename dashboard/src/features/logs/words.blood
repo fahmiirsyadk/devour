@@ -1,0 +1,17 @@
+namespace logs
+
+priv const SEARCH: str = "Search"
+priv const SEARCH_HINT: str = "payment failed"
+priv const QUERY: str = "LogsQL"
+priv const QUERY_HINT: str = "error | stats by (service) count() n | sort by (n desc)"
+priv const VOLUME: str = "Volume"
+priv const LINES: str = "Lines"
+priv const PATTERNS: str = "Patterns"
+priv const GROUPS: str = "Groups"
+priv const NOTHING: str = "No logs fit"
+priv const NOTHING_WHY: str = "Nothing in this time and scope matches. Take a filter away, or a longer time."
+priv const NO_PATTERNS: str = "No patterns yet"
+priv const NO_ROWS: str = "The query found nothing"
+priv const NO_ROWS_WHY: str = "It ran, and no log fits. Its time comes from the bar above."
+priv const GROUP_LABEL: str = "Attribute"
+priv const GROUP_HINT: str = "http.route"

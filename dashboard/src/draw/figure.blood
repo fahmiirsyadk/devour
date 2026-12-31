@@ -1,0 +1,187 @@
+namespace draw
+
+@derive(std.Eq, std.Show)
+pub struct Line { pub role: tokens.Role, pub at: Vec<Option<f64>>, pub fill: bool = false }
+
+@derive(std.Eq, std.Show)
+pub enum Shape {
+    Lines { all: Vec<Line>, top: f64, marks: Vec<f64>, limit: Option<f64>, partial: bool }
+    Bars { all: Vec<Line>, top: f64, marks: Vec<f64>, limit: Option<f64>, partial: bool }
+    Heat { columns: u64, rows: u64, cells: Vec<(u64, u64, u64, u64)>, most: u64, marks: Vec<f64> }
+    Spark { at: Vec<u64>, bad: Vec<u64> }
+    Trend { at: Vec<Option<f64>>, role: tokens.Role }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Figure { pub id: str, pub rev: u64, pub shape: Shape }
+
+@derive(Copy, std.Eq, std.Show, std.Default)
+pub struct Room { pub w: f32 = 0.0, pub h: f32 = 0.0, pub dpr: f32 = 1.0 }
+
+pub const MOST_SHAPES: u64 = 24_000
+priv const WIDEST_BAR: f32 = 24.0
+priv const WASH: f32 = 0.1
+priv const PART: f32 = 0.45
+
+@derive(Copy)
+priv struct Box { x: f32, y: f32, w: f32, h: f32 }
+
+pub struct Ink { pub rects: Vec<(tokens.Role, f32, Vec<f32>)> = [], pub count: u64 = 0 }
+
+priv fn Ink.put(mut k: Ink, role: tokens.Role, alpha: f32, b: Box) {
+    if k.count >= MOST_SHAPES || b.w <= 0.0 || b.h <= 0.0 { return }
+    k.count += 1
+    for i in 0..k.rects.len() { if k.rects[i].0 == role && k.rects[i].1 == alpha { k.rects[i].2.push(b.x); k.rects[i].2.push(b.y); k.rects[i].2.push(b.w); k.rects[i].2.push(b.h); return } }
+    k.rects.push((role, alpha, [b.x, b.y, b.w, b.h]))
+}
+
+priv fn y_of(v: f64, top: f64, r: Room) -> f32 { (1.0 - calc.clamp01((v / top).to_f32())) * r.h }
+
+priv fn grid(mut k: Ink, top: f64, r: Room) { for t in calc.ticks(0.0, top, 4) { k.put(.BorderBase, 1.0, Box { x: 0.0, y: std.f32.min(std.f32.floor(y_of(t, top, r)), std.f32.max(r.h - 1.0, 0.0)), w: r.w, h: std.f32.min(1.0, r.h) }) } }
+
+priv fn bars(mut k: Ink, all: Vec<Line>, top: f64, r: Room, partial: bool) {
+    let n: u64 = 0
+    for l in all { n = std.num.max(n, l.at.len()) }
+    if n == 0 { return }
+    let step = r.w / n.to_f32()
+    let wide = std.f32.min(if step >= 4.0 { step - std.f32.min(2.0, step * 0.25) } else { step }, WIDEST_BAR)
+    for i in 0..n {
+        let base: f64 = 0.0
+        let x = i.to_f32() * step + (step - wide) / 2.0
+        for l in all {
+            let v = if i < l.at.len() { l.at[i] ?? 0.0 } else { 0.0 }
+            if !(v > 0.0) { continue }
+            let low = y_of(base, top, r)
+            let gap: f32 = if base > 0.0 { 1.0 } else { 0.0 }
+            base += v
+            let high = std.f32.min(y_of(base, top, r), std.f32.max(low - 1.0, 0.0))
+            k.put(l.role, if partial && i + 1 == n { PART } else { 1.0 }, Box { x, y: high, w: wide, h: if low - high > 3.0 { low - high - gap } else { low - high } })
+        }
+    }
+}
+
+priv fn heat(mut k: Ink, columns: u64, rows: u64, cells: Vec<(u64, u64, u64, u64)>, most: u64, r: Room) {
+    if columns == 0 || rows == 0 || most == 0 { return }
+    let (cw, ch) = (r.w / columns.to_f32(), r.h / rows.to_f32())
+    let (gx, gy): (f32, f32) = (if cw >= 4.0 { 1.0 } else { 0.0 }, if ch >= 4.0 { 1.0 } else { 0.0 })
+    for (c, y, n, bad) in cells {
+        if n == 0 { continue }
+        let step = (std.f32.sqrt(calc.clamp01(n.to_f32() / most.to_f32())) * 5.0).to_u64()
+        let alpha = 0.25 + 0.15 * std.num.min(step, 5).to_f32()
+        let (x, top, high) = (c.to_f32() * cw, r.h - (y + 1).to_f32() * ch, ch - gy)
+        let part = if bad == 0 { 0.0 } else { std.f32.clamp(bad.to_f32() / n.to_f32() * high, std.f32.min(1.0, high), high) }
+        k.put(.Viz1, alpha, Box { x, y: top, w: cw - gx, h: high - part })
+        k.put(.Danger, std.f32.max(alpha, 0.7), Box { x, y: top + high - part, w: cw - gx, h: part })
+    }
+}
+
+priv fn spark(mut k: Ink, at: Vec<u64>, bad: Vec<u64>, r: Room) {
+    let n = std.num.min(at.len(), (r.w / 4.0).to_u64())
+    if n == 0 { return }
+    let (all, sick) = (Vec.filled<u64>(n, 0), Vec.filled<u64>(n, 0))
+    for i in 0..at.len() { let q = i * n / at.len(); all[q] += at[i]; if i < bad.len() { sick[q] += bad[i] } }
+    let most: u64 = 1
+    for i in 0..n { most = std.num.max(most, std.num.max(all[i], sick[i])) }
+    let step = r.w / n.to_f32()
+    for i in 0..n {
+        let part = std.f32.min(sick[i].to_f32() / most.to_f32() * r.h, r.h)
+        let high = std.f32.max(all[i].to_f32() / most.to_f32() * r.h, part)
+        if sick[i] > 0 { part = std.f32.max(part, std.f32.min(2.0, r.h)) }
+        if all[i] > 0 { high = std.f32.max(high, std.f32.min(1.0, r.h)) }
+        k.put(.Faint, 1.0, Box { x: i.to_f32() * step, y: r.h - high, w: std.f32.max(step - 1.0, 1.0), h: high - part })
+        k.put(.Danger, 1.0, Box { x: i.to_f32() * step, y: r.h - part, w: std.f32.max(step - 1.0, 1.0), h: part })
+    }
+}
+
+priv fn marks_of(mut k: Ink, marks: Vec<f64>, r: Room) { for m in marks { if m >= 0.0 && m <= 1.0 { k.put(.Info, 0.8, Box { x: std.f32.floor(m.to_f32() * std.f32.max(r.w - 1.0, 0.0)), y: 0.0, w: std.f32.min(1.0, r.w), h: r.h }) } } }
+
+priv fn limit_of(mut k: Ink, limit: Option<f64>, top: f64, r: Room) { if limit is .Some(v) { let y = std.f32.min(y_of(v, top, r), std.f32.max(r.h - 1.0, 0.0)); for i in 0..(r.w / 8.0).to_u64() { k.put(.Danger, 1.0, Box { x: i.to_f32() * 8.0, y, w: 5.0, h: std.f32.min(1.0, r.h) }) } } }
+
+pub fn ink(shape: Shape, r: Room) -> Ink {
+    let k = Ink {}
+    match shape {
+        .Lines { all: _, top, marks, limit, .. } => { grid(mut k, top, r); marks_of(mut k, marks, r); limit_of(mut k, limit, top, r) }
+        .Bars { all, top, marks, limit, partial } => { grid(mut k, top, r); bars(mut k, all, top, r, partial); marks_of(mut k, marks, r); limit_of(mut k, limit, top, r) }
+        .Heat { columns, rows, cells, most, marks } => { heat(mut k, columns, rows, cells, most, r); marks_of(mut k, marks, r) }
+        .Spark { at, bad } => spark(mut k, at, bad, r)
+        .Trend { .. } => ()
+    }
+    k
+}
+
+pub fn runs(line: Line, top: f64, r: Room) -> Vec<Vec<(f32, f32)>> {
+    let (out, run): (Vec<Vec<(f32, f32)>>, Vec<(f32, f32)>) = ([], [])
+    let n = line.at.len()
+    for i in 0..n {
+        let .Some(v) = line.at[i] else { if !run.is_empty() { out.push(run.clone()); run = [] }; continue }
+        run.push((if n < 2 { 0.0 } else { i.to_f32() / (n - 1).to_f32() * r.w }, std.f32.clamp(y_of(v, top, r), 1.0, std.f32.max(r.h - 1.0, 1.0))))
+    }
+    if !run.is_empty() { out.push(run) }
+    out
+}
+
+priv fn stroke(mut g: web.Canvas2d, line: Line, top: f64, r: Room, theme: tokens.Theme) {
+    let c = theme.of(line.role)
+    for run in runs(line, top, r) {
+        let (first, _) = run[0]
+        let (last, low) = run[run.len() - 1]
+        if run.len() == 1 { g.fill_rgba(c.r, c.g, c.b, 1.0); g.fill_rect(first, low - 1.0, 2.0, 2.0); continue }
+        if line.fill {
+            g.fill_rgba(c.r, c.g, c.b, WASH)
+            g.begin_path()
+            g.move_to(first, r.h)
+            for (x, y) in run { g.line_to(x, y) }
+            g.line_to(last, r.h)
+            g.close_path()
+            g.fill()
+        }
+        g.stroke_rgba(c.r, c.g, c.b, 1.0)
+        g.line_width(if line.fill { 2.0 } else { 1.5 })
+        g.line_join(1)
+        g.line_cap(1)
+        g.begin_path()
+        for i in 0..run.len() { if i == 0 { g.move_to(run[i].0, run[i].1) } else { g.line_to(run[i].0, run[i].1) } }
+        g.stroke()
+    }
+}
+
+pub fn paint(shape: Shape, r: Room, theme: tokens.Theme) -> Vec<u8> {
+    let g = web.Canvas2d.new()
+    g.size(r.w, r.h, r.dpr)
+    g.clear_rect(0.0, 0.0, r.w, r.h)
+    for (role, alpha, rects) in ink(shape, r).rects {
+        let c = theme.of(role)
+        g.fill_rgba(c.r, c.g, c.b, alpha * c.a.to_f32() / 255.0)
+        g.fill_rects_batch(rects)
+    }
+    if shape is .Lines { all, top, .. } { for i in 0..all.len() { stroke(mut g, all[all.len() - 1 - i], top, r, theme) } }
+    if shape is .Trend { at, role } { trend(mut g, at, role, r, theme) }
+    g.to_vec()
+}
+
+priv const DOT: f32 = 3.5
+
+pub fn trend_runs(at: Vec<Option<f64>>, role: tokens.Role, r: Room) -> Vec<Vec<(f32, f32)>> {
+    let most: f64 = 0.0
+    for x in at { most = std.f64.max(most, x ?? 0.0) }
+    let small = Room { w: std.f32.max(r.w - DOT * 2.0, 0.0), h: std.f32.max(r.h - DOT * 2.0, 0.0) }
+    [[(x, y + DOT) for (x, y) in run] for run in runs(Line { role, at: at.clone() }, if most > 0.0 { most } else { 1.0 }, small)]
+}
+
+priv fn trend(mut g: web.Canvas2d, at: Vec<Option<f64>>, role: tokens.Role, r: Room, theme: tokens.Theme) {
+    if r.w < 12.0 || r.h < 12.0 { return }
+    let c = theme.of(role)
+    let all = trend_runs(at, role, r)
+    g.stroke_rgba(c.r, c.g, c.b, 1.0)
+    g.line_width(2.0)
+    g.line_join(1)
+    g.line_cap(1)
+    for run in all { g.begin_path(); for i in 0..run.len() { if i == 0 { g.move_to(run[i].0, run[i].1) } else { g.line_to(run[i].0, run[i].1) } }; g.stroke() }
+    if all.is_empty() { return }
+    let last = all[all.len() - 1].clone()
+    let (x, y) = last[last.len() - 1]
+    g.fill_rgba(c.r, c.g, c.b, 1.0)
+    g.begin_path()
+    g.arc(x, y, DOT, 0.0, 6.2831855, false)
+    g.fill()
+}

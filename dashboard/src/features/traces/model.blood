@@ -1,0 +1,100 @@
+namespace traces
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct State { pub typed: str = "", pub trace: str = "", pub closed: Vec<str> = [], pub spread: Vec<str> = [], pub open: Vec<u64> = [], pub peek: str = "", pub extra: u64 = 0 }
+
+@derive(std.Eq, std.Show)
+pub enum Msg { Typing(kit.Typing), Fold(str), Spread(str), FoldAll, Line(u64), Peek(str), More }
+
+pub trait Host { fn lift(move m: Msg) -> Self }
+
+priv const LENS: str = "traces-lens"
+priv const SLOW: [(str, str); 5] = [("", "Any"), ("100", "> 100 ms"), ("500", "> 500 ms"), ("1000", "> 1 s"), ("5000", "> 5 s")]
+
+priv fn list_ask(cx: blocks.Cx) -> wire.Ask {
+    let more: Vec<(str, str)> = [("roots", if cx.place.has("every") { "" } else { "yes" }), ("contains", cx.place.get("q")), ("errors", cx.place.get("failed")), ("slower_than_ms", cx.place.get("slow")), ("limit", "200")]
+    for w in cx.wheres() { more.push(("where", w.clone())) }
+    if cx.marked() is .Some(m) {
+        let p = cx.place.within(calc.Range.between(m.0, m.1))
+        return wire.ask_on(p, .Spans, "spans", more)
+    }
+    wire.ask_on(cx.place, .Spans, "spans", more)
+}
+
+priv fn spans_ask(trace: str) -> wire.Ask { wire.ask(.Spans, "spans", [("trace", trace.clone()), ("limit", "1000")]).slowly(10_000) }
+priv fn trace_ask(cx: blocks.Cx) -> wire.Ask { spans_ask(cx.place.id) }
+priv fn trace_logs_ask(cx: blocks.Cx) -> wire.Ask { wire.ask(.Logs, "logs", [("trace", cx.place.id.clone()), ("limit", "200")]).slowly(10_000) }
+
+pub fn asks(cx: blocks.Cx, s: State) -> Vec<wire.Ask> {
+    if cx.place.id != "" { return [trace_ask(cx), trace_logs_ask(cx)] }
+    let all: Vec<wire.Ask> = [list_ask(cx), blocks.lens_ask(cx)]
+    if blocks.story_ask(cx) is .Some(a) { all.push(a.clone()) }
+    if s.peek != "" { all.push(spans_ask(s.peek)) }
+    all
+}
+
+pub fn figures(cx: blocks.Cx, _s: State) -> Vec<draw.Figure> { if cx.place.id == "" { blocks.lens_figure(cx, LENS) } else { [] } }
+
+pub fn enter(mut s: State, cx: blocks.Cx) {
+    s.typed = cx.place.get("q")
+    if s.trace == cx.place.id { return }
+    s.trace = cx.place.id.clone()
+    s.open.clear()
+    s.closed.clear()
+    s.spread.clear()
+    s.extra = 0
+}
+
+pub fn by_service(all: Vec<wire.Entry>, critical: Vec<wire.Critical>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for c in critical {
+        let found = false
+        for i in 0..out.len() { if out[i].0 == c.service { out[i].1 += c.self_ns.ns; found = true } }
+        if !found { out.push((c.service.clone(), c.self_ns.ns)) }
+    }
+    if out.is_empty() { for e in all { if e.parent_id == "" { out.push((e.service.clone(), e.took_ns())) } } }
+    out.sort_by { a, b => std.Ord.cmp(b.1, a.1) }
+    out
+}
+
+pub fn kind_word(kind: u64) -> str { match kind { 1 => "internal", 2 => "server", 3 => "client", 4 => "producer", 5 => "consumer", _ => "" } }
+
+pub fn root_name(all: Vec<wire.Entry>) -> str {
+    for e in all { if e.parent_id == "" && e.name != "" { return calc.first_line(calc.safe(e.name), 120) } }
+    if all.is_empty() || all[0].name == "" { "(no name)" } else { calc.first_line(calc.safe(all[0].name), 120) }
+}
+
+priv const ROWS: u64 = 200
+priv const ONLY: [(Only, str, str); 3] = [(.All, "", "All"), (.Path, "path", "Critical path"), (.Failed, "failed", "Failed")]
+
+priv fn only_of(cx: blocks.Cx) -> Only { for (o, name, _) in ONLY { if name == cx.place.get("only") { return o } }; .All }
+
+pub fn foldable(all: Vec<wire.Entry>, tree: Vec<Bar>) -> Vec<str> { [all[b.at].span_id.clone() for b in tree if b.children > 0 && b.depth > 0 && all[b.at].span_id != ""] }
+
+pub fn paint_of(work: Vec<(f64, f64)>) -> str {
+    let out = "linear-gradient(90deg"
+    let at: f64 = 0.0
+    for (a, b) in work { if a > at { out.push(",var(--pale) ${calc.fixed(at * 100.0, 2)}% ${calc.fixed(a * 100.0, 2)}%") }; out.push(",var(--tone) ${calc.fixed(a * 100.0, 2)}% ${calc.fixed(b * 100.0, 2)}%"); at = b }
+    if at < 1.0 { out.push(",var(--pale) ${calc.fixed(at * 100.0, 2)}% 100%") }
+    out.push(")")
+    out
+}
+
+priv const STEP: u64 = 18
+priv const HIGH: u64 = 34
+
+pub fn rails_of(b: Bar, opens: bool) -> str {
+    let out = ""
+    let depth = std.num.min(b.depth, DEEPEST)
+    for d in 1..std.num.max(depth, 1) { if (b.rails >> d.to_u8()) & 1 == 1 { out.push("M${(d - 1) * STEP + 10} 0V$HIGH") } }
+    if depth > 0 && !b.last { out.push("M${(depth - 1) * STEP + 10} 0V$HIGH") }
+    if opens { out.push("M${depth * STEP + 10} ${HIGH / 2 + 9}V$HIGH") }
+    out
+}
+
+pub fn turn_of(b: Bar) -> str { if b.depth == 0 { "" } else { kit.turn((std.num.min(b.depth, DEEPEST) - 1) * STEP + 10, HIGH / 2, 8) } }
+
+pub fn sign_of(e: wire.Entry) -> Option<kit.Icon> {
+    if e.attribute("db.system.name") != "" || e.attribute("db.system") != "" { return .Some(.Store) }
+    match e.kind { 3 => .Some(.Go), 4 | 5 => .Some(.Queue), _ => .None }
+}

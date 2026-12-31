@@ -1,0 +1,6 @@
+.skeleton { display: grid; gap: var(--space-3); padding: var(--space-4); }
+.skeleton__row { display: block; height: 12px; border-radius: var(--radius-xs); background: var(--bg-layer-03); animation: skeleton-pulse 1.6s linear infinite; }
+.skeleton__row:nth-child(3n) { width: 62%; }
+.skeleton__row:nth-child(3n + 2) { width: 84%; }
+.card__body:not(.card__body--flush) > .skeleton { padding: 0; }
+@keyframes skeleton-pulse { 50% { opacity: .5; } }

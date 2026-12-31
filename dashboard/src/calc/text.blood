@@ -1,0 +1,134 @@
+namespace calc
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn clock(ms: u64) -> str { let s = ms / 1_000 % 86_400; "${two(s / 3_600)}:${two(s / 60 % 60)}:${two(s % 60)}" }
+
+pub fn clock_short(ms: u64) -> str { clock(ms)[0..5].clone() }
+
+pub fn clock_fine(ns: u64) -> str {
+    let ms = ns / 1_000_000 % 1_000
+    "${clock(ns / 1_000_000)}.${if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }}$ms"
+}
+
+pub fn date(ms: u64) -> str {
+    let z = ms / DAY_MS + 719_468
+    let era = z / 146_097
+    let doe = z % 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    "${yoe + era * 400 + (if m <= 2 { 1 } else { 0 })}-${two(m)}-${two(doy - (153 * mp + 2) / 5 + 1)}"
+}
+
+pub const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+pub fn day_words(ms: u64) -> str { let d = date(ms); "${MONTHS[(std.num.parse_u64(d[d.len() - 5..d.len() - 3]) ?? 1) - 1]} ${std.num.parse_u64(d[d.len() - 2..d.len()]) ?? 1}" }
+
+pub fn stamp(ms: u64) -> str { "${day_words(ms)} ${clock(ms)}" }
+
+pub fn iso(ms: u64) -> str { "${date(ms)}T${clock(ms)}" }
+
+pub fn parse_iso(text: str) -> Option<u64> {
+    let t = if text.ends_with("Z") { text[0..text.len() - 1].clone() } else { text.clone() }
+    if t.len() != 19 && t.len() != 16 { return .None }
+    for i in 0..t.len() {
+        let want: u8 = match i { 4 | 7 => '-', 10 => 'T', 13 | 16 => ':', _ => 0 }
+        let b = t.byte(i)
+        if want != 0 { if b != want { return .None } } else if b < '0' || b > '9' { return .None }
+    }
+    let part = [std.num.parse_u64(t[0..4]) ?? 0, std.num.parse_u64(t[5..7]) ?? 0, std.num.parse_u64(t[8..10]) ?? 0, std.num.parse_u64(t[11..13]) ?? 99, std.num.parse_u64(t[14..16]) ?? 99, if t.len() == 19 { std.num.parse_u64(t[17..19]) ?? 99 } else { 0 }]
+    let (y, m, d) = (part[0], part[1], part[2])
+    if y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 || part[3] > 23 || part[4] > 59 || part[5] > 59 { return .None }
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy % 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+    let ms = days * DAY_MS + (part[3] * 3_600 + part[4] * 60 + part[5]) * 1_000
+    if date(ms) != t[0..10] { .None } else { .Some(ms) }
+}
+
+pub fn ago(then_ms: u64, now_ms: u64) -> str {
+    let s = now_ms.saturating_sub(then_ms) / 1_000
+    if s < 2 { "now" } else if s < 60 { "${s}s ago" } else if s < 3_600 { "${s / 60}m ago" } else if s < 86_400 { "${s / 3_600}h ago" } else { "${s / 86_400}d ago" }
+}
+
+pub fn fixed(x: f64, decimals: u64) -> str {
+    let s = std.text.fmt_f64_fixed(x, decimals)
+    if decimals == 0 || !s.contains(".") { return s }
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '0' { end -= 1 }
+    if end > 0 && s.byte(end - 1) == '.' { end -= 1 }
+    let cut = s[0..end].clone()
+    if cut == "-0" { "0" } else { cut }
+}
+
+priv const SIZES: [(f64, str); 4] = [(1.0e12, "T"), (1.0e9, "G"), (1.0e6, "M"), (1.0e3, "k")]
+
+pub fn short(x: f64) -> str {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) { return "-" }
+    let a = std.f64.abs(x)
+    for (least, end) in SIZES { if a >= least * 0.9995 { let v = x / least; return "${fixed(v, if std.f64.abs(v) < 9.995 { 2 } else if std.f64.abs(v) < 99.95 { 1 } else { 0 })}$end" } }
+    if a >= 99.95 || a == 0.0 { fixed(x, 0) } else if a >= 9.995 { fixed(x, 1) } else if a >= 0.01 { fixed(x, 2) } else { fixed(x, 4) }
+}
+
+pub fn count(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len() { if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }; out.push(s[i..i + 1]) }
+    out
+}
+
+pub fn took(ms: f64) -> str {
+    if std.f64.is_nan(ms) { return "-" }
+    if ms < 0.0005 { "0" } else if ms < 1.0 { "${fixed(ms * 1_000.0, 0)} µs" } else if ms < 10.0 { "${fixed(ms, 1)} ms" } else if ms < 1_000.0 { "${fixed(ms, 0)} ms" } else if ms < 60_000.0 { "${fixed(ms / 1_000.0, 2)} s" } else { "${fixed(ms / 60_000.0, 1)} min" }
+}
+
+pub fn percent(part: f64) -> str { let p = part * 100.0; if p == 0.0 { "0%" } else if p < 0.01 { "<0.01%" } else if p < 1.0 { "${fixed(p, 2)}%" } else if p < 99.95 { "${fixed(p, 1)}%" } else if p < 100.0 { ">99.9%" } else { "100%" } }
+
+pub fn bytes(n: f64) -> str {
+    let (v, i) = (n, 0u64)
+    while std.f64.abs(v) >= 1_024.0 && i < 4 { v /= 1_024.0; i += 1 }
+    "${fixed(v, if i == 0 || std.f64.abs(v) >= 100.0 { 0 } else { 1 })} ${["B", "KiB", "MiB", "GiB", "TiB"][i]}"
+}
+
+pub fn value(x: f64, unit: str) -> str {
+    match unit {
+        "By" | "bytes" | "B" => bytes(x)
+        "By/s" => "${bytes(x)}/s"
+        "ms" => took(x)
+        "s" => took(x * 1_000.0)
+        "ns" => took(x / 1_000_000.0)
+        "%" => "${fixed(x, 1)}%"
+        "" | "1" => short(x)
+        _ => "${short(x)} ${unit.replace("{", "").replace("}", "")}"
+    }
+}
+
+pub fn unit_word(unit: str) -> str { match unit { "" | "1" | "By" | "By/s" | "bytes" | "B" | "ms" | "s" | "ns" | "%" => "", _ => unit.replace("{", "").replace("}", "") } }
+
+
+pub fn tick(x: f64, unit: str) -> str { if unit_word(unit) != "" { short(x) } else { value(x, unit) } }
+
+pub fn safe(text: str) -> str {
+    let plain = true
+    for i in 0..text.len() { let b = text.byte(i); if (b < 0x20 && b != '\n' && b != '\t') || b == 0x7f || b == 0xe2 || b == 0xc2 || b == 0xd8 { plain = false; break } }
+    if plain { return text.clone() }
+    let out = ""
+    for c in text.chars() {
+        let u: u32 = c
+        if (u < 0x20 && u != 10 && u != 9) || (u >= 0x7f && u < 0xa0) || u == 0x061c || (u >= 0x200e && u <= 0x200f) || (u >= 0x202a && u <= 0x202e) || (u >= 0x2066 && u <= 0x2069) { out.push("\\u{"); hex(mut out, u); out.push("}") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+priv fn hex(mut out: str, u: u32) { if u >= 16 { hex(mut out, u / 16) }; let d = (u % 16).to_u64(); out.push("0123456789abcdef"[d..d + 1]) }
+
+pub fn first_line(text: str, most: u64) -> str {
+    let end = text.find("\n") ?? text.len()
+    let cut = std.num.min(end, most)
+    let at = text.floor_char_boundary(cut)
+    if at < text.len() { "${text[0..at]}…" } else { text.clone() }
+}

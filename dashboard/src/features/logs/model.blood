@@ -1,0 +1,85 @@
+namespace logs
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct State { pub typed: str = "", pub by: str = "", pub open: Vec<u64> = [] }
+
+@derive(std.Eq, std.Show)
+pub enum Msg { Typing(kit.Typing), Naming(kit.Typing), Toggle(u64) }
+
+pub trait Host { fn lift(move m: Msg) -> Self }
+
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Tab { Lines, Patterns, Groups, Rows }
+
+priv const TABS: [(Tab, str, str); 3] = [(.Lines, "", LINES), (.Patterns, "patterns", PATTERNS), (.Groups, "groups", GROUPS)]
+priv const LEVELS: [(str, str, Option<kit.Icon>); 3] = [("", "All", .None), ("warn", "Warnings", .Some(.Warn)), ("error", "Errors", .Some(.Bad))]
+
+priv fn tab_of(cx: blocks.Cx) -> Tab {
+    if cx.place.has("ql") { return .Rows }
+    for (tab, name, _) in TABS { if name == cx.place.get("tab") { return tab } }
+    .Lines
+}
+
+priv fn filters(cx: blocks.Cx, level: bool) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [("contains", cx.place.get("q"))]
+    if level { all.push(("severity", cx.place.get("level"))) }
+    for w in cx.wheres() { all.push(("where", w.clone())) }
+    all
+}
+
+priv fn with_more(cx: blocks.Cx, level: bool, more: Vec<(str, str)>) -> Vec<(str, str)> { let all = filters(cx, level); for m in more { all.push(m.clone()) }; all }
+
+priv fn volume_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Counts, "count", with_more(cx, false, [("by", "severity"), ("every", wire.count_step(cx.place, 90))])) }
+priv fn lines_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Logs, "logs", with_more(cx, true, [("limit", "200")])) }
+priv fn patterns_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Patterns, "patterns", with_more(cx, true, [("limit", "100")])) }
+priv fn groups_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Counts, "count", with_more(cx, true, [("by", cx.place.get("by")), ("limit", "100")])) }
+
+priv fn rows_ask(cx: blocks.Cx) -> wire.Ask {
+    let with_scope = cx.place.get("ql")
+    if cx.place.service != "" { with_scope = "options(global_filter=(service:=${quoted(cx.place.service)})) $with_scope" }
+    let all = wire.times(cx.place)
+    all.push(("query", with_scope))
+    all.push(("limit", "200"))
+    wire.ask(.Rows, "query", all, cx.place.range.is_live())
+}
+
+priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+pub fn asks(cx: blocks.Cx, _s: State) -> Vec<wire.Ask> {
+    match tab_of(cx) {
+        .Rows => [rows_ask(cx)]
+        .Lines => [lines_ask(cx), volume_ask(cx)]
+        .Patterns => [patterns_ask(cx), volume_ask(cx)]
+        .Groups => if cx.place.get("by") == "" { [volume_ask(cx)] } else { [groups_ask(cx), volume_ask(cx)] }
+    }
+}
+
+priv fn volume(cx: blocks.Cx) -> Option<blocks.Chart> {
+    let ask = volume_ask(cx)
+    let .Some(c) = cx.feed.counts(ask) else { return .None }
+    let chart = blocks.counts_chart("logs-volume", "Logs by level over time", c, "severity", cx.now_ms)
+    chart.size = "figure--low"
+    chart.marks = cx.marks()
+    .Some(chart)
+}
+
+pub fn figures(cx: blocks.Cx, _s: State) -> Vec<draw.Figure> {
+    if tab_of(cx) == Tab.Rows { return [] }
+    if volume(cx) is .Some(c) { [c.figure(cx.feed.rev(volume_ask(cx)))] } else { [] }
+}
+
+pub fn enter(mut s: State, cx: blocks.Cx) {
+    s.typed = if cx.place.has("ql") { cx.place.get("ql") } else { cx.place.get("q") }
+    s.by = cx.place.get("by")
+    s.open.clear()
+}
+
+
+priv fn level_total(c: wire.Counts, least: u64) -> u64 { let n: u64 = 0; for g in c.groups { if blocks.severity_rank(g.values.get("severity")) >= least && g.values.get("severity") != "" { n += g.count } }; n }
+
+priv fn columns_of(rows: Vec<wire.Pairs>) -> Vec<str> {
+    let names: Vec<str> = []
+    for r in rows { for (k, _) in r.all { if names.len() < 12 && !names.contains(k) { names.push(k.clone()) } } }
+    names
+}

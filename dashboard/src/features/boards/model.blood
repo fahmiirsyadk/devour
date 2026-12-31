@@ -1,0 +1,157 @@
+namespace boards
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct State { pub all: Vec<Board> = [], pub read: bool = false, pub said: str = "", pub name: str = "", pub paste: str = "", pub pasting: bool = false, pub draft: Panel = Panel {}, pub editing: Option<u64> = .None, pub sure: bool = false, pub open: Vec<u64> = [] }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Slot { Title, Text, By, Sum, Filter, Limit }
+
+@derive(std.Eq, std.Show)
+pub enum Msg {
+    Name(kit.Typing)
+    Make(bool)
+    Pasting
+    Paste(kit.Typing)
+    Take
+    Delete
+    Edit(Option<u64>)
+    Stop
+    Put(Slot, kit.Typing)
+    Source(Source)
+    Look(Look)
+    Level(str)
+    Wide(str)
+    Save
+    Drop
+    Shift(bool)
+    Line(u64)
+}
+
+pub trait Host { fn lift(move m: Msg) -> Self }
+
+pub const KEPT: str = "devour.boards"
+
+pub fn State.board(s: State, name: str) -> Option<u64> { for i in 0..s.all.len() { if s.all[i].name == name { return .Some(i) } }; .None }
+
+pub fn Panel.ask(p: Panel, cx: blocks.Cx) -> wire.Ask {
+    match p.source {
+        .Logs => {
+            let more: Vec<(str, str)> = [("contains", p.text.clone()), ("severity", p.level.clone())]
+            if p.filter != "" { for w in p.filter.split("\n") { more.push(("where", w.trim().clone())) } }
+            if p.look == Look.List { more.push(("limit", "50")); return wire.ask_on(cx.place, .Logs, "logs", more) }
+            more.push(("by", p.by.clone()))
+            more.push(("sum", p.sum.clone()))
+            if p.look.is_chart() { more.push(("every", wire.count_step(cx.place, 90))) }
+            wire.ask_on(cx.place, .Counts, "count", more)
+        }
+        .Metric => {
+            let all = wire.limits(cx.place)
+            all.push(("name", p.text.trim().clone()))
+            all.push(("sum_by", p.by.trim().clone()))
+            wire.ask(.Series, "series", all, cx.place.range.is_live())
+        }
+        .Query => {
+            let all = wire.times(cx.place)
+            all.push(("query", p.text.trim().clone()))
+            all.push(("limit", "50"))
+            wire.ask(.Rows, "query", all, cx.place.range.is_live())
+        }
+        .Requests => blocks.lens_ask(cx)
+        .Uptime | .Note => blocks.uptime_ask()
+    }
+}
+
+priv fn shown(cx: blocks.Cx, s: State) -> Vec<Panel> {
+    if s.editing.is_some() { return if wrong(s.draft).is_none() { [s.draft.clone()] } else { [] } }
+    if s.board(cx.place.id) is .Some(i) { s.all[i].panels.clone() } else { [] }
+}
+
+pub fn asks(cx: blocks.Cx, s: State) -> Vec<wire.Ask> { if cx.place.id == "" { [] } else { [p.ask(cx) for p in shown(cx, s) if p.source != Source.Note] } }
+
+pub struct Count { pub text: str, pub value: f64, pub beside: Vec<(str, str)> = [] }
+
+pub fn number_of(p: Panel, cx: blocks.Cx) -> Option<Count> {
+    let ask = p.ask(cx)
+    match p.source {
+        .Logs => {
+            let .Some(c) = cx.feed.counts(ask) else { return .None }
+            let sum: f64 = 0.0
+            if p.sum == "" { sum = c.total.to_f64() } else { for g in c.groups { sum += g.sum ?? 0.0 } }
+            .Some(Count { text: calc.short(sum), value: sum })
+        }
+        .Metric => {
+            let .Some(all) = cx.feed.series(ask) else { return .None }
+            let (sum, known, unit) = (0.0f64, false, "")
+            for q in all.series { if q.name == p.text.trim() { if blocks.newest(q.points) is .Some(x) { sum += x; known = true; unit = q.unit.clone() } } }
+            if known { .Some(Count { text: calc.value(sum, unit), value: sum }) } else { .None }
+        }
+        .Query => {
+            let .Some(all) = cx.feed.rows(ask) else { return .None }
+            for r in all.rows { for (_, v) in r.all { if (try std.num.parse_f64(v)) is .Ok(x) { return .Some(Count { text: calc.short(x), value: x }) } } }
+            .None
+        }
+        .Requests => {
+            let .Some(l) = cx.feed.lens(ask) else { return .None }
+            let t = blocks.took_of(l)
+            .Some(Count { text: calc.short(t.total.to_f64()), value: t.total.to_f64(), beside: [("p95", blocks.at_most(t.p95)), ("p50", blocks.at_most(t.p50))] })
+        }
+        .Uptime | .Note => .None
+    }
+}
+
+pub fn ranks_of(p: Panel, cx: blocks.Cx) -> Vec<(str, f64, str)> {
+    let ask = p.ask(cx)
+    let out: Vec<(str, f64, str)> = []
+    match p.source {
+        .Logs => if cx.feed.counts(ask) is .Some(c) { for g in c.groups { let x = if p.sum == "" { g.count.to_f64() } else { g.sum ?? 0.0 }; out.push((g.values.get(p.by), x, calc.short(x))) } }
+        .Metric => if cx.feed.series(ask) is .Some(c) { for q in c.series { if q.name == p.text.trim() && blocks.newest(q.points) is .Some(x) { out.push((blocks.series_name(q), x, calc.value(x, q.unit))) } } }
+        .Query => if cx.feed.rows(ask) is .Some(c) { for r in c.rows {
+            let (name, value): (str, Option<f64>) = ("", .None)
+            for (_, v) in r.all { if (try std.num.parse_f64(v)) is .Ok(x) { if value.is_none() { value = .Some(x) } } else if name == "" { name = v.clone() } }
+            if value is .Some(x) { out.push((name, x, calc.short(x))) }
+        } }
+        _ => ()
+    }
+    out.sort_by { a, b => if a.1 > b.1 { std.Ordering.Less } else if a.1 < b.1 { std.Ordering.Greater } else { std.Ord.cmp(a.0, b.0) } }
+    out
+}
+
+priv fn heat(cx: blocks.Cx, ask: wire.Ask, id: str) -> Option<draw.Figure> { if cx.feed.lens(ask) is .Some(l) { let h = blocks.heat_of(l); if h.total > 0 { return .Some(draw.Figure { id: id.clone(), rev: cx.feed.rev(ask), shape: .Heat { columns: l.took.len(), rows: h.rows, cells: h.cells.clone(), most: h.most, marks: [] } }) } }; .None }
+
+priv fn chart_of(p: Panel, cx: blocks.Cx, id: str) -> Option<blocks.Chart> {
+    let ask = p.ask(cx)
+    let c = match p.source {
+        .Logs => {
+            let .Some(got) = cx.feed.counts(ask) else { return .None }
+            if got.every_ms == 0 { return .None }
+            blocks.counts_chart(id, p.title, got, p.by, cx.now_ms)
+        }
+        .Metric => { let .Some(got) = cx.feed.series(ask) else { return .None }; blocks.series_chart(id, p.title, [q.clone() for q in got.series if q.name == p.text.trim()], 12) }
+        .Requests => { let .Some(l) = cx.feed.lens(ask) else { return .None }; blocks.Chart { id: id.clone(), label: p.title.clone(), unit: "ms", from_ms: l.since_ms, until_ms: l.until_ms, lines: [blocks.Named { name: "p95 at most", role: .Viz1, at: blocks.took_of(l).by_column }] } }
+        _ => return .None
+    }
+    c.bars = p.look == Look.Bars
+    if !c.bars { for i in 0..c.lines.len() { c.lines[i].fill = p.look == Look.Area } }
+    c.marks = cx.marks()
+    if p.limit != "" { c.limit = .Some(std.num.parse_f64(p.limit) ?? 0.0) }
+    .Some(c)
+}
+
+pub fn figures(cx: blocks.Cx, s: State) -> Vec<draw.Figure> {
+    if cx.place.id == "" { return [] }
+    let (out, all): (Vec<draw.Figure>, Vec<Panel>) = ([], shown(cx, s))
+    for i in 0..all.len() {
+        if all[i].look == Look.Heatmap { if heat(cx, all[i].ask(cx), "panel-$i") is .Some(f) { out.push(f) }; continue }
+        if !all[i].look.is_chart() { continue }
+        if chart_of(all[i], cx, "panel-$i") is .Some(c) { if c.steps() > 0 { out.push(c.figure(web.wire_mix(cx.feed.rev(all[i].ask(cx)), web.wire_hash(1, "${all[i].look}${all[i].limit}${all[i].by}")))) } }
+    }
+    out
+}
+
+pub fn enter(mut s: State, _cx: blocks.Cx) { s.editing = .None; s.sure = false; s.said = ""; s.open.clear() }
+
+pub fn loaded(mut s: State, kept: Option<str>) {
+    s.read = true
+    let .Some(text) = kept else { return }
+    match (try { read(text)? }) { .Ok(all) => s.all = all, .Err(e) => s.said = "The dashboards kept in this browser cannot be read: ${e.why}. They stay as they are until you make a new one." }
+}

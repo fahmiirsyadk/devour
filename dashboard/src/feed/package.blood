@@ -1,0 +1,6 @@
+Package {
+    name: "feed"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "wire" }, Dep { name: "place" }, Dep { name: "calc" }, Dep { name: "web" }]
+}

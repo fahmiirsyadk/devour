@@ -1,0 +1,142 @@
+namespace boards
+
+pub const MOST_BOARDS: u64 = 20
+pub const MOST_PANELS: u64 = 24
+pub const MOST_TEXT: u64 = 262_144
+priv const MOST_WORDS: u64 = 2_000
+priv const VERSION: u64 = 1
+
+@derive(Copy, std.Eq, std.Show, std.Default)
+pub enum Source {
+    @std.Default(default)
+    Logs
+    Metric
+    Query
+    Requests
+    Uptime
+    Note
+}
+
+@derive(Copy, std.Eq, std.Show, std.Default)
+pub enum Look {
+    @std.Default(default)
+    Bars
+    Lines
+    Area
+    Number
+    Ranking
+    Table
+    List
+    Heatmap
+    History
+    Text
+}
+
+pub const SOURCES: [(Source, str, str, [Look; 7], u64); 6] = [
+    (.Logs, "logs", "Logs", [.Bars, .Lines, .Area, .Number, .Ranking, .Table, .List], 7),
+    (.Metric, "metric", "Metric", [.Lines, .Area, .Bars, .Number, .Ranking, .Table, .Table], 6),
+    (.Query, "query", "LogsQL", [.Table, .Ranking, .Number, .Table, .Table, .Table, .Table], 3),
+    (.Requests, "requests", "Requests", [.Heatmap, .Lines, .Number, .Table, .Table, .Table, .Table], 3),
+    (.Uptime, "uptime", "Uptime", [.History, .History, .History, .History, .History, .History, .History], 1),
+    (.Note, "note", "Note", [.Text, .Text, .Text, .Text, .Text, .Text, .Text], 1),
+]
+pub const LOOKS: [(Look, str, str); 10] = [(.Bars, "bars", "Bars"), (.Lines, "lines", "Lines"), (.Area, "area", "Area"), (.Number, "number", "Number"), (.Ranking, "ranking", "Ranking"), (.Table, "table", "Table"), (.List, "list", "Log lines"), (.Heatmap, "heatmap", "Heatmap"), (.History, "history", "History"), (.Text, "text", "Text")]
+pub const WIDTHS: [(u64, str); 5] = [(3, "A quarter"), (4, "A third"), (6, "Half"), (8, "Two thirds"), (12, "All")]
+
+pub fn looks_of(source: Source) -> Vec<Look> { for (s, _, _, all, n) in SOURCES { if s == source { return [all[i] for i in 0..n] } }; [] }
+
+pub fn Look.is_chart(l: Look) -> bool { l == Look.Bars || l == Look.Lines || l == Look.Area }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Panel { pub title: str = "", pub source: Source = .Logs, pub text: str = "", pub by: str = "", pub sum: str = "", pub filter: str = "", pub level: str = "", pub look: Look = .Bars, pub wide: u64 = 6, pub limit: str = "" }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Board { pub name: str = "", pub panels: Vec<Panel> = [] }
+
+pub fn Source.name(s: Source) -> str { for (k, name, _, _, _) in SOURCES { if k == s { return name.clone() } }; "" }
+pub fn Look.name(l: Look) -> str { for (k, name, _) in LOOKS { if k == l { return name.clone() } }; "" }
+
+pub fn Source.title(s: Source) -> str { for (k, _, title, _, _) in SOURCES { if k == s { return title.clone() } }; "" }
+
+pub fn wrong(p: Panel) -> Option<str> {
+    if p.source == Source.Metric && p.text.trim() == "" { return .Some("Which metric? Its whole name is needed.") }
+    if p.source == Source.Query && p.text.trim() == "" { return .Some("A LogsQL query is needed, such as: error | stats by (service) count() n") }
+    if p.source == Source.Note && p.text.trim() == "" { return .Some("A note needs some words.") }
+    if !looks_of(p.source).contains(p.look) { return .Some("${p.source.title()} cannot be shown as ${p.look.name()}.") }
+    if p.limit != "" && (try std.num.parse_f64(p.limit)).is_err() { return .Some("The limit is a number, such as 250 or 0.5.") }
+    for t in [p.title.clone(), p.text.clone(), p.by.clone(), p.sum.clone(), p.filter.clone()] { if t.len() > MOST_WORDS { return .Some("That is too long.") } }
+    if p.filter != "" { for w in p.filter.split("\n") { if !w.contains("=") && !w.contains(">") && !w.contains("<") { return .Some("A filter looks like http.route=/pay, or status>=500.") } } }
+    .None
+}
+
+priv fn put(mut out: std.bytes.Bytes, key: str, value: str) { out.push_byte(','); std.json.push_str(mut out, key); out.push_byte(':'); std.json.push_str(mut out, value) }
+
+pub fn write(all: Vec<Board>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"devour_dashboards\":$VERSION,\"boards\":[")
+    for i in 0..all.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, all[i].name)
+        out.push_str(",\"panels\":[")
+        for k in 0..all[i].panels.len() {
+            let p = all[i].panels[k].clone()
+            if k > 0 { out.push_byte(',') }
+            out.push_str("{\"wide\":${p.wide}")
+            for (key, value) in [("title", p.title.clone()), ("source", p.source.name()), ("text", p.text.clone()), ("by", p.by.clone()), ("sum", p.sum.clone()), ("filter", p.filter.clone()), ("level", p.level.clone()), ("look", p.look.name()), ("limit", p.limit.clone())] { put(mut out, key, value) }
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub struct Refused { pub why: str }
+
+pub fn read(text: str) -> Vec<Board> fails { Refused } {
+    if text.len() > MOST_TEXT { fail Refused { why: "it is longer than ${MOST_TEXT / 1_024} KiB" } }
+    let j = try { wire.Json.read(std.bytes.of_str(text))? } catch { e => fail Refused { why: "it is no JSON: ${e.format()}" } }
+    j.only(0, ["devour_dashboards", "boards"])
+    let version = j.need_number(0, "devour_dashboards")
+    let out: Vec<Board> = []
+    for b in j.items(0, "boards", true) {
+        j.only(b, ["name", "panels"])
+        let board = Board { name: j.need_text(b, "name"), panels: [] }
+        for at in j.items(b, "panels", true) { board.panels.push(panel_of(mut j, at)?) }
+        if board.panels.len() > MOST_PANELS { fail Refused { why: "${board.name} has more than $MOST_PANELS panels" } }
+        if board.name.trim() == "" { fail Refused { why: "a dashboard has no name" } }
+        for o in out { if o.name == board.name { fail Refused { why: "two dashboards are called ${board.name}" } } }
+        out.push(board)
+    }
+    if j.problem != "" { fail Refused { why: j.problem.clone() } }
+    if version != VERSION { fail Refused { why: "it is of version $version, and this page reads version $VERSION" } }
+    if out.len() > MOST_BOARDS { fail Refused { why: "there are more than $MOST_BOARDS dashboards" } }
+    out
+}
+
+priv fn panel_of(mut j: wire.Json, at: u64) -> Panel fails { Refused } {
+    j.only(at, ["title", "source", "text", "by", "sum", "filter", "level", "look", "wide", "limit"])
+    let (source, look) = (j.need_text(at, "source"), j.need_text(at, "look"))
+    let p = Panel { title: j.need_text(at, "title"), text: j.text(at, "text"), by: j.text(at, "by"), sum: j.text(at, "sum"), filter: j.text(at, "filter"), level: j.text(at, "level"), wide: j.need_number(at, "wide"), limit: j.text(at, "limit") }
+    let (known_source, known_look, known_width) = (false, false, false)
+    for (k, name, _, _, _) in SOURCES { if name == source { p.source = k; known_source = true } }
+    for (k, name, _) in LOOKS { if name == look { p.look = k; known_look = true } }
+    for (w, _) in WIDTHS { if w == p.wide { known_width = true } }
+    if !known_source { fail Refused { why: "a panel has the unknown source “$source”" } }
+    if !known_look { fail Refused { why: "a panel has the unknown look “$look”" } }
+    if !known_width { fail Refused { why: "a panel has the width ${p.wide}, which is none of 3, 4, 6, 8 and 12" } }
+    if wrong(p) is .Some(why) { fail Refused { why: "the panel “${p.title}”: $why" } }
+    p
+}
+
+pub fn starter() -> Vec<Panel> {
+    [
+        Panel { title: "Requests", source: .Requests, look: .Number, wide: 4 },
+        Panel { title: "Errors in logs", level: "error", look: .Number, wide: 4, limit: "1" },
+        Panel { title: "Errors by service", level: "error", by: "service", look: .Ranking, wide: 4 },
+        Panel { title: "Logs by level", by: "severity", wide: 12 },
+        Panel { title: "How long requests took", source: .Requests, look: .Heatmap, wide: 8 },
+        Panel { title: "Uptime", source: .Uptime, look: .History, wide: 4 },
+    ]
+}

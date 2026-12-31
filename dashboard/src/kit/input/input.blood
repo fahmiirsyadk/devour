@@ -1,0 +1,22 @@
+namespace kit
+
+@derive(std.Eq, std.Show)
+pub enum Typing { Now(str), Enter }
+
+pub struct EntryOptions { pub hint: view str = "", pub wide: bool = false, pub mono: bool = false, pub secret: bool = false, pub long: bool = false, pub id: view str = "" }
+
+pub fn input<M: std.Storable>(mut v: web.View<M>, key: str, label: str, value: str, o: EntryOptions = EntryOptions {}, tell: (Typing) -> M) {
+    let class = "input${if o.wide { " input--wide" } else { "" }}${if o.mono { " input--mono" } else { "" }}${if o.long { " input--long" } else { "" }}"
+    v.label(class: class) { v =>
+        v.span(class: "input__label") { v => v.text(label) }
+        v.el(if o.long { "textarea" } else { "input" }, key: key, id: o.id, class: "input__text") { v =>
+            if o.long { v.attr("rows", "4") } else { v.attr("type", if o.secret { "password" } else { "text" }) }
+            v.attr("autocomplete", "off")
+            v.attr("spellcheck", "false")
+            if o.hint != "" { v.attr("placeholder", o.hint) }
+            v.value(value)
+            v.on(web.INPUT) { e => if e.composing { .None } else { .Some(tell(.Now(e.value.clone()))) } }
+            v.on(web.KEY_DOWN) { e => if e.key == "Enter" && !e.composing && !o.long { .Some(tell(.Enter)) } else { .None } }
+        }
+    }
+}

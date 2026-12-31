@@ -1,0 +1,186 @@
+namespace metrics
+
+pub const HOLD: u64 = 3
+pub const MAX_CARDS: u64 = 24
+pub const MAX_LINES: u64 = 12
+pub const MAX_ROWS: u64 = 200
+priv const DETAIL_ID: str = "metric-detail"
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Span { pub from_ms: u64, pub until_ms: u64 }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Summary { pub newest: Option<f64>, pub least: Option<f64>, pub most: Option<f64>, pub mean: Option<f64> }
+
+pub struct Built { pub chart: blocks.Chart, pub order: Vec<u64>, pub left_out: u64 }
+
+pub struct Group { pub name: str, pub service: str, pub picked: Vec<u64> }
+
+pub struct Card { pub name: str, pub service: str, pub unit: str, pub shows: str, pub count: u64, pub newest: Option<f64>, pub chart: blocks.Chart }
+
+pub struct Listing { pub cards: Vec<Card>, pub groups: u64, pub left_out: u64 }
+
+pub fn lower(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let u: u32 = c
+        std.text.push_scalar(mut out, if u >= 65 && u <= 90 { u + 32 } else { u })
+    }
+    out
+}
+
+pub fn contains_text(name: str, want: str) -> bool { want == "" || lower(name).contains(lower(want)) }
+
+pub fn span_of(all: [wire.Series], picked: Vec<u64>) -> Span {
+    let low: u64 = std.u64.MAX
+    let high: u64 = 0
+    for k in picked {
+        for p in all[k].points { low = std.num.min(low, p.at_ms); high = std.num.max(high, p.at_ms) }
+    }
+    if low == std.u64.MAX { return Span { from_ms: 0, until_ms: 1 } }
+    Span { from_ms: low, until_ms: std.num.max(high, low + 1) }
+}
+
+
+pub fn grid(points: [wire.Point], span: Span, n: u64) -> Vec<Option<f64>> {
+    let steps: Vec<Option<f64>> = Vec.filled<Option<f64>>(n, .None)
+    let stored: Vec<u64> = Vec.filled<u64>(n, 0)
+    for p in points {
+        if p.value is .Some(x) {
+            let k = blocks.step_near(p.at_ms, span.from_ms, span.until_ms, n)
+            if steps[k].is_none() || p.at_ms >= stored[k] {
+                steps[k] = .Some(x)
+                stored[k] = p.at_ms
+            }
+        }
+    }
+    let last: Option<u64> = .None
+    for i in 0..n {
+        if steps[i].is_some() {
+            if last is .Some(j) {
+                let gap = i - j - 1
+                if gap >= 1 && gap <= HOLD {
+                    let held = steps[j]
+                    for m in j + 1..i { steps[m] = held }
+                }
+            }
+            last = .Some(i)
+        }
+    }
+    steps
+}
+
+pub fn summary(points: [wire.Point]) -> Summary {
+    let newest: Option<f64> = .None
+    let newest_at: u64 = 0
+    let least: Option<f64> = .None
+    let most: Option<f64> = .None
+    let total: f64 = 0.0
+    let count: u64 = 0
+    for p in points {
+        if p.value is .Some(x) {
+            if newest.is_none() || p.at_ms >= newest_at {
+                newest = .Some(x)
+                newest_at = p.at_ms
+            }
+            least = if least is .Some(y) { .Some(std.f64.min(x, y)) } else { .Some(x) }
+            most = if most is .Some(y) { .Some(std.f64.max(x, y)) } else { .Some(x) }
+            total += x
+            count += 1
+        }
+    }
+    let mean: Option<f64> = if count == 0 { .None } else { .Some(total / count.to_f64()) }
+    Summary { newest, least, most, mean }
+}
+
+pub fn newest(points: [wire.Point]) -> Option<f64> { summary(points).newest }
+
+pub fn line_name(attributes: [wire.Attribute], service: str) -> str {
+    if attributes.is_empty() { return if service == "" { "(no service)" } else { calc.safe(service) } }
+    let parts: Vec<str> = ["${calc.safe(a.key)}=${calc.safe(a.value.text)}" for a in attributes]
+    std.text.join(parts, ", ")
+}
+
+priv fn newer_first(a: Option<f64>, b: Option<f64>) -> std.Ordering {
+    if a.is_none() { return if b.is_none() { std.Ordering.Equal } else { std.Ordering.Greater } }
+    if b.is_none() { return std.Ordering.Less }
+    let x = a.unwrap_or(0.0)
+    let y = b.unwrap_or(0.0)
+    if x > y { std.Ordering.Less } else if x < y { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+pub fn ranked(all: [wire.Series], move picked: Vec<u64>) -> Vec<u64> {
+    let order = picked
+    order.sort_by { a, b => newer_first(newest(all[a].points), newest(all[b].points)) }
+    order
+}
+
+pub fn named(all: [wire.Series], name: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..all.len() { if all[i].name == name { found.push(i) } }
+    found
+}
+
+pub fn groups(all: [wire.Series], want: str) -> Vec<Group> {
+    let found: Vec<Group> = []
+    for i in 0..all.len() {
+        if contains_text(all[i].name, want) {
+            let at: Option<u64> = .None
+            for g in 0..found.len() {
+                if found[g].name == all[i].name && found[g].service == all[i].service { at = .Some(g) }
+            }
+            if at is .Some(g) {
+                found[g].picked.push(i)
+            } else {
+                let one: Vec<u64> = [i]
+                found.push(Group { name: all[i].name.clone(), service: all[i].service.clone(), picked: one })
+            }
+        }
+    }
+    found
+}
+
+pub fn chart_for(all: [wire.Series], move ordered: Vec<u64>, move id: str, move label: str, move unit: str, quiet: bool, size: str) -> Built {
+    let shown = ordered.slice(0, std.num.min(ordered.len(), MAX_LINES))
+    let span = span_of(all, shown)
+    let steps = blocks.steps_for(all, shown)
+    let lines: Vec<blocks.Named> = []
+    for k in 0..shown.len() {
+        let i = shown[k]
+        lines.push(blocks.Named { name: line_name(all[i].attributes, all[i].service), role: tokens.series(k), at: grid(all[i].points, span, steps), fill: shown.len() == 1 })
+    }
+    let chart = blocks.Chart { id, label, unit, from_ms: span.from_ms, until_ms: span.until_ms, lines, quiet, size: size.clone() }
+    Built { chart, order: ordered, left_out: ordered.len().saturating_sub(MAX_LINES) }
+}
+
+pub fn detail(all: [wire.Series], name: str) -> Option<Built> {
+    let found = named(all, name)
+    if found.is_empty() { return .None }
+    let ordered = ranked(all, found)
+    let unit = all[ordered[0]].unit.clone()
+    .Some(chart_for(all, ordered, DETAIL_ID.clone(), name.clone(), unit, false, "figure--tall"))
+}
+
+pub fn listing(all: [wire.Series], want: str) -> Listing {
+    let found = groups(all, want)
+    let total = found.len()
+    let cards: Vec<Card> = []
+    for g in 0..std.num.min(total, MAX_CARDS) {
+        let ordered = ranked(all, found[g].picked.clone())
+        let top = ordered[0]
+        let unit = all[top].unit.clone()
+        let count = ordered.len()
+        let card_newest = newest(all[top].points)
+        let built = chart_for(all, ordered, "metric-$g", found[g].name.clone(), unit.clone(), true, "figure--low")
+        cards.push(Card {
+            name: found[g].name.clone(),
+            service: found[g].service.clone(),
+            unit: unit,
+            shows: all[top].shows.clone(),
+            count: count,
+            newest: card_newest,
+            chart: built.chart,
+        })
+    }
+    Listing { cards, groups: total, left_out: total.saturating_sub(MAX_CARDS) }
+}

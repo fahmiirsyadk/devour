@@ -1,0 +1,82 @@
+namespace errors
+
+pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: State, mut v: web.View<M>) {
+    if cx.place.id == "" { list(mut v, cx) } else { one(mut v, cx, s) }
+}
+
+priv fn message_of(text: str) -> str { if text == "" { NO_MESSAGE } else { calc.first_line(calc.safe(text), 200) } }
+
+priv fn list<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let ask = current_ask(cx)
+    let all = shows_all(cx.place)
+    kit.segmented(mut v, STATE, [
+        kit.Segment { text: OPEN, href: cx.set("all", ""), on: !all },
+        kit.Segment { text: ALL, href: cx.set("all", "yes"), on: all },
+    ])
+    kit.card(mut v, if all { "Every error" } else { "Open errors" }, note: LIST_NOTE, flush: true) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.errors(ask) else { return }
+        if got.groups.is_empty() {
+            kit.empty(mut v, NOTHING, NOTHING_WHY) { v => kit.link_button(mut v, cx.to(.Errors), CLEAR) }
+            return
+        }
+        kit.table(mut v, LIST, [
+            kit.Column { title: STATE },
+            kit.Column { title: COL_ERROR, wide: true },
+            kit.Column { title: COL_SERVICE, small: true },
+            kit.Column { title: COL_SEEN, number: true },
+            kit.Column { title: COL_LAST, small: true },
+            kit.Column { title: COL_FIRST, small: true },
+        ]) { v =>
+            for i in 0..got.groups.len() {
+                let g = got.groups[i].clone()
+                let key = "e$i"
+                kit.row(mut v, key) { v =>
+                    kit.cell_of(mut v, "") { v => kit.status(mut v, state_chip(g.state.clone()), calc.safe(g.state.clone())) }
+                    kit.cell_of(mut v, "table__strong") { v =>
+                        kit.link(mut v, cx.to(.Errors, g.id.clone()), message_of(g.message.clone()))
+                        if g.kind != "" { v.div(class: "errors__kind") { v => v.text(calc.safe(g.kind.clone())) } }
+                    }
+                    kit.cell(mut v, calc.safe(service_of(g.clone())), "table__small table__time")
+                    kit.number(mut v, calc.count(g.count))
+                    kit.cell(mut v, calc.ago(g.last_ms, cx.now_ms), "table__small table__time")
+                    kit.cell(mut v, calc.stamp(g.first_ms), "table__small table__time")
+                }
+            }
+        }
+        blocks.honest(mut v, blocks.Flags { more: got.more, shown: got.groups.len(), what: "errors" })
+    }
+}
+
+priv fn one<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State) {
+    let ask = current_ask(cx)
+    if !blocks.guard(mut v, cx, ask) { return }
+    let .Some(g) = cx.feed.group(ask) else { return }
+    v.div(key: "head", class: "errors__head") { v =>
+        v.div(class: "errors__what") { v =>
+            v.p(class: "errors__title") { v => v.text(message_of(g.message.clone())) }
+            v.p(class: "errors__kind") { v => kit.badge(mut v, state_chip(g.state.clone()), calc.safe(g.state.clone())); v.text(calc.safe(service_of(g.clone()))) }
+        }
+        if g.last_trace_id != "" { kit.link_button(mut v, cx.to(.Traces, g.last_trace_id.clone()), TRACE, .Primary) }
+        kit.link_button(mut v, cx.place.to(.Logs).set("q", g.message.clone()).address(), LOGS)
+    }
+    kit.stats(mut v) { v =>
+        kit.stat(mut v, SEEN_DAY, calc.count(g.count), bad: is_hot(g.state.clone(), g.last_ms, cx.now_ms))
+        kit.stat(mut v, SEEN_ALL, calc.count(g.total))
+        kit.stat(mut v, LAST, calc.ago(g.last_ms, cx.now_ms), beside: [("First", calc.stamp(g.first_ms)), ("Last", calc.stamp(g.last_ms))])
+    }
+    blocks.honest(mut v, blocks.Flags { stopped: g.stopped_early, what: "events" })
+    if hours_chart(g.clone(), cx.now_ms) is .Some(c) {
+        kit.card(mut v, HOURS, note: HOURS_NOTE) { v => blocks.chart(mut v, cx, c) }
+    }
+    if g.last_event.clone() is .Some(e) {
+        let stack = stack_of(e.clone())
+        if stack != "" {
+            kit.card(mut v, STACK) { v =>
+                kit.tools(mut v) { v => kit.button(mut v, "stack", if s.folded { SHOW_STACK } else { HIDE_STACK }, Host.lift<M>(.Fold(!s.folded)), variant: .Ghost) }
+                if !s.folded { kit.excerpt(mut v, calc.safe(stack.clone())) }
+            }
+        }
+        kit.card(mut v, LAST_EVENT, note: calc.stamp((if e.time_ns.ns == 0 { e.start_ns } else { e.time_ns }).ms())) { v => blocks.facts(mut v, cx, event_facts(e.clone())) }
+    }
+}

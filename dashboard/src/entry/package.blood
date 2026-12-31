@@ -1,0 +1,7 @@
+Package {
+    name: "entry"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [Dep { name: "web" }, Dep { name: "app" }]
+}

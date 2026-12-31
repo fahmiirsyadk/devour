@@ -1,0 +1,11 @@
+namespace logs
+
+pub fn on(mut s: State, cx: blocks.Cx, move m: Msg, mut c: web.Cmds<Msg>) {
+    match move m {
+        .Typing(.Now(text)) => s.typed = text
+        .Typing(.Enter) => c.navigate(cx.set(if cx.place.has("ql") { "ql" } else { "q" }, s.typed.trim()))
+        .Naming(.Now(text)) => s.by = text
+        .Naming(.Enter) => c.navigate(cx.set("by", s.by.trim()))
+        .Toggle(key) => { if s.open.contains(key) { s.open.retain { k => k != key } } else { s.open.push(key) } }
+    }
+}
