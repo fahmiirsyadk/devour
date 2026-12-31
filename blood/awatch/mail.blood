@@ -144,7 +144,7 @@ pub fn take_reply(mut input: std.bytes.Bytes) -> Option<(u32, Vec<str>)> fails {
 
 /// The whole message, with lines that are short and hold only ASCII.
 pub fn Mail.letter(m: Mail, n: acore.Notice, now: acore.Millis) -> str {
-    let text = sentence(n, n.check)
+    let text = sentence(n)
     let to = ""
     for a in m.to { if to != "" { to.push(",\r\n ") }; to.push("<$a>") }
     let day = now.ms / 86_400_000

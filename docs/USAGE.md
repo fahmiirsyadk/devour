@@ -144,6 +144,39 @@ devour serve --uptime uptime.json
 
 Save the file, and it holds within 5 seconds, without a restart. `devour uptime --help` describes every field. Keep the file private, because it holds secrets.
 
+### One alert, many services
+
+An alert keeps an incident for each thing that fails, so a second failure is told while the first still lasts (W15):
+
+| The alert has | One incident for each |
+|---|---|
+| `requests` | service, and environment if there is one |
+| `errors` | service |
+| `metric` | series: service, environment and attributes |
+| `query` with `stats by (...)`, and `above` or `below` | group |
+| `at_least` on logs, `service`, or a query without groups | alert, as one incident |
+
+A notice names the thing: `RESOLVED: failures, shop after 24s`. The `json` webhook has it in `subject`, and its `id` ends in
+`#shop`, so that a receiver can tell two incidents of one alert apart. Nothing has to be set for this.
+
+- At most 20 things of one alert have an incident of their own. All others share one, `the others`, which begins and ends once.
+- To be told about one service only, give the alert a `"service"`. To have one incident for everything, let the query count without
+  `by`: `"query": "severity:error | stats count() n"`.
+- What sends nothing for an hour while the rest goes on is ended with `no data for 1h 0m` (W16).
+
+### Updating from 0.2.1 or older
+
+The first start turns `uptime.db` into schema 5, and an older Devour then refuses to open it. To be able to go back, stop Devour and
+copy the file first:
+
+```bash
+cp devour-data/uptime.db devour-data/uptime.db.before
+```
+
+An alert that watches many services or hosts can send more notices than before: one for each that fails, and no longer one for all.
+If an alert is firing during the update, its old incident ends with a last `RESOLVED`, and each thing that still fails is told once,
+with a time that begins at the update.
+
 ### Who is told
 
 | `type` | Needs |

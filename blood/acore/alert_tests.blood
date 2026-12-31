@@ -36,34 +36,26 @@ test "W1 W3 W5: logs are judged by what is sure" {
     assert acore.judge_logs(9, 10, true) == .Unknown && acore.judge_logs(10, 10, true) == .Broken
 }
 
-test "W2 W3: one series over the limit is enough, and silence says nothing" {
-    let over = acore.Limit.Above(5.0)
-    assert acore.judge_values([1.0, 9.0, 7.0], over, false, false) == (.Broken, .Some(1)) && acore.judge_values([1.0, 5.0], over, false, false) == (.Fine, .None)
-    let under = acore.Limit.Below(5.0)
-    assert acore.judge_values([6.0, 4.0, 1.0], under, false, false) == (.Broken, .Some(2)) && acore.judge_values([5.0], under, false, false) == (.Fine, .None)
-    assert acore.judge_values([], over, false, false) == (.Unknown, .None) && acore.judge_values([], over, true, false) == (.Broken, .None)
-    for without in [true, false] { assert acore.judge_values([9.0], over, without, true) == (.Unknown, .None) && acore.judge_values([], over, without, true) == (.Unknown, .None) }
+test "W2 W15: each value is judged on its own, the furthest over the limit first" {
+    assert acore.worst_first([1.0, 9.0, 7.0], .Above(5.0)) == [(1, true), (2, true), (0, false)] && acore.worst_first([6.0, 4.0, 1.0], .Below(5.0)) == [(2, true), (1, true), (0, false)]
+    assert acore.worst_first([5.0, 5.0], .Above(5.0)) == [(0, false), (1, false)] && acore.worst_first([], .Below(5.0)).is_empty()
 }
 
-test "W3 W8 E5: what is unsure closes nothing, and an alert is no check of the same name" {
+test "W8 E5: an alert has no uptime, and is no check of the same name" {
     let cfg = acore.CheckConfig.new("a", 10_000, 1, 1, 1)?.as_alert()
     let b = acore.UptimeBook.new([cfg.clone()], [], [])
-    let fine = saw(0, 2_000, true)
-    fine.unsure = true
-    let bad = saw(0, 1_000, false)
-    bad.unsure = true // broken is broken
-    let .Some(first) = b.observe(bad) else { std.test.fail_msg("no notice"); return }
-    assert first.alert && b.observe(fine).is_none() && b.state(0) is .Down { .. }
+    let told = b.judged(acore.Judgement { index: 0, at: at(1_000), failure: .Some("bad"), changes: [acore.CaseChange { subject: acore.Subject.read("pay"), since: at(1_000), reason: "bad" }] })
+    assert told.len() == 1 && told[0].alert && told[0].subject.text() == "pay" && b.next_for("", at(0)) == .Some(told[0].clone())
     let u = b.unsaved()
-    assert u.hours.is_empty() && u.last.len() == 1 && u.last[0].alert && u.incidents.len() == 1 && u.incidents[0].alert
-    let old = acore.Remembered { check: "a", last_at: at(1_000), open: .Some(u.incidents[0].clone()), hour: .None, alert: true }
-    // The same alert goes on.
-    let again = acore.UptimeBook.new([cfg], [old.clone()], [])
-    assert again.observe(saw(0, 5_000, false)).is_none() && again.observe(saw(0, 6_000, true)) is .Some(n) && n.alert && n.since.ms == 1_000
-    // A check with its name does not, and the old incident is closed quietly.
+    assert u.hours.is_empty() && u.last.len() == 1 && u.last[0].alert && !u.last[0].up && u.last[0].reason == "bad" && u.incidents.len() == 1 && u.incidents[0].alert && u.incidents[0].subject.text() == "pay"
+    let other = acore.Incident { subject: acore.Subject.read("shop"), ..u.incidents[0].clone() }
+    let old = acore.Remembered { check: "a", last_at: at(1_000), open: [u.incidents[0].clone(), other], hour: .None, alert: true }
+    // The same alert goes on, and its incidents belong to its `Cases`.
+    assert acore.UptimeBook.new([cfg], [old.clone()], []).unsaved().is_empty()
+    // A check with its name does not, and all old incidents are closed quietly.
     let check = acore.UptimeBook.new([uptime_cfg("a", 1, 1)?], [old], [])
     let closed = check.unsaved().incidents
-    assert closed.len() == 1 && closed[0].alert && closed[0].until == .Some(at(1_000)) && check.next_for("", at(0)).is_none()
+    assert [i.subject.text().to_owned() for i in closed] == ["pay", "shop"] && closed.all { i => i.alert && i.until == .Some(at(1_000)) } && check.next_for("", at(0)).is_none()
     assert check.observe(saw(0, 7_000, false)) is .Some(n) && !n.alert
 }
 

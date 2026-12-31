@@ -4,6 +4,13 @@ priv fn ms(n: u64) -> acore.Millis { acore.Millis { ms: n } }
 priv fn check_cfg(name: str) -> acore.CheckConfig fails { acore.ConfigError } { acore.CheckConfig.new(name.clone(), 60_000, 5_000, 1, 1)? }
 priv fn looked(at: u64, up: bool) -> acore.Observation { acore.Observation { index: 0, at: ms(at), took_ms: 5, failure: if up { .None } else { .Some("status 503") } } }
 
+priv fn alert_cfg() -> acore.CheckConfig fails { acore.ConfigError } { acore.CheckConfig.new("al", 10_000, 1, 1, 1)?.as_alert() }
+
+/// An alert in which these things begin to fail.
+priv fn fails_with(at: u64, names: Vec<str>) -> acore.Judgement {
+    acore.Judgement { index: 0, at: ms(at), failure: .Some("bad"), changes: [acore.CaseChange { subject: acore.Subject.read(n), since: ms(at), reason: "$n is bad" } for n in names] }
+}
+
 /// Saves twice, and reads it back.
 priv fn save_and_load(dir: str, b: acore.UptimeBook, now: u64) -> (Vec<acore.Remembered>, Vec<acore.Notice>) needs { std.sys.Fs } fails { StoreError } {
     let store = UptimeStore.open(dir)?
@@ -20,7 +27,7 @@ test "U4 U7 E5: what is saved comes back, and saving twice changes nothing" {
         for (at, up) in [(1_000u64, true), (2_000, false), (3_000, true), (4_000, false)] { let _ = b.observe(looked(at, up)) }
         let (old, notices) = save_and_load(tmp.path(), b, 5_000)?
         assert old.len() == 1 && old[0].last_at == ms(4_000)
-        assert old[0].open == .Some(acore.Incident { check: "a", since: ms(4_000), until: .None, reason: "status 503" })
+        assert old[0].open == [acore.Incident { check: "a", since: ms(4_000), until: .None, reason: "status 503" }]
         assert old[0].hour == .Some(acore.HourCount { hour: 0, up: 2, failed: 2, took_sum_ms: 10, took_max_ms: 5 })
         assert [n.at().ms for n in notices] == [2_000, 3_000, 4_000]
         // After the restart: no second Down, and Recovered names the old beginning.
@@ -102,7 +109,7 @@ test "U7 S2: power loss at every step keeps one whole save" {
                         assert old.len() == 1
                         let second = old[0].last_at == ms(2_000)
                         assert second || (!told && old[0].last_at == ms(1_000))
-                        assert old[0].open.is_some() == second && notices.len() == (if second { 1u64 } else { 0u64 })
+                        assert !old[0].open.is_empty() == second && notices.len() == (if second { 1u64 } else { 0u64 })
                     }
                 }
             }
@@ -130,13 +137,13 @@ test "W8: a file of version 1 is read as it is, and gets alerts when a server op
             defer r.close()
             assert r.incidents(10)? == [want.clone()] && r.seen()?.len() == 1 && !r.seen()?[0].alert
         }
-        let b = acore.UptimeBook.new([acore.CheckConfig.new("al", 10_000, 1, 1, 1)?.as_alert()], [], [])
-        let _ = b.observe(looked(9_000, false))
+        let b = acore.UptimeBook.new([alert_cfg()?], [], [])
+        let _ = b.judged(fails_with(9_000, ["pay"]))
         for _ in 0..2 {
             let store = UptimeStore.open(tmp.path())?
             defer store.close()
             let (old, notices) = store.load()?
-            assert old[0].check == "a" && old[0].open == .Some(want.clone()) && !old[0].alert && notices.len() == 1
+            assert old[0].check == "a" && old[0].open == [want.clone()] && !old[0].alert && notices.len() == 1
             store.save(acore.Unsaved { notices: .None, ..b.unsaved() }, ms(9_000))?
         }
         let .Some(r) = move UptimeReader.open(tmp.path())? else { std.test.fail_msg("no file"); return }
@@ -215,4 +222,118 @@ test "N8: what is held back is still known after a restart, also from a file of 
         again.settle(only)
         assert again.next_for("", ms(9_000)) is .None
     }
+}
+
+test "W15 E5: two that begin in one millisecond are two, and all that is open comes back" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-subjects")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let b = acore.UptimeBook.new([alert_cfg()?], [], [])
+        let _ = b.judged(fails_with(5_000, ["pay", "shop", "*"]))
+        let (old, notices) = save_and_load(tmp.path(), b, 5_000)?
+        assert [i.subject.text().to_owned() for i in old[0].open] == ["*", "pay", "shop"] && old[0].open.all { i => i.since == ms(5_000) }
+        assert [n.subject.text().to_owned() for n in notices] == ["pay", "shop", "*"]
+        b.saved()
+        let _ = b.judged(acore.Judgement { index: 0, at: ms(6_000), failure: .Some("bad"), changes: [acore.CaseChange { subject: acore.Subject.read("pay"), since: ms(5_000), until: .Some(ms(6_000)) }] })
+        let (left, _) = save_and_load(tmp.path(), b, 6_000)?
+        assert [i.subject.text().to_owned() for i in left[0].open] == ["*", "shop"]
+        let .Some(r) = move UptimeReader.open(tmp.path())? else { std.test.fail_msg("no file"); return }
+        defer r.close()
+        assert [i.subject.text().to_owned() for i in r.open_incidents()?] == ["*", "shop"]
+        let all = r.incidents(10)?
+        assert [(i.subject.text().to_owned(), i.until.is_some(), i.reason.clone()) for i in all] == [("*", false, "* is bad"), ("pay", true, "pay is bad"), ("shop", false, "shop is bad")]
+    }
+}
+
+test "U4 W17: only the newest closed incidents are kept, and all that are open" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-flapping")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = UptimeStore.open(tmp.path())?
+        defer store.close()
+        {
+            let db = bsqlite.Database.open_rw(std.path.join(tmp.path(), UPTIME_FILE))?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO incident (name, subject, since_ms, until_ms, reason, alert) VALUES ('a', 'old', 1, NULL, 'x', 1)")?
+            let _ = db.exec("BEGIN; INSERT INTO incident (name, subject, since_ms, until_ms, reason, alert) VALUES ('a', '', 2, 3, 'x', 1)")?
+            // Twice as many each time: 131,072.
+            for k in 0u64..17 { let _ = db.exec("INSERT INTO incident (name, subject, since_ms, until_ms, reason, alert) SELECT name, '', since_ms + ${1 << k}, until_ms + ${1 << k}, reason, alert FROM incident WHERE subject = ''")? }
+            let _ = db.exec("COMMIT")?
+        }
+        let b = acore.UptimeBook.new([alert_cfg()?], [], [])
+        let _ = b.judged(fails_with(9_000_000, ["pay"]))
+        store.save(b.unsaved(), ms(9_000_000))?
+        let .Some(r) = move UptimeReader.open(tmp.path())? else { std.test.fail_msg("no file"); return }
+        defer r.close()
+        let all = r.incidents(1_000_000)?
+        std.test.assert_eq("all", all.len(), MAX_CLOSED + 2)
+        assert [i.subject.text().to_owned() for i in r.open_incidents()?] == ["pay", "old"]
+    }
+}
+
+test "W15 E5: a file of every older version is taken over whole" {
+    let steps = [UPTIME_SCHEMA, ADD_ALERTS, ADD_PAUSES, ADD_HELD]
+    for version in 1u64..5 {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("devour-versions")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            {
+                let db = bsqlite.Database.open_rw(std.path.join(tmp.path(), UPTIME_FILE))?
+                defer bsqlite.Database.close(move db)
+                for k in 0..version { let _ = db.exec(steps[k])? }
+                let _ = db.exec("INSERT INTO seen (name, every_ms, at_ms, up, reason, took_ms) VALUES ('a', 60000, 4000, 0, 'why', 5); INSERT INTO incident (name, since_ms, until_ms, reason) VALUES ('a', 1000, 2000, 'first'), ('a', 4000, NULL, 'why'); INSERT INTO notice (name, since_ms, until_ms, reason) VALUES ('a', 4000, NULL, 'why')")?
+                if version > 1 { let _ = db.exec("INSERT INTO seen (name, every_ms, at_ms, up, reason, took_ms, alert) VALUES ('al', 10000, 4000, 0, 'pay is bad', 0, 1); INSERT INTO incident (name, since_ms, until_ms, reason, alert) VALUES ('al', 3000, NULL, 'pay is bad', 1)")? }
+            }
+            let first = acore.Incident { check: "a", since: ms(1_000), until: .Some(ms(2_000)), reason: "first" }
+            let open = acore.Incident { check: "a", since: ms(4_000), until: .None, reason: "why" }
+            let of_alert = acore.Incident { check: "al", since: ms(3_000), until: .None, reason: "pay is bad", alert: true }
+            let want: Vec<acore.Incident> = if version > 1 { [open.clone(), of_alert.clone(), first.clone()] } else { [open.clone(), first.clone()] }
+            // Before a server opened it, and after.
+            for turn in 0..2 {
+                let .Some(r) = move UptimeReader.open(tmp.path())? else { std.test.fail_msg("no file"); return }
+                let (all, still) = { defer r.close(); (r.incidents(10)?, r.open_incidents()?) }
+                std.test.assert_msg(all == want && still == [i.clone() for i in want if i.until.is_none()], "version $version, turn $turn: ${std.text.show(all)}")
+                let store = UptimeStore.open(tmp.path())?
+                defer store.close()
+                let (known, notices) = store.load()?
+                assert known[0].open == [open.clone()] && notices == [acore.Notice { check: "a", since: ms(4_000), until: .None, reason: "why" }]
+                if version > 1 { assert known[1].alert && known[1].open == [of_alert.clone()] }
+            }
+        }
+    }
+}
+
+test "U7 W15: power loss at every step of saving two incidents keeps both or none" {
+    let steps: u64 = 0
+    loop {
+        let any = false
+        for before in [true, false] {
+            for seed in 0u64..CRASH_SEEDS {
+                provide { std.sim.SimDisk() } {
+                    provide { std.sys.SimFs } {
+                        let b = acore.UptimeBook.new([alert_cfg()?], [], [])
+                        let _ = b.judged(acore.Judgement { index: 0, at: ms(1_000), failure: .None, changes: [] })
+                        let store = UptimeStore.open("/data")?
+                        defer store.close()
+                        store.save(b.unsaved(), ms(1_000))?
+                        b.saved()
+                        let _ = b.judged(fails_with(2_000, ["pay", "shop"]))
+                        let _ = std.sim.Disk.run(.Cut { at: steps + 1, before })?
+                        let told = (try store.save(b.unsaved(), ms(2_000))).is_ok()
+                        any = any || (std.sim.Disk.run(.CutState)? is .Cut { hit: h, .. } && h)
+                        let _ = std.sim.Disk.run(.CutCrash { seed })?
+                        let after = UptimeStore.open("/data")?
+                        defer after.close()
+                        let (old, notices) = after.load()?
+                        assert old.len() == 1
+                        let n = old[0].open.len()
+                        assert (n == 2 || (n == 0 && !told)) && notices.len() == n
+                    }
+                }
+            }
+        }
+        if !any { break }
+        steps += 1
+    }
+    assert steps >= 3
 }

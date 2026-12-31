@@ -1,0 +1,249 @@
+namespace acore.tests
+
+/// Between two looks. An hour is six of them.
+const LOOK_MS: u64 = 600_000
+
+/// A mistake around `Cases`, to see that the checker finds it (AGENTS.md R7).
+@derive(Copy, std.Eq, std.Show)
+priv enum CasesBug { None, ForgetsOpen, HasNoLimit, NeverEndsSilence, TakesMissingForSilence }
+
+priv const CASES_BUGS: [CasesBug; 4] = [.ForgetsOpen, .HasNoLimit, .NeverEndsSilence, .TakesMissingForSilence]
+
+/// What one look said about one thing.
+@derive(Copy, std.Eq, std.Show)
+priv enum Sight { Good, Bad, Absent, Empty }
+
+/// One look, as the checker reads it later. `restarted` is before it.
+priv struct Seen { priv at: u64, priv sights: Vec<Sight>, priv unsure: bool, priv restarted: bool }
+
+/// An opening or a closing: the subject, since when, and until when.
+@derive(std.Eq, std.Show)
+priv struct Fact { priv subject: str, priv since: u64, priv until: Option<u64>, priv silent: bool = false }
+
+priv fn thing(i: u64) -> str { "s${if i < 10 { "0" } else { "" }}$i" }
+
+priv fn rule_of(fails: u32, recovers: u32) -> acore.CheckConfig fails { acore.ConfigError } { acore.CheckConfig.new("rule", 10_000, 1, fails, recovers)?.as_alert() }
+
+/// A look at things of which the first is the worst.
+priv fn found(all: Vec<(str, acore.Told)>, missing: acore.Missing) -> acore.Look { .Found { seen: [(acore.Subject.read(name), told.clone()) for (name, told) in all], missing } }
+
+priv fn as_incidents(open: Vec<(acore.Subject, acore.Millis)>) -> Vec<acore.Incident> {
+    [acore.Incident { check: "rule", since, until: .None, reason: "bad", alert: true, subject: s.clone() } for (s, since) in open]
+}
+
+/// The whole history of one thing, by reading it again from the beginning (R6): it knows no states,
+/// only which values came since the last restart or end. Only right while nothing is over a limit.
+priv fn told_of(i: u64, all: Vec<Seen>, fails: u64, recovers: u64, missing_is_fine: bool) -> Vec<Fact> {
+    let (out, values, open): (Vec<Fact>, Vec<bool>, Option<u64>) = ([], [], .None)
+    let (quiet, counted): (u64, Option<u64>) = (0, .None)
+    for l in all {
+        if l.restarted { values = []; quiet = 0; counted = .None }
+        let some = l.sights.any { s => s == Sight.Good || s == Sight.Bad }
+        let passed = if some && counted is .Some(t) { l.at - t } else { 0 }
+        counted = if some { .Some(l.at) } else { .None }
+        let sight = l.sights[i]
+        if sight == Sight.Absent && missing_is_fine && !l.unsure { sight = .Good }
+        // Without a value for anything a rule on series says nothing at all.
+        if !missing_is_fine && !some { continue }
+        if sight == Sight.Good || sight == Sight.Bad {
+            quiet = 0
+            values.push(sight == Sight.Bad)
+            let n = values.len()
+            if open is .Some(since) {
+                if n >= recovers && !(values[n - recovers..n].any { v => v }) { out.push(Fact { subject: thing(i), since, until: .Some(l.at) }); open = .None; values = [] }
+            } else if n >= fails && !(values[n - fails..n].any { v => !v }) { out.push(Fact { subject: thing(i), since: l.at, until: .None }); open = .Some(l.at); values = [] }
+        } else if !l.unsure {
+            quiet += passed
+            if quiet >= acore.SILENT_END_MS {
+                if open is .Some(since) { out.push(Fact { subject: thing(i), since, until: .Some(l.at), silent: true }) }
+                open = .None
+                values = []
+                quiet = 0
+            }
+        }
+    }
+    out
+}
+
+/// Things that fail, recover, fall silent and come back, with restarts, against the readers above.
+/// Gives what is wrong, and how often something rare happened: an end by silence, a shared incident,
+/// a restart with several open.
+priv fn play_cases(seed: u64, bug: CasesBug, mut rare: (u64, u64, u64)) -> Option<str> fails { acore.ConfigError } {
+    let r = Rng.new(seed)
+    let many = [1u64, 2, 3, 8, 40][r.below(5)]
+    let (fails, recovers) = (1 + r.below(3), 1 + r.below(3))
+    let missing_is_fine = r.below(2) == 0
+    let cfg = rule_of(fails.to_u32(), recovers.to_u32())?
+    // With the planted lack of a limit, each half has its own state.
+    let halves: u64 = if bug == .HasNoLimit { 2 } else { 1 }
+    let books = [acore.Cases.new(cfg, .None, []) for _ in 0..halves]
+    let (bad, absent, empty): (Vec<bool>, Vec<bool>, Vec<bool>) = (Vec.filled<bool>(many, false), Vec.filled<bool>(many, false), Vec.filled<bool>(many, false))
+    let (history, told): (Vec<Seen>, Vec<Fact>) = ([], [])
+    let (now, last): (u64, Option<acore.Millis>) = (1_000_000, .None)
+    let often = [50u64, 10, 4][r.below(3)]
+    // What fails without a break, for the limit.
+    let runs = Vec.filled<u64>(many, 0u64)
+    let unsure_left: u64 = 0
+    for turn in 0u64..160 {
+        now += LOOK_MS
+        let restarted = turn > 0 && r.below(25) == 0
+        if restarted {
+            for h in 0..halves {
+                let open = as_incidents(books[h].open())
+                if open.len() > 1 { rare.2 += 1 }
+                books[h] = acore.Cases.new(cfg, last, if bug == .ForgetsOpen { [] } else { open })
+            }
+            for i in 0..many { runs[i] = 0 }
+            unsure_left = r.below(4)
+        }
+        for i in 0..many {
+            if r.below(often) == 0 { bad[i] = !bad[i] }
+            if r.below(often * 3) == 0 { absent[i] = !absent[i] }
+            if r.below(often * 6) == 0 { empty[i] = !empty[i] }
+        }
+        // A storm, now and then.
+        if r.below(40) == 0 { for i in 0..many { bad[i] = true } }
+        // In the end all is well, and nothing may stay open.
+        if turn >= 150 { for i in 0..many { bad[i] = false; absent[i] = false; empty[i] = false }; unsure_left = 0 }
+        let unsure = missing_is_fine && unsure_left > 0
+        if unsure_left > 0 { unsure_left -= 1 }
+        let sights: Vec<Sight> = [if absent[i] { .Absent } else if empty[i] { .Empty } else if bad[i] { .Bad } else { .Good } for i in 0..many]
+        let some = sights.any { s => s == Sight.Good || s == Sight.Bad }
+        for h in 0..halves {
+            let (worse, better): (Vec<(str, acore.Told)>, Vec<(str, acore.Told)>) = ([], [])
+            for i in 0..many { if i % halves == h { match sights[i] { .Bad => worse.push((thing(i), .Failed("bad"))), .Good => better.push((thing(i), .Fine)), .Empty => better.push((thing(i), .NoValue)), .Absent => () } } }
+            // In any order, and sometimes the same thing twice, with the worse first.
+            let turned = if worse.is_empty() { 0 } else { r.below(worse.len()) }
+            let seen: Vec<(str, acore.Told)> = [worse[(k + turned) % worse.len()].clone() for k in 0..worse.len()]
+            for x in better { seen.push(x.clone()) }
+            if !seen.is_empty() && seen[0].1 != acore.Told.NoValue && r.below(4) == 0 { seen.push((seen[0].0.clone(), .Fine)) }
+            let missing: acore.Missing = if !missing_is_fine { if bug == .NeverEndsSilence { .Unsure } else { .Silent } } else if unsure { .Unsure } else if bug == .TakesMissingForSilence { .Silent } else { .Fine }
+            let look: acore.Look = if !missing_is_fine && !some { .Unknown } else { found(seen, missing) }
+            let known = look != acore.Look.Unknown
+            let (at, changes) = books[h].look(acore.Millis { ms: now }, now, look)
+            if known { last = .Some(at) }
+            for c in changes {
+                if c.reason == acore.SILENT_END { rare.0 += 1 }
+                if c.subject.is_rest() { rare.1 += 1 }
+                told.push(Fact { subject: c.subject.text().to_owned(), since: c.since.ms, until: if c.until is .Some(t) { .Some(t.ms) } else { .None }, silent: c.reason == acore.SILENT_END })
+            }
+        }
+        history.push(Seen { at: now, sights: sights.clone(), unsure, restarted })
+        // I1 I2 W17: by the notices alone, never two of one thing, and never more than the limit.
+        let open: Vec<(str, u64)> = []
+        for f in told {
+            let at = open.len()
+            for k in 0..open.len() { if open[k].0 == f.subject { at = k } }
+            if f.until.is_none() { if at < open.len() { return .Some("I1: ${f.subject} began twice (seed $seed)") }; open.push((f.subject.clone(), f.since)) } else {
+                if at == open.len() || open[at].1 != f.since { return .Some("I2: ${f.subject} ended without a beginning (seed $seed)") }
+                let _ = try open.remove(at)
+            }
+        }
+        let own = [o.0.clone() for o in open if o.0 != "*"]
+        if own.len() > acore.MAX_OWN_INCIDENTS { return .Some("W17: ${own.len()} of their own (seed $seed)") }
+        // What failed often enough has an incident, or shares one because there is no room.
+        for i in 0..many { runs[i] = if sights[i] == Sight.Bad { runs[i] + 1 } else { 0 } }
+        for i in 0..many {
+            if sights[i] != Sight.Bad || runs[i] < fails || own.contains(thing(i)) { continue }
+            if own.len() < acore.MAX_OWN_INCIDENTS || !(open.any { o => o.0 == "*" }) { return .Some("I3 W17: nobody was told of ${thing(i)} (seed $seed)") }
+        }
+        if turn == 159 && !open.is_empty() { return .Some("I4: ${open.len()} stay open (seed $seed)") }
+    }
+    if many > acore.MAX_OWN_INCIDENTS { return .None }
+    for i in 0..many {
+        let (want, got) = (told_of(i, history, fails, recovers, missing_is_fine), [Fact { subject: f.subject.clone(), ..f } for f in told if f.subject == thing(i)])
+        if want != got { return .Some("I3 I4 W16: ${thing(i)}: ${std.text.show(got)}, not ${std.text.show(want)} (seed $seed)") }
+    }
+    .None
+}
+
+test "I1-I5 E5 W15 W16 W17 R5 R6: every thing of a rule is told as if it was alone, in random histories with restarts" {
+    let rare: (u64, u64, u64) = (0, 0, 0)
+    for seed in 0u64..1_500 { if play_cases(seed, .None, mut rare)? is .Some(why) { std.test.fail_msg(why) } }
+    std.test.assert_msg(rare.0 > 100 && rare.1 > 100 && rare.2 > 100, "ends by silence, shared incidents and restarts with several open: ${std.text.show(rare)}")
+}
+
+test "non-vacuity W15 W16 W17 R7: each planted mistake is caught" {
+    for bug in CASES_BUGS {
+        let (caught, rare): (u64, (u64, u64, u64)) = (0, (0, 0, 0))
+        for seed in 0u64..200 { if play_cases(seed, bug, mut rare)?.is_some() { caught += 1 } }
+        std.test.assert_msg(caught > 10, "$bug was caught $caught times")
+    }
+}
+
+/// The subjects that begin and end with one look.
+priv fn turns(all: Vec<acore.CaseChange>) -> (Vec<str>, Vec<str>) { ([c.subject.text().to_owned() for c in all if c.until.is_none()], [c.subject.text().to_owned() for c in all if c.until.is_some()]) }
+
+test "W15: a second failure is told while the first is still open" {
+    let c = acore.Cases.new(rule_of(1, 1)?, .None, [])
+    let bad: acore.Told = .Failed("bad")
+    let said: Vec<(Vec<str>, Vec<str>)> = []
+    for (n, look) in [(1u64, found([("shop", bad.clone()), ("pay", .Fine)], .Silent)), (2, found([("shop", bad.clone()), ("pay", bad.clone())], .Silent)), (3, found([("pay", bad.clone()), ("shop", .Fine)], .Silent)), (4, found([("pay", .Fine), ("shop", .Fine)], .Silent))] {
+        said.push(turns(c.look(at(n * 10_000), n * 10_000, look).1))
+    }
+    assert said == [(["shop"], []), (["pay"], []), ([], ["shop"]), ([], ["pay"])] && c.is_idle() && c.followed() == 0
+}
+
+test "W17: forty that fail in one look are 21 incidents, and those that wait get a place when one ends" {
+    let c = acore.Cases.new(rule_of(1, 1)?, .None, [])
+    let of = [(thing(i), acore.Told.Failed("bad")) for i in 0u64..40]
+    let (_, first) = c.look(at(10_000), 10_000, found(of, .Silent))
+    assert first.len() == 21 && first[0].subject.text() == thing(0) && first[19].subject.text() == thing(19) && first[20].subject.is_rest() && first[20].reason == "20 more are failing"
+    assert c.look(at(20_000), 20_000, found(of, .Silent)).1.is_empty()
+    // Two are well: the worst two that waited take their places.
+    of[3].1 = .Fine
+    of[7].1 = .Fine
+    let sorted = [of[i].clone() for i in 0..40 if i != 3 && i != 7]
+    sorted.push(of[3].clone())
+    sorted.push(of[7].clone())
+    assert turns(c.look(at(30_000), 30_000, found(sorted, .Silent)).1) == ([thing(20), thing(21)], [thing(3), thing(7)])
+    // All are well: 20 and the shared one end, so 23 + 23 are told for 40 that failed.
+    let (_, last) = c.look(at(40_000), 40_000, found([(name.clone(), .Fine) for (name, _) in of], .Silent))
+    assert last.len() == 21 && last.all { x => x.until == .Some(at(40_000)) } && c.is_idle()
+    // More than are followed.
+    let crowd = [("t$i", acore.Told.Failed("bad")) for i in 0u64..300]
+    let (_, all) = c.look(at(50_000), 50_000, found(crowd, .Silent))
+    assert all.len() == 21 && all[20].reason == "at least 280 more are failing" && c.followed() == acore.MAX_CASES
+}
+
+test "W3 W16: silence of the whole rule ends nothing, and that of one thing ends after an hour of data" {
+    let hour = acore.SILENT_END_MS
+    let c = acore.Cases.new(rule_of(1, 1)?, .None, [])
+    let bad: acore.Told = .Failed("bad")
+    let _ = c.look(at(0), 0, found([("a", bad.clone()), ("b", .Fine)], .Silent))
+    for k in 1u64..10 { assert c.look(at(k * hour), k * hour, .Unknown).1.is_empty() }
+    // Everything was silent for hours, so the first that comes back does not end the other.
+    assert c.look(at(10 * hour), 10 * hour, found([("b", .Fine)], .Silent)).1.is_empty()
+    assert c.look(at(11 * hour - 1), 11 * hour - 1, found([("b", .Fine)], .Silent)).1.is_empty()
+    let (_, over) = c.look(at(11 * hour), 11 * hour, found([("b", .Fine)], .Silent))
+    assert over == [acore.CaseChange { subject: acore.Subject.read("a"), since: at(0), until: .Some(at(11 * hour)), reason: acore.SILENT_END }]
+    // Without data at all it is the rule that fails, and that ends when anything comes.
+    assert turns(c.look(at(12 * hour), 12 * hour, .Quiet("no data for 5m 0s")).1) == ([""], [])
+    assert turns(c.look(at(13 * hour), 13 * hour, found([("b", bad.clone())], .Silent)).1) == (["b"], [""])
+}
+
+test "E2 E5 I5: a clock that jumps ends no silence, and two incidents of one thing never begin together" {
+    let c = acore.Cases.new(rule_of(1, 1)?, .Some(at(50_000)), as_incidents([(acore.Subject.whole(), at(9_000)), (acore.Subject.read("a"), at(9_000))]))
+    // The incident of the whole rule, from a version that knew no others, ends with the first data.
+    let (when, first) = c.look(at(20_000), 1_000, found([("b", .Fine)], .Silent))
+    assert when == at(50_001) && turns(first) == ([], [""])
+    // A day by the wall clock, a second by the other.
+    assert c.look(at(86_400_000), 2_000, found([("b", .Fine)], .Silent)).1.is_empty()
+    let since: Vec<u64> = []
+    for k in 0u64..20 {
+        let told: acore.Told = if k % 2 == 0 { .Failed("bad") } else { .Fine }
+        for x in c.look(at(1_000), 3_000 + k, found([("b", told), ("a", .Fine)], .Silent)).1 { if x.until.is_none() { assert !since.contains(x.since.ms); since.push(x.since.ms) } }
+    }
+    assert since.len() == 10
+}
+
+test "W15 R4: a subject is one thing, the rule or the others, and never mistaken for another" {
+    assert acore.Subject.one("") is .None && acore.Subject.one("*") is .None && acore.Subject.one("pay") == .Some(acore.Subject.read("pay"))
+    let long = std.text.repeat("ü", 300)
+    let .Some(a) = acore.Subject.one("${long}a") else { std.test.fail_msg("refused"); return }
+    let .Some(b) = acore.Subject.one("${long}b") else { std.test.fail_msg("refused"); return }
+    let n: u64 = 0
+    for _ in a.text().chars() { n += 1 }
+    assert a != b && a.text().starts_with(std.text.repeat("ü", 200)) && n < 225 && acore.Subject.one("${a.text()}") != .Some(b.clone())
+    assert acore.Subject.one(std.text.repeat("ü", 200)) == .Some(acore.Subject.read(std.text.repeat("ü", 200)))
+}

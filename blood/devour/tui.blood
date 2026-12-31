@@ -1339,12 +1339,12 @@ priv fn load_uptime(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock
     let reader = match move astore.UptimeReader.open(data_dir)? { .Some(r) => move r, .None => return }
     defer reader.close()
     let incidents = reader.incidents(1_000)?
-    let (checks, alerts) = apart(check_rows(mut reader, incidents, wall_now())?)
+    let (checks, alerts) = apart(check_rows(mut reader, wall_now())?)
     if !alerts.is_empty() {
         t.uptime.push(("STATE    ALERT", .Soft))
         for r in alerts {
-            let reason = if !r.last.up && r.last.reason != "" { "  ${plain(r.last.reason)}" } else { "" }
-            t.uptime.push(("${padded(r.state, 7)}  ${plain(r.last.check)}$reason${pause_text(r.paused)}", if is_trouble(r.state) { .Bad } else { .Usual }))
+            t.uptime.push(("${padded(r.state, 7)}  ${plain(r.last.check)}${why_shown(r)}${pause_text(r.paused)}", if is_trouble(r.state) { .Bad } else { .Usual }))
+            for line in subject_lines(r) { t.uptime.push(("           $line", .Bad)) }
         }
         if !checks.is_empty() { t.uptime.push(("", .Usual)) }
     }

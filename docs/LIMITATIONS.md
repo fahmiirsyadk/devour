@@ -40,6 +40,10 @@ from what its tests can show. Work that is not done yet is not a limitation; it 
 - **Quiet hours and pauses follow the wall clock.** A forward clock jump ends them early.
 - **A stalled write waits.** If writing `uptime.db` hangs, notices wait until the write completes or fails, and the stall is
   reported (L2, U7).
+- **An alert follows 200 things, and names 20** (W17). The rest share one incident, `the others`, whose text says how many
+  they are. Among more than 200 that fail at once, the text says "at least".
+- **A query alert with `above` or `below` on rows without `stats` keeps at most 16 MiB of them** (W14). With more it stays as it
+  was, and `serve` says once that it cannot be judged. `at_least` counts without keeping, and has no such limit.
 - **`dns` checks** look only at addresses and rely on the system resolver timeout.
 
 - **The dashboard shows the query of its address to the server that sends its files** (X5). With `devour web --dashboard` that is Devour itself.

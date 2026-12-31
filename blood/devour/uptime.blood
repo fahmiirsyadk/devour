@@ -79,8 +79,13 @@ histogram is its average, or its percentile (such as 95). divided_by names anoth
 then the number is their share. Without data an alert stays as it is, or fires with
 alert_without_data. On requests: p50_ms, p95_ms, p99_ms, failed_percent or per_second, above
 or below a number, for the service or for any of them, if there were at_least (10) in that
-time. On errors: new ones, and those that came back (see `devour errors --help`). It looks every_seconds (10), fires after fail_after (1) and is
-resolved after recover_after (1) looks in a row.
+time. On errors: new ones, and those that came back (see `devour errors --help`). On a query
+(LogsQL): above or below a number in its rows, or at_least so many rows. It looks every_seconds
+(10), fires after fail_after (1) and is resolved after recover_after (1) looks in a row.
+
+Each service, series or group of a query (`stats by (service) ...`) that an alert finds has its own
+incident and its own notices. At most 20 of one alert are open on their own, and the others share
+one. One without data is closed after an hour, while the alert still has data for others.
 
 scrape fetches pages of metrics in the text format of Prometheus and stores them, with `up`
 (1 or 0) for each target. `bearer` is a key to send. A target on this computer or in a private
@@ -131,7 +136,8 @@ priv fn padded(s: str, width: u64) -> str {
 priv struct CheckRow {
     priv last: acore.LastSeen,
     priv state: str,
-    priv open: Option<acore.Incident>,
+    /// The oldest first. A check has one at most, an alert one for each subject (W15).
+    priv open: Vec<acore.Incident>,
     /// Its notices are held back until then (N8).
     priv paused: Option<acore.Millis>,
     /// The last 24 hours, and the last 30 days.
@@ -139,20 +145,33 @@ priv struct CheckRow {
     priv month: Sum,
 }
 
-/// `incidents` must have every one that is open.
-priv fn check_rows(mut reader: astore.UptimeReader, incidents: Vec<acore.Incident>, now: acore.Millis) -> Vec<CheckRow> needs { std.sys.Fs } fails { astore.StoreError } {
+priv fn check_rows(mut reader: astore.UptimeReader, now: acore.Millis) -> Vec<CheckRow> needs { std.sys.Fs } fails { astore.StoreError } {
     let hour = now.ms / 3_600_000
     let out: Vec<CheckRow> = []
     let pauses = reader.pauses()?
+    let incidents = reader.open_incidents()?
     for last in reader.seen()? {
-        let open: Option<acore.Incident> = .None
-        for x in incidents { if x.check == last.check && x.alert == last.alert && x.until.is_none() { open = .Some(x.clone()) } }
+        let open: Vec<acore.Incident> = []
+        for k in 0..incidents.len() { let x = incidents[incidents.len() - 1 - k]; if x.check == last.check && x.alert == last.alert { open.push(x.clone()) } }
         let day = sum_of(reader.hours(last.check, hour.saturating_sub(23), hour)?)
         let month = sum_of(reader.hours(last.check, hour.saturating_sub(719), hour)?)
-        out.push(CheckRow { last: last.clone(), state: standing(last, open.is_some(), now), open, paused: paused_until(pauses, last.check, now), day, month })
+        out.push(CheckRow { last: last.clone(), state: standing(last, !open.is_empty(), now), open, paused: paused_until(pauses, last.check, now), day, month })
     }
     out
 }
+
+/// Why, as the last look says it, or else as it began: something can still be open that says nothing now.
+priv fn CheckRow.reason(r: CheckRow) -> str { if r.last.reason == "" && !r.open.is_empty() { r.open[0].reason.clone() } else { r.last.reason.clone() } }
+
+/// A line for each open incident of an alert that is about one thing of several (W15).
+priv fn subject_lines(r: CheckRow) -> Vec<str> {
+    ["${plain(x.subject.shown())} since ${awatch.time_text(x.since)}: ${plain(x.reason)}" for x in r.open if !x.subject.is_whole()]
+}
+
+/// What goes behind the name of an alert.
+priv fn why_shown(r: CheckRow) -> str { if r.reason() == "" || !subject_lines(r).is_empty() { "" } else { "  ${plain(r.reason())}" } }
+
+priv fn since_or_null(open: Vec<acore.Incident>) -> str { if open.is_empty() { "null" } else { "${open[0].since.ms}" } }
 
 /// The alerts are apart: the first are the checks.
 priv fn apart(rows: Vec<CheckRow>) -> (Vec<CheckRow>, Vec<CheckRow>) { ([r.clone() for r in rows if !r.last.alert], [r.clone() for r in rows if r.last.alert]) }
@@ -258,9 +277,8 @@ priv fn show_uptime(data_dir: str, limit: u64, json: bool) -> u8 needs { std.sys
     }
     defer reader.close()
     let now = wall_now()
-    // Enough to find every incident that is open: there is one at most for a check.
-    let incidents = reader.incidents(1_000)?
-    let (rows, alerts) = apart(check_rows(mut reader, incidents, now)?)
+    let incidents = reader.incidents(limit)?
+    let (rows, alerts) = apart(check_rows(mut reader, now)?)
     let waiting = reader.waiting()?
     let out = std.bytes.Bytes.new()
     let any_down = false
@@ -281,13 +299,12 @@ priv fn show_uptime(data_dir: str, limit: u64, json: bool) -> u8 needs { std.sys
         out.push_str("${padded("ALERT", widest)}  STATE    LAST LOOK\n")
         for r in alerts {
             if is_trouble(r.state) { any_down = true }
-            let reason = if !r.last.up && r.last.reason != "" { "  ${plain(r.last.reason)}" } else { "" }
-            out.push_str("${padded(plain(r.last.check), widest)}  ${padded(r.state, 7)}  ${awatch.time_text(r.last.at)}$reason${pause_text(r.paused)}\n")
+            out.push_str("${padded(plain(r.last.check), widest)}  ${padded(r.state, 7)}  ${awatch.time_text(r.last.at)}${why_shown(r)}${pause_text(r.paused)}\n")
+            for line in subject_lines(r) { out.push_str("  $line\n") }
         }
     }
-    if limit > 0 && !incidents.is_empty() { out.push_str("\nINCIDENTS\n") }
-    for n in 0..std.num.min(limit, incidents.len()) {
-        let x = incidents[n].clone()
+    if !incidents.is_empty() { out.push_str("\nINCIDENTS\n") }
+    for x in incidents {
         let length = if x.until is .Some(t) { "for ${awatch.long(t.ms.saturating_sub(x.since.ms))}" } else { "still open" }
         out.push_str("${awatch.time_text(x.since)}  ${plain(x.check)}: ${plain(x.reason)}, $length\n")
     }
@@ -314,10 +331,9 @@ priv fn status_document(data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, st
         }
     }
     defer reader.close()
-    let incidents = reader.incidents(1_000)?
-    let (rows, _) = apart(check_rows(mut reader, incidents, now)?)
+    let (rows, _) = apart(check_rows(mut reader, now)?)
     let active: u64 = 0
-    for inc in incidents { if !inc.alert && inc.until.is_none() { active += 1 } }
+    for inc in reader.open_incidents()? { if !inc.alert { active += 1 } }
     let any_down = active > 0
     for r in rows { if is_trouble(r.state) { any_down = true } }
     let overall = if rows.is_empty() { "empty" } else if any_down { "degraded" } else { "operational" }
@@ -337,7 +353,9 @@ priv fn status_document(data_dir: str) -> std.bytes.Bytes needs { std.sys.Fs, st
     out
 }
 
-priv fn uptime_document(data_dir: str, checks: bool, incidents_of: Option<u64>) -> (std.bytes.Bytes, bool) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+///
+/// With `most`, what fires is left out and counted once the answer is longer (M5).
+priv fn uptime_document(data_dir: str, checks: bool, incidents_of: Option<u64>, most: u64 = std.u64.MAX) -> (std.bytes.Bytes, bool) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let out = std.bytes.Bytes.new()
     let reader = match move astore.UptimeReader.open(data_dir)? {
         .Some(r) => move r
@@ -349,12 +367,10 @@ priv fn uptime_document(data_dir: str, checks: bool, incidents_of: Option<u64>) 
     defer reader.close()
     let now = wall_now()
     let any_down = false
-    // Enough to find every incident that is open: there is one at most for a check.
-    let incidents = reader.incidents(1_000)?
     out.push_byte('{')
     if checks {
         out.push_str("\"checks\":[")
-        let (rows, alerts) = apart(check_rows(mut reader, incidents, now)?)
+        let (rows, alerts) = apart(check_rows(mut reader, now)?)
         for r in alerts { if is_trouble(r.state) { any_down = true } }
         for n in 0..rows.len() {
             let r = rows[n].clone()
@@ -365,28 +381,43 @@ priv fn uptime_document(data_dir: str, checks: bool, incidents_of: Option<u64>) 
             put_field(mut out, "check", l.check)
             put_field(mut out, "state", r.state)
             put_field(mut out, "reason", l.reason)
-            out.push_str("\"last_check_ms\":${l.at.ms},\"answer_ms\":${if l.up { "${l.took_ms}" } else { "null" }},\"down_since_ms\":${if r.open is .Some(x) { "${x.since.ms}" } else { "null" }},")
+            out.push_str("\"last_check_ms\":${l.at.ms},\"answer_ms\":${if l.up { "${l.took_ms}" } else { "null" }},\"down_since_ms\":${since_or_null(r.open)},")
             out.push_str("\"last_24_hours\":{\"up\":${r.day.up},\"failed\":${r.day.failed}},\"last_30_days\":{\"up\":${r.month.up},\"failed\":${r.month.failed}},\"paused_until_ms\":${ms_or_null(r.paused)}}")
         }
         out.push_str("],\"alerts\":[")
+        let left: u64 = 0
         for n in 0..alerts.len() {
             let r = alerts[n].clone()
             if n > 0 { out.push_byte(',') }
             out.push_byte('{')
             put_field(mut out, "alert", r.last.check)
             put_field(mut out, "state", r.state)
-            put_field(mut out, "reason", r.last.reason)
-            out.push_str("\"last_look_ms\":${r.last.at.ms},\"firing_since_ms\":${if r.open is .Some(x) { "${x.since.ms}" } else { "null" }},\"paused_until_ms\":${ms_or_null(r.paused)}}")
+            put_field(mut out, "reason", r.reason())
+            out.push_str("\"last_look_ms\":${r.last.at.ms},\"firing_since_ms\":${since_or_null(r.open)},\"paused_until_ms\":${ms_or_null(r.paused)},\"firing\":[")
+            let first = true
+            for x in r.open {
+                if out.len() >= most { left += 1; continue }
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_byte('{')
+                put_field(mut out, "subject", x.subject.text())
+                put_field(mut out, "reason", x.reason)
+                out.push_str("\"since_ms\":${x.since.ms}}")
+            }
+            out.push_str("]}")
         }
         out.push_str("],")
+        if left > 0 { out.push_str("\"left_out_for_size\":$left,") }
     }
     if incidents_of is .Some(limit) {
         out.push_str("\"incidents\":[")
-        for n in 0..std.num.min(limit, incidents.len()) {
+        let incidents = reader.incidents(limit)?
+        for n in 0..incidents.len() {
             let x = incidents[n].clone()
             if n > 0 { out.push_byte(',') }
             out.push_byte('{')
             put_field(mut out, if x.alert { "alert" } else { "check" }, x.check)
+            if x.alert { put_field(mut out, "subject", x.subject.text()) }
             put_field(mut out, "reason", x.reason)
             out.push_str("\"since_ms\":${x.since.ms},\"until_ms\":${if x.until is .Some(t) { "${t.ms}" } else { "null" }}}")
         }

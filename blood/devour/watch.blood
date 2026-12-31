@@ -11,6 +11,8 @@ priv const TOGETHER: u64 = 64
 
 priv enum Event {
     Saw(acore.Observation),
+    /// One look of an alert (W15).
+    Judged(acore.Judgement),
     /// The sender is done with this notice.
     Settled { notice: acore.Notice, gave_up: bool },
     /// These hold now (N8).
@@ -31,6 +33,9 @@ pub struct Watch {
     priv beats: std.sync.Mutex<Vec<Beat>>,
     /// Once: when each target was last judged before this start.
     priv remembered: std.sync.Channel<Vec<Option<acore.Millis>>>,
+    /// Once: when each alert last looked before this start, and its incidents that are open (E5).
+    /// Closed without it when the storage cannot be read.
+    priv restored: std.sync.Channel<Vec<(Option<acore.Millis>, Vec<acore.Incident>)>>,
     priv events: std.sync.Channel<Event>,
     /// At most one notice for each destination, so that they go in order. There are as many
     /// senders as destinations, so none of them waits for another (N5).
@@ -62,6 +67,7 @@ priv fn Watch.of(move ids: Vec<(str, u64)>) -> Watch {
     let names = [id.clone() for (id, _) in ids]
     Watch {
         ids, heard: std.sync.Mutex.new<Vec<str>>(names), beats: std.sync.Mutex.new<Vec<Beat>>([]), remembered: std.sync.Channel.new<Vec<Option<acore.Millis>>>(1),
+        restored: std.sync.Channel.new<Vec<(Option<acore.Millis>, Vec<acore.Incident>)>>(1),
         events: std.sync.Channel.new<Event>(2 * (acore.MAX_CHECKS + acore.MAX_ALERTS)), outbox: std.sync.Channel.new<acore.Notice>(awatch.MAX_DESTINATIONS + 1),
         quit: std.sync.WaitFlag.new(), done: std.sync.WaitFlag.new(), storing_since: std.sync.Mutex.new<Option<u64>>(.None),
     }
@@ -69,10 +75,11 @@ priv fn Watch.of(move ids: Vec<(str, u64)>) -> Watch {
 
 /// Only when no other task uses it any more.
 pub fn Watch.release(move w: Watch) {
-    let Watch { events, outbox, quit, done, storing_since, beats, heard, remembered, .. } = move w
+    let Watch { events, outbox, quit, done, storing_since, beats, heard, remembered, restored, .. } = move w
     let _ = std.sync.Mutex.into_inner(move heard)
     let _ = std.sync.Mutex.into_inner(move beats)
     std.sync.Channel.release(move remembered)
+    std.sync.Channel.release(move restored)
     std.sync.Channel.release(move events)
     std.sync.Channel.release(move outbox)
     std.sync.WaitFlag.close(move quit)
@@ -147,7 +154,8 @@ priv fn Watch.judge_beats(w: Watch, o: Watch, config: awatch.Config) needs { std
 /// is open would be reported again (E5).
 pub fn Watch.run_for(w: Watch, o: Watch, config: awatch.Config, data_dir: str, opened: std.sync.Channel<Option<str>>) needs { http.Client, tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
-        let recording = fork { w.record(o, config, data_dir, opened) }
+        // On every way out of `record`, the alerts must not go on waiting for what was open.
+        let recording = fork { w.record(o, config, data_dir, opened); w.restored.close() }
         let sending = fork { w.send_all(config, 0) }
         let following = fork { w.follow_pauses(config, data_dir) }
         let judging = fork { w.judge_all(config, data_dir) }
@@ -288,6 +296,13 @@ priv fn Watch.record(w: Watch, o: Watch, config: awatch.Config, data_dir: str, o
         last.push(at)
     }
     let _ = w.remembered.try_send(last)
+    let before: Vec<(Option<acore.Millis>, Vec<acore.Incident>)> = []
+    for i in config.targets.len()..config.checks.len() {
+        let one: (Option<acore.Millis>, Vec<acore.Incident>) = (.None, [])
+        for r in remembered { if r.check == config.checks[i].name() && r.alert { one = (.Some(r.last_at), r.open.clone()) } }
+        before.push(one)
+    }
+    let _ = w.restored.try_send(before)
     let _ = opened.try_send(.None)
     let book = acore.UptimeBook.new([c.clone() for c in config.checks], remembered, notices)
     book.tell_to([d.name.clone() for d in config.destinations])
@@ -318,7 +333,8 @@ priv fn Watch.record(w: Watch, o: Watch, config: awatch.Config, data_dir: str, o
         }
         for e in move more {
             match move e {
-                .Saw(o) => if book.observe(o) is .Some(n) { std.sys.Stdio.eprintln("uptime: ${plain(awatch.sentence(n, n.check))}") }
+                .Saw(o) => if book.observe(o) is .Some(n) { std.sys.Stdio.eprintln("uptime: ${plain(awatch.sentence(n))}") }
+                .Judged(j) => for n in book.judged(j) { std.sys.Stdio.eprintln("uptime: ${plain(awatch.sentence(n))}") }
                 .Settled { notice, gave_up } => {
                     if gave_up { std.sys.Stdio.eprintln("uptime: a notice about ${plain(notice.check)} was given up after a day") }
                     book.settle(notice)

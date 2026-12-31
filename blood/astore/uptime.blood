@@ -4,7 +4,9 @@
 namespace astore
 
 pub const UPTIME_FILE: str = "uptime.db"
-priv const UPTIME_VERSION: i64 = 4
+priv const UPTIME_VERSION: i64 = 5
+/// Has one incident at most for each alert.
+priv const ONE_SUBJECT_VERSION: i64 = 4
 /// Does not know which notices are held back.
 priv const NOT_HELD_VERSION: i64 = 3
 /// Knows neither destinations nor pauses.
@@ -14,6 +16,8 @@ priv const ONLY_CHECKS_VERSION: i64 = 1
 
 /// Counts and closed incidents are kept for this long (U4).
 pub const UPTIME_DAYS: u64 = 400
+/// Closed incidents that are kept, the newest.
+pub const MAX_CLOSED: u64 = 100_000
 
 priv const MS_PER_HOUR: u64 = 3_600_000
 
@@ -77,6 +81,24 @@ ALTER TABLE notice ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
 PRAGMA user_version = 4;
 "
 
+/// From version 4 on (W15). SQLite cannot change a key, so the table is made again.
+priv const ADD_SUBJECTS: str = "
+CREATE TABLE incident_of (
+    name TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    since_ms INTEGER NOT NULL,
+    until_ms INTEGER,
+    reason TEXT NOT NULL,
+    alert INTEGER NOT NULL,
+    PRIMARY KEY (name, subject, since_ms)
+) STRICT;
+INSERT INTO incident_of (name, subject, since_ms, until_ms, reason, alert) SELECT name, '', since_ms, until_ms, reason, alert FROM incident;
+DROP TABLE incident;
+ALTER TABLE incident_of RENAME TO incident;
+ALTER TABLE notice ADD COLUMN subject TEXT NOT NULL DEFAULT '';
+PRAGMA user_version = 5;
+"
+
 /// The connection of the one task that writes. Opened again after every error.
 pub linear struct UptimeStore { priv path: str, priv db: Option<bsqlite.Database>, priv cleaned: u64 }
 
@@ -112,6 +134,7 @@ priv fn open_uptime(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { 
         if version_of(mut db, path)? == ONLY_CHECKS_VERSION { run_sql(mut db, path, ADD_ALERTS)? }
         if version_of(mut db, path)? == ONE_DESTINATION_VERSION { run_sql(mut db, path, ADD_PAUSES)? }
         if version_of(mut db, path)? == NOT_HELD_VERSION { run_sql(mut db, path, ADD_HELD)? }
+        if version_of(mut db, path)? == ONE_SUBJECT_VERSION { run_sql(mut db, path, ADD_SUBJECTS)? }
         run_sql(mut db, path, "COMMIT")?
     }
     db
@@ -166,21 +189,22 @@ priv fn save_all(mut db: bsqlite.Database, path: str, u: acore.Unsaved, clean_at
     }
     for i in u.incidents {
         // Closing keeps the reason that is there.
-        write(mut db, path, "INSERT INTO incident (name, since_ms, until_ms, reason, alert) VALUES (?1, ?2, ?3, ?4, ?5)
-ON CONFLICT (name, since_ms) DO UPDATE SET until_ms = excluded.until_ms",
-            [text(i.check), whole(i.since.ms), moment(i.until), text(i.reason), yes(i.alert)])?
+        write(mut db, path, "INSERT INTO incident (name, since_ms, until_ms, reason, alert, subject) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+ON CONFLICT (name, subject, since_ms) DO UPDATE SET until_ms = excluded.until_ms",
+            [text(i.check), whole(i.since.ms), moment(i.until), text(i.reason), yes(i.alert), text(i.subject.text())])?
     }
     if u.notices is .Some(notices) {
         run_sql(mut db, path, "DELETE FROM notice")?
         for n in notices {
-            write(mut db, path, "INSERT INTO notice (name, since_ms, until_ms, reason, alert, destination, held) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                [text(n.check), whole(n.since.ms), moment(n.until), text(n.reason), yes(n.alert), text(n.to), yes(n.held)])?
+            write(mut db, path, "INSERT INTO notice (name, since_ms, until_ms, reason, alert, destination, held, subject) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                [text(n.check), whole(n.since.ms), moment(n.until), text(n.reason), yes(n.alert), text(n.to), yes(n.held), text(n.subject.text())])?
         }
     }
     if clean_at is .Some(hour) {
         let oldest = hour.saturating_sub(UPTIME_DAYS * 24)
         write(mut db, path, "DELETE FROM hour WHERE hour < ?1", [whole(oldest)])?
         write(mut db, path, "DELETE FROM incident WHERE until_ms < ?1", [whole(oldest * MS_PER_HOUR)])?
+        write(mut db, path, "DELETE FROM incident WHERE until_ms <= (SELECT until_ms FROM incident WHERE until_ms IS NOT NULL ORDER BY until_ms DESC LIMIT 1 OFFSET ?1)", [whole(MAX_CLOSED)])?
         write(mut db, path, "DELETE FROM pause WHERE until_ms <= ?1", [whole(hour * MS_PER_HOUR)])?
     }
     run_sql(mut db, path, "COMMIT")?
@@ -204,18 +228,18 @@ pub fn UptimeStore.load(mut s: UptimeStore) -> (Vec<acore.Remembered>, Vec<acore
 priv fn load_all(mut db: bsqlite.Database, path: str) -> (Vec<acore.Remembered>, Vec<acore.Notice>) needs { std.sys.Fs } fails { StoreError } {
     let checks: Vec<acore.Remembered> = []
     for l in read_seen(mut db, path, "alert")? {
-        let open: Option<acore.Incident> = .None
-        let rows = ask(mut db, path, "SELECT name, since_ms, until_ms, reason, alert FROM incident WHERE name = ?1 AND until_ms IS NULL ORDER BY since_ms DESC LIMIT 1", [text(l.check)])?
-        if rows.len() == 1 { open = .Some(incident_at(rows, 0)) }
+        // A check has one incident at most.
+        let rows = ask(mut db, path, "SELECT name, since_ms, until_ms, reason, alert, subject FROM incident WHERE name = ?1 AND alert = ?2 AND until_ms IS NULL ORDER BY since_ms DESC, subject LIMIT ?3", [text(l.check), yes(l.alert), whole(if l.alert { 1_000 } else { 1 })])?
+        let open = [incident_at(rows, i) for i in 0..rows.len()]
         let hour = l.at.ms / MS_PER_HOUR
         let counts = hours_of(mut db, path, l.check, hour, hour)?
         checks.push(acore.Remembered { check: l.check.clone(), last_at: l.at, open, hour: if counts.is_empty() { .None } else { .Some(counts[0]) }, alert: l.alert })
     }
     let notices: Vec<acore.Notice> = []
-    let rows = ask(mut db, path, "SELECT name, since_ms, until_ms, reason, alert, destination, held FROM notice ORDER BY place", [])?
+    let rows = ask(mut db, path, "SELECT name, since_ms, until_ms, reason, alert, subject, destination, held FROM notice ORDER BY place", [])?
     for i in 0..rows.len() {
-        let acore.Incident { check, since, until, reason, alert } = incident_at(rows, i)
-        notices.push(acore.Notice { check, since, until, reason, alert, to: text_at(rows, i, 5), held: number_at(rows, i, 6) == 1 })
+        let acore.Incident { check, since, until, reason, alert, subject } = incident_at(rows, i)
+        notices.push(acore.Notice { check, since, until, reason, alert, subject, to: text_at(rows, i, 6), held: number_at(rows, i, 7) == 1 })
     }
     (checks, notices)
 }
@@ -250,6 +274,8 @@ pub linear struct UptimeReader {
     priv db: bsqlite.Database,
     /// What stands for the column `alert`: a file of version 1 has none until a server opens it.
     priv alert: str,
+    /// The same for the column `subject`, which came with version 5.
+    priv subject: str,
 }
 
 /// `None` when there is no file, so no check ever ran.
@@ -260,8 +286,9 @@ pub fn UptimeReader.open(dir: str) -> Option<UptimeReader> needs { std.sys.Fs, s
     errdefer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.Duration { ns: BUSY_TIMEOUT_NS })
     let _ = is_new_uptime(mut db, path)?
-    let alert = if version_of(mut db, path)? != ONLY_CHECKS_VERSION { "alert" } else { "0" }
-    .Some(UptimeReader { path, db: move db, alert })
+    let version = version_of(mut db, path)?
+    let alert = if version != ONLY_CHECKS_VERSION { "alert" } else { "0" }
+    .Some(UptimeReader { path, db: move db, alert, subject: if version > ONE_SUBJECT_VERSION { "subject" } else { "''" } })
 }
 
 pub fn UptimeReader.close(move r: UptimeReader) needs { std.sys.Fs } {
@@ -283,7 +310,14 @@ pub fn UptimeReader.hours(mut r: UptimeReader, check: str, from: u64, to: u64) -
 /// The newest incidents, newest first.
 pub fn UptimeReader.incidents(mut r: UptimeReader, limit: u64) -> Vec<acore.Incident> needs { std.sys.Fs } fails { StoreError } {
     if is_new_uptime(mut r.db, r.path)? { return [] }
-    let rows = ask(mut r.db, r.path, "SELECT name, since_ms, until_ms, reason, ${r.alert} FROM incident ORDER BY since_ms DESC, name LIMIT ?1", [whole(limit)])?
+    let rows = ask(mut r.db, r.path, "SELECT name, since_ms, until_ms, reason, ${r.alert}, ${r.subject} FROM incident ORDER BY since_ms DESC, name, 6 LIMIT ?1", [whole(limit)])?
+    [incident_at(rows, i) for i in 0..rows.len()]
+}
+
+/// Every incident that is open, newest first, however old it is.
+pub fn UptimeReader.open_incidents(mut r: UptimeReader) -> Vec<acore.Incident> needs { std.sys.Fs } fails { StoreError } {
+    if is_new_uptime(mut r.db, r.path)? { return [] }
+    let rows = ask(mut r.db, r.path, "SELECT name, since_ms, until_ms, reason, ${r.alert}, ${r.subject} FROM incident WHERE until_ms IS NULL ORDER BY since_ms DESC, name, 6", [])?
     [incident_at(rows, i) for i in 0..rows.len()]
 }
 
@@ -327,6 +361,7 @@ priv fn incident_at(rows: bsqlite.RowSet, i: u64) -> acore.Incident {
     acore.Incident {
         check: text_at(rows, i, 0), since: acore.Millis { ms: number_at(rows, i, 1) },
         until: if open { .None } else { .Some(acore.Millis { ms: number_at(rows, i, 2) }) }, reason: text_at(rows, i, 3), alert: number_at(rows, i, 4) == 1,
+        subject: acore.Subject.read(text_at(rows, i, 5)),
     }
 }
 

@@ -35,32 +35,32 @@ pub fn Destination.body(d: Destination, n: acore.Notice) -> str {
             std.json.push_str(mut out, match (n.alert, n.until.is_none()) { (false, true) => "down", (false, false) => "recovered", (true, true) => "alert", (true, false) => "resolved" })
             put_text(mut out, ",\"id\":", notice_id(n))
             put_text(mut out, ",\"check\":", n.check)
+            if !n.subject.is_whole() { put_text(mut out, ",\"subject\":", n.subject.text()) }
             put_text(mut out, ",\"since\":", time_text(n.since))
             if n.until is .Some(t) { put_text(mut out, ",\"until\":", time_text(t)) }
             put_text(mut out, ",\"reason\":", n.reason)
-            put_text(mut out, ",\"text\":", sentence(n, n.check))
+            put_text(mut out, ",\"text\":", sentence(n))
             out.push_str("}")
         }
         .Slack => {
             // Slack gives a meaning only to these three, once they are escaped.
-            let name = n.check.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            put_text(mut out, "{\"text\":", sentence(n, name))
+            put_text(mut out, "{\"text\":", sentence(n).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
             out.push_str("}")
         }
         .Discord => {
-            put_text(mut out, "{\"content\":", sentence(n, n.check))
+            put_text(mut out, "{\"content\":", sentence(n))
             out.push_str(",\"allowed_mentions\":{\"parse\":[]}}")
         }
         // A card shows a RichTextBlock as it is; a TextBlock would format it.
         .Teams => {
             out.push_str("{\"type\":\"message\",\"attachments\":[{\"contentType\":\"application/vnd.microsoft.card.adaptive\",\"content\":{\"type\":\"AdaptiveCard\",\"version\":\"1.4\",\"body\":[{\"type\":\"RichTextBlock\",\"inlines\":[{\"type\":\"TextRun\"")
-            put_text(mut out, ",\"text\":", sentence(n, n.check))
+            put_text(mut out, ",\"text\":", sentence(n))
             out.push_str("}]}]}}]}")
         }
         // Without parse_mode nothing is formatted, and a name after @ is broken up so that it calls nobody.
         .Telegram { chat } => {
             put_text(mut out, "{\"chat_id\":", chat)
-            put_text(mut out, ",\"text\":", sentence(n, n.check).replace("@", "@\u{2060}"))
+            put_text(mut out, ",\"text\":", sentence(n).replace("@", "@\u{2060}"))
             out.push_str(",\"link_preview_options\":{\"is_disabled\":true}}")
         }
         .PagerDuty { key } => {
@@ -68,7 +68,7 @@ pub fn Destination.body(d: Destination, n: acore.Notice) -> str {
             put_text(mut out, ",\"event_action\":", if n.until.is_none() { "trigger" } else { "resolve" })
             put_text(mut out, ",\"dedup_key\":", notice_key(n))
             if n.until.is_none() {
-                put_text(mut out, ",\"payload\":{\"summary\":", sentence(n, n.check))
+                put_text(mut out, ",\"payload\":{\"summary\":", sentence(n))
                 put_text(mut out, ",\"source\":", n.check)
                 put_text(mut out, ",\"timestamp\":", time_text(n.since))
                 put_text(mut out, ",\"severity\":", if n.alert { "error" } else { "critical" })
@@ -87,26 +87,25 @@ priv fn put_text(mut out: std.bytes.Bytes, before: str, value: str) {
 }
 
 /// The same for both notices of an incident, and when one is sent again (N1).
-pub fn notice_id(n: acore.Notice) -> str { "${n.check}@${n.since.ms}" }
+pub fn notice_id(n: acore.Notice) -> str { "${n.check}@${n.since.ms}${if n.subject.is_whole() { "" } else { "#${n.subject.text()}" }}" }
 
 /// The same with a limited length, for those that need one.
-priv fn notice_key(n: acore.Notice) -> str {
+pub fn notice_key(n: acore.Notice) -> str {
     let end = std.num.min(n.check.len(), 200)
     while !n.check.is_char_boundary(end) { end -= 1 }
-    "${n.check[0..end]}@${n.since.ms}"
+    "${n.check[0..end]}@${n.since.ms}${if n.subject.is_whole() { "" } else { "#${acore.short_hash(n.subject.text())}" }}"
 }
 
-/// One line for people.
-pub fn sentence(n: acore.Notice, name: str) -> str {
-    if n.alert {
-        return match n.until {
-            .None => "ALERT: $name (${n.reason}) since ${time_text(n.since)}",
-            .Some(t) => "RESOLVED: $name after ${long(t.ms.saturating_sub(n.since.ms))}, since ${time_text(n.since)}",
-        }
-    }
+/// One line for people. The reason names the subject while it lasts, and is empty when all is well.
+pub fn sentence(n: acore.Notice) -> str {
+    let name = "${n.check}${if n.until.is_none() || n.subject.is_whole() { "" } else { ", ${n.subject.shown()}" }}${if n.reason == "" { "" } else { " (${n.reason})" }}"
+    let since = time_text(n.since)
     match n.until {
-        .None => "DOWN: $name (${n.reason}) since ${time_text(n.since)}",
-        .Some(t) => "RECOVERED: $name after ${long(t.ms.saturating_sub(n.since.ms))}, down since ${time_text(n.since)}",
+        .None => "${if n.alert { "ALERT" } else { "DOWN" }}: $name since $since",
+        .Some(t) => {
+            let took = long(t.ms.saturating_sub(n.since.ms))
+            if n.alert { "RESOLVED: $name after $took, since $since" } else { "RECOVERED: $name after $took, down since $since" }
+        }
     }
 }
 

@@ -1,5 +1,5 @@
 /// Groups of errors and the alerts on requests and errors of the finished program, with a
-/// webhook and `kill -9` (SPEC K1-K6, W9, W10).
+/// webhook and `kill -9` (SPEC K1-K6, W9, W10, W15).
 namespace checks
 
 /// A request to `pay` that failed because of this, or went well.
@@ -66,20 +66,22 @@ priv fn life(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) nee
         must(all.len() == 2, "K2: ${all.len()} groups: ${cut(std.text.show(all))}")?
         for g in all { if text_at(g, "source") == "log" { must(text_at(g, "count") == "4" && text_at(g, "service") == "mail" && text_at(g, "message") == "queue 0 is full", "K1: ${std.text.show(g)}")? } }
         // The kind and the service, but not the message (W7, W10).
-        let first = hook_has(hook, 1, 3_000)?[0].clone()
-        must(text_at(parsed(first)?, "check") == "new errors" && first.contains("BankTimeout in pay") && !first.contains("s3cret"), "W10: $first")?
+        // Each service is told on its own (W15).
+        for (service, kind) in [("pay", "BankTimeout in pay"), ("mail", "a log in mail")] {
+            let told = [x.clone() for x in hook_has(hook, 2, 3_000)?[0..2] if text_at(parsed(x)?, "subject") == service]
+            must(told.len() == 1 && text_at(parsed(told[0])?, "event") == "alert" && text_at(parsed(told[0])?, "check") == "new errors" && told[0].contains(kind) && !told[0].contains("s3cret"), "W10 W15: $service: ${std.text.show(told)}")?
+        }
         // Nothing new for a while.
-        let got = hook_has(hook, 2, 14_000)?
-        must(text_at(parsed(got[1])?, "event") == "resolved", "W10: ${got[1]}")?
+        for x in hook_has(hook, 4, 14_000)?[2..4] { must(text_at(parsed(x)?, "event") == "resolved", "W10: $x")? }
         mark(program, folder, "--resolve", id, "resolved")?
         let _ = group_is(program, folder, "BankTimeout", sent, "resolved")?
         must(groups(program, folder, [])?.len() == 1, "K5: a resolved one is still shown")?
         s.send("/v1/traces", paid(20, 77_777, "no answer after 5 ms, s3cret"))?
         let _ = group_is(program, folder, "BankTimeout", sent + 1, "back")?
-        let got = hook_has(hook, 3, 4_000)?
-        must(got[2].contains("1 new error in 10s: BankTimeout in pay"), "W10: ${got[2]}")?
+        let got = hook_has(hook, 5, 4_000)?
+        must(got[4].contains("1 new error in 10s: BankTimeout in pay"), "W10: ${got[4]}")?
         mark(program, folder, "--ignore", id, "ignored")?
-        must(text_at(parsed(hook_has(hook, 4, 4_000)?[3])?, "event") == "resolved", "W10: an ignored one still tells")?
+        must(text_at(parsed(hook_has(hook, 6, 4_000)?[5])?, "event") == "resolved", "W10: an ignored one still tells")?
         let one = parsed(run(program, ["errors", id.clone(), "--json", "--data-dir", folder.clone()], .None)?.out)?
         must(text_at(one, "last_trace_id").ends_with("77777") && items_at(one, "hours").len() >= 1, "K4: ${std.text.show(one)}")?
         mark(program, folder, "--reopen", id, "open again")?
@@ -89,13 +91,13 @@ priv fn life(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) nee
         must(text.contains("LAST EVENT  ") && text.contains("\n      at bank.ask(bank.go:77777)\n"), "K8: $text")?
         // W9
         for i in 0u64..6 { s.send("/v1/traces", paid(900, 80_000 + i, ""))? }
-        let got = hook_has(hook, 5, 4_000)?
-        must(text_at(parsed(got[4])?, "check") == "slow" && got[4].contains(" ms above 500 ms (pay, last 10s)"), "W9: ${got[4]}")?
+        let got = hook_has(hook, 7, 4_000)?
+        must(text_at(parsed(got[6])?, "check") == "slow" && got[6].contains(" ms above 500 ms (pay, last 10s)"), "W9: ${got[6]}")?
         // Silence does not mean that it is fast again (W3); fast requests do.
         pause(12_000)
-        must(hook_count(hook) == 5, "W3: resolved by silence")?
+        must(hook_count(hook) == 7, "W3: resolved by silence")?
         for i in 0u64..6 { s.send("/v1/traces", paid(20, 90_000 + i, ""))? }
-        must(text_at(parsed(hook_has(hook, 6, 4_000)?[5])?, "event") == "resolved", "W9: not resolved")?
+        must(text_at(parsed(hook_has(hook, 8, 4_000)?[7])?, "event") == "resolved", "W9: not resolved")?
         let trace = "\"contexts\":{\"trace\":{\"trace_id\":\"0af7651916cd43dd8448eb211c80319c\",\"span_id\":\"b7ad6b7169203331\",\"op\":\"http.server\",\"status\":\"internal_error\"}}"
         s.send("/api/1/envelope/", "{}\n{\"type\":\"transaction\"}\n{\"type\":\"transaction\",\"transaction\":\"POST /till\",\"release\":\"till@2\",\"start_timestamp\":1,\"timestamp\":2,$trace}")?
         s.send("/api/1/envelope/", "{}\n{\"type\":\"event\"}\n{\"release\":\"till@2\",\"exception\":[{\"type\":\"TillError\",\"value\":\"empty\",\"stacktrace\":{\"frames\":[{\"function\":\"a\",\"filename\":\"a.js\",\"in_app\":false},{\"function\":\"b\",\"filename\":\"b.js\",\"in_app\":false},{\"function\":\"own\",\"filename\":\"own.js\"}]}}],$trace}")?

@@ -221,69 +221,89 @@ priv fn Follower.shared(f: Follower, logs: bool) -> aingest.Filter {
     out ?? aingest.Filter {}
 }
 
-/// Why alert `i` is broken; `Some(None)` when it is fine, and `None` when that is not
-/// known (W3). The second is whether a log could have come while nobody listened.
-pub fn Follower.judge(mut f: Follower, i: u64, now: acore.Millis, behind: bool) -> (Option<Option<str>>, bool) {
+/// What a sender calls something, as the subject of an incident (W15).
+priv fn subject_of(name: str) -> acore.Subject {
+    let shown = plain(name)
+    acore.Subject.one(if shown == "" { "no name" } else { shown }) ?? acore.Subject.one("($shown)") ?? acore.Subject.whole()
+}
+
+/// The attributes in order, because a sender may give them in another one each time.
+priv fn Series.subject(s: Series) -> acore.Subject {
+    let all = ["${plain(a.key)}=${plain(a.value.text)}" for a in s.newest.attributes]
+    all.sort()
+    let out = if s.newest.service == "" { "no name" } else { plain(s.newest.service) }
+    if s.newest.environment != "" { out.push(" in ${plain(s.newest.environment)}") }
+    for a in all { out.push(" $a") }
+    subject_of(out)
+}
+
+/// Whether the server has read for a whole window. Before that, nobody may have listened (W3).
+priv fn Follower.listened(f: Follower, a: awatch.Alert, now: acore.Millis) -> bool { f.began is .Some(t) && now.ms >= t.ms + a.within_ms }
+
+/// What alert `i` finds now. `idle`: nothing of it fails, so what is fine need not be named.
+pub fn Follower.judge(mut f: Follower, i: u64, now: acore.Millis, behind: bool, idle: bool) -> acore.Look {
     let a = f.judges[i].alert.clone()
     let span = awatch.long(a.within_ms)
+    let oldest = acore.Millis { ms: now.ms.saturating_sub(a.within_ms) }
+    let seen: Vec<(acore.Subject, acore.Told)> = []
     match a.rule {
         .Logs { at_least, .. } => {
             let n = f.judges[i].window.count(now)
-            let began = if f.began is .Some(t) { t.ms } else { now.ms }
-            let said: Option<Option<str>> = match acore.judge_logs(n, at_least, behind) {
-                .Broken => .Some(.Some("$n logs in $span, limit $at_least"))
-                .Fine => .Some(.None)
-                .Unknown => .None
+            match acore.judge_logs(n, at_least, behind) {
+                .Broken => seen.push((acore.Subject.whole(), .Failed("$n logs in $span, limit $at_least")))
+                .Fine => if f.listened(a, now) { seen.push((acore.Subject.whole(), .Fine)) } else { return .Found { seen, missing: .Unsure } }
+                .Unknown => return .Unknown
             }
-            (said, now.ms < began + a.within_ms)
+            .Found { seen, missing: .Silent }
         }
         .Metric { name, limit, without_data, divided_by: .Some(other), .. } => {
-            let (values, of) = f.judges[i].shares(acore.Millis { ms: now.ms.saturating_sub(a.within_ms) })
-            let (judged, worst) = acore.judge_values(values, limit, without_data, behind)
-            let said: Option<Option<str>> = match judged {
-                .Broken => .Some(.Some(if worst is .Some(w) { over_share(values[w], limit, of[w], name, other) } else { "no data for $span" }))
-                .Fine => .Some(.None)
-                .Unknown => .None
+            let (values, of) = f.judges[i].shares(oldest)
+            if behind { return .Unknown }
+            if values.is_empty() { return if without_data { .Quiet("no data for $span") } else { .Unknown } }
+            for (k, broken) in acore.worst_first(values, limit) {
+                if broken { seen.push((subject_of(of[k]), .Failed(over_share(values[k], limit, of[k], name, other)))) } else if !idle { seen.push((subject_of(of[k]), .Fine)) }
             }
-            (said, false)
+            .Found { seen, missing: .Silent }
         }
         .Metric { limit, without_data, percentile, .. } => {
-            let oldest = acore.Millis { ms: now.ms.saturating_sub(a.within_ms) }
             f.judges[i].series.forget(oldest)
-            let values: Vec<f64> = []
-            let of: Vec<u64> = []
+            let (values, of): (Vec<f64>, Vec<u64>) = ([], [])
             for k in 0..f.judges[i].series.known.len() {
                 if f.judges[i].series.known[k].last is .Some((v, at)) && at.ms >= oldest.ms { values.push(v); of.push(k) }
             }
-            let (judged, worst) = acore.judge_values(values, limit, without_data, behind)
-            let said: Option<Option<str>> = match judged {
-                .Broken => .Some(.Some(if worst is .Some(w) { "${if percentile is .Some(p) { "p${short_number(p)} " } else { "" }}${f.judges[i].series.known[of[w]].series.over(values[w], limit)}" } else { "no data for $span" }))
-                .Fine => .Some(.None)
-                .Unknown => .None
+            if behind { return .Unknown }
+            if values.is_empty() { return if without_data { .Quiet("no data for $span") } else { .Unknown } }
+            let part = if percentile is .Some(p) { "p${short_number(p)} " } else { "" }
+            for (k, broken) in acore.worst_first(values, limit) {
+                if !broken && idle { continue }
+                let s = f.judges[i].series.known[of[k]].series.clone()
+                seen.push((s.subject(), if broken { .Failed("$part${s.over(values[k], limit)}") } else { .Fine }))
             }
-            (said, false)
+            .Found { seen, missing: .Silent }
         }
         .Requests { what, limit, at_least } => {
             // Nobody listened for a whole window yet, so few requests say nothing.
-            let began = if f.began is .Some(t) { t.ms } else { now.ms }
             let counts = what == acore.RequestMeasure.PerSecond
-            if counts && now.ms < began + a.within_ms && limit is .Below(_) { return (.None, false) }
+            let listened = f.listened(a, now)
+            if counts && !listened && limit is .Below(_) { return .Unknown }
             let (values, of): (Vec<f64>, Vec<str>) = ([], [])
             for k in 0..f.judges[i].requests.len() {
                 if f.judges[i].requests[k].1.value(now, what, at_least) is .Some(v) { values.push(v); of.push(f.judges[i].requests[k].0.clone()) }
             }
             if counts && values.is_empty() && a.service is .Some(s) { values.push(0.0); of.push(s.clone()) }
             if a.service.is_none() { f.judges[i].requests.retain { r => !r.1.is_empty() } }
-            let (judged, worst) = acore.judge_values(values, limit, false, behind)
-            let said: Option<Option<str>> = match judged {
-                .Broken => .Some(.Some(if worst is .Some(w) { over_requests(what, values[w], limit, of[w], span) } else { "" }))
-                .Fine => .Some(.None)
-                .Unknown => .None
+            // No requests is a known zero, which is not above anything.
+            let zero = counts && a.service.is_none()
+            if behind || (values.is_empty() && !zero) { return .Unknown }
+            for (k, broken) in acore.worst_first(values, limit) {
+                if !broken && idle { continue }
+                let s = if a.service.is_some() { acore.Subject.whole() } else { subject_of(of[k]) }
+                seen.push((s, if broken { .Failed(over_requests(what, values[k], limit, of[k], span)) } else { .Fine }))
             }
-            (said, false)
+            .Found { seen, missing: if !zero { .Silent } else if listened { .Fine } else { .Unsure } }
         }
         // Not from here, see `judge_errors` and `judge_query`.
-        .Errors | .Query { .. } => (.None, false)
+        .Errors | .Query { .. } => .Unknown
     }
 }
 
@@ -308,8 +328,9 @@ priv fn shortened(long: str) -> str {
     out
 }
 
-/// Whether an error is new or came back in the window (W10). `None` when that cannot be read.
-priv fn judge_errors(data_dir: str, a: awatch.Alert, now: acore.Millis) -> Option<Option<str>> needs { std.sys.Fs, std.sys.Clock } {
+/// The services with an error that is new or came back in the window (W10). `listened`: the server
+/// has read for a whole window, so a service without one is fine.
+pub fn judge_errors(data_dir: str, a: awatch.Alert, now: acore.Millis, listened: bool) -> acore.Look needs { std.sys.Fs, std.sys.Clock } {
     let read = try {
         match move astore.ErrorReader.open(data_dir)? {
             .None => Vec.new<acore.ErrorGroup>()
@@ -320,14 +341,23 @@ priv fn judge_errors(data_dir: str, a: awatch.Alert, now: acore.Millis) -> Optio
             }
         }
     }
-    let .Ok(all) = read else { return .None }
-    if all.is_empty() { return .Some(.None) }
-    // The kind and the service, but never the message.
-    let names: Vec<str> = []
-    for g in all { let name = "${if g.kind == "" { "a log" } else { plain(g.kind) }} in ${if g.service == "" { "(no name)" } else { plain(g.service) }}"; if names.len() < 3 && !names.contains(name) { names.push(name) } }
-    let list = ""
-    for n in names { list.push("${if list == "" { "" } else { ", " }}$n") }
-    .Some(.Some(shortened("${all.len()} new ${if all.len() == 1 { "error" } else { "errors" }} in ${awatch.long(a.within_ms)}: $list${if all.len() > names.len() { ", ..." } else { "" }}")))
+    let .Ok(all) = read else { return .Unknown }
+    // The service, how many, and the first kinds; never the message.
+    let services: Vec<(str, u64, Vec<str>)> = []
+    for i in acore.order_of_words([g.service.clone() for g in all]) {
+        if services.is_empty() || services[services.len() - 1].0 != all[i].service { services.push((all[i].service.clone(), 0, [])) }
+        let last = services.len() - 1
+        services[last].1 += 1
+        let kind = if all[i].kind == "" { "a log" } else { plain(all[i].kind) }
+        if services[last].2.len() < 3 && !services[last].2.contains(kind) { services[last].2.push(kind) }
+    }
+    let seen: Vec<(acore.Subject, acore.Told)> = []
+    for (k, _) in acore.worst_first([n.to_f64() for (_, n, _) in services], .Above(0.0)) {
+        let (service, n, kinds) = services[k].clone()
+        let why = "$n new ${if n == 1 { "error" } else { "errors" }} in ${awatch.long(a.within_ms)}: ${std.text.join(kinds, ", ")}${if n > kinds.len() { ", ..." } else { "" }} in ${if service == "" { "(no name)" } else { plain(service) }}"
+        seen.push((subject_of(service), .Failed(shortened(why))))
+    }
+    .Found { seen, missing: if listened { .Fine } else { .Unsure } }
 }
 
 /// `27.0/s above 10 (shop method=GET)`
@@ -337,10 +367,14 @@ priv fn Series.over(s: Series, v: f64, limit: acore.Limit) -> str {
     shortened("${s.amount(v)} $word ${short_number(x)} (${plain(s.newest.service)}${if of == "" { "" } else { " $of" }})")
 }
 
-/// Runs a LogsQL query alert over the window (W14). `None` when the query cannot finish or read.
-pub fn judge_query(data_dir: str, a: awatch.Alert, now: acore.Millis, behind: bool) -> Option<Option<str>> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let .Query { query, field, limit, at_least, without_data } = a.rule else { return .None }
-    let parsed = acore.Query.parse(query, (now.ms * 1_000_000).to_i64()) ?? { return .None }
+/// Most memory for the rows of one look (W14).
+priv const QUERY_ALERT_HELD: u64 = 16 * 1_048_576
+
+/// Runs a LogsQL query alert over the window (W14). The second is why it could not be judged.
+/// `listened` and `idle` are as for `judge_errors` and `Follower.judge`.
+pub fn judge_query(data_dir: str, a: awatch.Alert, now: acore.Millis, behind: bool, listened: bool, idle: bool) -> (acore.Look, Option<str>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let .Query { query, field, limit, at_least, without_data } = a.rule else { return (.Unknown, .None) }
+    let parsed = acore.Query.parse(query, (now.ms * 1_000_000).to_i64()) ?? { return (.Unknown, .None) }
     let o = ReadOptions {
         data_dir: data_dir.clone(),
         since: .Some(acore.Millis { ms: now.ms.saturating_sub(a.within_ms) }),
@@ -349,59 +383,69 @@ pub fn judge_query(data_dir: str, a: awatch.Alert, now: acore.Millis, behind: bo
     }
     let open = OpenDays.new(false)
     defer open.release()
-    let found = Queried {}
-    let rows_res: Option<Vec<acore.QueryRow>> = try { .Some(inner_rows(parsed, o, mut open, 16 * 1_048_576, mut found)?) } catch {
-        QueryRefused { .. } => .None
-        astore.StoreError.Io(_) | astore.StoreError.Sqlite { .. } | astore.StoreError.Random(_) | astore.StoreError.UnknownSchema { .. } | astore.StoreError.NotDurable { .. } | astore.StoreError.TooLarge { .. } | astore.StoreError.RetryMismatch { .. } => .None
-    }
-    let .Some(rows) = rows_res else { return .None }
     let span = awatch.long(a.within_ms)
     if at_least is .Some(need) {
-        return match acore.judge_logs(rows.len(), need, behind) {
-            .Broken => .Some(.Some("${rows.len()} rows in $span, limit $need"))
-            .Fine => .Some(.None)
-            .Unknown => .None
+        let (n, all) = try { count_rows(parsed, o, mut open, QUERY_ALERT_HELD)? } catch {
+            QueryRefused { why } => { return (.Unknown, .Some(why)) }
+            e => { return (.Unknown, .Some(e.message())) }
+        }
+        return match acore.judge_logs(n, need, behind || !all) {
+            .Broken => (.Found { seen: [(acore.Subject.whole(), .Failed("${if all { "" } else { "at least " }}$n rows in $span, limit $need"))], missing: .Silent }, .None)
+            .Fine => (.Found { seen: [(acore.Subject.whole(), .Fine)], missing: .Silent }, .None)
+            .Unknown => (.Unknown, if all { .None } else { .Some(LATE) })
         }
     }
-    let .Some(lim) = limit else { return .None }
-    let (values, labels_of): (Vec<f64>, Vec<str>) = ([], [])
-    for row in rows {
-        let picked: Option<(str, f64)> = if field is .Some(want) {
-            let b = std.bytes.of_str(want)
-            if row.place(b) is .Some(idx) {
-                let s = std.text.from_utf8_lossy(row.value(idx))
-                if (try std.num.parse_f64(s)) is .Ok(v) && v == v { .Some((want.clone(), v)) } else { .None }
-            } else { .None }
-        } else {
-            let hit: Option<(str, f64)> = .None
-            for idx in 0..row.len() {
-                let s = std.text.from_utf8_lossy(row.value(idx))
-                if (try std.num.parse_f64(s)) is .Ok(v) && v == v {
-                    hit = .Some((std.text.from_utf8_lossy(row.name(idx)), v))
-                    break
-                }
-            }
-            hit
-        }
-        if picked is .Some((fname, v)) {
-            values.push(v)
-            labels_of.push(fname)
-        }
+    let .Some(lim) = limit else { return (.Unknown, .None) }
+    let found = Queried {}
+    let rows = try { inner_rows(parsed, o, mut open, QUERY_ALERT_HELD, mut found)? } catch {
+        QueryRefused { why } => { return (.Unknown, .Some(if why == UNFINISHED { LATE } else { why })) }
+        e => { return (.Unknown, .Some(e.message())) }
     }
-    let (judged, worst) = acore.judge_values(values, lim, without_data, behind)
-    match judged {
-        .Broken => .Some(.Some(if worst is .Some(w) {
-            let (word, x) = match lim { .Above(x) => ("above", x), .Below(x) => ("below", x) }
-            shortened("${labels_of[w]} ${short_number(values[w])} $word ${short_number(x)} (last $span)")
-        } else { "no data for $span" }))
-        .Fine => .Some(.None)
-        .Unknown => .None
+    if behind { return (.Unknown, .None) }
+    let names = parsed.group_names()
+    // The value of each row with its field, and the rows that have none.
+    let (values, picked, empty): (Vec<f64>, Vec<(u64, str)>, Vec<u64>) = ([], [], [])
+    for i in 0..rows.len() {
+        let hit: Option<(f64, str)> = .None
+        for k in 0..rows[i].len() {
+            let name = std.text.from_utf8_lossy(rows[i].name(k))
+            if field is .Some(want) && want != name { continue }
+            if (try std.num.parse_f64(std.text.from_utf8_lossy(rows[i].value(k)))) is .Ok(v) && v == v { hit = .Some((v, name)); break }
+        }
+        if hit is .Some((v, name)) { values.push(v); picked.push((i, name)) } else { empty.push(i) }
     }
+    let above = lim is .Above(_)
+    if values.is_empty() && without_data { return (.Quiet("no data for $span"), .None) }
+    if values.is_empty() && !above { return (.Unknown, .None) }
+    let (word, x) = match lim { .Above(x) => ("above", x), .Below(x) => ("below", x) }
+    let seen: Vec<(acore.Subject, acore.Told)> = []
+    for (k, broken) in acore.worst_first(values, lim) {
+        if !broken && idle { continue }
+        let (i, name) = picked[k].clone()
+        let group = group_text(rows[i], names)
+        let told: acore.Told = if broken { .Failed(shortened("${plain(name)} ${short_number(values[k])} $word ${short_number(x)} (${if group == "" { "" } else { "$group, " }}last $span)")) } else { .Fine }
+        seen.push((if group == "" { acore.Subject.whole() } else { subject_of(group) }, told))
+    }
+    if !names.is_empty() && !idle { for i in empty { seen.push((subject_of(group_text(rows[i], names)), .NoValue)) } }
+    (.Found { seen, missing: if !above { .Silent } else if listened { .Fine } else { .Unsure } }, .None)
+}
+
+/// `service=pay host=b`
+priv fn group_text(row: acore.QueryRow, names: Vec<str>) -> str {
+    let out = ""
+    for n in names { out.push("${if out == "" { "" } else { " " }}${plain(n)}=${plain(std.text.from_utf8_lossy(row.get(std.bytes.of_str(n))))}") }
+    out
 }
 
 /// Judges every alert at its time, until `quit` is set.
 fn Watch.judge_all(w: Watch, config: awatch.Config, data_dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if config.alerts.is_empty() { return }
+    // Without what was open before, it would be told again (E5).
+    let before = w.restored.recv() ?? { return }
+    let cases: Vec<acore.Cases> = []
+    for i in 0..config.alerts.len() { let (at, open) = before[i].clone(); cases.push(acore.Cases.new(config.checks[config.targets.len() + i], at, open)) }
+    // Why a query could not be judged at its last look.
+    let stuck: Vec<bool> = [false for _ in config.alerts]
     let f = Follower.new(config.alerts)
     let start = std.sys.Clock.now()
     let due: Vec<u64> = [start for _ in config.alerts]
@@ -435,14 +479,19 @@ fn Watch.judge_all(w: Watch, config: awatch.Config, data_dir: str) needs { std.s
                 f.judges[i].told_full = true
                 std.sys.Stdio.eprintln("alerts: ${plain(config.checks[config.targets.len() + i].name())} looks at the first ${if config.alerts[i].rule is .Requests { .. } { "${acore.MAX_ALERT_SERVICES} services" } else { "${acore.MAX_ALERT_SERIES} series" }} only")
             }
-            let (said, unsure) = match config.alerts[i].rule {
-                .Errors => (judge_errors(data_dir, config.alerts[i], wall_now()), false)
-                .Query { .. } => (judge_query(data_dir, config.alerts[i], wall_now(), behind), false)
-                _ => f.judge(i, wall_now(), behind)
+            let (listened, idle) = (f.listened(config.alerts[i], wall_now()), cases[i].is_idle())
+            let (look, problem): (acore.Look, Option<str>) = match config.alerts[i].rule {
+                .Errors => (judge_errors(data_dir, config.alerts[i], wall_now(), listened), .None)
+                .Query { .. } => judge_query(data_dir, config.alerts[i], wall_now(), behind, listened, idle)
+                _ => (f.judge(i, wall_now(), behind, idle), .None)
             }
-            let .Some(failure) = said else { continue }
-            let seen = acore.Observation { index: config.targets.len() + i, at: wall_now(), took_ms: 0, failure, unsure }
-            if w.events.send(.Saw(seen)).is_err() { return }
+            let name = plain(config.checks[config.targets.len() + i].name())
+            if problem is .Some(why) && !stuck[i] { std.sys.Stdio.eprintln("alerts: $name cannot be judged: $why") }
+            if problem.is_none() && stuck[i] { std.sys.Stdio.eprintln("alerts: $name is judged again") }
+            stuck[i] = problem.is_some()
+            let (known, failure) = (look != acore.Look.Unknown, look.failure())
+            let (at, changes) = cases[i].look(wall_now(), std.sys.Clock.now() / 1_000_000, look)
+            if known && w.events.send(.Judged(acore.Judgement { index: config.targets.len() + i, at, failure, changes })).is_err() { return }
         }
     }
 }

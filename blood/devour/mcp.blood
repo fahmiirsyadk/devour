@@ -105,7 +105,7 @@ priv fn tools() -> Vec<Tool> {
         make_tool("get_metric", "One metric over time", "The newest points of one metric, in order of time, for all its series. Find its name with list_metrics.", [15, 0, 1, 2, 4, 5, 6], "name"),
         make_tool("get_profiles", "CPU profiles", "Functions consuming the most CPU (or another sample type) in stored OTLP profiles, by default in the last hour. Returns self (flat) and total (cumulative) cost per function.", [0, 1, 7, 20, 18, 10, 19, 2, 4, 5, 6]),
         make_tool("list_deploys", "New versions", "When a new version of a service began to send in an environment, newest first, by default in the last 24 hours, and whether it fails more or is slower than the one before. Useful when something broke and nobody knows why.", [0, 1, 4, 5, 6]),
-        make_tool("uptime_status", "Uptime checks and alerts", "How each URL check stands now, with its counts of the last 24 hours and 30 days, and each alert on logs and metrics: firing, ok, pending, or unknown without data.", []),
+        make_tool("uptime_status", "Uptime checks and alerts", "How each URL check stands now, with its counts of the last 24 hours and 30 days, and each alert on logs, metrics, requests, errors and queries: firing, ok, pending, or unknown without data. `firing` lists each service, series or group that an alert fires for; `subject` is empty for the whole rule, and `*` for those beyond the first 20.", []),
         make_tool("list_incidents", "Outages and alerts", "The newest outages that the URL checks found, and the alerts that fired; until_ms is null while one lasts.", [6]),
     ]
 }
@@ -406,7 +406,7 @@ priv fn call(m: Mcp, tool: Tool, given: std.json.Value) -> Vec<u8> needs { std.s
             "service_map" => out.push_bytes(map_document(o)?),
             "list_deploys" => out.push_bytes(deploys_document(o)?),
             "list_error_groups" => out.push_bytes(errors_document(m.data_dir, o.since ?? acore.Millis { ms: wall_now().ms.saturating_sub(86_400_000) }, o.filter.service, o.filter.environment, false, o.limit)?),
-            "uptime_status" => out.push_bytes(uptime_document(m.data_dir, true, .None)?.0),
+            "uptime_status" => out.push_bytes(uptime_document(m.data_dir, true, .None, MAX_LIST)?.0),
             "list_incidents" => out.push_bytes(uptime_document(m.data_dir, false, .Some(o.limit))?.0),
             _ => {
                 if tool.name == "list_errors" { o.filter.errors = true }

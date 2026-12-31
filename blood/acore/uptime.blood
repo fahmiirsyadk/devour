@@ -5,6 +5,8 @@ namespace acore
 /// Most checks (SPEC C12) and most notices that wait to be sent (N3).
 pub const MAX_CHECKS: u64 = 50
 pub const MAX_NOTICES: u64 = 1_000
+/// Incidents that wait to be stored: all that can begin and end before the next attempt (W17).
+pub const MAX_UNSAVED_INCIDENTS: u64 = 4 * MAX_ALERTS * (MAX_OWN_INCIDENTS + 2)
 /// Hours that could not be stored and are kept for another attempt. With a storage
 /// that fails for longer, the oldest counts are lost.
 pub const MAX_UNSAVED_HOURS: u64 = 48
@@ -33,6 +35,8 @@ pub struct Incident {
     pub reason: str,
     /// Whether `check` names an alert (W8).
     pub alert: bool = false,
+    /// What it is about, for an alert that judges several things (W15).
+    pub subject: Subject = Subject { name: "" },
 }
 
 /// Notices about one check, or about all, are held back until then (N8).
@@ -53,7 +57,7 @@ pub fn Pause.holds(p: Pause, check: str, now: Millis) -> bool {
 
 priv fn Pause.is_about(p: Pause, check: str) -> bool { if p.check is .Some(name) { name == check } else { true } }
 
-/// One thing to tell people. Together, `check` and `since` name the incident (N1).
+/// One thing to tell people. Together, `check`, `subject` and `since` name the incident (N1).
 @derive(std.Eq, std.Show, std.Hash)
 pub struct Notice {
     pub check: str,
@@ -63,6 +67,8 @@ pub struct Notice {
     pub reason: str,
     /// Whether `check` names an alert (W8).
     pub alert: bool = false,
+    /// What it is about, for an alert that judges several things (W15).
+    pub subject: Subject = Subject { name: "" },
     /// The destination it waits for. The one of `webhook` has no name.
     pub to: str = "",
     /// Held back from its beginning until now (N8), so surely nobody heard of it.
@@ -94,15 +100,24 @@ pub struct Observation {
     pub took_ms: u64,
     /// `None` when up.
     pub failure: Option<str>,
-    /// It is up only as far as is known, which closes no incident (W3).
-    pub unsure: bool = false,
+}
+
+/// What a look of an alert found, with the incidents that `Cases` opened and closed.
+pub struct Judgement {
+    /// Which alert: its place in the list given to `UptimeBook.new`.
+    pub index: u64,
+    pub at: Millis,
+    /// Of the worst that fails; `None` when nothing does.
+    pub failure: Option<str>,
+    pub changes: Vec<CaseChange>,
 }
 
 /// What was stored before a restart, for one check.
 pub struct Remembered {
     pub check: str,
     pub last_at: Millis,
-    pub open: Option<Incident>,
+    /// The newest first. A check has one at most, an alert one for each subject.
+    pub open: Vec<Incident>,
     /// The counts of the hour of `last_at`.
     pub hour: Option<HourCount>,
     /// Whether `check` names an alert (W8).
@@ -162,8 +177,9 @@ pub fn UptimeBook.new(move configs: Vec<CheckConfig>, move remembered: Vec<Remem
             // An alert that has the name of an old check is another thing.
             if r.check != name || r.alert != cfg.is_alert() { continue }
             current = r.hour
-            if r.open is .Some(i) {
-                monitor = .Some(Monitor.resume(cfg.clone(), i.since, r.last_at))
+            // The incidents of an alert belong to its `Cases`.
+            if !cfg.is_alert() && !r.open.is_empty() {
+                monitor = .Some(Monitor.resume(cfg.clone(), r.open[0].since, r.last_at))
                 last_at = .Some(r.last_at)
             }
         }
@@ -175,9 +191,8 @@ pub fn UptimeBook.new(move configs: Vec<CheckConfig>, move remembered: Vec<Remem
     }
     let incidents: Vec<Incident> = []
     for r in remembered {
-        if r.open is .Some(i) && !known.contains((r.check.clone(), r.alert)) {
-            incidents.push(Incident { check: i.check.clone(), since: i.since, until: .Some(r.last_at), reason: i.reason.clone(), alert: i.alert })
-        }
+        if known.contains((r.check.clone(), r.alert)) { continue }
+        for i in r.open { incidents.push(Incident { until: .Some(r.last_at), ..i.clone() }) }
     }
     UptimeBook { checks, incidents, notices, destinations: [""], pauses: [], notices_changed: false, dropped: 0 }
 }
@@ -212,33 +227,46 @@ priv fn UptimeBook.is_held(b: UptimeBook, check: str, to: str, now: Millis) -> b
 /// Takes one observation in. Time never goes back or stands still: an earlier one
 /// counts as made just after the last (U2), so no two incidents of a check begin at
 /// the same time. Returns what there is to tell, if anything; it is in the queue of
-/// notices already.
+/// notices already. Only for checks: see `judged` for alerts.
 pub fn UptimeBook.observe(mut b: UptimeBook, o: Observation) -> Option<Notice> {
-    if o.unsure && o.failure.is_none() && b.state(o.index) is .Down { .. } { return .None }
     let at = o.at
     if b.checks[o.index].last_at is .Some(l) { if at.ms <= l.ms { at = Millis { ms: l.ms + 1 } } }
     b.checks[o.index].last_at = .Some(at)
     let check = b.checks[o.index].monitor.config().name().to_owned()
-    let alert = b.checks[o.index].monitor.config().is_alert()
     let up = o.failure.is_none()
     let reason = if o.failure is .Some(text) { text.clone() } else { "" }
     let note = b.checks[o.index].monitor.observe(at, if up { .Up } else { .Failed }) ?? .None // never stale, see above
-    // An alert has no uptime.
-    if !alert { b.checks[o.index].count(at, up, o.took_ms) }
+    b.checks[o.index].count(at, up, o.took_ms)
     b.checks[o.index].last = .Some(LastSeen {
-        check: check.clone(), every_ms: b.checks[o.index].monitor.config().interval_ms(), at, up, reason: reason.clone(), took_ms: o.took_ms, alert,
+        check: check.clone(), every_ms: b.checks[o.index].monitor.config().interval_ms(), at, up, reason: reason.clone(), took_ms: o.took_ms,
     })
     b.checks[o.index].dirty = true
     let told: Option<Notice> = match note {
         .None => .None
-        .Some(.Down { at: since, .. }) => .Some(Notice { check, since, until: .None, reason, alert })
-        .Some(.Recovered { at: until, down_since, .. }) => .Some(Notice { check, since: down_since, until: .Some(until), reason: "", alert })
+        .Some(.Down { at: since, .. }) => .Some(Notice { check, since, until: .None, reason })
+        .Some(.Recovered { at: until, down_since, .. }) => .Some(Notice { check, since: down_since, until: .Some(until), reason: "" })
     }
-    if told is .Some(n) {
-        b.remember(Incident { check: n.check.clone(), since: n.since, until: n.until, reason: n.reason.clone(), alert })
-        b.tell_all(n)
-    }
+    if told is .Some(n) { b.take(n) }
     told
+}
+
+/// Takes in what an alert found (W15). An alert has no uptime. Returns what there is to tell, which
+/// is in the queue of notices already.
+pub fn UptimeBook.judged(mut b: UptimeBook, j: Judgement) -> Vec<Notice> {
+    let check = b.checks[j.index].monitor.config().name().to_owned()
+    b.checks[j.index].last = .Some(LastSeen {
+        check: check.clone(), every_ms: b.checks[j.index].monitor.config().interval_ms(), at: j.at, up: j.failure.is_none(), reason: j.failure.clone() ?? "", took_ms: 0, alert: true,
+    })
+    b.checks[j.index].dirty = true
+    let told = [Notice { check: check.clone(), since: c.since, until: c.until, reason: c.reason.clone(), alert: true, subject: c.subject.clone() } for c in j.changes]
+    for n in told { b.take(n) }
+    told
+}
+
+/// To be stored, and to be told.
+priv fn UptimeBook.take(mut b: UptimeBook, n: Notice) {
+    b.remember(Incident { check: n.check.clone(), since: n.since, until: n.until, reason: n.reason.clone(), alert: n.alert, subject: n.subject.clone() })
+    b.tell_all(n)
 }
 
 priv fn Watched.count(mut w: Watched, at: Millis, up: bool, took_ms: u64) {
@@ -261,7 +289,7 @@ priv fn Watched.count(mut w: Watched, at: Millis, up: bool, took_ms: u64) {
 
 /// Only grows while nothing can be stored, and then the oldest go.
 priv fn UptimeBook.remember(mut b: UptimeBook, move i: Incident) {
-    if b.incidents.len() >= MAX_NOTICES { let _ = try b.incidents.remove(0) }
+    if b.incidents.len() >= MAX_UNSAVED_INCIDENTS { let _ = try b.incidents.remove(0) }
     b.incidents.push(i)
 }
 
@@ -278,7 +306,7 @@ priv fn UptimeBook.tell_all(mut b: UptimeBook, n: Notice) {
 priv fn UptimeBook.forget(mut b: UptimeBook, n: Notice, to: str) -> bool {
     for i in 0..b.notices.len() {
         let w = b.notices[i].clone()
-        if !w.held || w.to != to || w.check != n.check || w.since != n.since { continue }
+        if !w.held || w.to != to || w.check != n.check || w.subject != n.subject || w.since != n.since { continue }
         let _ = try b.notices.remove(i)
         b.notices_changed = true
         return true
@@ -344,4 +372,5 @@ pub fn UptimeBook.saved(mut b: UptimeBook) {
     }
 }
 
+/// Of a check. What an alert knows is in its `Cases`.
 pub fn UptimeBook.state(b: UptimeBook, index: u64) -> State { b.checks[index].monitor.state() }

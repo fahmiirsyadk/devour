@@ -1,0 +1,248 @@
+/// The things that one alert judges, each with its own incident (SPEC W15-W17). Pure: the caller
+/// brings what a look at the data found, and the time. Only what fails is kept.
+namespace acore
+
+/// Failing things of one rule that are followed, and those that have an incident of their own.
+pub const MAX_CASES: u64 = 200
+pub const MAX_OWN_INCIDENTS: u64 = 20
+/// Without a value for this long, an incident is closed, and why (W16).
+pub const SILENT_END_MS: u64 = 3_600_000
+pub const SILENT_END: str = "no data for 1h 0m"
+/// Longest name of a subject, in characters.
+pub const MAX_SUBJECT: u64 = 200
+
+/// How the subject that stands for the others is stored.
+priv const REST: str = "*"
+
+/// What an incident of an alert is about.
+@derive(std.Eq, std.Show, std.Hash)
+pub struct Subject { priv name: str }
+
+/// The rule itself.
+pub fn Subject.whole() -> Subject { Subject { name: "" } }
+
+/// All that have no incident of their own.
+pub fn Subject.rest() -> Subject { Subject { name: REST } }
+
+/// One thing. `None` for the names that stand for the two above. A long one is cut, and stays
+/// different from others that begin the same.
+pub fn Subject.one(name: str) -> Option<Subject> {
+    if name == "" || name == REST { return .None }
+    let (n, end): (u64, u64) = (0, name.len())
+    for i in 0..name.len() { if name.is_char_boundary(i) { if n == MAX_SUBJECT { end = i; break }; n += 1 } }
+    if end == name.len() { return .Some(Subject { name: name.clone() }) }
+    .Some(Subject { name: "${name[0..end]}... #${short_hash(name)}" })
+}
+
+/// As `text` wrote it, from the storage.
+pub fn Subject.read(text: str) -> Subject { Subject { name: text.clone() } }
+
+/// Empty for the rule itself.
+pub fn Subject.text(s: Subject) -> view str { s.name }
+pub fn Subject.is_whole(s: Subject) -> bool { s.name == "" }
+pub fn Subject.is_rest(s: Subject) -> bool { s.name == REST }
+
+/// For people.
+pub fn Subject.shown(s: Subject) -> str { if s.is_rest() { "the others" } else { s.name.clone() } }
+
+/// 16 letters that are the same for the same text.
+pub fn short_hash(text: str) -> str {
+    let hash = std.bytes.Bytes.new()
+    hash.push_u64_le(xxh64(std.bytes.of_str(text)))
+    std.enc.hex_str(hash)
+}
+
+/// What is known about one thing.
+@derive(std.Eq, std.Show)
+pub enum Told {
+    Fine,
+    /// Over the limit, and why.
+    Failed(str),
+    /// It is there, but says nothing (W3).
+    NoValue,
+}
+
+/// What a look says about things that it does not name.
+@derive(Copy, std.Eq, std.Show)
+pub enum Missing {
+    /// Their value is not known (W3).
+    Silent,
+    /// They would be there if anything was wrong.
+    Fine,
+    /// Nobody listened for long enough to know.
+    Unsure,
+}
+
+/// One look of a rule at the data.
+@derive(std.Eq, std.Show)
+pub enum Look {
+    /// Nothing is known, which changes nothing (W3).
+    Unknown,
+    /// Everything that the rule looks at is silent, and that is a failure of the rule itself.
+    Quiet(str),
+    /// The worst first. While nothing is followed, those that are fine can be left out.
+    Found { seen: Vec<(Subject, Told)>, missing: Missing },
+}
+
+/// What makes the whole rule fail now: the reason of the worst.
+pub fn Look.failure(l: Look) -> Option<str> {
+    match l {
+        .Unknown => .None
+        .Quiet(why) => .Some(why.clone())
+        .Found { seen, .. } => { for (_, told) in seen { if told is .Failed(why) { return .Some(why.clone()) } }; .None }
+    }
+}
+
+/// An incident that began, or ended when `until` is set.
+@derive(std.Eq, std.Show)
+pub struct CaseChange { pub subject: Subject, pub since: Millis, pub until: Option<Millis> = .None, pub reason: str = "" }
+
+/// One thing that fails, or whose incident is still open.
+@derive(std.Eq, std.Show, std.Hash)
+priv struct Case { priv subject: Subject, priv state: State, priv silent_ms: u64 = 0 }
+
+/// The state of one rule.
+@derive(std.Eq, std.Show, std.Hash)
+pub struct Cases {
+    priv cfg: CheckConfig,
+    priv cases: Vec<Case> = [],
+    /// Of the incident that the others share (W17).
+    priv rest: State,
+    priv last_at: Option<Millis>,
+    /// When the last look was, if it had a value for something.
+    priv valued_ms: Option<u64> = .None,
+}
+
+/// `open` are the incidents that were open before a restart, and `last_at` the last look (E5).
+pub fn Cases.new(cfg: CheckConfig, last_at: Option<Millis>, open: Vec<Incident>) -> Cases {
+    let c = Cases { cfg: cfg.clone(), rest: .Unknown, last_at }
+    for i in open {
+        let state: State = .Down { since: i.since, consecutive_successes: 0 }
+        if i.subject.is_rest() { c.rest = state; continue }
+        let known = false
+        for x in c.cases { if x.subject == i.subject { known = true } }
+        if !known { c.cases.push(Case { subject: i.subject.clone(), state }) }
+    }
+    c
+}
+
+/// Nothing fails, so what is fine does not have to be named.
+pub fn Cases.is_idle(c: Cases) -> bool { c.cases.is_empty() && !is_down(c.rest) }
+
+/// The incidents that are open: what they are about, and since when.
+pub fn Cases.open(c: Cases) -> Vec<(Subject, Millis)> {
+    let out: Vec<(Subject, Millis)> = []
+    for x in c.cases { if x.state is .Down { since, .. } { out.push((x.subject.clone(), since)) } }
+    if c.rest is .Down { since, .. } { out.push((Subject.rest(), since)) }
+    out
+}
+
+/// How many failing things are followed.
+pub fn Cases.followed(c: Cases) -> u64 { c.cases.len() }
+
+priv fn is_down(s: State) -> bool { s is .Down { .. } }
+
+/// Takes one look in, and gives the incidents that end and begin with it. Time never goes back or
+/// stands still, as in `UptimeBook.observe`. `ran_ms` is a clock that does not jump (E2).
+pub fn Cases.look(mut c: Cases, at: Millis, ran_ms: u64, look: Look) -> (Millis, Vec<CaseChange>) {
+    let at = if c.last_at is .Some(l) && at.ms <= l.ms { Millis { ms: l.ms + 1 } } else { at }
+    let out: Vec<CaseChange> = []
+    match look {
+        .Unknown => { c.valued_ms = .None; return (at, out) }
+        .Quiet(why) => {
+            c.valued_ms = .None
+            c.last_at = .Some(at)
+            c.fail(Subject.whole(), at, why, mut out)
+        }
+        .Found { seen, missing } => {
+            c.last_at = .Some(at)
+            c.found(at, ran_ms, seen, missing, mut out)
+        }
+    }
+    (at, out)
+}
+
+priv fn Cases.found(mut c: Cases, at: Millis, ran_ms: u64, seen: Vec<(Subject, Told)>, missing: Missing, mut out: Vec<CaseChange>) {
+    let valued = false
+    for (_, told) in seen { if told != .NoValue { valued = true; break } }
+    let passed = if valued && c.valued_ms is .Some(t) { ran_ms.saturating_sub(t) } else { 0 }
+    c.valued_ms = if valued { .Some(ran_ms) } else { .None }
+    // By name, and the worst of one name first.
+    let order = order_of_words([s.name.clone() for (s, _) in seen])
+    let first: Vec<bool> = Vec.filled<bool>(seen.len(), false)
+    for k in 0..order.len() { first[order[k]] = k == 0 || seen[order[k]].0 != seen[order[k - 1]].0 }
+    // What ends makes room for what begins.
+    let kept: Vec<Case> = []
+    for x in move std.mem.replace<Vec<Case>>(mut c.cases, []) {
+        let place = place_of(seen, order, x.subject)
+        let told: Told = if place is .Some(i) { seen[i].1.clone() } else { .NoValue }
+        let fine = told == .Fine || (place.is_none() && (missing == Missing.Fine || (x.subject.is_whole() && valued)))
+        let one = x.clone()
+        if fine {
+            let s = step(c.cfg, one.state, at, .Up)
+            if s.note is .Some(.Recovered { down_since, .. }) { out.push(CaseChange { subject: one.subject.clone(), since: down_since, until: .Some(at) }) }
+            one.state = s.state
+            one.silent_ms = 0
+            if s.state == .Healthy { continue }
+        } else if told is .Failed(_) { one.silent_ms = 0 } else if missing != Missing.Unsure {
+            one.silent_ms += passed
+            if one.silent_ms >= SILENT_END_MS && !one.subject.is_whole() {
+                if one.state is .Down { since, .. } { out.push(CaseChange { subject: one.subject.clone(), since, until: .Some(at), reason: SILENT_END }) }
+                continue
+            }
+        }
+        kept.push(one)
+    }
+    c.cases = kept
+    // Those that nobody follows because there are too many.
+    let unknown: u64 = 0
+    for i in 0..seen.len() { if first[i] && seen[i].1 is .Failed(why) && !c.fail(seen[i].0, at, why, mut out) { unknown += 1 } }
+    c.share(at, unknown, missing == Missing.Unsure, mut out)
+}
+
+/// The place of the worst that is said about it.
+priv fn place_of(seen: Vec<(Subject, Told)>, order: Vec<u64>, s: Subject) -> Option<u64> {
+    let (low, high): (u64, u64) = (0, order.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if seen[order[mid]].0.name < s.name { low = mid + 1 } else { high = mid }
+    }
+    if low < order.len() && seen[order[low]].0 == s { .Some(order[low]) } else { .None }
+}
+
+priv fn Cases.own(c: Cases) -> u64 { let n: u64 = 0; for x in c.cases { if is_down(x.state) && !x.subject.is_whole() { n += 1 } }; n }
+
+/// One failure. False when it is not followed.
+priv fn Cases.fail(mut c: Cases, s: Subject, at: Millis, why: str, mut out: Vec<CaseChange>) -> bool {
+    let k = c.cases.len()
+    for i in 0..c.cases.len() { if c.cases[i].subject == s { k = i; break } }
+    if k == c.cases.len() {
+        if k >= MAX_CASES && !s.is_whole() { return false }
+        c.cases.push(Case { subject: s.clone(), state: .Unknown })
+    }
+    let next = step(c.cfg, c.cases[k].state, at, .Failed)
+    if next.note.is_none() { c.cases[k].state = next.state; return true }
+    // Without room it goes on waiting, and tries again at the next look (W17).
+    if !s.is_whole() && c.own() >= MAX_OWN_INCIDENTS { c.cases[k].state = .Suspect { consecutive_failures: c.cfg.fail_threshold() }; return true }
+    c.cases[k].state = next.state
+    out.push(CaseChange { subject: s.clone(), since: at, reason: why.clone() })
+    true
+}
+
+/// The incident of those that have none of their own.
+priv fn Cases.share(mut c: Cases, at: Millis, unknown: u64, unsure: bool, mut out: Vec<CaseChange>) {
+    let (waiting, near): (u64, u64) = (0, 0)
+    for x in c.cases { if x.state is .Suspect { consecutive_failures: n } && !x.subject.is_whole() { if n >= c.cfg.fail_threshold() { waiting += 1 } else { near += 1 } } }
+    if !is_down(c.rest) {
+        if waiting == 0 { return }
+        c.rest = .Down { since: at, consecutive_successes: 0 }
+        out.push(CaseChange { subject: Subject.rest(), since: at, reason: "${if unknown > 0 { "at least " } else { "" }}${waiting + unknown} more ${if waiting + unknown == 1 { "is" } else { "are" }} failing" })
+        return
+    }
+    // After a restart they have to reach the threshold again, and that ends nothing.
+    let some = waiting + unknown > 0 || (near > 0 && c.own() >= MAX_OWN_INCIDENTS)
+    if unsure && !some { return }
+    let next = step(c.cfg, c.rest, at, if some { .Failed } else { .Up })
+    if next.note is .Some(.Recovered { down_since, .. }) { out.push(CaseChange { subject: Subject.rest(), since: down_since, until: .Some(at) }) }
+    c.rest = next.state
+}

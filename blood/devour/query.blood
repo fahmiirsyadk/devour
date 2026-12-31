@@ -50,6 +50,7 @@ pub struct QueryReady { priv asked: QueryAsked, priv rows: Option<Vec<acore.Quer
 
 priv fn too_large(pipe: str, held: u64) -> QueryRefused { QueryRefused { why: "`$pipe` needs more than ${held / 1_048_576} MiB; choose a shorter time, a filter or fewer fields" } }
 
+priv const LATE: str = "it did not finish in time; choose a shorter time or a filter"
 priv const UNFINISHED: str = "a query inside this one did not finish in time; choose a shorter time or a filter"
 
 fn inner_rows(q: acore.Query, given: ReadOptions, mut open: OpenDays, held: u64, mut found: Queried) -> Vec<acore.QueryRow> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { QueryRefused, astore.StoreError } {
@@ -58,8 +59,22 @@ fn inner_rows(q: acore.Query, given: ReadOptions, mut open: OpenDays, held: u64,
     let own = ready.run(mut run, mut open) { _, _ => () }?
     if own.stopped { fail QueryRefused { why: UNFINISHED } }
     found.damaged += own.damaged
-    try { run.finish()? } catch { e => fail too_large(e.pipe, acore.QUERY_HELD) }
+    try { run.finish()? } catch { e => fail too_large(e.pipe, held) }
     run.take_kept()
+}
+
+/// How many rows the answer has, without keeping them (W14), and whether that is all. When time ran
+/// out, it is less than there are, or it is refused if the rest could also take rows away.
+fn count_rows(q: acore.Query, given: ReadOptions, mut open: OpenDays, held: u64) -> (u64, bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { QueryRefused, astore.StoreError } {
+    let (counted, grows) = q.counted()
+    let ready = query_ready(counted, given, mut open, held)?
+    let run = acore.QueryRun.new_kept(ready.asked.query, std.sys.Clock.now(), held)
+    let own = ready.run(mut run, mut open) { _, _ => () }?
+    if own.stopped && !grows { fail QueryRefused { why: LATE } }
+    try { run.finish()? } catch { e => fail too_large(e.pipe, held) }
+    let n: u64 = 0
+    for row in run.take_kept() { n = std.num.parse_u64(std.text.from_utf8_lossy(row.get(std.bytes.of_str(acore.COUNTED)))) ?? 0 }
+    (n, !own.stopped)
 }
 
 fn query_ready(q: acore.Query, given: ReadOptions, mut open: OpenDays, held: u64) -> QueryReady needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { QueryRefused, astore.StoreError } {

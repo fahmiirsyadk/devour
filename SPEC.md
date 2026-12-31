@@ -94,7 +94,8 @@ A check has exactly one of `url`, `tcp`, `dns`, `certificate` or `heartbeat`.
 - **U3** Private, loopback and link-local addresses are refused unless `allow_private_addresses` is
   `true`. What is checked is the address that is really contacted, not the name.
 - **U4** Stored for each check: its last state, its incidents, and exact counts for each UTC hour (succeeded,
-  failed, response time), but not single observations. Counts and closed incidents are deleted after 400 days.
+  failed, response time), but not single observations. Counts and closed incidents are deleted after 400 days, and
+  closed incidents beyond the newest 100,000 before that.
   They live in `uptime.db`, which retention does not touch (R4).
 - **U5** Uptime is computed only from observations that exist. Time without any shows as unknown. Percentages
   are rounded down, so 100% means that nothing failed.
@@ -125,23 +126,24 @@ A check has exactly one of `url`, `tcp`, `dns`, `certificate` or `heartbeat`.
 ### Alerts
 
 An alert is a rule in the same settings file (`alerts`) that looks at stored data. Its evaluations go into the
-same state machine as a check, so I1 to I5, U7, N1 to N4 and E5 hold for alerts too.
+same state machine as a check, one for each thing that it judges (W15), so I1 to I5 hold for each of them, and U7,
+N1 to N4 and E5 hold for alerts too.
 
 - **W1** A log rule counts logs that match (`service`, `severity` or worse, `contains`) and were *received* in
   the last `within_seconds` by the server's clock, to the second. It is violated at `at_least` or more.
 - **W2** A metric rule looks at every series of one `metric` (the whole name) and `service`, with the value that
   T11 draws: the rate per second for a growing sum, the average for a histogram or summary, else the value
-  itself. It is violated when any one series is over `above` or under `below`. A series keeps its last value for
-  `within_seconds`.
+  itself. A series is violated when it is over `above` or under `below`; each is judged on its own (W15). It keeps
+  its last value for `within_seconds`.
 - **W12** With `percentile` (such as 95), the value of a histogram is the upper bound (D10) of that percentile of what
   came between its last two points. Beyond the last bucket it is the largest value, or else the last bound.
 - **W13** With `divided_by`, the values of all series of `metric` are added up and divided by those of that other
   metric, for each service and environment. One without series of `metric` is 0; without the other metric, or at
   zero, nothing is known (W3).
 - **W3** Unknown is not good. A metric without a value in `within_seconds`, or a partition that cannot be read,
-  leaves the alert as it is. With `alert_without_data`, a silent metric is a violation. Zero logs is a known
-  count once the server has run for one `within_seconds`; until then a firing log alert is not closed. A damaged
-  batch is skipped and reported.
+  leaves the alert as it is. With `alert_without_data`, a metric of which every series is silent is a violation of the
+  whole rule. Zero logs is a known count once the server has run for one `within_seconds`; until then a firing log
+  alert is not closed. A damaged batch is skipped and reported.
 - **W4** After a restart the window is read again from the partitions, so logs from before it still count.
 - **W5** Each batch is read once for all rules. When reading falls behind, that is reported, and no rule is
   found good until it has caught up. A log rule can still be found violated.
@@ -151,25 +153,43 @@ same state machine as a check, so I1 to I5, U7, N1 to N4 and E5 hold for alerts 
   and attributes of the series. The text of a log is never sent.
 - **W8** Alerts and checks are kept apart in `uptime.db` (since schema 2; older files are upgraded), in the
   views, and in notices (`alert` and `resolved` instead of `down` and `recovered`). An alert has no uptime
-  percentage.
+  percentage. Since schema 5 an incident is stored with what it is about (W15), which the views and notices show as
+  `subject`. An older program refuses such a file (S6).
 - **W9** A request rule (`requests`) judges the requests of a service in the last `within_seconds`, from notes
   only (S12): `p50_ms`, `p95_ms`, `p99_ms` (upper bounds, D12), `failed_percent` or `per_second`, with `above`
   or `below`.
-  - Without `service`, each is judged on its own, at most 200, and one is enough.
+  - Without `service`, each is judged on its own (W15), at most 200.
   - One with fewer than `at_least` requests (default 10) is not judged. With nothing to judge, W3 applies.
   - `per_second` ignores `at_least`: no requests is a known zero after one `within_seconds`, so `below` needs a
-    `service`.
+    `service`, and with `above` a service without requests is fine.
   - Time is precise to a sixtieth of the window, at least one second.
-- **W10** An error rule (`errors: "new"`) is violated while an error group (K1) was first seen, or came
-  back after it was resolved, within `within_seconds`. The notice names the kind of error and the
-  service, not the message (W7). Ignored groups do not count.
+- **W10** An error rule (`errors: "new"`) is violated by a service while an error group (K1) of it was first seen, or
+  came back after it was resolved, within `within_seconds`. The notice names the kind of error and the
+  service, not the message (W7). Ignored groups do not count. A second new error in the same service in that time
+  belongs to the same incident.
 - **W11** `environment` limits an alert of any kind to data of one environment (D14).
 - **W14** A query rule (`query`) runs a LogsQL query (Y1–Y14) over the last `within_seconds` (using columns where
   they tell it, Y9, with a 2-second time limit and bounded 16 MiB memory). The query is parsed when settings are
   loaded (C12); invalid syntax is refused. With `above` or `below`, every numeric value in the result rows (from
   `field` if named, else the first numeric field of each row) is judged against the limit and `alert_without_data`
-  (W2, W3). With `at_least`, the number of result rows is judged as a count (W1). If the query fails, times out, or
-  cannot read a partition, the result is unknown (W3).
+  (W2, W3), for each group of the last `stats` on its own (W15). With `at_least`, the number of result rows is judged
+  as a count (W1): rows are counted and not kept, so any number of logs fits in the memory, and when time runs out, as
+  many as were found are enough to violate the rule, if more logs can only add rows. Otherwise, when the query fails,
+  times out, needs more memory, or cannot read a partition, the result is unknown (W3), and that is reported once until
+  it works again.
+- **W15** An alert that judges several things has one incident for each, its *subject*: a service (W9, W10; W13, with its
+  environment if there is one), a series (W2, W12: service, environment if there is one, and attributes) or a group of a
+  query (W14: the fields in `by` of the last `stats`, without `_msg` (W7) and `_time`, and only when no later pipe
+  changes them). I1 to I5 hold for each. A rule that is one count, or names its `service` in W9, has one incident and no
+  subject. A subject has at most 200 characters; a longer one is cut and ends with a hash of the whole. If two things have
+  the same subject, the worse one counts.
+- **W16** Something without a value keeps its incident (W3). After an hour without one, in which the same rule had a
+  value for something else, the incident is closed, and the notice says that data is missing. When the whole rule is
+  silent, nothing is closed and that time does not count. For W10, `per_second` with `above`, and W14 with `above`,
+  a thing that a finished look does not find is fine, as zero logs are in W3.
+- **W17** At most 200 failing things of one rule are followed, and at most 20 have an incident of their own, the worst
+  first. The others share one, which says how many they were when it opened. When one of the 20 closes, the next gets its
+  own.
 
 ### Error groups (`devour errors`)
 
@@ -212,7 +232,8 @@ same state machine as a check, so I1 to I5, U7, N1 to N4 and E5 hold for alerts 
 
 - **N1** Every `Down` and `Recovered` is sent to each destination, in order for one check, *at least once*: it
   counts as sent only after the destination accepts it, so it can arrive twice. The `id` is the same for a
-  repeat, and for the `Down` and `Recovered` of one incident.
+  repeat, and for the `Down` and `Recovered` of one incident. It also holds the subject (W15), if there is one, so
+  two that begin in the same moment stay apart.
 - **N2** A failed notice is tried again after 1 second, doubling up to 60 seconds, also after a restart. It is
   dropped and reported when it is older than 24 hours and has been tried for an hour since the start.
 - **N3** At most 1,000 notices wait for each destination. Beyond that the oldest is dropped and reported.
@@ -1185,7 +1206,7 @@ and longer requests. F1 and F3 are not built yet (batch-level tail-aware samplin
 - **E4** SIGTERM: waiting batches are written until a deadline. What is left is counted as lost and reported.
   From the start of shutdown new batches get 503. A batch whose write is still stuck at the deadline counts
   as lost, although it may still be stored.
-- **E5** Restart: an open incident is restored from `uptime.db`. There is no second `Down`, and `Recovered`
+- **E5** Restart: every open incident is restored from `uptime.db`. There is no second `Down`, and `Recovered`
   names the original `down_since`. Counts that had not reached their threshold begin again. Unsent notices
   are sent. The incident of a check that is no longer in the settings is closed without a notice.
 - **E6** DNS or the network fails during a check: it counts as `Failed` and never crashes the checker. So if

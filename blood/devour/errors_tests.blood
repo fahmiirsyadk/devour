@@ -29,7 +29,7 @@ test "W9 W3: requests over the limit, too few of them, and none at all" {
         assert verdict(mut slow, dir, t + 1_000, [with_note(t + 1_000, .Traces, asked("shop", 900, "x", 3)), with_note(t + 1_000, .Logs, one_log("shop", 17, "x"))])? is .Some(.Some(why)) && why.starts_with("p95 ") && why.ends_with(" ms above 500 ms (shop, last 1m 0s)")
         assert verdict(mut bad, dir, t + 1_000, [])? == .Some(.Some("66.67% failed above 40% (shop, last 1m 0s)"))
         // Behind, nothing is known (W5).
-        assert slow.judge(0, acore.Millis { ms: t + 1_000 }, true).0 is .None
+        assert said_of(slow.judge(0, acore.Millis { ms: t + 1_000 }, true, true)) is .None
         // Another service is judged for itself, and fast ones are fine.
         for i in 0u64..3 { assert verdict(mut slow, dir, t + 63_000, [with_note(t + 63_000, .Traces, asked("pay", 5, "", i))])? == (if i < 2 { Option<Option<str>>.None } else { .Some(.None) }) }
         // After a whole window nobody asked `shop` anything, and that is known.

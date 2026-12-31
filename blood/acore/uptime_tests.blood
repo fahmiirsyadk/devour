@@ -33,8 +33,7 @@ priv fn Disk.remembered(d: Disk) -> Vec<acore.Remembered> {
     let out: Vec<acore.Remembered> = []
     for name in ["a", "b"] {
         let .Some(ms) = d.last.lookup(name) else { continue }
-        let open: Option<acore.Incident> = .None
-        for i in d.incidents { if i.check == name && i.until.is_none() { open = .Some(i.clone()) } }
+        let open = [i.clone() for i in d.incidents if i.check == name && i.until.is_none()]
         let hour: Option<acore.HourCount> = .None
         for (n, h) in d.hours { if n == name && h.hour == ms / 3_600_000 { hour = .Some(h) } }
         out.push(acore.Remembered { check: name.clone(), last_at: at(ms), open, hour })
@@ -94,7 +93,7 @@ priv fn play_uptime(seed: u64, forget_open: bool) -> Option<str> fails { acore.C
         if stored { let u = b.unsaved(); disk.write(u); if r.below(2) == 0 { disk.write(u) }; b.saved() }
         if stored && r.below(6) == 0 {
             let old = disk.remembered()
-            if forget_open { for i in 0..old.len() { old[i].open = .None } }
+            if forget_open { for i in 0..old.len() { old[i].open = [] } }
             b = acore.UptimeBook.new([uptime_cfg("a", fails, recovers)?, uptime_cfg("b", 1, 1)?], old, disk.notices.clone())
             run = 0 // E5: a run that was not finished starts again
         }
@@ -133,7 +132,7 @@ test "U2: a clock that goes back never gives two incidents the same beginning" {
 }
 
 test "E5: an incident of a check that is gone is closed without a notice" {
-    let old = acore.Remembered { check: "gone", last_at: at(9_000), open: .Some(acore.Incident { check: "gone", since: at(5_000), until: .None, reason: "dns" }), hour: .None }
+    let old = acore.Remembered { check: "gone", last_at: at(9_000), open: [acore.Incident { check: "gone", since: at(5_000), until: .None, reason: "dns" }], hour: .None }
     let b = acore.UptimeBook.new([uptime_cfg("a", 1, 1)?], [old], [])
     assert b.unsaved().incidents == [acore.Incident { check: "gone", since: at(5_000), until: .Some(at(9_000)), reason: "dns" }]
     assert b.next_for("", at(0)).is_none()
@@ -141,11 +140,11 @@ test "E5: an incident of a check that is gone is closed without a notice" {
 
 test "N3 U7: what waits stays bounded" {
     let b = acore.UptimeBook.new([uptime_cfg("a", 1, 1)?], [], [])
-    for i in 0u64..3_000 { let _ = b.observe(saw(0, i * 3_600_000, i % 2 == 1)) }
-    assert b.take_dropped() == 2_000 && b.take_dropped() == 0
+    for i in 0u64..6_000 { let _ = b.observe(saw(0, i * 3_600_000, i % 2 == 1)) }
+    assert b.take_dropped() == 5_000 && b.take_dropped() == 0
     let u = b.unsaved()
-    assert u.hours.len() == acore.MAX_UNSAVED_HOURS + 1 && u.incidents.len() == acore.MAX_NOTICES
-    assert b.next_for("", at(0)) is .Some(n) && n.at() == at(2_000 * 3_600_000)
+    assert u.hours.len() == acore.MAX_UNSAVED_HOURS + 1 && u.incidents.len() == acore.MAX_UNSAVED_INCIDENTS
+    assert b.next_for("", at(0)) is .Some(n) && n.at() == at(5_000 * 3_600_000)
 }
 
 /// Random failures, pauses, restarts and two destinations. Every step sends all that may be sent.
@@ -237,4 +236,24 @@ test "N5: a destination that is gone gets nothing, and the others keep theirs" {
     assert b.next_for("x", at(2_000)).is_none() && b.next_for("z", at(2_000)).is_none()
     assert b.next_for("y", at(2_000)) is .Some(n) && n.since == at(1_000)
     assert b.unsaved().notices is .Some(left) && left.len() == 1
+}
+
+priv fn one_change(ms: u64, name: str, since: u64, until: Option<u64>) -> acore.Judgement {
+    acore.Judgement { index: 0, at: at(ms), failure: .None, changes: [acore.CaseChange { subject: acore.Subject.read(name), since: at(since), until: if until is .Some(t) { .Some(at(t)) } else { .None } }] }
+}
+
+test "N8 W15: a pause of a rule holds back each of its incidents alone" {
+    let cfg = acore.CheckConfig.new("a", 10_000, 1, 1, 1)?.as_alert()
+    let b = acore.UptimeBook.new([cfg], [], [])
+    b.pause([acore.Pause { check: .Some("a"), from: at(0), until: at(50_000) }], at(1_000))
+    // Both begin in one moment, and only one of them ends while nobody is told.
+    let _ = b.judged(one_change(2_000, "pay", 2_000, .None))
+    let _ = b.judged(one_change(2_000, "shop", 2_000, .None))
+    assert b.next_for("", at(3_000)).is_none()
+    let _ = b.judged(one_change(4_000, "shop", 2_000, .Some(4_000)))
+    b.pause([], at(5_000))
+    let .Some(only) = b.next_for("", at(5_000)) else { std.test.fail_msg("nothing is told"); return }
+    assert only.subject.text() == "pay" && only.until.is_none()
+    b.settle(only)
+    assert b.next_for("", at(5_000)).is_none()
 }

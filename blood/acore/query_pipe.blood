@@ -456,3 +456,61 @@ pub fn Query.is_streamable(q: Query) -> bool {
     }
     true
 }
+
+/// The name of the only field of what `counted` answers.
+pub const COUNTED: str = "rows"
+
+/// The same query, but it answers one row with the number of rows, so that none has to be kept (W14).
+/// The second is whether more logs can only add rows; then a part of them says "at least so many".
+pub fn Query.counted(q: Query) -> (Query, bool) {
+    let (out, tail, i): (Query, Vec<QueryPipe>, u64) = (q.clone(), [], q.pipes.len())
+    // What changes only the fields or the order of the rows is not needed at the end.
+    while i > 0 {
+        match q.pipes[i - 1] {
+            .Fields(_) | .Delete(_) | .Copy(_) | .Rename(_) | .NoEmpty | .Length { .. } | .Change { .. } | .Running { .. } => ()
+            .Limit(_) | .Offset(_) => tail.push(q.pipes[i - 1].clone())
+            .Sort { offset, limit, apart, .. } if apart.is_empty() => {
+                if limit > 0 { tail.push(.Limit(limit)) }
+                if offset > 0 { tail.push(.Offset(offset)) }
+            }
+            _ => break
+        }
+        i -= 1
+    }
+    out.pipes.truncate(i)
+    for k in 0..tail.len() { out.pipes.push(tail[tail.len() - 1 - k].clone()) }
+    let grows = out.pipes.all { p => match p {
+        .Fields(_) | .Delete(_) | .Copy(_) | .Rename(_) | .Keep(_) | .NoEmpty | .Length { .. } | .Change { .. } | .Unroll { .. } | .Join { .. } | .Limit(_) | .Offset(_) => true
+        _ => false
+    } }
+    let count = QueryStat { kind: .Count, fields: [[]], many: [true], phi: 0.5, limit: 0, only: [], into: std.bytes.of_str(COUNTED), source: [], order: [] }
+    out.pipes.push(.Stats { by: [], all: [count] })
+    (out, grows)
+}
+
+/// The fields in `by` of the last `stats`, by which the rows of the answer differ (W15). Without the
+/// text of a log and the time, and empty when a later pipe may change one of them.
+pub fn Query.group_names(q: Query) -> Vec<str> {
+    let last: Option<u64> = .None
+    for i in 0..q.pipes.len() { if q.pipes[i] is .Stats { .. } { last = .Some(i) } }
+    let .Some(at) = last else { return [] }
+    let out: Vec<str> = []
+    if q.pipes[at] is .Stats { by, .. } { for b in by { let n = std.text.from_utf8_lossy(b.name); if n != "_msg" && n != "_time" { out.push(n) } } }
+    for i in at + 1..q.pipes.len() { for n in out { if q.pipes[i].may_change(n) { return [] } } }
+    out
+}
+
+/// Whether the field can have another value after it, or be gone.
+priv fn QueryPipe.may_change(p: QueryPipe, name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    match p {
+        .Keep(_) | .Limit(_) | .Offset(_) | .NoEmpty | .Sample(_) => false
+        .Fields(all) => !is_among(b, all)
+        .Delete(all) => is_among(b, all)
+        .Length { into, .. } => into == b
+        .Sort { rank, .. } => rank == b
+        .Change { how, .. } => how.may_write(b)
+        .Running { all, .. } => all.any { s => s.into == b }
+        _ => true
+    }
+}
