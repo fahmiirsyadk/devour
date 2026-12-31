@@ -544,19 +544,19 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
 - **H34** `--syslog` (C21) listens for syslog on UDP and TCP, and `--syslog-unix <path>` listens on a local Unix-domain
   stream socket (mode `0660`, removed on clean exit): RFC 3164 and 5424, CEF and `@cee:`, read as in Y13. On TCP and Unix
   stream sockets a message ends at a line break or has its length in front (RFC 6587), and has at most 256 KiB.
+  - Over UDP a datagram is one message with all its line breaks (RFC 5426), so a stack trace stays whole.
   - `hostname`, `app_name`, `proc_id` and the device of CEF are the stream. `message` is the text, and `timestamp` the time.
   - Messages are gathered for at most a second, then stored as one batch. Syslog has no answer: what is lost while the queue
     is full or in a crash is not sent again. On TCP the sender waits instead.
 - **H35** Of a log from H31, H33 or H34, `service.name` is the first of `service.name`, `service_name`, `service`, `app`, `application`,
-  - Over UDP a datagram is one message with all its line breaks (RFC 5426), so a stack trace stays whole.
   `app_name`, `kubernetes.container.name` and `container_name`, else `unknown_service`.
   - The level is `level`, `log.level`, `detected_level` or `severity`, else as in H14. The numbers 10 to 60 of pino are levels too.
+    `status` is one only from Datadog (H36): elsewhere it is mostly that of an HTTP answer, or of an order.
   - A valid `trace_id` or `trace.id` is its trace, and `span_id` or `span.id` its span. H4 to H8, G1 and `gzip` hold as elsewhere, and any
     media type is taken.
 
 C19 sets the most memory that ingest uses for telemetry, and `serve` prints it at the start. Three bodies (C7) for each
 server thread, two for the writer and 16 KiB for each connection are set aside. The queue (Q5) and arriving bodies (H18)
-    `status` is one only from Datadog (H36): elsewhere it is mostly that of an HTTP answer, or of an order.
 share the rest, the latter at most half of it.
 
 ### Covering secrets
@@ -737,7 +737,10 @@ share the rest, the latter at most half of it.
     `span.service -> target` (`external: true`). The first of these that is not empty is the target.
   - Each edge aggregates `calls`, `errors`, `p50_ms`, and `p95_ms` (upper bounds via `took_at_most`). At most 200,000 spans,
     16 MiB of their IDs and names, and 512 edges are kept in memory. If one more came, `truncated` is `true`.
-  - The newest spans are kept. Of two with the same trace and ID, the one that was read first is the parent.
+  - Zipkin can give both halves of a call one ID (`shared`). A span that is not `CLIENT` and has the ID of a `CLIENT` span of
+    another service was called by that one, whatever its `parent_id` says, and this is one call.
+  - The newest spans are kept. Of several with the ID of a parent, one of the service of the span itself comes first (then
+    there is no call), then one that is not `CLIENT`, then the one that was read first. Of more than 16, the first 16 count.
   - Edges are ordered by `calls` descending, then `from` and `to` ascending. With `--service <name>`, only edges where
     `from == name` or `to == name` are returned.
 

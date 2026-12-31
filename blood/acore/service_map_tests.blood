@@ -1,12 +1,12 @@
 namespace acore.tests
 
-priv struct MadeSpan { pub trace: str, pub span: str, pub parent: str, pub service: str, pub peer: str = "", pub error: bool = false, pub took_ns: u64 = 1_000_000 }
+priv struct MadeSpan { pub trace: str, pub span: str, pub parent: str, pub service: str, pub peer: str = "", pub client: bool = false, pub error: bool = false, pub took_ns: u64 = 1_000_000 }
 
 priv fn map_of(spans: Vec<MadeSpan>, only: Option<str> = .None, max_spans: u64 = 200_000, max_edges: u64 = 512, max_bytes: u64 = 16_777_216) -> acore.ServiceMap {
     let b = acore.ServiceMapBuilder.new(max_spans, max_edges, max_bytes)
     for s in spans {
         b.from(s.service)
-        b.add(std.bytes.of_str(s.trace), std.bytes.of_str(s.span), std.bytes.of_str(s.parent), s.peer, s.error, s.took_ns)
+        b.add(std.bytes.of_str(s.trace), std.bytes.of_str(s.span), std.bytes.of_str(s.parent), s.peer, s.client, s.error, s.took_ns)
     }
     b.finish(only)
 }
@@ -16,16 +16,20 @@ priv fn ref_edge_counts(spans: Vec<MadeSpan>, only_service: Option<str>) -> Vec<
     let has_remote: Vec<bool> = Vec.filled<bool>(spans.len(), false)
     for i in 0..spans.len() {
         let c = spans[i]
-        if c.trace == "" || c.parent == "" || c.service == "" { continue }
-        for p in 0..spans.len() {
-            if spans[p].trace == c.trace && spans[p].span == c.parent {
-                if spans[p].service != "" && spans[p].service != c.service {
-                    has_remote[p] = true
-                    ref_add(mut out, spans[p].service, c.service, false, c.error)
-                }
-                break
-            }
+        if c.trace == "" || c.service == "" { continue }
+        // The other half of the same call, else what the parent names: the first 16 of each, in the order of reading.
+        let halves = [p for p in 0..spans.len() if spans[p].trace == c.trace && spans[p].span == c.span]
+        let above = [p for p in 0..spans.len() if spans[p].trace == c.trace && spans[p].span == c.parent]
+        halves.truncate(16)
+        above.truncate(16)
+        let callers = [p for p in halves if c.span != "" && !c.client && spans[p].client && spans[p].service != "" && spans[p].service != c.service]
+        if callers.is_empty() && c.parent != "" && [p for p in above if spans[p].service == c.service].is_empty() {
+            callers = [p for p in above if !spans[p].client]
+            for p in above { callers.push(p) }
         }
+        if callers.is_empty() || spans[callers[0]].service == "" { continue }
+        has_remote[callers[0]] = true
+        ref_add(mut out, spans[callers[0]].service, c.service, false, c.error)
     }
     for i in 0..spans.len() {
         let s = spans[i]
@@ -81,6 +85,7 @@ test "D28 R5 R6 R7: service map agrees with independent checker and catches plan
                 error: r.below(4) == 0,
                 took_ns: (1 + r.below(500)) * 1_000_000,
                 peer: peers[r.below(5)].clone(),
+                client: r.below(3) == 0,
             })
         }
     }
@@ -112,9 +117,36 @@ test "D28 R6: IDs of any length, IDs that begin alike and spans that came twice 
     let ids = ["", "1", "12345678", "123456789", "12345678\0", "x"]
     let names = ["", "web", "api", "pay"]
     let spans: Vec<MadeSpan> = []
-    for _ in 0..150 { spans.push(MadeSpan { trace: traces[r.below(8)].clone(), span: ids[r.below(6)].clone(), parent: ids[r.below(6)].clone(), service: names[r.below(4)].clone(), peer: names[r.below(4)].clone(), error: r.below(2) == 0 }) }
+    for _ in 0..150 { spans.push(MadeSpan { trace: traces[r.below(8)].clone(), span: ids[r.below(6)].clone(), parent: ids[r.below(6)].clone(), service: names[r.below(4)].clone(), peer: names[r.below(4)].clone(), client: r.below(2) == 0, error: r.below(2) == 0 }) }
     assert matches_ref(map_of(spans), ref_edge_counts(spans, .None))
     assert matches_ref(map_of(spans, .Some("pay")), ref_edge_counts(spans, .Some("pay")))
+}
+
+test "D28 H38: both halves of a call with one id are one call, and what is below them is counted once" {
+    // web calls pay, which asks a bank and calls stock, all as Zipkin sends it.
+    let trace = [
+        MadeSpan { trace: "t", span: "1", parent: "", service: "web" },
+        MadeSpan { trace: "t", span: "2", parent: "1", service: "web", peer: "pay", client: true },
+        MadeSpan { trace: "t", span: "2", parent: "1", service: "pay", error: true },
+        MadeSpan { trace: "t", span: "3", parent: "2", service: "pay", peer: "bank", client: true },
+        MadeSpan { trace: "t", span: "4", parent: "2", service: "pay", peer: "stock", client: true },
+        MadeSpan { trace: "t", span: "4", parent: "2", service: "stock" },
+        MadeSpan { trace: "t", span: "5", parent: "4", service: "stock" },
+        // Without a half of its own that called it, the parent did.
+        MadeSpan { trace: "t", span: "6", parent: "2", service: "mail" },
+    ]
+    let want: Vec<(str, str, bool, u64, u64)> = [("web", "pay", false, 1, 1), ("pay", "bank", true, 1, 0), ("pay", "stock", false, 1, 0), ("pay", "mail", false, 1, 0)]
+    for turn in 0u64..8 {
+        // The halves come from two computers, in any order.
+        let spans: Vec<MadeSpan> = [trace[(i + turn) % 8].clone() for i in 0u64..8]
+        assert matches_ref(map_of(spans), want)
+    }
+    // The other half has no id of its own service: no call is seen twice, and none is missed.
+    let own: Vec<MadeSpan> = [MadeSpan { trace: "t", span: "2", parent: "", service: "web", peer: "web2", client: true }, MadeSpan { trace: "t", span: "2", parent: "", service: "web" }]
+    assert matches_ref(map_of(own), [("web", "web2", true, 1, 0)])
+    // Many with one id take no time to speak of.
+    let same: Vec<MadeSpan> = [MadeSpan { trace: "t", span: "x", parent: "x", service: "s${i % 40}", client: i % 2 == 0 } for i in 0u64..100_000]
+    assert map_of(same).spans == 100_000
 }
 
 test "D28 P2: a map says that it is cut only when a span, a name or an edge did not fit" {
