@@ -22,6 +22,31 @@ test "D21: evaluate_slo computes SLI, error budget remaining, and burn rate" {
     took[bucket_of(50_000_000)] = 95
     took[bucket_of(800_000_000)] = 5
     let t = Tally { service: "shop", requests: 100, failed: 2, took }
-    assert slo_good_in_tally(t, .None) == (98, 100)
-    assert slo_good_in_tally(t, .Some(500)) == (95, 100)
+    assert slo_good_in_tally(t, .None) == (98, 0, 100)
+    assert slo_good_in_tally(t, .Some(500)) == (95, 0, 100)
+}
+
+test "D21 S12 R6 R7: a latency SLO counts no request over the limit as good, and says how many it cannot tell" (seed: u64) {
+    let (r, planted) = (std.rand.seeded(seed), 0u64)
+    for limit in [1u64, 2, 7, 8, 10, 100, 250, 262, 300, 1_000, 5_000, 60_000] {
+        let took = Vec.filled<u64>(BUCKETS, 0u64)
+        let (within, over_but_near) = (0u64, 0u64)
+        for _ in 0u64..400 {
+            // Most of them near the limit.
+            let ns = limit * 1_000_000 * (70 + r.below(61)) / 100 + r.below(1_000)
+            took[bucket_of(ns)] += 1
+            if ns <= limit * 1_000_000 { within += 1 } else if ns <= limit * 1_126_000 { over_but_near += 1 }
+        }
+        let (good, unclear, total) = slo_good_in_tally(Tally { service: "shop", requests: 400, took }, .Some(limit))
+        assert total == 400 && good <= within && good + unclear >= within
+        let (from, to) = slo_unclear(limit)
+        assert from <= limit * 1_000_000 && to > limit * 1_000_000 && to <= from + from / 8 + 1_000
+        // To count the unclear ones as good, as before, was wrong.
+        if good + unclear > within { planted += 1 }
+        assert over_but_near > 0
+    }
+    assert planted > 6
+    // Limits near the ends of the scale.
+    assert slo_unclear(0).0 == 0 && slo_good_in_tally(Tally { service: "shop", requests: 3, took: [3] }, .Some(0)) == (0, 3, 3)
+    assert slo_good_in_tally(Tally { service: "shop", requests: 3, took: [3] }, .Some(std.u64.MAX)) == (3, 0, 3)
 }

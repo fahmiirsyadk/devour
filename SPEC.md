@@ -677,6 +677,9 @@ share the rest, the latter at most half of it.
   - `devour slo --uptime <file> [--json]` computes `good`, `total`, `sli_percent`, `budget_remaining_percent`
     and `burn_rate` from notes (S12). It exits with code 3 when a budget is used up (`budget_remaining_percent <
     0`).
+  - With `latency_ms`, notes know a duration only by its bucket (S12), at most 12.5% wide. Requests in the bucket that holds
+    `latency_ms` are `unclear`: they count as not good, and the text says between which times they took. So no request over
+    the limit is ever good.
 - **D23** `devour metrics --sum-by <attributes>` (`sum_by` over HTTP and MCP, `a` in the terminal) adds up the series
   of one metric, service and environment with the same values of these attributes, or all for an empty text.
   - Gauges add values, and growing sums rates (D9), each the last one of 5 minutes. A delta counts evenly over

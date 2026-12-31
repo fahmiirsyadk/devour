@@ -25,17 +25,25 @@ pub struct SloReport {
     pub burn_rate: f64,
 }
 
-/// Counts `(good, total)` requests for one `Tally` under an availability or latency SLO.
-pub fn slo_good_in_tally(t: Tally, latency_ms: Option<u64>) -> (u64, u64) {
-    if t.requests == 0 { return (0, 0) }
+/// The lengths, in nanoseconds, between which a note cannot tell whether a request was within `latency_ms`:
+/// from the first one up to but without the second one.
+pub fn slo_unclear(latency_ms: u64) -> (u64, u64) {
+    let bucket = bucket_of(latency_ms.saturating_mul(1_000_000))
+    (if bucket == 0 { 0 } else { bucket_end(bucket - 1) }, bucket_end(bucket))
+}
+
+/// Counts `(good, unclear, total)` requests for one `Tally` under an availability or latency SLO.
+/// Those that are unclear are not among the good ones.
+pub fn slo_good_in_tally(t: Tally, latency_ms: Option<u64>) -> (u64, u64, u64) {
+    if t.requests == 0 { return (0, 0, 0) }
     match latency_ms {
-        .None => (t.requests.saturating_sub(t.failed), t.requests),
+        .None => (t.requests.saturating_sub(t.failed), 0, t.requests),
         .Some(ms) => {
-            let max_bucket = bucket_of(ms.saturating_mul(1_000_000))
+            let last = bucket_of(ms.saturating_mul(1_000_000))
             let fast: u64 = 0
-            let limit = std.num.min(max_bucket + 1, t.took.len())
-            for b in 0..limit { fast = fast.saturating_add(t.took[b]) }
-            (std.num.min(fast, t.requests), t.requests)
+            for b in 0..std.num.min(last, t.took.len()) { fast = fast.saturating_add(t.took[b]) }
+            let good = std.num.min(fast, t.requests)
+            (good, std.num.min(if last < t.took.len() { t.took[last] } else { 0 }, t.requests - good), t.requests)
         }
     }
 }
