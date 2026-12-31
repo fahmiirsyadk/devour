@@ -43,10 +43,22 @@ test "H38 R9: arbitrary bytes to Zipkin v2 never crash and produce valid OTLP" (
         let len = r.below(96)
         let bytes: Vec<u8> = []
         for _ in 0..len { bytes.push(r.below(256).to_u8()) }
-        if (try from_zipkin(bytes, 65_536)) is .Ok(Pushed { body, records, .. }) && records > 0 {
+        if (try from_zipkin(bytes, 65_536, 1)) is .Ok(Pushed { body, records, .. }) && records > 0 {
             check(.Traces, .Protobuf, body.view_of())?
         }
         ran += 1
     }
     assert ran == 80
+}
+
+priv fn a_zipkin_span(n: u64, service: str) -> str { "{\"traceId\":\"${std.enc.hex_str(std.rand.stream_bytes(n + 1, 16))}\",\"id\":\"${std.enc.hex_str(std.rand.stream_bytes(n + 1, 8))}\",\"name\":\"n$n\",\"localEndpoint\":{\"serviceName\":${json_quoted(service)}}}" }
+
+test "H38 P5: each span stays with its service, however many services there are" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let want = ["svc ${r.below(3_000)}" for _ in 0u64..5_000]
+    let made = from_zipkin(std.bytes.of_str("[${std.text.join([a_zipkin_span(i, want[i]) for i in 0..5_000], ",")}]"), 4_000_000, seed.to_i64())?
+    let got = read_spans(.Protobuf, made.body, Filter {})?
+    let seen = Vec.filled<bool>(5_000, false)
+    for e in got { let n = std.num.parse_u64(e.name[1..e.name.len()])?; assert !seen[n] && e.service == want[n]; seen[n] = true }
+    assert got.len() == 5_000 && made.records == 5_000
 }

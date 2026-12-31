@@ -563,7 +563,7 @@ priv fn store(request: Accepted, move body: std.bytes.Bytes, config: ServerConfi
     if request.form != Form.Otlp {
         let pushed = match (request.form, request.snappy) {
             (.RemoteWrite, _) => from_remote_write(content, config.max_body)?,
-            (.Zipkin, _) => from_zipkin(content, config.max_body)?,
+            (.Zipkin, _) => from_zipkin(content, config.max_body, std.sys.Clock.wall().ns)?,
             (_, true) => from_loki(content, config.max_body)?,
             (_, false) => from_loki_json(content, config.max_body)?,
         }

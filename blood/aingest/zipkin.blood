@@ -63,14 +63,13 @@ priv fn zipkin_put_attr(mut out: std.bytes.Bytes, field_no: u32, key: str, value
     put_bytes(mut out, field_no, kv)
 }
 
-priv struct ZipkinGroup { service: str, spans: std.bytes.Bytes }
-
-pub fn from_zipkin(m: [u8], limit: u64) -> Pushed fails { Refused } {
+/// `now` only makes the order of the services unknown to senders.
+priv fn from_zipkin(m: [u8], limit: u64, now: i64) -> Pushed fails { Refused } {
     if m.len == 0 { return Pushed { body: std.bytes.Bytes.new(), records: 0, left_out: .None } }
     let root = try { std.json.decode_value_bytes(m, 32)? } catch { _ => fail Refused { status: 400, message: "not valid Zipkin JSON" } }
     let .List { items } = root else { fail Refused { status: 400, message: "Zipkin payload must be a JSON array of spans" } }
-    let groups: Vec<ZipkinGroup> = []
-    let records: u64 = 0
+    let (services, groups): (acore.KeyTable, Vec<std.bytes.Bytes>) = (acore.KeyTable.new(bits_of(now)), [])
+    let (records, size): (u64, u64) = (0, 0)
     for item_i in 0..items.len() {
         let item = items[item_i]
         if !(item is .Object { .. }) { continue }
@@ -147,24 +146,21 @@ pub fn from_zipkin(m: [u8], limit: u64) -> Pushed fails { Refused } {
             put_bytes(mut span, 15, st)
         }
 
-        let g_idx: Option<u64> = .None
-        for i in 0..groups.len() { if groups[i].service == service { g_idx = .Some(i); break } }
-        let idx = if g_idx is .Some(i) { i } else {
-            groups.push(ZipkinGroup { service: service.clone(), spans: std.bytes.Bytes.new() })
-            groups.len() - 1
-        }
-        put_bytes(mut groups[idx].spans, 2, span)
+        let (at, new) = services.place(std.bytes.of_str(service))
+        if new { groups.push(std.bytes.Bytes.new()) }
+        put_bytes(mut groups[at], 2, span)
         records += 1
-        if groups[idx].spans.len() > limit { fail Refused { status: 413, message: "Zipkin trace body exceeds max_body" } }
+        size += span.len()
+        if size > limit { fail Refused { status: 413, message: "Zipkin trace body exceeds max_body" } }
     }
 
     let out = std.bytes.Bytes.new()
-    for g in groups {
+    for i in 0..groups.len() {
         let res = std.bytes.Bytes.new()
-        zipkin_put_attr(mut res, 1, "service.name", g.service)
+        put_attribute(mut res, 1, b"service.name", services.key(i))
         let rs = std.bytes.Bytes.new()
         put_bytes(mut rs, 1, res)
-        put_bytes(mut rs, 2, g.spans)
+        put_bytes(mut rs, 2, groups[i])
         put_bytes(mut out, 1, rs)
         if out.len() > limit { fail Refused { status: 413, message: "Zipkin trace body exceeds max_body" } }
     }
