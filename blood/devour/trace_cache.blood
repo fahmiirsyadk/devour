@@ -143,8 +143,14 @@ priv fn actor_newest_state(data_dir: str, mut open: Option<OpenReader>) -> (str,
 }
 
 priv fn actor_find_trace(o: ReadOptions, hash: u64, mut open: Option<OpenReader>, mut st: TraceFilterState) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    if days_of(o)?.is_empty() { return nothing("spans") }
+    let found = actor_spans(o, hash, mut open, mut st)?
+    let whole: Option<Found<aingest.SpanEntry>> = if outline_of(o, found) is .Some(all) { .Some(actor_spans(all, hash, mut open, mut st)?) } else { .None }
+    spans_document_from(o, found, whole).0
+}
+
+priv fn actor_spans(o: ReadOptions, hash: u64, mut open: Option<OpenReader>, mut st: TraceFilterState) -> Found<aingest.SpanEntry> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let days = days_of(o)?
-    if days.is_empty() { return nothing("spans") }
     let found: Found<aingest.SpanEntry> = Found {}
     for idx in 0..days.len() {
         let day = days[idx]
@@ -162,7 +168,7 @@ priv fn actor_find_trace(o: ReadOptions, hash: u64, mut open: Option<OpenReader>
         if found.more { break }
     }
     acore.put_in_order(mut found.entries, acore.order_of([e.start_ns for e in found.entries]))
-    spans_document_from(o, found).0
+    found
 }
 
 priv fn actor_add_newest_day(mut found: Found<aingest.SpanEntry>, o: ReadOptions, day: acore.Day, hash: u64, mut open: Option<OpenReader>, mut st: TraceFilterState) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {

@@ -57,3 +57,57 @@ test "D19: critical_path handles cycles, empty input, and preserves exact sum on
         assert total == 1_000 && sum == total
     }
 }
+
+/// The definition once more, as plainly as possible: from the end of a span back to its start,
+/// always on to the child that ended last.
+priv fn path_by_hand(spans: Vec<TraceSpan>, at: u64, start: u64, end: u64, mut seen: Vec<bool>, mut own: Vec<u64>) {
+    seen[at] = true
+    let cur = end
+    while cur > start {
+        let (best, best_end) = (spans.len(), 0u64)
+        for i in 0..spans.len() {
+            if seen[i] || spans[i].parent_id != spans[at].id { continue }
+            let (from, to) = (std.num.max(spans[i].start_ns, start), std.num.min(spans[i].end_ns, cur))
+            if to > from && to > best_end { best = i; best_end = to }
+        }
+        if best == spans.len() { own[at] += cur - start; return }
+        own[at] += cur - best_end
+        let from = std.num.max(spans[best].start_ns, start)
+        path_by_hand(spans, best, from, best_end, mut seen, mut own)
+        cur = from
+    }
+}
+
+test "D19 R5 R6 R7: critical_path agrees with the definition, also in any order, with ids that came twice" (seed: u64) {
+    let (r, twice) = (std.rand.seeded(seed), 0u64)
+    for _ in 0u64..40 {
+        let spans: Vec<TraceSpan> = [TraceSpan { id: "s0", parent_id: "", start_ns: 0, end_ns: 1_000 }]
+        for i in 1u64..2 + r.below(20) {
+            // Children may begin before their parent and end after it.
+            let from = r.below(1_050)
+            let id = if r.below(8) == 0 { twice += 1; "s${1 + r.below(i)}" } else { "s$i" }
+            spans.push(TraceSpan { id, parent_id: "s${r.below(i)}", start_ns: from, end_ns: from + r.below(600) })
+        }
+        for i in 1..spans.len() { let j = r.below(spans.len()); spans.swap(i, j) }
+        let root: u64 = 0
+        for i in 0..spans.len() { if spans[i].id == "s0" { root = i } }
+        let (seen, own) = (Vec.filled<bool>(spans.len(), false), Vec.filled<u64>(spans.len(), 0u64))
+        path_by_hand(spans, root, 0, 1_000, mut seen, mut own)
+        let (total, steps) = critical_path(spans)
+        let got = Vec.filled<u64>(spans.len(), 0u64)
+        for s in steps { got[s.index] += s.self_ns }
+        assert total == 1_000 && got == own
+    }
+    assert twice > 0
+}
+
+test "D19 R9: a path through thousands of spans, one below the other or side by side, is found" {
+    let deep: Vec<TraceSpan> = [TraceSpan { id: "s$i", parent_id: if i == 0 { "" } else { "s${i - 1}" }, start_ns: i, end_ns: 20_000 - i } for i in 0u64..10_000]
+    let (total, steps) = critical_path(deep)
+    let sum: u64 = 0
+    for s in steps { sum += s.self_ns }
+    assert total == 20_000 && sum == total && steps.len() == 10_000
+    let wide: Vec<TraceSpan> = [TraceSpan { id: "s$i", parent_id: if i == 0 { "" } else { "s0" }, start_ns: i * 2, end_ns: if i == 0 { 20_000 } else { i * 2 + 1 } } for i in 0u64..10_000]
+    let (total, steps) = critical_path(wide)
+    assert total == 20_000 && steps.len() == 10_000 && steps[0].index == 0 && steps[0].self_ns == 10_001
+}

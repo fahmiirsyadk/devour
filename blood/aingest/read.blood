@@ -81,6 +81,9 @@ pub struct Filter {
     /// Of spans, read only the attributes with these keys and no ids but the one of the parent.
     /// That is faster. Empty: everything.
     pub only_keys: Vec<str> = [],
+    /// Of spans, leave out the attributes, the events and the links. That is faster, and
+    /// `conditions` cannot be used with it.
+    pub outline: bool = false,
 }
 
 pub fn Filter.keeps_log(f: Filter, e: LogEntry) -> bool { e.severity >= f.severity && (f.environment.is_none() || f.environment == .Some(e.environment.clone())) && f.keeps(e.service, e.body.text, e.trace_id, e.attributes) }
@@ -222,7 +225,7 @@ priv fn shapes_of(m: [u8], filter: Filter, mut out: Shapes) fails { Why } {
                 for i in 0..known.len() { if known[i].0.view_of().eq(mark.view_of()) { shape = known[i].1; break } }
                 if shape == out.all.len() {
                     if known.len() < MAX_SHAPES { known.push((mark.clone(), shape)) }
-                    out.all.push(span_entry(m, r, from, filter.only_keys)?)
+                    out.all.push(span_entry(m, r, from, filter.only_keys, false)?)
                 }
                 out.spans.push((shape, end.saturating_sub(start)))
             }
@@ -297,7 +300,7 @@ priv fn resources(m: [u8], logs: bool, filter: Filter, mut log_out: Vec<LogEntry
                     let e = log_entry(m, r, from)?
                     if e.severity >= filter.severity && filter.keeps(from.service, e.body.text, e.trace_id, e.attributes) && filter.has(e.attributes) { log_out.push(move e) }
                 } else {
-                    let e = span_entry(m, r, from, filter.only_keys)?
+                    let e = span_entry(m, r, from, filter.only_keys, filter.outline)?
                     if (!filter.errors || e.status == 2) && e.took_ns() >= filter.took_ns && (!filter.roots || e.parent_id == "") && filter.keeps(from.service, e.name, e.trace_id, e.attributes) && filter.has(e.attributes) { span_out.push(move e) }
                 }
             }
@@ -436,7 +439,7 @@ priv fn is_one_of(m: [u8], pair: Part, keys: Vec<str>) -> bool fails { Why } {
     found
 }
 
-priv fn span_entry(m: [u8], record: Part, from: Origin, only: Vec<str>) -> SpanEntry fails { Why } {
+priv fn span_entry(m: [u8], record: Part, from: Origin, only: Vec<str>, outline: bool) -> SpanEntry fails { Why } {
     let all = only.is_empty()
     let e = SpanEntry { service: from.service.clone(), environment: from.environment.clone(), version: from.version.clone() }
     let thrown: Vec<Attribute> = []
@@ -450,12 +453,12 @@ priv fn span_entry(m: [u8], record: Part, from: Origin, only: Vec<str>) -> SpanE
             6 => e.kind = p.value,
             7 => e.start_ns = p.value,
             8 => e.end_ns = p.value,
-            9 => if all || is_one_of(m, p, only)? { e.attributes.push(attribute(m, p)?) },
-            11 => if all && p.wire == LENGTH {
+            9 => if !outline && (all || is_one_of(m, p, only)?) { e.attributes.push(attribute(m, p)?) },
+            11 => if all && !outline && p.wire == LENGTH {
                 let event = event_of(m, p)?
                 if event.name == "exception" && thrown.is_empty() { thrown = event.attributes.clone() } else { e.events.push(event) }
             }
-            13 => if all && p.wire == LENGTH { e.links.push(link_of(m, p)?) },
+            13 => if all && !outline && p.wire == LENGTH { e.links.push(link_of(m, p)?) },
             15 => {
                 let inner = p.from
                 while next_part(m, mut inner, p.to)? is .Some(s) {

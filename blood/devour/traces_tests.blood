@@ -1,0 +1,75 @@
+/// The critical path of whole traces (SPEC D19).
+namespace devour
+
+priv const FIRST_DAY: u64 = 20_000
+
+/// A span that was sent, and where: the batches count up from 1.
+priv struct SentSpan { priv batch: u64, priv trace: u64, priv id: u64, priv parent: Option<u64>, priv name: str, priv service: str, priv failed: bool, priv start: u64, priv took: u64 }
+
+priv fn trace_text(n: u64) -> str { std.enc.hex_str(std.rand.stream_bytes(n + 1, 16)) }
+priv fn id_text(n: u64) -> str { std.enc.hex_str(std.rand.stream_bytes(n + 1_000_000, 8)) }
+
+priv fn sent_batch(all: Vec<SentSpan>, batch: u64, at: acore.Millis) -> acore.Batch {
+    let (groups, hashes): (Vec<str>, Vec<u64>) = ([], [])
+    for s in all {
+        if s.batch != batch { continue }
+        let parent = if s.parent is .Some(p) { "\"parentSpanId\":\"${id_text(p)}\"," } else { "" }
+        groups.push("{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"${s.service}\"}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"${trace_text(s.trace)}\",\"spanId\":\"${id_text(s.id)}\",$parent\"name\":\"${s.name}\",\"startTimeUnixNano\":\"${s.start}\",\"endTimeUnixNano\":\"${s.start + s.took}\",\"status\":{\"code\":${if s.failed { 2u64 } else { 0 }}}}]}]}")
+        if trace_of(aingest.Filter { trace_id: .Some(trace_text(s.trace)) }) is .Some(h) { hashes.push(h) }
+    }
+    acore.Batch { received_at: at, signal: .Traces, encoding: .Json, body: std.bytes.of_str("{\"resourceSpans\":[${std.text.join(groups, ",")}]}"), traces: acore.trace_filter(hashes) }
+}
+
+priv fn batch_time(batch: u64, batches: u64) -> acore.Millis { acore.Millis { ms: (FIRST_DAY + batch * 3 / (batches + 1)) * DAY_MS + batch * 1_000 } }
+
+priv fn path_names(doc: str) -> Vec<str> {
+    let v = std.json.decode<std.json.Value>(doc) ?? { return ["not JSON"] }
+    let out: Vec<str> = []
+    if (try v.get("critical_path")) is .Ok(p) && p is .List { items } {
+        for i in 0..items.len() { let x = items[i]; if (try x.get("name")) is .Ok(n) && n is .Str { value } { out.push(value.clone()) } }
+    }
+    out
+}
+
+/// What `devour web` answers, which has a way of its own to a trace.
+priv fn as_web(o: ReadOptions) -> str needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let (open, state): (Option<OpenReader>, TraceFilterState) = (.None, TraceFilterState {})
+    let made = try actor_find_trace(o, trace_of(o.filter) ?? 0, mut open, mut state)
+    match move open { .Some(x) => { let OpenReader { reader, .. } = move x; reader.close() }, .None => () }
+    std.text.from_utf8_lossy(made?)
+}
+
+test "D19: the critical path is that of the whole trace, whatever the limit and the filters show" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-path")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = astore.SqliteStore.open(tmp.path())?
+        defer store.close()
+        // The slow call comes first, and 60 fast ones and the root after it, in another batch.
+        let all: Vec<SentSpan> = [SentSpan { batch: 1, trace: 1, id: 1, parent: .Some(0), name: "slow call", service: "pay", failed: true, start: 1_050, took: 900 }]
+        for i in 0u64..60 { all.push(SentSpan { batch: 2, trace: 1, id: 2 + i, parent: .Some(0), name: "fast $i", service: "shop", failed: false, start: 1_960 + i / 2, took: 1 }) }
+        all.push(SentSpan { batch: 2, trace: 1, id: 0, parent: .None, name: "GET /checkout", service: "shop", failed: false, start: 1_000, took: 1_000 })
+        for b in 1u64..3 { let one: [acore.Batch; 1] = [sent_batch(all, b, batch_time(b, 2))]; store.write(mut one)? }
+        let o = ReadOptions { data_dir: tmp.path().clone(), limit: 10_000, filter: aingest.Filter { trace_id: .Some(trace_text(1)) } }
+        let whole = path_names(std.text.from_utf8_lossy(spans_document(o)?.0))
+        assert whole[0] == "slow call" && whole[1] == "GET /checkout" && whole.len() == 32
+        for limit in [1u64, 20, 31, 32, 50, 61, 62] {
+            for filter in 0u64..4 {
+                let some = o.clone()
+                some.limit = limit
+                match filter { 1 => some.filter.service = .Some("shop"), 2 => some.filter.contains = .Some("fast"), 3 => some.filter.errors = true, _ => () }
+                let doc = std.text.from_utf8_lossy(spans_document(some)?.0)
+                assert path_names(doc) == [whole[i].clone() for i in 0..std.num.min(limit, 32)]
+                assert doc.contains("\"critical_path_rest\":{\"spans\":${32 - std.num.min(limit, 32)},") == (limit < 32) && !doc.contains("left_out")
+                assert as_web(some)? == doc
+            }
+        }
+        // A trace that cannot be read whole has no path, and the answer says why.
+        let found = find_spans(o)?
+        for (stopped, why) in [(false, "the trace has more than 10000 spans"), (true, "not enough time to read the whole trace")] {
+            let part = Found<aingest.SpanEntry> { entries: found.entries.clone(), more: true, stopped }
+            let doc = std.text.from_utf8_lossy(spans_document_from(o, found, .Some(part)).0)
+            assert doc.ends_with(",\"critical_path_left_out\":\"$why\"}") && path_names(doc).is_empty()
+        }
+    }
+}

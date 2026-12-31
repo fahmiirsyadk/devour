@@ -1,0 +1,17 @@
+/// What takes more of a trace than the spans that are shown: its critical path (SPEC D19).
+namespace devour
+
+/// The most spans of one trace that a critical path is made of.
+priv const TRACE_SPANS: u64 = 10_000
+
+priv fn looks_below(o: ReadOptions) -> bool { o.child_contains.is_some() || o.child_error }
+
+/// What to read for the critical path when `found` lacks spans of the trace, because of the limit or
+/// another filter: all that is stored of it in the same time.
+priv fn outline_of(o: ReadOptions, found: Found<aingest.SpanEntry>) -> Option<ReadOptions> {
+    if o.filter.trace_id.is_none() || found.entries.is_empty() { return .None }
+    let f = o.filter.clone()
+    let all = f.service.is_none() && f.environment.is_none() && f.contains.is_none() && f.conditions.is_empty() && !f.errors && !f.roots && f.took_ns == 0
+    if all && !found.more && !looks_below(o) { return .None }
+    .Some(ReadOptions { data_dir: o.data_dir.clone(), day: o.day, limit: TRACE_SPANS, filter: aingest.Filter { trace_id: f.trace_id, outline: true }, since: o.since, until_at: o.until_at, until: o.until })
+}

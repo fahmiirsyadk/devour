@@ -31,6 +31,7 @@ from what its tests can show. Work that is not done yet is not a limitation; it 
   literal text or attribute key are skipped before decoding.
 - **LogsQL refuses storage details,** such as `value_type`, `_stream_id`, `block_stats`, `blocks_count` and
   `query_stats`. See [LOGSQL.md](LOGSQL.md).
+- **Traces of more than 10,000 spans have no critical path** (D19), and the answer says so.
 - **Metrics.** Series can only be added up, and percentiles are upper bounds.
 - **Secret masking is a safety net** (G7). It misses secrets without a known name or form, and it does not mask numeric
   values.

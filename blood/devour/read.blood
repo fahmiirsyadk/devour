@@ -592,36 +592,54 @@ priv fn logs_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sys.
     (document("logs", logs_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped), found.damaged)
 }
 
-priv fn append_critical_path(mut doc: std.bytes.Bytes, entries: Vec<aingest.SpanEntry>) {
-    let nodes = [acore.TraceSpan { id: e.span_id.clone(), parent_id: e.parent_id.clone(), start_ns: e.start_ns, end_ns: e.end_ns } for e in entries]
-    let (total_ns, steps) = acore.critical_path(nodes)
-    if total_ns == 0 || steps.is_empty() || doc.len() == 0 { return }
-    let trimmed = doc.view_range(0, doc.len() - 1).to_vec()
-    let out = std.bytes.Bytes.from_vec(move trimmed)
-    out.push_str(",\"critical_path\":[")
-    for i in 0..steps.len() {
-        let s = steps[i]
-        let e = entries[s.index].clone()
-        let pct = (s.self_ns * 1_000 + total_ns / 2) / total_ns
-        if i > 0 { out.push_byte(',') }
-        out.push_byte('{')
-        put_field(mut out, "span_id", e.span_id)
-        put_field(mut out, "service", e.service)
-        put_field(mut out, "name", e.name)
-        out.push_str("\"self_ns\":\"${s.self_ns}\",\"share\":\"${pct / 10}.${pct % 10}%\"}")
+/// The trace of `whole` as its critical path, at the end of `doc` (D19).
+priv fn append_critical_path(mut doc: std.bytes.Bytes, whole: Found<aingest.SpanEntry>, most: u64) {
+    if doc.len() == 0 { return }
+    let out = std.bytes.Bytes.from_vec(doc.view_range(0, doc.len() - 1).to_vec())
+    if whole.more {
+        put_not_whole(mut out, if whole.stopped { "not enough time to read the whole trace" } else { "the trace has more than $TRACE_SPANS spans" })
+    } else {
+        let (total_ns, steps) = acore.critical_path([acore.TraceSpan { id: e.span_id.clone(), parent_id: e.parent_id.clone(), start_ns: e.start_ns, end_ns: e.end_ns } for e in whole.entries])
+        if total_ns == 0 || steps.is_empty() { return }
+        out.push_str(",\"critical_path\":[")
+        let (rest, rest_ns): (u64, u64) = (0, 0)
+        for i in 0..steps.len() {
+            let s = steps[i]
+            if i >= most { rest += 1; rest_ns += s.self_ns; continue }
+            let e = whole.entries[s.index].clone()
+            let pct = (s.self_ns * 1_000 + total_ns / 2) / total_ns
+            if i > 0 { out.push_byte(',') }
+            out.push_byte('{')
+            put_field(mut out, "span_id", e.span_id)
+            put_field(mut out, "service", e.service)
+            put_field(mut out, "name", e.name)
+            out.push_str("\"self_ns\":\"${s.self_ns}\",\"share\":\"${pct / 10}.${pct % 10}%\"}")
+        }
+        out.push_byte(']')
+        if rest > 0 { out.push_str(",\"critical_path_rest\":{\"spans\":$rest,\"self_ns\":\"$rest_ns\"}") }
     }
-    out.push_str("]}")
+    out.push_byte('}')
     doc = move out
 }
 
-priv fn spans_document_from(o: ReadOptions, found: Found<aingest.SpanEntry>) -> (std.bytes.Bytes, u64) {
+priv fn put_not_whole(mut out: std.bytes.Bytes, why: str) {
+    out.push_str(",\"critical_path_left_out\":")
+    std.json.push_str(mut out, why)
+}
+
+/// `whole` is what `outline_of` says to read, or `None` when `found` is all of the trace.
+priv fn spans_document_from(o: ReadOptions, found: Found<aingest.SpanEntry>, whole: Option<Found<aingest.SpanEntry>>) -> (std.bytes.Bytes, u64) {
     let doc = document("spans", spans_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped)
-    if o.filter.trace_id.is_some() && !found.entries.is_empty() { append_critical_path(mut doc, found.entries) }
+    if o.filter.trace_id.is_some() && !found.entries.is_empty() {
+        if whole is .Some(all) { append_critical_path(mut doc, all, o.limit) } else { append_critical_path(mut doc, found, o.limit) }
+    }
     (move doc, found.damaged)
 }
 
 priv fn spans_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
-    spans_document_from(o, find_spans(o)?)
+    let found = find_spans(o)?
+    let whole: Option<Found<aingest.SpanEntry>> = if outline_of(o, found) is .Some(all) { .Some(find_spans(all)?) } else { .None }
+    spans_document_from(o, found, whole)
 }
 
 /// Prints and gives the exit code.

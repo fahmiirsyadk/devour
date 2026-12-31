@@ -656,6 +656,11 @@ share the rest, the latter at most half of it.
 - **D19** One trace (`devour spans --trace <id> --json`, `GET /api/spans?trace=<id>`, or MCP `get_trace`) comes
   with its `critical_path`: the spans that determined how long the root span took, each with its blocking
   `self_ns` and `share`. Their `self_ns` add up to the duration of the root span.
+  - It is made of all spans of the trace that are stored in the asked time, also those that `--limit` or another filter
+    leaves out. At most `--limit` of its spans are shown, those with the most time first, and `critical_path_rest` has the
+    number (`spans`) and the `self_ns` of the others.
+  - A trace of more than 10,000 spans, or one for which the time runs out (B4, M6), has no `critical_path`, and
+    `critical_path_left_out` says why.
 - **D20** `devour export --day <YYYY-MM-DD> [--signal logs|spans|metrics|all] [--service <name>] [--env <name>]` writes
   one UTC day to stdout as NDJSON, the oldest batch first, one batch at a time (D5), also while `serve` writes
   (D1). With `--signal all`, each line has `"signal":"log"`, `"span"` or `"metric"`. Unreadable batches are

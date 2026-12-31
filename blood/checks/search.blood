@@ -269,11 +269,43 @@ priv fn few_reads(program: str, folder: str) needs { http.Client, std.sys.Proces
     }
 }
 
+/// D19: 60 fast calls came after the slow one, so none of these answers shows it among its spans.
+priv fn whole_path(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let (now, root) = (wall_ns(), "1111111111111111")
+    let s = Server.start(program, folder)?
+    {
+        errdefer s.kill()
+        s.send("/v1/traces", spans("pay", [span(now + 50_000_000, 900, "slow call", T1, "2222222222222222", root, 0)]))?
+        let rest = [span(now + 960_000_000 + i * 100_000, 0, "fast $i", T1, "33333333333333${10 + i}", root, 0) for i in 0u64..60]
+        rest.push(span(now, 1_000, "GET /checkout", T1, root, "", 0))
+        s.send("/v1/traces", spans("shop", rest))?
+    }
+    s.end()?
+    let agent = Agent.start(program, folder, false)?
+    let by_agent = { errdefer agent.kill(); agent.good("get_trace", "{\"trace_id\":\"$T1\"}")? }
+    agent.end()?
+    let w = web_start(program, folder)?
+    {
+        errdefer w.kill()
+        for (what, answer, most) in [
+            ("spans", parsed(shown(program, folder, "spans --trace $T1")?)?, 50u64),
+            ("of one service", parsed(shown(program, folder, "spans --trace $T1 --service shop --limit 5")?)?, 5),
+            ("over HTTP", parsed(fetch("GET", "${w.url}/api/spans?trace=$T1&limit=7", [])?.body)?, 7),
+            ("over MCP", at(parsed(by_agent)?, "spans"), 20),
+        ] {
+            must(items_at(answer, "spans").len() == most && !all_at(answer, "spans", "name").contains("slow call"), "D3: $what: ${cut(std.text.show(answer))}")?
+            must(all_at(answer, "critical_path", "name") == ["slow call", "GET /checkout"] && all_at(answer, "critical_path", "share") == ["90.0%", "10.0%"], "D19: $what: ${cut(std.text.show(at(answer, "critical_path")))}")?
+        }
+    }
+    w.end()?
+}
+
 pub fn check_search(program: str, root: str) -> bool needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let a = told("searches and services, against going through everything", try alike(program, "$root/search"))
     let b = told("wrong times", try wrong_times(program, "$root/search"))
     let c = told("environments and deploys", try deployed(program, "$root/deploys"))
     let d = told("one service in detail", try one_service(program, "$root/detail"))
     let e = told("no table is read whole", try few_reads(program, "$root/ends"))
-    a && b && c && d && e
+    let f = told("the critical path of a whole trace", try whole_path(program, "$root/path"))
+    a && b && c && d && e && f
 }
