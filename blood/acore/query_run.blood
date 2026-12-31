@@ -84,25 +84,11 @@ priv fn name_of(p: QueryPipe) -> str {
     match p { .Sort { .. } => "sort", .Uniq { .. } => "uniq", .Top { .. } => "top", .Names => "field_names", .Stats { .. } => "stats", .Running { total, .. } => if total { "total_stats" } else { "running_stats" }, .Facets { .. } => "facets", _ => "" }
 }
 
+/// One pair after the other, so that a later one sees what the ones before it made.
 priv fn renamed(row: QueryRow, pairs: Vec<(str, str)>, keep: bool, mut out: QueryRow) {
     out.clear()
-    let found: Vec<(str, Vec<u8>)> = []
-    let gone: Vec<bool> = [false for _ in 0..row.len()]
-    for (from, to) in pairs {
-        if from.ends_with("*") {
-            let (a, b) = (from[0..from.len() - 1].clone(), to[0..to.len() - 1].clone())
-            for i in 0..row.len() {
-                let name = std.text.from_utf8_lossy(row.name(i))
-                if name.starts_with(a) { gone[i] = true; found.push(("$b${name[a.len()..name.len()]}", copy_of(row.value(i)))) }
-            }
-        } else {
-            let at = row.place(std.bytes.of_str(from))
-            if at is .Some(i) { gone[i] = true }
-            found.push((to.clone(), if at is .Some(i) { copy_of(row.value(i)) } else { [] }))
-        }
-    }
-    for i in 0..row.len() { if keep || !gone[i] { out.put(row.name(i), row.value(i)) } }
-    for (name, value) in found { out.put(std.bytes.of_str(name), value) }
+    for i in 0..row.len() { out.put(row.name(i), row.value(i)) }
+    for (from, to) in pairs { out.rename(from, to, keep) }
 }
 
 priv fn is_among(name: [u8], all: Vec<str>) -> bool {
