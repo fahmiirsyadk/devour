@@ -1,5 +1,5 @@
 .ranking { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
-.ranking__row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px var(--space-3); }
+.ranking__row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-1) var(--space-3); }
 .ranking__name { overflow: hidden; color: var(--fg); text-overflow: ellipsis; white-space: nowrap; }
 .ranking__value { color: var(--fg-muted); }
 .ranking .progress { grid-column: 1 / -1; }

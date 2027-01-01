@@ -45,7 +45,7 @@ priv fn draw_crumbs(s: State, mut v: web.View<Msg>) {
                 v.span(class: "crumbs__id") { v => v.text(calc.first_line(calc.safe(p.id), 48)) }
             }
         }
-        if p.view != place.View.Uptime && !(p.id != "" && (p.view == place.View.Errors || p.view == place.View.Traces)) { v.span(class: "crumbs__time") { v => v.text("${p.range.words()} · UTC") } }
+        if p.view != place.View.Uptime && !(p.view == place.View.Logs && p.has(blocks.AROUND)) && !(p.id != "" && (p.view == place.View.Errors || p.view == place.View.Traces)) { v.span(class: "crumbs__time") { v => v.text("${p.range.words()} · UTC") } }
     }
 }
 
@@ -63,7 +63,14 @@ priv fn draw_bar(s: State, wall: bool, mut v: web.View<Msg>) {
                 kit.select(mut v, "service", "Service", a, p.service) { n => .Service(n.clone()) }
                 if b.len() > 2 || p.env.is_some() { kit.select(mut v, "env", "Environment", b, p.env ?? "*") { n => .Env(n.clone()) } }
                 let ranges: Vec<(str, str)> = [(n.clone(), "Last $n") for (n, _) in calc.RANGES]
-                let now = match p.range { .Last(n) => calc.seconds_words(n), .Between(_, _) => "between" }
+                let now = match p.range {
+                    .Last(n) => {
+                        let found = ""
+                        for (name, secs) in calc.RANGES { if secs == n { found = name.clone() } }
+                        if found != "" { found } else { calc.seconds_words(n) }
+                    }
+                    .Between(_, _) => "between"
+                }
                 let known = false
                 for (n, _) in ranges { if n == now { known = true } }
                 if !known { ranges.push((now.clone(), p.range.words())) }
@@ -88,7 +95,7 @@ priv fn draw_door(s: State, mut v: web.View<Msg>) {
         v.div(class: "door__form") { v =>
             kit.input(mut v, "base", "Address", s.door.base, wide: true, hint: "empty for this one, or https://devour.example") { t => .Base(t.clone()) }
             kit.input(mut v, "key", "Key", s.door.key, wide: true, secret: true, hint: "from devour key") { t => .Key(t.clone()) }
-            v.label(class: "door__keep") { v => v.checkbox("keep", "Keep both in this browser", s.door.keep) { on => .Keep(on) }; v.span(decorative: true) { v => v.text("Keep both in this browser") } }
+            kit.check(mut v, "keep", "Keep both in this browser", s.door.keep) { on => .Keep(on) }
             kit.button(mut v, "connect", "Connect", .Connect, variant: .Primary)
         }
         v.p(class: "door__why") { v => v.text("The key stays in this tab unless you keep it, and is sent only to the address above.") }

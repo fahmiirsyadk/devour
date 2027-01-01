@@ -84,3 +84,14 @@ test "X16 X7: flame graph hides tiny frames and counts them" {
     assert plan.rows.len() == 1
     assert plan.hidden == 1
 }
+
+test "X16: first_node_of picks the heaviest matching node" {
+    let nodes: Vec<wire.ProfileNode> = [
+        wire.ProfileNode { name: "parse", file: "a.go", line: 10, own: 10, total: 20 },
+        wire.ProfileNode { name: "parse", file: "a.go", line: 10, own: 50, total: 80 },
+        wire.ProfileNode { name: "other", file: "b.go", line: 1, own: 5, total: 5 },
+    ]
+    assert first_node_of(nodes, "parse", "a.go", 10) == .Some(1)
+    assert first_node_of(nodes, "parse", "", 0) == .Some(1)
+    assert first_node_of(nodes, "missing", "", 0).is_none()
+}

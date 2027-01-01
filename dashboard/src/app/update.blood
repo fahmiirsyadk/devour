@@ -57,7 +57,13 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
         .Base(.Enter) | .Key(.Enter) | .Connect => s.connect(mut c)
         .Keep(on) => s.door.keep = on
         .Forget => s.forget(mut c)
-        .Service(name) => c.navigate(s.cx.place.of_service(name).address())
+        .Service(name) => {
+            if s.cx.place.view == place.View.Services && s.cx.place.id != "" {
+                c.navigate(if name == "" { s.cx.to(.Services) } else { s.cx.to(.Services, name) })
+            } else {
+                c.navigate(s.cx.place.of_service(name).address())
+            }
+        }
         .Env(name) => c.navigate(s.cx.place.of_env(if name == "*" { .None } else { .Some(name) }).address())
         .Range(name) => { if calc.parse_seconds(name) is .Some(n) { c.navigate(s.cx.place.within(.Last(n)).address()) } }
         .Wider => c.navigate(s.cx.place.within(s.cx.place.range.wider(s.cx.now_ms)).address())

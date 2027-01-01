@@ -14,6 +14,8 @@ What the guides do not say yet, and what the dashboard does not do. Add a line w
 - Changing things (resolving an error, pausing a check): the API only reads (`B2`).
 - `passed_on` of an error (`K7`) and `notices_waiting`.
 - Dragging a panel to its place: panels move one step at a time.
-- Values of an attribute to choose from while typing a filter.
+- Names to choose from are those of the entries on screen, and attributes of the resource, such as `host.name`, cannot be a filter: `where` (`D25`) looks
+  only at the log or span itself.
+- Names and values to choose from in LogsQL.
 - A line with its limit in a `stat`, and one number compared with the time before.
 - Variables of a dashboard other than service, environment and time.

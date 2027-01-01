@@ -1,0 +1,55 @@
+namespace logs
+
+priv fn at(query: str) -> blocks.Cx { blocks.Cx { place: place.Place.read(query), feed: feed.none() } }
+
+priv const TIME: u64 = 1_798_827_076_123_456_789
+
+priv fn row(time: str, text: str) -> wire.Pairs { wire.Pairs { all: [("service.name", "pay"), ("host.name", "h1"), ("_stream", "{host.name=\"h1\",service.name=\"pay\"}"), ("_msg", text.clone()), ("name", "x"), ("severity_number", "17"), ("_time", time.clone())] } }
+
+test "X19: what is around a log is asked by its exact time, in its service, from an hour before it" {
+    let cx = at("/?v=logs&service=pay&env=prod&at=$TIME")
+    let asked = asks(cx, State {})
+    assert asked.len() == 1 && asked[0].path.starts_with("query?")
+    let form = web.Form.from_urlencoded(asked[0].path["query?".len()..asked[0].path.len()])
+    assert form.get("query") == .Some("service:=\"pay\" environment:=\"prod\" _time:[2027-01-01T18:11:16.123456789Z,2027-01-01T18:11:16.123456789Z] | stream_context before 10 after 10")
+    assert form.get("since") == .Some("2027-01-01T17:11:16")
+}
+
+test "X19: a service with quotes stays text in the query" {
+    let form = web.Form.from_urlencoded(around_ask(at("/?v=logs&service=a%22%20or%20%2A"), TIME).path["query?".len()..])
+    assert (form.get("query") ?? "").starts_with("service:=\"a\\\" or *\" _time:[")
+}
+
+test "X19: a time keeps its nanoseconds, and one that is damaged is refused" {
+    for (text, want) in [("2027-01-01T18:11:16.123456789Z", TIME), ("2027-01-01T18:11:16Z", TIME - 123_456_789), ("2027-01-01T18:11:16.5Z", TIME + 376_543_211)] { assert exact_ns(text) == .Some(want) }
+    for bad in ["", "Z", "2027-01-01T18:11:16.Z", "2027-01-01T18:11:16.1234567890Z", "2027-01-01T18:11:16.12x"] { assert exact_ns(bad).is_none() }
+    for bad in ["/?v=logs", "/?v=logs&at=0", "/?v=logs&at=-1", "/?v=logs&at=x"] { assert around(at(bad)).is_none() }
+}
+
+test "X19: neighbours are newest first, and a log that is not among them is said to be missing" {
+    let rows: Vec<wire.Pairs> = [row("2027-01-01T18:11:15Z", "a"), row("2027-01-01T18:11:16.123456789Z", "b"), row("2027-01-01T18:11:17Z", "c")]
+    let .Some(all) = neighbours(rows, TIME) else { assert false; return }
+    assert [e.body.text.clone() for e in all] == ["c", "b", "a"]
+    assert neighbours(rows, TIME + 1).is_none() && neighbours([], TIME).is_none()
+}
+
+test "X17: a row of LogsQL is a log, and only its own attributes can be a filter" {
+    let .Some(e) = entry_of(row("2027-01-01T18:11:16.123456789Z", "b")) else { assert false; return }
+    assert e.service == "pay" && e.severity == 17 && e.time_ns.ns == TIME
+    assert [a.key.clone() for a in e.attributes] == ["name"]
+}
+
+priv fn asked_while(cx: blocks.Cx, typed: str) -> Vec<wire.Ask> { asks(cx, State { narrow: blocks.Narrow { typed: typed.clone(), open: true } }) }
+
+test "X18: values are asked only when a name is complete, with the filters of the list" {
+    let cx = at("/?v=logs&q=failed&where=a%3D1&level=error")
+    assert asked_while(cx, "http.ro").len() == 2 && asked_while(cx, "n>=").len() == 2
+    let asked = asked_while(cx, "http.route=/c")
+    assert asked.len() == 3
+    for part in ["by=http.route", "contains=failed", "where=a%3D1", "severity=error"] { assert asked[2].path.contains(part) }
+}
+
+test "X17: one open field is counted with the filters of the list" {
+    let asked = asks(at("/?v=logs&field=http.route&where=a%3D1"), State {})
+    assert asked.len() == 3 && asked[2].path.contains("by=http.route") && asked[2].path.contains("where=a%3D1") && asked[2].path.contains("limit=10")
+}

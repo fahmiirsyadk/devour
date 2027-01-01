@@ -38,6 +38,27 @@ pub fn focus_of(word: str, len: u64) -> Option<u64> {
     if idx < len { .Some(idx) } else { .None }
 }
 
+pub fn first_node_of(nodes: [wire.ProfileNode], name: str, file: str, line: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_total: u64 = 0
+    for i in 0..nodes.len {
+        let n = nodes[i]
+        if n.name == name && n.file == file && n.line == line && (best.is_none() || n.total > best_total) {
+            best = .Some(i)
+            best_total = n.total
+        }
+    }
+    if best.is_some() { return best }
+    for i in 0..nodes.len {
+        let n = nodes[i]
+        if n.name == name && (best.is_none() || n.total > best_total) {
+            best = .Some(i)
+            best_total = n.total
+        }
+    }
+    best
+}
+
 priv fn tone_of(name: str) -> tokens.Role {
     let h: u64 = 5381
     for i in 0..name.len() {

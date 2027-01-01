@@ -11,6 +11,9 @@ priv const MOST_LINES: u64 = 800
 priv const FEATURE_FILES: [str; 5] = ["package", "model", "update", "view", "words"]
 priv const LOOSE: [str; 14] = [".service", ".message", ".body.text", ".name", ".pattern", ".reason", ".check", ".alert", ".environment", ".version", ".kind", ".file", ".sample", ".status_message"]
 
+priv const RAW: [str; 7] = ["v.el(\"button\"", "v.el(\"input\"", "v.el(\"select\"", "v.el(\"textarea\"", "v.button(", "v.checkbox(", "v.input("]
+priv const SPACED: [str; 4] = ["padding", "margin", "gap", "border-radius"]
+
 priv fn layer_of(path: str) -> str { let parts = path.split("/"); if parts.len() > 2 && parts[0] == "src" { parts[1].clone() } else { "" } }
 
 priv fn folder_of(path: str) -> str { let parts = path.split("/"); if parts.len() > 3 { parts[2].clone() } else { "" } }
@@ -78,12 +81,14 @@ pub fn check(files: Vec<File>, documented: Vec<str>) -> Vec<Fault> {
                 if plain.contains("//") { out.push(fault("G25", f, i, "no comments: say it with a name, or in docs/")) }
                 if plain.contains(".html(") && !f.path.starts_with("tools/") { out.push(fault("X8", f, i, "text is never markup: use v.text")) }
                 if plain.contains("Rgb {") && layer != "tokens" { out.push(fault("G3", f, i, "colors are in src/tokens")) }
+                if layer != "kit" && layer != "" { for word in RAW { if line.contains(word) { out.push(fault("G32", f, i, "a control comes from src/kit: button, press, input, combo, check or select")) } } }
                 if layer == "features" { for word in ["c.fetch(", "c.canvas2d(", "web.Request.", "Canvas2d."] { if plain.contains(word) { out.push(fault("X14", f, i, "a feature names what it needs in `asks` and `figures`; the app does the rest")) } } }
                 if layer == "features" && stem_of(f.path) == "view" { for end in LOOSE { if raw_text(plain, end) { out.push(fault("G26", f, i, "text from outside goes through calc.safe before v.text")) } } }
                 if layer == "features" && stem_of(f.path) == "model" && plain.contains("mut v: web.View") { out.push(fault("X14", f, i, "the model draws nothing")) }
             }
-            if f.path.ends_with(".css") && !f.path.ends_with("/base.css") {
-                if has_hex(line) && !f.path.ends_with("src/app/app.css") { out.push(fault("G3", f, i, "colors are in src/tokens: use var(--…)")) }
+            if f.path.ends_with(".css") {
+                if has_near_px(line) { out.push(fault("G31", f, i, "space and corners are the --space-… and --radius-… of src/tokens")) }
+                if has_hex(line) { out.push(fault("G3", f, i, "colors are in src/tokens: use var(--…)")) }
                 if (line.contains("font-size:") || line.contains("font:")) && has_text_px(line) { out.push(fault("G3", f, i, "text sizes are the --text-… of src/tokens")) }
             }
         }
@@ -117,6 +122,25 @@ priv fn has_text_px(line: str) -> bool {
     let part = line[at..end].clone()
     let size = part.find("px") ?? part.len()
     size < part.len() && !line.contains("svg") && !line.contains("fill:") && !line.contains("__sign")
+}
+
+priv fn has_near_px(line: str) -> bool {
+    for part in line.replace("{", ";").replace("}", ";").split(";") {
+        let at = part.find(":") ?? { continue }
+        let name = part[0..at].trim()
+        let spaced = false
+        for s in SPACED { if name.starts_with(s) || name.ends_with("-$s") { spaced = true } }
+        if !spaced { continue }
+        let value = part[at + 1..part.len()].clone()
+        let n: u64 = 0
+        for i in 0..value.len() {
+            let b = value.byte(i)
+            if b >= '0' && b <= '9' { n = n * 10 + (b - '0').to_u64(); continue }
+            if n >= 2 && n <= 16 && value[i..value.len()].starts_with("px") { return true }
+            n = 0
+        }
+    }
+    false
 }
 
 priv fn raw_text(plain: str, end: str) -> bool {

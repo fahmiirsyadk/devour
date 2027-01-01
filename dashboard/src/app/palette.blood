@@ -48,7 +48,7 @@ priv fn draw_palette(s: State, p: Palette, mut v: web.View<Msg>) {
                 for i in 0..all.len() {
                     let (key, class) = ("i$i", if i == p.at { "palette__one palette__one--on" } else { "palette__one" })
                     v.li(key: key) { v =>
-                        if all[i].act == Act.Go { v.link(all[i].href, class: class) { v => item(mut v, all[i]) } } else { v.el("button", class: class) { v => v.attr("type", "button"); v.on_click(.Choose(i)); item(mut v, all[i]) } }
+                        if all[i].act == Act.Go { v.link(all[i].href, class: class) { v => item(mut v, all[i]) } } else { kit.press(mut v, "act", class, .Choose(i)) { v => item(mut v, all[i]) } }
                     }
                 }
             }

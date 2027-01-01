@@ -20,12 +20,18 @@ pub fn figures(_cx: blocks.Cx, _s: State) -> Vec<draw.Figure> { [] }
 
 pub fn enter(mut s: State, _cx: blocks.Cx) { s.open = "" }
 
-pub fn summary(total: u64, down: Vec<str>, firing: u64) -> str {
+pub fn summary(total: u64, down: Vec<str>, firing: u64, unknown: u64 = 0, open: u64 = 0) -> str {
     if total == 0 && firing == 0 { return NOTHING_WATCHED.clone() }
     let parts: Vec<str> = []
     if !down.is_empty() { parts.push(down_words(total, down)) }
     if firing == 1 { parts.push(ALERT_ONE.clone()) } else if firing > 1 { parts.push("${calc.count(firing)} alerts fire") }
-    if parts.is_empty() { EVERYTHING.clone() } else { std.text.join(parts, "; ") }
+    if parts.is_empty() {
+        if open > 0 { return if open == 1 { "1 open incident".clone() } else { "${calc.count(open)} open incidents" } }
+        if unknown > 0 { return if unknown == 1 { "1 check has not answered yet".clone() } else { "${calc.count(unknown)} checks have not answered yet" } }
+        EVERYTHING.clone()
+    } else {
+        std.text.join(parts, "; ")
+    }
 }
 
 priv fn down_words(total: u64, down: Vec<str>) -> str {
@@ -141,6 +147,6 @@ pub fn has_more(all: Vec<wire.Incident>) -> bool { all.len() > INCIDENT_LIMIT }
 pub fn budget_left(percent: f64) -> f64 { std.f64.clamp(percent, 0.0, 100.0) }
 
 pub fn facts(s: wire.Slo) -> str {
-    let env = if s.environment == "" { "" } else { " · ${calc.safe(s.environment)}" }
-    "${calc.safe(s.service)}$env · target ${calc.fixed(s.target_percent, 2)}% · measured ${calc.fixed(s.sli_percent, 2)}% · burn ${calc.fixed(s.burn_rate, 2)}× · ${s.window_days} days"
+    let env = if s.environment == "" { "" } else { "${calc.safe(s.environment)} · " }
+    "${env}target ${calc.fixed(s.target_percent, 2)}% · measured ${calc.fixed(s.sli_percent, 2)}% · burn ${calc.fixed(s.burn_rate, 2)}× · ${s.window_days} days"
 }

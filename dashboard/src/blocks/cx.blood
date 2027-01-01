@@ -61,7 +61,7 @@ pub fn Cx.marks(cx: Cx) -> Vec<(u64, str)> {
 
 pub fn Cx.wheres(cx: Cx) -> Vec<str> { let all = cx.place.get("where"); if all == "" { [] } else { all.split("\n") } }
 
-pub fn Cx.and_where(cx: Cx, condition: str) -> str { let all = cx.wheres(); if !all.contains(condition) && all.len() < 8 { all.push(condition.clone()) }; cx.set("where", std.text.join(all, "\n")) }
+pub fn Cx.and_where(cx: Cx, condition: str) -> str { with_where(cx.place, condition).address() }
 
 pub fn Cx.without_where(cx: Cx, i: u64) -> str { let all = cx.wheres(); cx.set("where", std.text.join([all[k].clone() for k in 0..all.len() if k != i], "\n")) }
 

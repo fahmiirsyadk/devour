@@ -4,6 +4,7 @@ pub fn on(mut s: State, cx: blocks.Cx, move m: Msg, mut c: web.Cmds<Msg>) {
     match move m {
         .Typing(.Now(text)) => s.typed = text
         .Typing(.Enter) => c.navigate(cx.set("q", s.typed.trim()))
+        .Narrow(p) => { let all = offers(cx, s); s.narrow.on(cx.place, p, all, mut c) }
         .Fold(id) => { if s.closed.contains(id) { s.closed.retain { x => x != id } } else { s.closed.push(id) } }
         .Spread(id) => s.spread.push(id)
         .FoldAll => { s.spread.clear(); if !s.closed.is_empty() { s.closed.clear() } else if cx.feed.spans(trace_ask(cx)) is .Some(got) { s.closed = foldable(got.spans, tree_of(got.spans, [])) } }

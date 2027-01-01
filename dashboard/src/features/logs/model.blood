@@ -1,21 +1,22 @@
 namespace logs
 
 @derive(std.Eq, std.Show, std.Default)
-pub struct State { pub typed: str = "", pub by: str = "", pub open: Vec<u64> = [] }
+pub struct State { pub typed: str = "", pub by: str = "", pub open: Vec<u64> = [], pub narrow: blocks.Narrow = blocks.Narrow {} }
 
 @derive(std.Eq, std.Show)
-pub enum Msg { Typing(kit.Typing), Naming(kit.Typing), Toggle(u64) }
+pub enum Msg { Typing(kit.Typing), Naming(kit.Typing), Narrow(kit.Picking), Toggle(u64) }
 
 pub trait Host { fn lift(move m: Msg) -> Self }
 
 
 @derive(Copy, std.Eq, std.Show)
-priv enum Tab { Lines, Patterns, Groups, Rows }
+priv enum Tab { Lines, Patterns, Groups, Rows, Around }
 
 priv const TABS: [(Tab, str, str); 3] = [(.Lines, "", LINES), (.Patterns, "patterns", PATTERNS), (.Groups, "groups", GROUPS)]
-priv const LEVELS: [(str, str, Option<kit.Icon>); 3] = [("", "All", .None), ("warn", "Warnings", .Some(.Warn)), ("error", "Errors", .Some(.Bad))]
+priv const LEVELS: [(str, str, Option<kit.Icon>); 3] = [("", "All", .None), ("warn", "Warn+", .Some(.Warn)), ("error", "Errors", .Some(.Bad))]
 
 priv fn tab_of(cx: blocks.Cx) -> Tab {
+    if around(cx).is_some() { return .Around }
     if cx.place.has("ql") { return .Rows }
     for (tab, name, _) in TABS { if name == cx.place.get("tab") { return tab } }
     .Lines
@@ -46,13 +47,27 @@ priv fn rows_ask(cx: blocks.Cx) -> wire.Ask {
 
 priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
 
-pub fn asks(cx: blocks.Cx, _s: State) -> Vec<wire.Ask> {
-    match tab_of(cx) {
-        .Rows => [rows_ask(cx)]
+priv fn field_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Counts, "count", with_more(cx, true, [("by", cx.place.get("field")), ("limit", "10")])).slowly(5_000) }
+priv fn values_ask(cx: blocks.Cx, key: str) -> wire.Ask { wire.ask_on(cx.place, .Counts, "count", with_more(cx, true, [("by", key.clone()), ("limit", "50")])).slowly(5_000) }
+
+pub fn asks(cx: blocks.Cx, s: State) -> Vec<wire.Ask> {
+    let all: Vec<wire.Ask> = match tab_of(cx) {
+        .Around => return if around(cx) is .Some(ns) { [around_ask(cx, ns)] } else { [] }
+        .Rows => return [rows_ask(cx)]
         .Lines => [lines_ask(cx), volume_ask(cx)]
         .Patterns => [patterns_ask(cx), volume_ask(cx)]
         .Groups => if cx.place.get("by") == "" { [volume_ask(cx)] } else { [groups_ask(cx), volume_ask(cx)] }
     }
+    if tab_of(cx) == Tab.Lines && cx.place.has("field") { all.push(field_ask(cx)) }
+    if s.narrow.key() != "" { all.push(values_ask(cx, s.narrow.key())) }
+    all
+}
+
+priv fn offers(cx: blocks.Cx, s: State) -> Vec<kit.Offer> {
+    let names: Vec<(str, u64)> = if cx.feed.logs(lines_ask(cx)) is .Some(got) { blocks.names_in(got.logs) } else { [] }
+    let key = s.narrow.key()
+    let values: Vec<(str, u64)> = if key == "" { [] } else if cx.feed.counts(values_ask(cx, key)) is .Some(got) { [(g.values.get(key), g.count) for g in got.groups] } else { [] }
+    s.narrow.offers(names, values)
 }
 
 priv fn volume(cx: blocks.Cx) -> Option<blocks.Chart> {
@@ -65,7 +80,7 @@ priv fn volume(cx: blocks.Cx) -> Option<blocks.Chart> {
 }
 
 pub fn figures(cx: blocks.Cx, _s: State) -> Vec<draw.Figure> {
-    if tab_of(cx) == Tab.Rows { return [] }
+    if tab_of(cx) == Tab.Rows || tab_of(cx) == Tab.Around { return [] }
     if volume(cx) is .Some(c) { [c.figure(cx.feed.rev(volume_ask(cx)))] } else { [] }
 }
 
@@ -73,6 +88,7 @@ pub fn enter(mut s: State, cx: blocks.Cx) {
     s.typed = if cx.place.has("ql") { cx.place.get("ql") } else { cx.place.get("q") }
     s.by = cx.place.get("by")
     s.open.clear()
+    s.narrow = blocks.Narrow {}
 }
 
 

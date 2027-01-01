@@ -1,0 +1,38 @@
+namespace blocks
+
+test "X18: a condition is sent only when Devour would take it" {
+    for (typed, want) in [("a=1", "a=1"), (" a != b c ", "a!=b c"), ("n>=1.5", "n>=1.5"), ("n<-2e3", "n<-2e3"), ("a==b", "a==b"), ("url=/x?y=1", "url=/x?y=1")] { assert condition_of(typed) == .Some(want.clone()) }
+    for bad in ["", "a", "=1", " =1", "a=", "n>x", "n<=", "n>1e999", "n>-", "a!b", "a=x\ny"] { assert condition_of(bad).is_none() }
+}
+
+test "X17: what cannot be written as a condition has no link" {
+    assert can_narrow("http.route", "/a=b") && can_narrow("a b", "")
+    for (key, value) in [("", "x"), ("a=b", "x"), ("a<b", "x"), ("a!", "x"), (" a", "x"), ("a", "x\ny")] { assert !can_narrow(key, value) }
+}
+
+test "X17: service and environment become the scope, and other facts are no filter" {
+    let p = place.Place.read("/?v=logs")
+    assert scope_of(p, "service", "pay") == .Some(p.of_service("pay")) && scope_of(p, "environment", "prod") == .Some(p.of_env(.Some("prod")))
+    for key in ["version", "trace", "time", "began"] { assert scope_of(p, key, "x").is_none() }
+}
+
+test "X18: names are offered first, then the values of a complete name, at most twelve" {
+    let names: Vec<(str, u64)> = [("http.route", 9), ("host", 3), ("user", 1)]
+    let values: Vec<(str, u64)> = [("v$i", 40 - i) for i in 0u64..40]
+    let texts: fn(str, bool, Vec<(str, u64)>, Vec<(str, u64)>) -> Vec<str> = { typed, open, a, b => [o.text.clone() for o in (Narrow { typed: typed.clone(), open }).offers(a, b)] }
+    assert texts("", true, names, values) == ["http.route", "host", "user"] && texts("HO", true, names, values) == ["host"] && texts("", false, names, values).is_empty()
+    assert texts("a=", true, names, values).len() == 12 && texts("a!=v39", true, names, values) == ["v39"] && texts("a>1", true, names, values).is_empty()
+}
+
+priv fn one(keys: Vec<str>) -> wire.Entry { wire.Entry { attributes: [wire.Attribute { key: k.clone(), value: wire.Loose { text: "x" } } for k in keys] } }
+
+test "X18: names come from the entries on screen, the most frequent first" {
+    let all: Vec<wire.Entry> = [one(["b", "a"]), one(["a", "bad=key"]), one(["a"])]
+    assert names_in(all) == [("a", 3), ("b", 1)] && values_in(all, "a") == [("x", 3)] && values_in(all, "no").is_empty()
+}
+
+test "the ninth filter is not added" {
+    let p = place.Place.read("/?v=logs")
+    for i in 0..9 { p = with_where(p, "a$i=1") }
+    assert p.get(WHERE).split("\n").len() == 8 && !p.get(WHERE).contains("a8")
+}

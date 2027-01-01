@@ -17,4 +17,4 @@ Then open <http://localhost:4319>. It needs Blood 0.0.30, `git`, `clang`, and `w
 | see every component | [docs/COMPONENTS.md](docs/COMPONENTS.md) |
 | know what is missing | [docs/GAPS.md](docs/GAPS.md) |
 
-No workflow builds it: a change here is checked with `build.sh`.
+A pull request that changes it runs `build.sh` in `.github/workflows/dashboard.yml`.

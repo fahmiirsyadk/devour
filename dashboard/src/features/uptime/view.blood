@@ -5,7 +5,7 @@ pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, _s:
     if !blocks.guard(mut v, cx, ask) { return }
     let .Some(got) = cx.feed.uptime(ask) else { return }
     if got.checks.is_empty() && got.alerts.is_empty() { kit.card(mut v, CHECKS) { v => kit.empty(mut v, NO_CHECKS, WHERE_FILE) { _v => () } }; objectives(mut v, cx); return }
-    v.p(key: "sentence", class: "uptime__sentence") { v => v.text(summary(got.checks.len(), down_names(got.checks), count_alerts(got.alerts, "firing"))) }
+    v.p(key: "sentence", class: "uptime__sentence") { v => v.text(summary(got.checks.len(), down_names(got.checks), count_alerts(got.alerts, "firing"), count_checks(got.checks, "unknown"), open_incidents(got.incidents))) }
     if !got.checks.is_empty() { checks(mut v, cx, got.checks, got.incidents) }
     if !got.alerts.is_empty() { alerts(mut v, cx, got.alerts, got.incidents) }
     v.div(key: "two", class: "uptime__two") { v => incidents(mut v, got); objectives(mut v, cx) }
@@ -61,7 +61,10 @@ priv fn objectives<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>
                 v.li(key: key) { v =>
                     v.div(class: "uptime__objective") { v => v.span(class: "uptime__name") { v => v.text(calc.safe(s.name)) }; v.span(class: if left < 20.0 { "uptime__left uptime__left--bad" } else { "uptime__left" }) { v => v.text("${calc.fixed(left, 1)}% left") } }
                     kit.scale(mut v, left / 100.0, "${calc.fixed(left, 1)}% of the budget is left", ("Used up", "Whole"))
-                    v.p(class: "uptime__facts") { v => v.text(facts(s)) }
+                    v.p(class: "uptime__facts") { v =>
+                        if s.service != "" { kit.link(mut v, cx.to(.Services, s.service), calc.safe(s.service)); v.text(" · ") }
+                        v.text(facts(s))
+                    }
                 }
             }
         }

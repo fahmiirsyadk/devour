@@ -13,6 +13,12 @@ fn State.asks(s: State) -> Vec<wire.Ask> {
         .Boards => boards.asks(s.cx, s.boards)
     }
     all.push(blocks.uptime_ask())
+    if s.cx.place.view != place.View.Uptime {
+        let names = names_ask(s.cx)
+        let seen = false
+        for a in all { if a.kind == names.kind && a.path == names.path { seen = true } }
+        if !seen { all.push(names) }
+    }
     all
 }
 

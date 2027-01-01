@@ -35,6 +35,17 @@ Something to press. `link_button` looks the same and goes to an address.
 kit.button(mut v, "retry", "Try again", Host.lift<M>(.Retry), variant: .Primary)
 ```
 
+## press
+
+A bare part of a row that can be pressed. Its class gives the looks, and `open` says whether it has something unfolded.
+
+- **When:** The arrow that folds, a whole line that opens, a count that spreads.
+- **Never:** An act with a name: use `button`. Something that goes to an address: use a link.
+
+```blood
+kit.press(mut v, "fold", "fall__fold", Host.lift<M>(.Fold(id)), label: "Fold", open: .Some(true)) { v => kit.icon(mut v, .Down) }
+```
+
 ## segmented
 
 Two to five choices side by side, each with an optional icon and count. One is on. As `chips` they stand apart, to filter a list.
@@ -88,6 +99,28 @@ A line of text with its label. Enter sends it. With `long` it has several lines.
 
 ```blood
 kit.input(mut v, "q", "Search", s.typed, hint: "order failed") { t => Host.lift<M>(.Typing(t)) }
+```
+
+## combo
+
+A line of text that offers what fits while a person types. Arrows choose, Enter takes, Escape shuts the list.
+
+- **When:** Names and values that come from the data, where other ones are possible too.
+- **Never:** More than twelve offers, or a closed list: use `select`.
+
+```blood
+kit.combo(mut v, "where", "Where", s.typed, offers, open: s.open, at: s.at) { p => Host.lift<M>(.Narrow(p)) }
+```
+
+## check
+
+One thing that is on or off, with its words beside it.
+
+- **When:** A choice that is sent later with a form, such as keeping the key.
+- **Never:** Parts of a list: use `segmented`, where each one has an address.
+
+```blood
+kit.check(mut v, "keep", "Keep both in this browser", s.keep) { on => .Keep(on) }
 ```
 
 ## select

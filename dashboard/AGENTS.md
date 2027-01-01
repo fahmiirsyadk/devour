@@ -1,7 +1,7 @@
 # Dashboard: where an agent starts
 
 The web view of Devour, in Blood with blood-web. The rules of [../AGENTS.md](../AGENTS.md) hold here too. What it must do is in
-[SPEC.md](../SPEC.md), `X1` to `X15`.
+[SPEC.md](../SPEC.md), `X1` to `X19`.
 
 ## Find your task
 

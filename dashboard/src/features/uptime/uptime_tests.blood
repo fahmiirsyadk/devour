@@ -10,6 +10,10 @@ test "X5: the sentence says how things are, in one line" {
     assert summary(3, ["bank", "shop"], 2) == "2 of 3 checks are down: bank, shop; 2 alerts fire"
     assert summary(5, ["a", "b", "c", "d"], 0) == "4 of 5 checks are down: a, b, c and 1 more"
     assert summary(1, ["a\u{202e}b"], 0) == "1 of 1 checks is down: a\\u{202e}b"
+    assert summary(3, [], 0, 2, 0) == "2 checks have not answered yet"
+    assert summary(3, [], 0, 1, 0) == "1 check has not answered yet"
+    assert summary(3, [], 0, 2, 2) == "2 open incidents"
+    assert summary(3, [], 0, 2, 1) == "1 open incident"
 }
 
 test "X5: a state of a check or an alert gets its chip" {

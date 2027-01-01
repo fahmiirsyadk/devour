@@ -1,0 +1,9 @@
+namespace kit
+
+priv const PRESS_DOC: Doc = Doc {
+    name: "press",
+    what: "A bare part of a row that can be pressed. Its class gives the looks, and `open` says whether it has something unfolded.",
+    when: "The arrow that folds, a whole line that opens, a count that spreads.",
+    never: "An act with a name: use `button`. Something that goes to an address: use a link.",
+    call: "kit.press(mut v, \"fold\", \"fall__fold\", Host.lift<M>(.Fold(id)), label: \"Fold\", open: .Some(true)) { v => kit.icon(mut v, .Down) }",
+}

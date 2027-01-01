@@ -1,0 +1,13 @@
+namespace kit
+
+pub struct PressOptions { pub label: view str = "", pub open: Option<bool> = .None }
+
+pub fn press<M: std.Storable + std.Clone>(mut v: web.View<M>, key: str, class: str, move m: M, o: PressOptions = PressOptions {}, body: (mut web.View<M>) -> ()) {
+    let all = "press $class"
+    v.el("button", key: key, class: all, label: o.label) { v =>
+        v.attr("type", "button")
+        if o.open is .Some(open) { v.aria(.Expanded(open)) }
+        v.on_click(m.clone())
+        body(mut v)
+    }
+}

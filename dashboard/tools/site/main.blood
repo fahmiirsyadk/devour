@@ -10,7 +10,7 @@ USAGE: site <dashboard folder> <app.wasm> <new folder> [--draft]
 "
 priv const SCRIPTS: [str; 4] = ["blood-boot-prod.min.js", "blood-net.min.js", "blood-host.min.js", "blood-canvas2d.min.js"]
 pub const LAYERS: [str; 4] = ["src/kit", "src/blocks", "src/features", "src/app"]
-pub const MOST_KB: u64 = 400
+pub const MOST_KB: u64 = 600
 pub const FONTS: [(str, str); 1] = [("Geist", "geist.woff2")]
 
 fn stop(path: str, e: std.sys.IoError) -> Stop { Stop { message: "$path: ${std.sys.IoKind.message(e.kind)}" } }

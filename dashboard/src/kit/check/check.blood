@@ -1,0 +1,8 @@
+namespace kit
+
+pub fn check<M: std.Storable>(mut v: web.View<M>, key: str, text: str, on: bool, tell: (bool) -> M) {
+    v.label(class: "check") { v =>
+        v.checkbox(key, text, on) { now => tell(now) }
+        v.span(decorative: true) { v => v.text(text) }
+    }
+}

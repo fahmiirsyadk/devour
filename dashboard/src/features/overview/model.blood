@@ -62,7 +62,7 @@ pub fn sum_of(all: Vec<wire.ServiceRow>) -> Sum {
 pub fn Sum.failed_part(s: Sum) -> Vec<Option<f64>> { [if s.by_slot[i] == 0 { .None } else { .Some(blocks.part(if i < s.failed_by_slot.len() { s.failed_by_slot[i] } else { 0 }, s.by_slot[i])) } for i in 0..s.by_slot.len()] }
 
 @derive(std.Eq, std.Show)
-pub struct Worst { pub service: str, pub count: u64, pub top: Vec<(str, str, u64)> }
+pub struct Worst { pub service: str, pub count: u64, pub groups: u64 = 0, pub top: Vec<(str, str, u64)> }
 
 pub fn worst_of(all: Vec<wire.Group>) -> Vec<Worst> {
     let out: Vec<Worst> = []
@@ -75,6 +75,7 @@ pub fn worst_of(all: Vec<wire.Group>) -> Vec<Worst> {
         if at.is_none() { out.push(Worst { service: g.service.clone(), count: 0, top: [] }) }
         let k = at ?? out.len() - 1
         out[k].count += g.count
+        out[k].groups += 1
         if out[k].top.len() < UNDER { out[k].top.push((g.id.clone(), if g.message == "" { g.kind.clone() } else { g.message.clone() }, g.count)) }
     }
     out.sort_by { a, b => if a.count != b.count { std.Ord.cmp(b.count, a.count) } else { std.Ord.cmp(a.service, b.service) } }

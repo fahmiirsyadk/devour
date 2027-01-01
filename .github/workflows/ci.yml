@@ -1,5 +1,5 @@
 name: ci
-# The dashboard (SPEC X1) is not part of a build: it is made and checked with dashboard/build.sh.
+# The dashboard (SPEC X1) is checked by dashboard.yml.
 on:
   push:
     branches: [main, "feat/**"]

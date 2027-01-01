@@ -8,15 +8,15 @@
 .chart__values span { position: absolute; left: var(--space-2); translate: 0 50%; color: var(--fg-faint); font-size: var(--text-axis); line-height: 1; white-space: nowrap; }
 .chart__times { position: relative; height: 14px; margin-right: 56px; color: var(--fg-faint); font-size: var(--text-axis); line-height: 14px; }
 .chart__times span { position: absolute; translate: -50% 0; white-space: nowrap; }
-.chart__tip { position: absolute; z-index: 4; top: var(--space-2); display: grid; gap: 4px; min-width: 160px; max-width: 280px; margin-left: 10px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--bg-layer-02); box-shadow: var(--shadow-popover); color: var(--fg-muted); font-size: var(--text-small); line-height: 16px; pointer-events: none; }
-.chart__tip--left { margin-left: -10px; translate: -100% 0; }
+.chart__tip { position: absolute; z-index: 4; top: var(--space-2); display: grid; gap: var(--space-1); min-width: 160px; max-width: 280px; margin-left: var(--space-2-5); padding: var(--space-2) var(--space-2-5); border-radius: var(--radius-sm); background: var(--bg-layer-02); box-shadow: var(--shadow-popover); color: var(--fg-muted); font-size: var(--text-small); line-height: 16px; pointer-events: none; }
+.chart__tip--left { margin-left: calc(-1 * var(--space-2-5)); translate: -100% 0; }
 .chart__when { color: var(--fg); font-weight: var(--weight-strong); }
-.chart__row, .chart__name { display: flex; align-items: center; gap: 6px; }
+.chart__row, .chart__name { display: flex; align-items: center; gap: var(--space-1-5); }
 .chart__row span, .chart__name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chart__row b, .chart__name b { color: var(--fg); font-weight: var(--weight-strong); white-space: nowrap; }
 .chart__row b { margin-left: auto; padding-left: var(--space-3); }
-.chart__row i, .chart__name i { flex: none; width: 8px; height: 8px; border-radius: 2px; background: var(--swatch); }
-.chart__legend { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--space-4); color: var(--fg-muted); font-size: var(--text-small); }
+.chart__row i, .chart__name i { flex: none; width: 8px; height: 8px; border-radius: var(--radius-2xs); background: var(--swatch); }
+.chart__legend { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-0-5) var(--space-4); color: var(--fg-muted); font-size: var(--text-small); }
 .chart__name { max-width: 280px; }
-.chart__legend .button { margin-left: auto; margin-right: -8px; font-size: var(--text-small); }
+.chart__legend .button { margin-left: auto; margin-right: calc(-1 * var(--space-2)); font-size: var(--text-small); }
 .chart__numbers { max-height: 300px; overflow: auto; border-radius: var(--radius-sm); box-shadow: 0 0 0 1px var(--border-muted); }

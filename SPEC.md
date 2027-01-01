@@ -1000,7 +1000,7 @@ For browsers, written in Blood with blood-web: plain static files that any web s
 logins, and changes nothing in Devour. How it is built is in [dashboard/docs/ARCHITECTURE.md](dashboard/docs/ARCHITECTURE.md).
 
 - **X1** It is its own workspace, and gets data only from the HTTP JSON API. Devour and the website build without it, and a change in it
-  starts no workflow. It loads nothing from other sites, and sends requests only to the address that the person entered.
+  starts only its own checks. It loads nothing from other sites, and sends requests only to the address that the person entered.
 - **X2** It asks `/api/state` where it came from. If Devour is not there, or wants a key, a person enters the address and the key of
   `devour web` (B2). It says what is wrong: a wrong key, a version of Devour that is too old (B6), or no answer.
   - Plain `http://` is refused, except to `localhost`, `127.0.0.1` and `[::1]`.
@@ -1041,7 +1041,7 @@ logins, and changes nothing in Devour. How it is built is in [dashboard/docs/ARC
 - **X10** Everything works with the keyboard alone, from 360 pixels of width, in light and dark, and with contrast as in WCAG 2.2
   AA. Color is never the only sign, each chart also has its numbers as a table, and nothing moves with
   `prefers-reduced-motion`.
-- **X11** Limits: 200 rows in a list, 20 lines and 240 steps in a chart, 4 MiB for one answer, and at most 400 KB to load,
+- **X11** Limits: 200 rows in a list, 20 lines and 240 steps in a chart, 4 MiB for one answer, and at most 600 KB to load,
   compressed with gzip. `dashboard/tools/site` refuses more. More rows or lines are counted and said.
 - **X12** A picture is data that one place paints, in flat shapes and the colors of the theme, at most 24,000 in one picture. A line is cut where
   a value is missing. A day of a check has 48 slots: with an incident, without one, or not known.
@@ -1058,6 +1058,13 @@ logins, and changes nothing in Devour. How it is built is in [dashboard/docs/ARC
     (stored in the URL as `focus`), showing its ancestors full-width above it and a reset control.
   - Frames matching the search query are highlighted. Tiny omitted or `tree_dropped` frames are stated (X7). Colors come from
     theme tokens, and every frame has its details as text and remains usable with the keyboard alone (X10).
+- **X17** Logs and spans are narrowed by what they hold. An attribute of an opened one can be kept or left out (D25), and its service and
+  environment become the scope. The lines on screen name their fields, and one of them shows its ten most frequent values, counted in the whole
+  time with the same filters (D26).
+- **X18** While a condition is typed, at most 12 names, then values, are offered. Names are those of the entries on screen, and the view says so.
+  Any other can be typed. Nothing is asked before a name is complete, and a condition that Devour would refuse is not sent.
+- **X19** An opened log leads to the 10 logs before it and the 10 after it in its stream (Y12), at an address of its own. It reads what was
+  received from an hour before that log on, and says so when the log is not there.
 
 ### MCP (`devour mcp`)
 

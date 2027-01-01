@@ -72,11 +72,14 @@ Each rule has an ID. **Checked** means that `target/rules .` refuses the opposit
 ## Components
 
 - **G16** A component is a folder in `src/kit` with code, styles and a doc, and is in `DOCS`. **Checked**
-- **G17** Classes begin with the name of the folder, or its singular: `stat`, `stat__value`, `stat--bad`. **Checked**
+- **G17** Classes begin with the name of the folder, or its singular: `stat`, `stat__value`, `stat--bad`. **Checked** Classes of `blocks` that several features use are named in `SHARED` of `tools/rules`.
 - **G22** `kit` knows nothing about Devour. What needs an answer of the API is in `blocks`. `blood check` refuses the opposite.
 - **G23** What goes to an address is a link, so that a new tab works. What changes something here is a button. Everything is reached with Tab, and has
   a name for a screen reader. A canvas has a `label` that says what it shows.
 - **G28** Icons are from Lucide, 16 pixels, in `kit.ICONS`. None is drawn by hand.
+- **G31** Space and corners are the `--space-…` and `--radius-…` of `tokens`. **Checked** from 2 to 16 pixels. One pixel is a hairline, and more is the
+  measure of a drawing.
+- **G32** A control is made in `kit`: no raw button, field or checkbox elsewhere. What only folds or opens a row is `kit.press`. **Checked**
 
 ## Code
 

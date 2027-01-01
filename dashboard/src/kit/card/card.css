@@ -2,7 +2,7 @@
 .card__head { display: flex; align-items: center; gap: var(--space-2); min-height: 36px; padding: var(--space-3) var(--space-4) 0; }
 .card__title { margin: 0; color: var(--fg); font-size: var(--text-section); font-weight: var(--weight-strong); line-height: 20px; text-wrap: balance; overflow-wrap: anywhere; }
 .card__note { overflow: hidden; color: var(--fg-muted); text-overflow: ellipsis; white-space: nowrap; }
-.card__go { display: grid; place-items: center; width: 24px; height: 24px; margin: -4px -4px -4px auto; border-radius: var(--radius-sm); color: var(--fg-faint); }
+.card__go { display: grid; place-items: center; width: 24px; height: 24px; margin: calc(-1 * var(--space-1)) calc(-1 * var(--space-1)) calc(-1 * var(--space-1)) auto; border-radius: var(--radius-sm); color: var(--fg-faint); }
 .card__tools { position: absolute; top: 8px; right: var(--space-3); display: flex; align-items: center; gap: var(--space-2); }
 .card__body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); align-content: start; flex: 1; padding: var(--space-3) var(--space-4) var(--space-4); }
 .card__body--flush { gap: 0; padding: var(--space-2) 0 0; }

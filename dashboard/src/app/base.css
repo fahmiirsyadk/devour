@@ -5,5 +5,5 @@ button, input, select, textarea { font: inherit; letter-spacing: inherit; }
 button { color: inherit; }
 a:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--radius-xs); }
 ::selection { background: var(--focus-halo); }
-.checkbox { display: inline-flex; gap: 8px; align-items: center; }
+.checkbox { display: inline-flex; gap: var(--space-2); align-items: center; }
 @media (prefers-reduced-motion: reduce) { *, ::before, ::after { transition: none !important; animation: none !important; } }

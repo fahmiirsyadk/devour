@@ -1,0 +1,9 @@
+namespace kit
+
+priv const COMBO_DOC: Doc = Doc {
+    name: "combo",
+    what: "A line of text that offers what fits while a person types. Arrows choose, Enter takes, Escape shuts the list.",
+    when: "Names and values that come from the data, where other ones are possible too.",
+    never: "More than twelve offers, or a closed list: use `select`.",
+    call: "kit.combo(mut v, \"where\", \"Where\", s.typed, offers, open: s.open, at: s.at) { p => Host.lift<M>(.Narrow(p)) }",
+}

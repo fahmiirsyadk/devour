@@ -32,7 +32,7 @@ src/feed/feed.blood          want, started, got, tidy; get.blood: one getter for
 src/draw/                    figure (flat charts on a canvas)
 src/kit/<name>/              <name>.blood, <name>.css, <name>_doc.blood
 src/blocks/                  cx (what every view gets), chart, lens (the heatmap), service (rows), watch (a day of a check), guard (waiting, broken, not
-                             whole), entry (logs, facts)
+                             whole), entry (logs, facts), narrow (filters and their offers)
 src/features/<name>/         see below
 src/app/                     model, update, settle (feed and paint), shell, palette, features (the list of features)
 tools/site                   writes dist/, docs/COMPONENTS.md; refuses more than X11 allows

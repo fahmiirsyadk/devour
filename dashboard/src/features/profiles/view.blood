@@ -10,8 +10,18 @@ pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: 
             kit.Segment { text: CALLS, href: cx.set("sort", "total"), on: sort == "total" },
         ])
     }
+    let trace = cx.place.get("trace")
+    let span = cx.place.get("span")
+    if trace != "" || span != "" {
+        v.div(class: "profiles__scope") { v =>
+            if trace != "" { kit.badge(mut v, .Off, "Trace ${calc.first_line(calc.safe(trace), 12)}") }
+            if span != "" { kit.badge(mut v, .Off, "Span ${calc.first_line(calc.safe(span), 12)}") }
+            kit.link_button(mut v, cx.place.set("trace", "").set("span", "").set("focus", "").address(), CLEAR_TRACE, .Ghost)
+        }
+    }
     if cx.feed.profiles(profiles_ask(cx)) is .Some(got) && got.profiles > 0 {
-        summary(mut v, got)
+        let focused = focus_of(cx.place.get("focus"), got.tree.len())
+        summary(mut v, got, focused)
         if !got.tree.is_empty() { flame_card(mut v, cx, got) }
     }
     functions(mut v, cx)
@@ -27,16 +37,21 @@ priv fn functions<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>,
             return
         }
         if got.functions.is_empty() { kit.empty(mut v, NO_FUNCTIONS, NO_FUNCTIONS_WHY) { _v => () }; return }
-        table(mut v, got)
+        table(mut v, cx, got)
         blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, other: got.other_count, what: SAMPLES, damaged: got.damaged })
     }
 }
 
-priv fn summary<M: std.Storable>(mut v: web.View<M>, got: view wire.Profiles) {
+priv fn summary<M: std.Storable>(mut v: web.View<M>, got: view wire.Profiles, focused: Option<u64>) {
     kit.stats(mut v) { v =>
         kit.stat(mut v, PROFILES, calc.count(got.profiles))
         kit.stat(mut v, "Samples", calc.count(got.samples))
         kit.stat(mut v, TOTAL, value_text(got.total, got.unit))
+        if focused is .Some(idx) && idx < got.tree.len() {
+            let node = got.tree[idx].clone()
+            let pct = if got.total > 0 { node.total.to_f64() / got.total.to_f64() } else { 0.0 }
+            kit.stat(mut v, FOCUSED, value_text(node.total, got.unit), beside: [("Share", calc.percent(pct)), ("Own", value_text(node.own, got.unit))])
+        }
     }
 }
 
@@ -46,15 +61,18 @@ priv fn flame_card<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.C
     let plan = layout(got.tree, got.total, focus, query)
     let has_query = query != ""
     kit.card(mut v, FLAME, flush: true) { v =>
-        kit.tools(mut v) { v =>
+        if plan.focused.is_some() {
+            kit.tools(mut v) { v => kit.link_button(mut v, cx.set("focus", ""), RESET_ZOOM, .Ghost) }
+        }
+        v.div(class: "profiles__meta") { v =>
             match plan.focused {
                 .Some(idx) => {
                     let node = got.tree[idx].clone()
+                    let pct = if got.total > 0 { node.total.to_f64() / got.total.to_f64() } else { 0.0 }
                     let loc = if node.file != "" { " (${calc.safe(node.file)}:${node.line})" } else { "" }
                     v.span(class: "profiles__focus") { v =>
-                        v.text("${calc.first_line(calc.safe(node.name), 120)}$loc — ${value_text(node.total, got.unit)}")
+                        v.text("${calc.first_line(calc.safe(node.name), 120)}$loc — ${value_text(node.total, got.unit)} (${calc.percent(pct)}), ${std.text.ascii_lower_str(OWN_VALUE)}: ${value_text(node.own, got.unit)}")
                     }
-                    kit.link_button(mut v, cx.set("focus", ""), RESET_ZOOM)
                 }
                 .None => {
                     v.span(class: "profiles__hint") { v => v.text(FLAME_HINT) }
@@ -92,7 +110,7 @@ priv fn flame_card<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.C
     }
 }
 
-priv fn table<M: std.Storable>(mut v: web.View<M>, got: view wire.Profiles) {
+priv fn table<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, got: view wire.Profiles) {
     kit.table(mut v, FUNCTIONS, [
         kit.Column { title: FUNCTION, wide: true },
         kit.Column { title: OWN_SHARE, small: true },
@@ -104,9 +122,13 @@ priv fn table<M: std.Storable>(mut v: web.View<M>, got: view wire.Profiles) {
         for i in 0..got.functions.len() {
             let f = got.functions[i].clone()
             let key = "f$i"
+            let node_idx = first_node_of(got.tree, f.name, f.file, f.line)
             kit.row(mut v, key) { v =>
                 kit.cell_of(mut v, "table__mono table__strong") { v =>
-                    v.text(calc.first_line(calc.safe(f.name), 240))
+                    match node_idx {
+                        .Some(idx) => kit.link(mut v, cx.set("focus", "$idx"), calc.first_line(calc.safe(f.name), 240))
+                        .None => v.text(calc.first_line(calc.safe(f.name), 240))
+                    }
                     if f.file != "" { v.div(class: "profiles__file") { v => v.text("${calc.safe(f.file)}:${f.line}") } }
                 }
                 kit.cell_of(mut v, "table__small") { v =>

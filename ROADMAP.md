@@ -5,7 +5,7 @@ written.
 
 ## In `dev`, not released
 
-- **A dashboard for the browser (`X1`–`X16`):** nine views, a heatmap that answers what differs in a marked part, a flame graph in Profiles (`D24`, `X16`), and your own panels,
+- **A dashboard for the browser (`X1`–`X19`):** nine views, logs narrowed by their fields and shown with what is around them, a heatmap that answers what differs in a marked part, a flame graph in Profiles (`D24`, `X16`), and your own panels,
   in `dashboard/`. Releases bundle `devour-dashboard.tar.gz`, `release/install.sh` and `devour update` keep it in `../share/devour/dashboard` (`V2`–`V4`), and `devour web` serves it automatically (`B10`, `--dashboard none` disables it).
 - **One entry for each trace (`D29`):** `devour spans --roots yes`, over HTTP and MCP too.
 - **Objectives over HTTP (`B11`):** `GET /api/slo`.

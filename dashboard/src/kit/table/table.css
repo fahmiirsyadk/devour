@@ -1,7 +1,7 @@
 .table { container-type: inline-size; overflow-x: auto; overscroll-behavior-x: contain; }
 .table table { width: 100%; border-collapse: collapse; }
 .table th { height: 34px; padding: 0 var(--space-4); background: var(--bg-layer-02); color: var(--fg-muted); font-weight: var(--weight-strong); text-align: left; white-space: nowrap; }
-.table td { height: 40px; padding: 6px var(--space-4); color: var(--fg-muted); vertical-align: middle; }
+.table td { height: 40px; padding: var(--space-1-5) var(--space-4); color: var(--fg-muted); vertical-align: middle; }
 .table__row + .table__row td, .table__more + .table__row td { border-top: 1px solid var(--border-muted); }
 .table__more td { padding: var(--space-2) var(--space-4) var(--space-4); }
 .table .table__number { color: var(--fg); text-align: right; white-space: nowrap; }

@@ -1,0 +1,9 @@
+namespace kit
+
+priv const CHECK_DOC: Doc = Doc {
+    name: "check",
+    what: "One thing that is on or off, with its words beside it.",
+    when: "A choice that is sent later with a form, such as keeping the key.",
+    never: "Parts of a list: use `segmented`, where each one has an address.",
+    call: "kit.check(mut v, \"keep\", \"Keep both in this browser\", s.keep) { on => .Keep(on) }",
+}

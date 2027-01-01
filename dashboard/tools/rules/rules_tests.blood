@@ -17,10 +17,14 @@ priv fn planted(path: str, from: str, to: str) -> Vec<str> { faults([File { path
 
 test "X14: what follows the rules has no fault" { assert faults(good()).is_empty() }
 
-test "X14 G3 G16 G17 G25 G26: each rule catches a planted mistake" {
+test "X14 G3 G16 G17 G25 G26 G31 G32: each rule catches a planted mistake" {
     assert planted("src/kit/lamp/lamp.blood", "namespace kit", "namespace kit // why") == ["G25"]
     assert planted("src/kit/lamp/lamp.css", "var(--ink)", "#ff0000") == ["G3"]
     assert planted("src/kit/lamp/lamp.css", "var(--t1)", "13px") == ["G3"]
+    assert planted("src/kit/lamp/lamp.css", "var(--ink);", "var(--ink); padding: 0 6px;") == ["G31"]
+    assert planted("src/kit/lamp/lamp.css", "var(--ink);", "var(--ink); margin: 1px 56px; width: 6px;").is_empty()
+    assert planted("src/features/disks/view.blood", "v.text(s.title)", "v.el(\"button\") { v => () }") == ["G32"]
+    assert planted("src/kit/lamp/lamp.blood", "v.text(", "v.el(\"button\"); v.text(").is_empty()
     assert planted("src/kit/lamp/lamp.css", ".lamp__bulb", ".bulb") == ["G17"]
     assert planted("src/features/disks/package.blood", "blocks", "logs") == ["X14"]
     assert planted("src/features/disks/package.blood", "blocks", "app") == ["X14"]

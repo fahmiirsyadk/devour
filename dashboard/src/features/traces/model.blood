@@ -1,10 +1,10 @@
 namespace traces
 
 @derive(std.Eq, std.Show, std.Default)
-pub struct State { pub typed: str = "", pub trace: str = "", pub closed: Vec<str> = [], pub spread: Vec<str> = [], pub open: Vec<u64> = [], pub peek: str = "", pub extra: u64 = 0 }
+pub struct State { pub typed: str = "", pub trace: str = "", pub closed: Vec<str> = [], pub spread: Vec<str> = [], pub open: Vec<u64> = [], pub peek: str = "", pub extra: u64 = 0, pub narrow: blocks.Narrow = blocks.Narrow {} }
 
 @derive(std.Eq, std.Show)
-pub enum Msg { Typing(kit.Typing), Fold(str), Spread(str), FoldAll, Line(u64), Peek(str), More }
+pub enum Msg { Typing(kit.Typing), Narrow(kit.Picking), Fold(str), Spread(str), FoldAll, Line(u64), Peek(str), More }
 
 pub trait Host { fn lift(move m: Msg) -> Self }
 
@@ -33,10 +33,13 @@ pub fn asks(cx: blocks.Cx, s: State) -> Vec<wire.Ask> {
     all
 }
 
+priv fn offers(cx: blocks.Cx, s: State) -> Vec<kit.Offer> { if cx.feed.spans(list_ask(cx)) is .Some(got) { s.narrow.offers(blocks.names_in(got.spans), blocks.values_in(got.spans, s.narrow.key())) } else { [] } }
+
 pub fn figures(cx: blocks.Cx, _s: State) -> Vec<draw.Figure> { if cx.place.id == "" { blocks.lens_figure(cx, LENS) } else { [] } }
 
 pub fn enter(mut s: State, cx: blocks.Cx) {
     s.typed = cx.place.get("q")
+    s.narrow = blocks.Narrow {}
     if s.trace == cx.place.id { return }
     s.trace = cx.place.id.clone()
     s.open.clear()

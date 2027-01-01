@@ -12,10 +12,10 @@ pub enum Role {
     BorderMuted, BorderBase, BorderStrong, BorderInput, Input, Focus, FocusHalo,
     Fg, Muted, Faint,
     Success, SuccessBg, Warning, WarningBg, Danger, DangerBg, Info, InfoBg,
-    Viz1, Viz2, Viz3, Viz4, Viz5, Viz6, Viz7, Viz8,
+    Viz1, Viz2, Viz3, Viz4, Viz5, Viz6, Viz7, Viz8, Veil,
 }
 
-pub const ROLES: [(Role, str, u32, u32); 35] = [
+pub const ROLES: [(Role, str, u32, u32); 36] = [
     (.Deep, "bg-deep", 0x080808ff, 0xe9e9e6ff),
     (.Base, "bg-base", 0x161616ff, 0xf7f7f5ff),
     (.Layer1, "bg-layer-01", 0x242424ff, 0xffffffff),
@@ -51,6 +51,7 @@ pub const ROLES: [(Role, str, u32, u32); 35] = [
     (.Viz6, "viz-6", 0x0aac23ff, 0x008a17ff),
     (.Viz7, "viz-7", 0x9887efff, 0x6a4ce2ff),
     (.Viz8, "viz-8", 0xeb6263ff, 0xec4647ff),
+    (.Veil, "bg-veil", 0x00000080, 0x00000080),
 ]
 
 pub const SERIES: [Role; 8] = [.Viz1, .Viz2, .Viz3, .Viz4, .Viz5, .Viz6, .Viz7, .Viz8]
@@ -79,8 +80,8 @@ pub const SHADOWS: [(str, str, str); 8] = [
     ("shadow-dialog", "0 0 0 1px var(--border-muted),0 12px 32px -6px #00000066", "0 0 0 1px var(--border-muted),0 12px 32px -6px #0000001f"),
 ]
 
-pub const SPACE: [(str, u64); 8] = [("space-1", 4), ("space-2", 8), ("space-3", 12), ("space-4", 16), ("space-6", 24), ("space-8", 32), ("space-12", 48), ("space-16", 64)]
-pub const RADIUS: [(str, u64); 5] = [("radius-xs", 4), ("radius-sm", 6), ("radius-md", 10), ("radius-lg", 14), ("radius-full", 999)]
+pub const SPACE: [(str, u64); 11] = [("space-0-5", 2), ("space-1", 4), ("space-1-5", 6), ("space-2", 8), ("space-2-5", 10), ("space-3", 12), ("space-4", 16), ("space-6", 24), ("space-8", 32), ("space-12", 48), ("space-16", 64)]
+pub const RADIUS: [(str, u64); 6] = [("radius-2xs", 2), ("radius-xs", 4), ("radius-sm", 6), ("radius-md", 10), ("radius-lg", 14), ("radius-full", 999)]
 pub const CONTROL: [(str, u64); 3] = [("control-sm", 28), ("control-md", 32), ("control-lg", 40)]
 pub const TYPE: [(str, str); 10] = [("text-axis", "11px"), ("text-small", "12px"), ("text-body", "13px"), ("text-briefing", "14px"), ("text-section", "15px"), ("text-figure", "21px"), ("text-figure-xl", "28px"), ("text-touch", "16px"), ("weight-body", "440"), ("weight-strong", "530")]
 pub const MOTION: [(str, str); 3] = [("fast", "120ms ease-out"), ("press", "150ms ease-out"), ("enter", "350ms cubic-bezier(.16,1,.3,1)")]

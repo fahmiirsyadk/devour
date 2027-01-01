@@ -14,7 +14,7 @@ pub fn counts_chart(id: str, label: str, c: wire.Counts, by: str, now_ms: u64) -
     for g in c.groups { steps = std.num.max(steps, g.counts.len()) }
     for i in 0..std.num.min(c.groups.len(), MAX_LINES) {
         let name = c.groups[i].values.get(by)
-        lines.push(Named { name: if name == "" { "none" } else { calc.first_line(calc.safe(name), 40) }, role: if by == "severity" { severity_role(name) } else { tokens.series(i) }, at: floats(c.groups[i].counts) })
+        lines.push(Named { name: if name == "" { if by == "" { "all" } else { "none" } } else { calc.first_line(calc.safe(name), 40) }, role: if by == "severity" { severity_role(name) } else { tokens.series(i) }, at: floats(c.groups[i].counts) })
     }
     if by == "severity" { lines.sort_by { a, b => std.Ord.cmp(severity_rank(a.name), severity_rank(b.name)) } }
     let until = c.from_ms + steps * c.every_ms

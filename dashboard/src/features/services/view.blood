@@ -30,6 +30,11 @@ priv fn one<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>
             }
         } }
     }
+    let svc_place = cx.place.of_service(cx.place.id)
+    v.div(class: "services__links") { v =>
+        kit.link_button(mut v, svc_place.to(.Metrics).address(), "Metrics", .Ghost)
+        kit.link_button(mut v, svc_place.to(.Profiles).address(), "CPU profiles", .Ghost)
+    }
     if rate(cx) is .Some(c) { kit.card(mut v, "Requests") { v => blocks.chart(mut v, cx, c) } }
     blocks.lens(mut v, at, LENS)
     let ask = detail_ask(cx)
