@@ -19,8 +19,10 @@ pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: 
     blocks.wheres(mut v, cx)
     if tab == Tab.Rows {
         v.div(class: "logs__bar") { v =>
-            let saved_label = if s.saved.is_empty() { "Saved" } else { "Saved (${s.saved.len()})" }
-            kit.button(mut v, "saved-toggle", saved_label, Host.lift<M>(.ToggleSaved), variant: if s.show_saved { .Primary } else { .Ghost })
+            v.div(class: "logs__bar-end") { v =>
+                let saved_label = if s.saved.is_empty() { "Saved" } else { "Saved (${s.saved.len()})" }
+                kit.button(mut v, "saved-toggle", saved_label, Host.lift<M>(.ToggleSaved), variant: if s.show_saved { .Primary } else { .Ghost })
+            }
         }
         if s.show_saved { saved_panel(mut v, cx, s) }
         rows(mut v, cx)
@@ -29,8 +31,10 @@ pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: 
     v.div(class: "logs__bar") { v =>
         levels(mut v, cx)
         kit.segmented(mut v, "View", [kit.Segment { text: text.clone(), href: cx.set("tab", name), on: tab == t } for (t, name, text) in TABS])
-        let saved_label = if s.saved.is_empty() { "Saved" } else { "Saved (${s.saved.len()})" }
-        kit.button(mut v, "saved-toggle", saved_label, Host.lift<M>(.ToggleSaved), variant: if s.show_saved { .Primary } else { .Ghost })
+        v.div(class: "logs__bar-end") { v =>
+            let saved_label = if s.saved.is_empty() { "Saved" } else { "Saved (${s.saved.len()})" }
+            kit.button(mut v, "saved-toggle", saved_label, Host.lift<M>(.ToggleSaved), variant: if s.show_saved { .Primary } else { .Ghost })
+        }
     }
     if s.show_saved { saved_panel(mut v, cx, s) }
     kit.card(mut v, VOLUME) { v =>

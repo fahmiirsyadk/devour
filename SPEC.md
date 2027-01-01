@@ -1073,6 +1073,8 @@ logins, and changes nothing in Devour. How it is built is in [dashboard/docs/ARC
 - **X23** OTLP span links: an opened span in the Traces view displays its `links` (trace ID, span ID, and attributes) with a clickable link to the target trace and span, and in-trace span search matches link trace/span IDs.
 - **X24** Log columns: up to 4 attribute or standard fields can be pinned as inline columns on log rows via the `cols` URL parameter and toggled from the Fields sidebar or removed from the active column chips.
 - **X25** Saved queries and query history: the Logs view keeps up to 20 named saved queries and 20 recent submitted searches/LogsQL queries in browser `localStorage` (`devour.queries`). Corrupt stored JSON is reported without overwriting or losing state until the user saves a new entry.
+- **X26** Board template variables: `{{name}}` placeholders in a panel's `title`, `text`, `filter`, `by`, or `sum` (up to 8 distinct variables per board) surface an input bar on the board view backed by `var.<name>` URL parameters. Set values are substituted before querying; filter lines with unresolved placeholders are omitted rather than sent literally.
+- **X27** Period-over-period comparison on Boards: a `compare` URL parameter (`1h`, `24h`, `7d`) fetches the same window shifted earlier and overlays a muted previous-period aggregate series on line/area charts, or displays the previous value and percentage delta beside Number panels.
 
 ### MCP (`devour mcp`)
 

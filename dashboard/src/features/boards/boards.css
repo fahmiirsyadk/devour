@@ -1,9 +1,9 @@
-.boards__bar, .boards__pick { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.boards__bar, .boards__pick, .boards__vars { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .boards__form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: var(--space-3); align-items: center; }
 .boards__form > .boards__pick, .boards__form > .input--long { grid-column: 1 / -1; }
 .boards__form .select, .boards__form .input:not(.input--wide) { justify-self: start; }
 .boards__about { margin: 0; color: var(--fg-muted); }
-.boards__grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--space-2); align-items: stretch; }
+.boards__grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--space-3); align-items: stretch; }
 .boards__panel { display: grid; grid-template-columns: minmax(0, 1fr); grid-column: span 12; }
 .boards__panel--3 { grid-column: span 3; }
 .boards__panel--4 { grid-column: span 4; }

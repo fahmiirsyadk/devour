@@ -61,3 +61,25 @@ test "X9: a text that is refused changes nothing" {
 }
 
 test "X9: the panels to begin with make sense" { for p in starter() { assert wrong(p).is_none() } }
+
+test "X26: board template variables extract, deduplicate, cap, substitute, and drop unresolved filter lines" {
+    let p = Panel { title: "Errors in {{svc}}", filter: "service={{svc}}\nhttp.route={{route}}\nenv=prod", by: "{{svc}}", text: "{{a}}{{b}}{{c}}{{d}}{{e}}{{f}}{{g}}{{h}}{{i}}" }
+    let names = vars_in_panel(p)
+    assert names.len() == MAX_VARS && names[0] == "svc" && names[1] == "a" && vars_in_text(p.filter) == ["svc", "route"]
+    let cx = blocks.Cx { place: place.Place.read("/?v=boards&id=b&var.svc=pay"), feed: feed.none() }
+    let q = apply_vars(p, cx)
+    assert q.title == "Errors in pay" && q.by == "pay"
+    assert q.filter == "service=pay\nenv=prod"
+    assert substitute("{{x}} and {{y}}", [("x", "ok")]) == "ok and {{y}}"
+}
+
+test "X27: period comparison parses offsets, shifts windows, and formats deltas" {
+    let cx = blocks.Cx { place: place.Place.read("/?v=boards&id=b&compare=1h"), feed: feed.none(), now_ms: 10_000_000 }
+    let (k, label, off) = compare_of(cx)
+    assert k == "1h" && label == "vs -1h" && off == 3_600_000
+    let prev = shifted_cx(cx, off)
+    let (a, b) = prev.place.range.bounds(cx.now_ms)
+    assert b - a == 900_000 && b == 10_000_000 - 3_600_000
+    assert delta_words(120.0, 100.0) == "+20%" && delta_words(75.0, 100.0) == "-25%"
+    assert delta_words(5.0, 0.0) == "new" && delta_words(0.0, 0.0) == "0%"
+}

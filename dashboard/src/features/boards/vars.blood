@@ -1,0 +1,114 @@
+namespace boards
+
+pub const MAX_VARS: u64 = 8
+priv const MAX_VAR_NAME: u64 = 32
+
+pub const COMPARES: [(str, str, u64); 4] = [
+    ("", "No compare", 0),
+    ("1h", "vs -1h", 3_600_000),
+    ("24h", "vs -24h", 86_400_000),
+    ("7d", "vs -7d", 604_800_000),
+]
+
+priv fn is_var_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+pub fn vars_in_text(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i + 3 < n {
+        if text.byte(i) == '{' && text.byte(i + 1) == '{' {
+            let j = i + 2
+            let ok = true
+            while j + 1 < n && !(text.byte(j) == '}' && text.byte(j + 1) == '}') {
+                if !is_var_char(text.byte(j)) || j - (i + 2) >= MAX_VAR_NAME { ok = false; break }
+                j += 1
+            }
+            if ok && j > i + 2 && j + 1 < n && text.byte(j) == '}' && text.byte(j + 1) == '}' {
+                let name = text[i + 2..j].clone()
+                if !out.contains(name) && out.len() < MAX_VARS { out.push(name) }
+                i = j + 2
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn vars_in_panel(p: Panel) -> Vec<str> {
+    let out: Vec<str> = []
+    for text in [p.title.clone(), p.text.clone(), p.filter.clone(), p.by.clone(), p.sum.clone()] {
+        for name in vars_in_text(text) {
+            if !out.contains(name) && out.len() < MAX_VARS { out.push(name.clone()) }
+        }
+    }
+    out
+}
+
+pub fn vars_in_board(b: Board) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in b.panels {
+        for name in vars_in_panel(p) {
+            if !out.contains(name) && out.len() < MAX_VARS { out.push(name.clone()) }
+        }
+    }
+    out
+}
+
+pub fn substitute(text: str, values: Vec<(str, str)>) -> str {
+    let out = text.clone()
+    for (name, val) in values {
+        let v = val.trim()
+        if v != "" { out = out.replace("{{$name}}", v) }
+    }
+    out
+}
+
+pub fn has_unresolved(text: str) -> bool {
+    !vars_in_text(text).is_empty()
+}
+
+pub fn apply_vars(p: Panel, cx: blocks.Cx) -> Panel {
+    let names = vars_in_panel(p)
+    if names.is_empty() { return p.clone() }
+    let values: Vec<(str, str)> = [(n.clone(), cx.place.get("var.$n")) for n in names]
+    let out = p.clone()
+    out.title = substitute(p.title, values.clone())
+    out.text = substitute(p.text, values.clone())
+    out.by = substitute(p.by, values.clone())
+    out.sum = substitute(p.sum, values.clone())
+    if p.filter != "" {
+        let kept = ""
+        for line in p.filter.split("\n") {
+            let sub = substitute(line, values.clone()).trim()
+            if sub != "" && !has_unresolved(sub) {
+                if kept != "" { kept.push("\n") }
+                kept.push(sub)
+            }
+        }
+        out.filter = kept
+    }
+    out
+}
+
+pub fn compare_of(cx: blocks.Cx) -> (str, str, u64) {
+    let want = cx.place.get("compare")
+    for c in COMPARES { if c.0 == want { return (c.0.clone(), c.1.clone(), c.2) } }
+    ("", "No compare", 0)
+}
+
+pub fn shifted_cx(cx: blocks.Cx, offset_ms: u64) -> blocks.Cx {
+    let (from, until) = cx.place.range.bounds(cx.now_ms)
+    let out = cx.clone()
+    out.place = cx.place.within(calc.Range.Between(from.saturating_sub(offset_ms), until.saturating_sub(offset_ms)))
+    out
+}
+
+pub fn delta_words(now: f64, prev: f64) -> str {
+    if prev == 0.0 { return if now == 0.0 { "0%" } else { "new" } }
+    let pct = (now - prev) / (if prev < 0.0 { -prev } else { prev }) * 100.0
+    if pct > 0.0 { "+${calc.fixed(pct, 1)}%" } else { "${calc.fixed(pct, 1)}%" }
+}

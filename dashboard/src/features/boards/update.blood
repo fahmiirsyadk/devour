@@ -36,6 +36,16 @@ pub fn on(mut s: State, cx: blocks.Cx, move m: Msg, mut c: web.Cmds<Msg>) {
             s.editing = .Some(to)
             keep(s, mut c)
         }
+        .Var(name, .Now(text)) => {
+            s.var_drafts.retain { x => x.0 != name }
+            s.var_drafts.push((name, text))
+        }
+        .Var(name, .Enter) => {
+            let val = s.var_draft(cx, name).trim()
+            s.var_drafts.retain { x => x.0 != name }
+            c.navigate(cx.set("var.$name", val))
+        }
+        .Compare(val) => c.navigate(cx.set("compare", val))
     }
 }
 

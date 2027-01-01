@@ -66,7 +66,7 @@ pub fn log_line<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: Cx, 
     v.li(key: key, class: class) { v =>
         kit.press(mut v, "row", "line__row", toggle(), open: .Some(open)) { v =>
             v.span(class: "line__time") { v => v.text(calc.clock_fine(e.time_ns.ns)) }
-            v.span(class: "line__level") { v => v.span { v => v.text(level) }; if e.severity >= 13 { kit.icon(mut v, if e.severity >= 17 { .Failed } else { .Warn }) } }
+            v.span(class: "line__level") { v => if e.severity >= 13 { kit.icon(mut v, if e.severity >= 17 { .Failed } else { .Warn }) }; v.span { v => v.text(level) } }
             v.span(class: "line__service") { v => v.text(calc.safe(e.service)) }
             v.span(class: "line__text") { v =>
                 if !cols.is_empty() {

@@ -6,13 +6,33 @@ pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: 
     let .Some(i) = s.board(cx.place.id) else { kit.empty(mut v, GONE, GONE_WHY) { v => kit.link_button(mut v, cx.to(.Boards), "All dashboards") }; return }
     if s.editing is .Some(k) { edit(mut v, cx, s, k < s.all[i].panels.len()); return }
     let board = s.all[i].clone()
-    if !cx.place.has("wall") { v.div(class: "boards__bar") { v =>
-        kit.button(mut v, "add", "Add a panel", Host.lift<M>(.Edit(.None)), variant: .Primary)
-        let text = write([board.clone()])
-        kit.button(mut v, "copy", if cx.copied == text { "Copied" } else { "Copy as text" }, blocks.Host.block<M>(.Copy(text.clone())))
-        kit.link_button(mut v, cx.set("wall", "yes"), "On the wall")
-        kit.button(mut v, "delete", if s.sure { "Really delete it" } else { "Delete" }, Host.lift<M>(.Delete), variant: .Ghost)
-    } }
+    if !cx.place.has("wall") {
+        v.div(class: "boards__bar") { v =>
+            kit.button(mut v, "add", "Add a panel", Host.lift<M>(.Edit(.None)), variant: .Primary)
+            kit.select(mut v, "compare", "Compare", [(k.clone(), label.clone()) for (k, label, _) in COMPARES], compare_of(cx).0) { val => Host.lift<M>(.Compare(val.clone())) }
+            let text = write([board.clone()])
+            kit.button(mut v, "copy", if cx.copied == text { "Copied" } else { "Copy as text" }, blocks.Host.block<M>(.Copy(text.clone())))
+            kit.link_button(mut v, cx.set("wall", "yes"), "On the wall")
+            kit.button(mut v, "delete", if s.sure { "Really delete it" } else { "Delete" }, Host.lift<M>(.Delete), variant: .Ghost)
+        }
+        let vars = vars_in_board(board)
+        if !vars.is_empty() {
+            let any_set = false
+            for name in vars { if cx.place.has("var.$name") { any_set = true } }
+            v.div(class: "boards__vars") { v =>
+                for name in vars {
+                    let key = "var-$name"
+                    let val = s.var_draft(cx, name)
+                    kit.input(mut v, key, calc.safe(name), val, mono: true, hint: "all") { t => Host.lift<M>(.Var(name.clone(), t.clone())) }
+                }
+                if any_set {
+                    let cleared = cx.place.clone()
+                    for name in vars { cleared = cleared.set("var.$name", "") }
+                    kit.link_button(mut v, cleared.address(), "Clear", .Ghost)
+                }
+            }
+        }
+    }
     if board.panels.is_empty() { kit.empty(mut v, NO_PANELS, NO_PANELS_WHY) { _v => () }; return }
     v.div(class: "boards__grid") { v => for k in 0..board.panels.len() { panel(mut v, cx, s, board.panels[k], k, !cx.place.has("wall")) } }
 }
@@ -38,11 +58,12 @@ priv fn list<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M
 priv const MOST_RANKS: u64 = 12
 
 priv fn panel<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State, p: Panel, k: u64, tools: bool) {
+    let q = apply_vars(p, cx)
     let (class, key, ask) = ("boards__panel boards__panel--${p.wide}", "p$k", p.ask(cx))
     v.div(key: key, class: class) { v =>
-        kit.card(mut v, calc.safe(p.title), flush: p.look == Look.Table || p.look == Look.List) { v =>
+        kit.card(mut v, calc.safe(q.title), flush: p.look == Look.Table || p.look == Look.List) { v =>
             if tools { kit.tools(mut v) { v => kit.button(mut v, "edit", "Edit", Host.lift<M>(.Edit(.Some(k))), variant: .Ghost) } }
-            if p.source == Source.Note { v.div(class: "boards__note") { v => for line in p.text.split("\n") { v.p { v => v.text(calc.safe(line)) } } }; return }
+            if p.source == Source.Note { v.div(class: "boards__note") { v => for line in q.text.split("\n") { v.p { v => v.text(calc.safe(line)) } } }; return }
             if !blocks.guard(mut v, cx, ask) { return }
             let id = "panel-$k"
             match p.look {
