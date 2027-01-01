@@ -11,7 +11,7 @@ OPTIONS:
   --threads <number>     worker threads, 1 to 8, default 4
   --api-key-hash <hex>   require Authorization: Bearer <key> (SHA-256 hex from `devour key`)
   --cors-origin <origin> allow one exact http(s):// origin for custom frontends (requires --api-key-hash)
-  --dashboard <folder>   also show the dashboard in this folder, at /
+  --dashboard <folder>   also show the dashboard in this folder, at / (`none` turns it off)
   --uptime <file>        the settings with `slos`, for /api/slo
 
 Endpoints: GET /api/{services,service,map,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,slo,status,state,events}
@@ -322,7 +322,7 @@ priv fn web_profiles(query: str, data_dir: str) -> std.bytes.Bytes needs { std.s
     let pairs = try { http.parse_query_pairs(query)? } catch { _ => fail BadOption { message: "damaged parameters" } }
     let options: Vec<str> = []
     for (key, value) in pairs {
-        let fits = match key { "service" | "env" | "trace" | "span" | "type" | "contains" | "sort" | "day" | "since" | "until" | "limit" => true, _ => false }
+        let fits = match key { "service" | "env" | "trace" | "span" | "type" | "contains" | "sort" | "day" | "since" | "until" | "limit" | "tree" => true, _ => false }
         if !fits { fail BadOption { message: "unknown parameter $key" } }
         let option = "--${key.replace("_", "-")}"
         for n in 0..options.len() { if n % 2 == 0 && options[n] == option { fail BadOption { message: "$key is given twice" } } }
@@ -333,7 +333,8 @@ priv fn web_profiles(query: str, data_dir: str) -> std.bytes.Bytes needs { std.s
     o.data_dir = data_dir.clone()
     o.until = .Some(std.sys.Clock.now() + WEB_SEARCH_NS)
     if without_data(data_dir)? {
-        return std.bytes.Bytes.from_vec(std.bytes.of_str("{\"sample_type\":\"\",\"unit\":\"\",\"profiles\":0,\"samples\":0,\"total\":0,\"functions\":[],\"other_self\":0,\"other_count\":0,\"stopped_early\":false}"))
+        let tail = if o.tree { ",\"tree\":[],\"tree_dropped\":0" } else { "" }
+        return std.bytes.Bytes.from_vec(std.bytes.of_str("{\"sample_type\":\"\",\"unit\":\"\",\"profiles\":0,\"samples\":0,\"total\":0,\"functions\":[],\"other_self\":0,\"other_count\":0,\"stopped_early\":false$tail}"))
     }
     profiles_document(o)?.0
 }
@@ -447,6 +448,7 @@ priv fn web_command(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, st
     let key: Option<aingest.KeyHash> = .None
     let cors_origin: Option<str> = .None
     let (pages, settings): (Option<Shelf>, Option<str>) = (.None, .None)
+    let explicit_dashboard = false
     let i: u64 = 0
     while i < args.len {
         let name = args[i].clone()
@@ -466,7 +468,12 @@ priv fn web_command(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, st
         } else if name == "--data-dir" {
             data_dir = val
         } else if name == "--dashboard" {
-            pages = .Some(try { Shelf.read(val)? } catch { e => { std.sys.Stdio.eprintln("devour web: ${e.message}"); return 2 } })
+            explicit_dashboard = true
+            if val == "none" {
+                pages = .None
+            } else {
+                pages = .Some(try { Shelf.read(val)? } catch { e => { std.sys.Stdio.eprintln("devour web: ${e.message}"); return 2 } })
+            }
         } else if name == "--uptime" {
             settings = .Some(val)
         } else if name == "--api-key-hash" {
@@ -480,6 +487,11 @@ priv fn web_command(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, st
     if cors_origin.is_some() && key.is_none() {
         std.sys.Stdio.eprintln("devour web: --cors-origin requires --api-key-hash")
         return 2
+    }
+    if !explicit_dashboard {
+        if installed_dashboard_for_self() is .Some(dir) {
+            pages = .Some(try { Shelf.read(dir)? } catch { e => { std.sys.Stdio.eprintln("devour web: ${e.message}"); return 2 } })
+        }
     }
     let config = WebConfig { data_dir, key, cors_origin, pages, settings }
     try { serve_http_app(.Web(config), port.to_u16(), threads, "")?; 0 } catch {

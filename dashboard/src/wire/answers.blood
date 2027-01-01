@@ -110,7 +110,10 @@ pub struct AllSeries { pub series: Vec<Series>, pub more: bool, pub unreadable_b
 pub struct Function { pub name: str, pub file: str = "", pub line: u64 = 0, pub own: u64, pub self_percent: f64 = 0.0, pub total: u64, pub total_percent: f64 = 0.0, pub samples: u64 = 0 }
 
 @derive(std.Eq, std.Show, std.Default)
-pub struct Profiles { pub sample_type: str, pub unit: str, pub profiles: u64, pub samples: u64, pub total: u64, pub functions: Vec<Function>, pub other_self: u64, pub other_count: u64, pub stopped_early: bool, pub damaged: u64 = 0 }
+pub struct ProfileNode { pub name: str, pub file: str = "", pub line: u64 = 0, pub parent: Option<u64> = .None, pub own: u64 = 0, pub total: u64 = 0 }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Profiles { pub sample_type: str, pub unit: str, pub profiles: u64, pub samples: u64, pub total: u64, pub functions: Vec<Function>, pub other_self: u64, pub other_count: u64, pub stopped_early: bool, pub damaged: u64 = 0, pub tree: Vec<ProfileNode> = [], pub tree_dropped: u64 = 0 }
 
 @derive(std.Eq, std.Show, std.Default)
 pub struct Tally { pub up: u64 = 0, pub failed: u64 = 0 }

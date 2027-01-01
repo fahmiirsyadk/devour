@@ -21,10 +21,13 @@ pub fn sort_word(word: str) -> str { if word == "total" { "total" } else { "" } 
 
 pub fn profiles_ask(cx: blocks.Cx) -> wire.Ask {
     wire.ask_on(cx.place, .Profiles, "profiles", [
+        ("trace", cx.place.get("trace")),
+        ("span", cx.place.get("span")),
         ("contains", cx.place.get("q")),
         ("sort", sort_word(cx.place.get("sort"))),
         ("type", cx.place.get("type")),
         ("limit", "100"),
+        ("tree", "yes"),
     ])
 }
 

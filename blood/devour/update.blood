@@ -21,11 +21,39 @@ the data folder first if you may want to go back.
 /// Where releases are. The release build puts the address of its repository here.
 priv const RELEASES: str = "@RELEASES@"
 priv const LARGEST: u64 = 100_000_000
+priv const DASHBOARD_LARGEST: u64 = 20_000_000
+priv const DASHBOARD_ASSET: str = "devour-dashboard.tar.gz"
 /// How long one download may take, and the first try of the new program.
 priv const DOWNLOAD_S: u64 = 300
 priv const TRY_NS: u64 = 10_000_000_000
 
 priv struct UpdateFailed { message: str }
+
+priv fn dir_of(path: str) -> Option<str> {
+    let last: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last = .Some(i) }
+    }
+    let .Some(at) = last else { return .None }
+    if at == 0 { return .Some("/") }
+    .Some(path[0..at].clone())
+}
+
+pub fn dashboard_dir_beside(binary_path: str) -> Option<str> {
+    let bin_dir = dir_of(binary_path)?
+    let prefix = dir_of(bin_dir)?
+    .Some(if prefix == "/" { "/share/devour/dashboard" } else { "$prefix/share/devour/dashboard" })
+}
+
+priv fn installed_dashboard_dir(binary_path: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = dashboard_dir_beside(binary_path)?
+    if (try std.sys.Fs.stat("$dir/index.html")).is_ok() { .Some(dir) } else { .None }
+}
+
+priv fn installed_dashboard_for_self() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let me = try { std.sys.Fs.resolve(std.sys.Process.self_path()?)? } catch { std.sys.IoError { .. } => return .None }
+    installed_dashboard_dir(me)
+}
 
 /// The name of the program for this machine in a release.
 priv fn asset_name() -> str { if std.os.host_cpu() is .Aarch64 { "devour-linux-arm64" } else { "devour-linux-x86_64" } }
@@ -113,7 +141,8 @@ priv fn update(check: bool, wanted: str, from: str, timeout_s: u64) -> str needs
 }
 
 priv fn replace(me: str, fresh: str, name: str, base: str, next: str, timeout_s: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { UpdateFailed } {
-    let digest = digest_in(fetch("$base/SHA256SUMS", .None, 100_000, timeout_s)?, name) ?? { fail UpdateFailed { message: "the release has no single checksum for $name" } }
+    let sums = fetch("$base/SHA256SUMS", .None, 100_000, timeout_s)?
+    let digest = digest_in(sums, name) ?? { fail UpdateFailed { message: "the release has no single checksum for $name" } }
     // First, so that a folder without permission is known before a long download.
     try { std.sys.Fs.write(fresh, [])? } catch { e => fail UpdateFailed { message: "cannot write beside $me: ${std.sys.IoKind.message(e.kind)}; run it as the user who installed it, for example with sudo" } }
     let _ = fetch("$base/$name", .Some(fresh.clone()), LARGEST, timeout_s)?
@@ -135,6 +164,55 @@ priv fn replace(me: str, fresh: str, name: str, base: str, next: str, timeout_s:
     c.timeout_ns = TRY_NS
     let said = try { std.sys.Process.run_status(c)?.stdout.trim().clone() } catch { e => fail UpdateFailed { message: "the new program does not run here (${std.sys.IoKind.message(e.kind)}), so nothing was changed" } }
     if said != "devour $next" { fail UpdateFailed { message: "the new program does not run here, so nothing was changed" } }
+    if installed_dashboard_dir(me) is .Some(dash_dir) {
+        if digest_in(sums, DASHBOARD_ASSET) is .Some(dash_digest) {
+            replace_dashboard(dash_dir, base, dash_digest, timeout_s)?
+        }
+    }
     // The old one is copied, not moved, so that there is a program at every moment.
     try { let _ = std.sys.Fs.copy_file(me, "$me.old")?; std.sys.Fs.rename(fresh, me)? } catch { e => fail UpdateFailed { message: "replacing $me: ${std.sys.IoKind.message(e.kind)}" } }
+}
+
+priv fn replace_dashboard(dash_dir: str, base: str, expected_digest: str, timeout_s: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { UpdateFailed } {
+    let stage = "$dash_dir.new"
+    let archive = "$stage.tar.gz"
+    let old = "$dash_dir.old"
+    let _ = try std.os.remove_all(stage)
+    let _ = try std.sys.Fs.remove(archive)
+    defer {
+        let _ = try std.os.remove_all(stage)
+        let _ = try std.sys.Fs.remove(archive)
+    }
+    let _ = fetch("$base/$DASHBOARD_ASSET", .Some(archive.clone()), DASHBOARD_LARGEST, timeout_s)?
+    try {
+        let bytes = std.sys.Fs.read(archive)?
+        if std.enc.hex_32(std.crypto.sha256(bytes)) != expected_digest {
+            fail UpdateFailed { message: "the dashboard checksum is wrong, so nothing was changed" }
+        }
+        std.sys.Fs.make_dir_all(stage)?
+    } catch {
+        UpdateFailed { message } => fail UpdateFailed { message }
+        std.sys.IoError { kind, .. } => fail UpdateFailed { message: "preparing dashboard update: ${std.sys.IoKind.message(kind)}" }
+    }
+    let c = std.sys.command("tar")
+    for a in ["-xzf", archive.clone(), "-C", stage.clone()] { std.sys.arg(mut c, a) }
+    c.timeout_ns = TRY_NS
+    let unpacked = try { std.sys.Process.run_status(c)? } catch { e => fail UpdateFailed { message: "cannot unpack the dashboard (${std.sys.IoKind.message(e.kind)}), so nothing was changed" } }
+    if !(unpacked.status is .Code { code: 0 }) {
+        fail UpdateFailed { message: "cannot unpack the dashboard archive, so nothing was changed" }
+    }
+    let fresh_dash = "$stage/dashboard"
+    let _ = try { Shelf.read(fresh_dash)? } catch { e => fail UpdateFailed { message: "the new dashboard is invalid (${e.message}), so nothing was changed" } }
+    let _ = try std.os.remove_all(old)
+    try {
+        std.sys.Fs.rename(dash_dir, old)?
+        if (try std.sys.Fs.rename(fresh_dash, dash_dir)).is_err() {
+            let _ = try std.sys.Fs.rename(old, dash_dir)
+            fail UpdateFailed { message: "cannot put the new dashboard in place, so nothing was changed" }
+        }
+        let _ = try std.os.remove_all(old)
+    } catch {
+        UpdateFailed { message } => fail UpdateFailed { message }
+        std.sys.IoError { kind, .. } => fail UpdateFailed { message: "replacing dashboard: ${std.sys.IoKind.message(kind)}" }
+    }
 }

@@ -11,7 +11,6 @@ What the guides do not say yet, and what the dashboard does not do. Add a line w
 
 ## Dashboard
 
-- Flame graphs: `/api/profiles` has functions with their own and total time, not stacks.
 - Changing things (resolving an error, pausing a check): the API only reads (`B2`).
 - `passed_on` of an error (`K7`) and `notices_waiting`.
 - Dragging a panel to its place: panels move one step at a time.

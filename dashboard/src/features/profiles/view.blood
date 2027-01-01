@@ -10,7 +10,10 @@ pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: 
             kit.Segment { text: CALLS, href: cx.set("sort", "total"), on: sort == "total" },
         ])
     }
-    if cx.feed.profiles(profiles_ask(cx)) is .Some(got) && got.profiles > 0 { summary(mut v, got) }
+    if cx.feed.profiles(profiles_ask(cx)) is .Some(got) && got.profiles > 0 {
+        summary(mut v, got)
+        if !got.tree.is_empty() { flame_card(mut v, cx, got) }
+    }
     functions(mut v, cx)
 }
 
@@ -34,6 +37,58 @@ priv fn summary<M: std.Storable>(mut v: web.View<M>, got: view wire.Profiles) {
         kit.stat(mut v, PROFILES, calc.count(got.profiles))
         kit.stat(mut v, "Samples", calc.count(got.samples))
         kit.stat(mut v, TOTAL, value_text(got.total, got.unit))
+    }
+}
+
+priv fn flame_card<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, got: view wire.Profiles) {
+    let query = cx.place.get("q").trim()
+    let focus = focus_of(cx.place.get("focus"), got.tree.len())
+    let plan = layout(got.tree, got.total, focus, query)
+    let has_query = query != ""
+    kit.card(mut v, FLAME, flush: true) { v =>
+        kit.tools(mut v) { v =>
+            match plan.focused {
+                .Some(idx) => {
+                    let node = got.tree[idx].clone()
+                    let loc = if node.file != "" { " (${calc.safe(node.file)}:${node.line})" } else { "" }
+                    v.span(class: "profiles__focus") { v =>
+                        v.text("${calc.first_line(calc.safe(node.name), 120)}$loc — ${value_text(node.total, got.unit)}")
+                    }
+                    kit.link_button(mut v, cx.set("focus", ""), RESET_ZOOM)
+                }
+                .None => {
+                    v.span(class: "profiles__hint") { v => v.text(FLAME_HINT) }
+                }
+            }
+        }
+        v.div(class: "profiles__flame", label: FLAME) { v =>
+            for r in 0..plan.rows.len() {
+                let row_key = "r$r"
+                v.div(key: row_key, class: "profiles__row") { v =>
+                    for b in 0..plan.rows[r].len() {
+                        let bar = plan.rows[r][b].clone()
+                        let node = got.tree[bar.index].clone()
+                        let frame_key = "n${bar.index}"
+                        let next_focus = if bar.focused { "" } else { "${bar.index}" }
+                        let class = "profiles__frame${if bar.ancestor { " profiles__frame--ancestor" } else { "" }}${if bar.focused { " profiles__frame--focused" } else { "" }}${if bar.matched { " profiles__frame--match" } else if has_query { " profiles__frame--dim" } else { "" }}"
+                        let pct = if got.total > 0 { node.total.to_f64() / got.total.to_f64() } else { 0.0 }
+                        let loc = if node.file != "" { " [${calc.safe(node.file)}:${node.line}]" } else { "" }
+                        let label = "${calc.first_line(calc.safe(node.name), 120)} — ${value_text(node.total, got.unit)} (${calc.percent(pct)}), ${std.text.ascii_lower_str(OWN_VALUE)}: ${value_text(node.own, got.unit)}$loc"
+                        let style = "--tone:${bar.tone.css()};left:${calc.fixed(bar.left * 100.0, 3)}%;width:${calc.fixed(bar.wide * 100.0, 3)}%"
+                        v.link(cx.set("focus", next_focus), key: frame_key, class: class, title: label) { v =>
+                            v.attr("style", style)
+                            v.span(class: "profiles__label") { v => v.text(calc.first_line(calc.safe(node.name), 120)) }
+                        }
+                    }
+                }
+            }
+        }
+        if plan.hidden > 0 || got.tree_dropped > 0 {
+            let parts: Vec<str> = []
+            if plan.hidden > 0 { parts.push("${calc.count(plan.hidden)} tiny or deep frames hidden") }
+            if got.tree_dropped > 0 { parts.push("${calc.count(got.tree_dropped)} frames dropped by limit") }
+            v.p(class: "profiles__note") { v => v.text(std.text.join(parts, "; ")) }
+        }
     }
 }
 

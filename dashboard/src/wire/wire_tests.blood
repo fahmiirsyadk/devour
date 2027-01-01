@@ -31,7 +31,17 @@ test "D11 D14: a place becomes the parameters of the API" {
 test "B4: a profiles answer that counts damaged batches reads them" {
     let text = "{\"sample_type\":\"cpu\",\"unit\":\"nanoseconds\",\"profiles\":1,\"samples\":2,\"total\":3,\"functions\":[],\"other_self\":0,\"other_count\":0,\"stopped_early\":false,\"damaged\":2}"
     let .Ok(.Profiles(p)) = try { read(.Profiles, std.bytes.of_str(text))? } else { assert false; return }
-    assert p.damaged == 2
+    assert p.damaged == 2 && p.tree.is_empty() && p.tree_dropped == 0
+}
+
+test "D24 B4: a profiles call tree is read and malformed nodes are refused" {
+    let text = "{\"sample_type\":\"cpu\",\"unit\":\"nanoseconds\",\"profiles\":1,\"samples\":2,\"total\":10,\"functions\":[],\"other_self\":0,\"other_count\":0,\"stopped_early\":false,\"tree\":[{\"name\":\"main\",\"file\":\"a.go\",\"line\":1,\"self\":2,\"total\":10},{\"name\":\"work\",\"file\":\"b.go\",\"line\":9,\"parent\":0,\"self\":8,\"total\":8}],\"tree_dropped\":3}"
+    let .Ok(.Profiles(p)) = try { read(.Profiles, std.bytes.of_str(text))? } else { assert false; return }
+    assert p.tree_dropped == 3 && p.tree.len() == 2
+    assert p.tree[0].parent.is_none() && p.tree[0].total == 10
+    assert p.tree[1].parent == .Some(0) && p.tree[1].own == 8
+    let bad = "{\"sample_type\":\"cpu\",\"unit\":\"nanoseconds\",\"profiles\":1,\"samples\":2,\"total\":10,\"functions\":[],\"other_self\":0,\"other_count\":0,\"stopped_early\":false,\"tree\":[{\"file\":\"a.go\",\"self\":1,\"total\":1}]}"
+    assert (try { read(.Profiles, std.bytes.of_str(bad))? }).is_err()
 }
 
 test "W15 B4: what fires is read for each thing, and an answer of an older Devour is read too" {

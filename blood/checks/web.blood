@@ -76,6 +76,7 @@ priv fn answers_alike(program: str, folder: str) needs { http.Client, std.sys.Pr
             ("logs", "logs --limit 200"), ("logs?limit=3", "logs --limit 3"), ("logs?service=pay&severity=error", "logs --service pay --severity error --limit 200"), ("logs?contains=order+29&limit=1000", "logs --limit 1000 --contains order 29"),
             ("logs?trace=$T1", "logs --limit 200 --trace $T1"), ("logs?day=2001-01-01", "logs --limit 200 --day 2001-01-01"), ("logs?env=", "logs --limit 200 --env "), ("spans", "spans --limit 200"), ("spans?errors=yes", "spans --limit 200 --errors yes"), ("spans?roots=yes", "spans --limit 200 --roots yes"), ("spans?slower_than_ms=650", "spans --limit 200 --slower-than-ms 650"), ("spans?contains=GET%20%2F", "spans --limit 200 --contains GET /"),
             ("errors?since=2026-12-25T00:00&limit=50", "errors --since 2026-12-25T00:00 --limit 50"), ("errors?since=2026-12-25T00:00&all=yes&limit=50", "errors --since 2026-12-25T00:00 --all --limit 50"), ("errors?since=2026-12-25T00:00&service=pay&env=&limit=50", "errors --since 2026-12-25T00:00 --service pay --env  --limit 50"),
+            ("profiles?tree=yes", "profiles --tree yes"),
         ] {
             let g = fetch("GET", "${w.url}/api/$query", [])?
             // A text with a space is one argument.
@@ -96,7 +97,7 @@ priv fn answers_alike(program: str, folder: str) needs { http.Client, std.sys.Pr
         must(text_at(svc, "service") == "shop" && items_at(svc, "operations").len() >= 1, "B4: service detail: ${cut(std.text.show(svc))}")?
         let dep = parsed(fetch("GET", "${w.url}/api/deploys?since=1h", [])?.body)?
         must(items_at(dep, "deploys").len() == 0 && text_at(dep, "more") == "false", "B4: deploys: ${cut(std.text.show(dep))}")?
-        for (query, part) in [("logs?limt=1", "limt"), ("logs?limit=0", "limit"), ("logs?limit=1001", "limit"), ("logs?limit=x", "limit"), ("logs?limit=1&limit=2", "twice"), ("logs?data-dir=/", "data-dir"), ("logs?data_dir=/", "data_dir"), ("logs?errors=yes", "errors"), ("spans?severity=error", "severity"), ("logs?severity=loud", "severity"), ("logs?trace=12", "trace"), ("logs?day=../x", "day"), ("series?trace=$T1", "trace"), ("series?points=yes", "points"), ("logs?contains=%ff", "damaged"), ("state?x=1", "parameters"), ("uptime?limit=1", "parameters"), ("lens?limit=5", "limit"), ("lens?since=x", "since"), ("story", "from"), ("story?from=1", "from"), ("story?from=x&to=5", "from"), ("story?from=1&from=2&to=5", "twice"), ("story?from=1&to=5&limit=2", "limit"), ("service", "service"), ("service?env=live", "service"), ("deploys?trace=$T1", "trace"), ("errors?all=maybe", "all"), ("errors?limit=0", "limit"), ("errors?env=a&env=b", "twice")] {
+        for (query, part) in [("logs?limt=1", "limt"), ("logs?limit=0", "limit"), ("logs?limit=1001", "limit"), ("logs?limit=x", "limit"), ("logs?limit=1&limit=2", "twice"), ("logs?data-dir=/", "data-dir"), ("logs?data_dir=/", "data_dir"), ("logs?errors=yes", "errors"), ("spans?severity=error", "severity"), ("logs?severity=loud", "severity"), ("logs?trace=12", "trace"), ("logs?day=../x", "day"), ("series?trace=$T1", "trace"), ("series?points=yes", "points"), ("logs?contains=%ff", "damaged"), ("state?x=1", "parameters"), ("uptime?limit=1", "parameters"), ("lens?limit=5", "limit"), ("lens?since=x", "since"), ("story", "from"), ("story?from=1", "from"), ("story?from=x&to=5", "from"), ("story?from=1&from=2&to=5", "twice"), ("story?from=1&to=5&limit=2", "limit"), ("service", "service"), ("service?env=live", "service"), ("deploys?trace=$T1", "trace"), ("errors?all=maybe", "all"), ("errors?limit=0", "limit"), ("errors?env=a&env=b", "twice"), ("profiles?tree=maybe", "tree")] {
             let g = fetch("GET", "${w.url}/api/$query", [])?
             must(g.status == 400 && text_at(parsed(g.body)?, "error").contains(part) && !g.body.contains("--"), "B4: $query: ${g.status} ${cut(g.body)}")?
         }
@@ -313,6 +314,29 @@ priv fn pages(program: str, root: str) needs { http.Client, std.sys.Process, std
     std.sys.Fs.make_dir_all("$root/empty") ?? { fail Failed { message: "cannot make the empty folder" } }
     let empty = run(program, ["web", "--port", "0", "--data-dir", "$root/pages", "--dashboard", "$root/empty"], .None)?
     must(empty.code == 2 && empty.err.contains("there is no index.html"), "B10: an empty folder: ${empty.code} ${cut(empty.err)}")?
+
+    // Installed beside the binary in ../share/devour/dashboard (B10).
+    let bin_dir = "$root/installed/bin"
+    let dash_dir = "$root/installed/share/devour/dashboard"
+    std.sys.Fs.make_dir_all(bin_dir) ?? { fail Failed { message: "cannot make bin" } }
+    std.sys.Fs.make_dir_all(dash_dir) ?? { fail Failed { message: "cannot make dash" } }
+    let copied = "$bin_dir/devour"
+    let _ = std.sys.Fs.copy_file(program, copied) ?? 0
+    let _ = run("chmod", ["755", copied.clone()], .None)?
+    put_file("$dash_dir/index.html", DASH_PAGE)?
+    let auto = web_start(copied, "$root/pages")?
+    {
+        errdefer auto.kill()
+        let got = ask("${auto.url}/", [])?
+        must(got.status == 200 && (got.text() ?? "") == DASH_PAGE, "B10: installed dashboard not served automatically")?
+    }
+    auto.end()?
+    let off = web_start_with(copied, "$root/pages", ["--dashboard", "none"])?
+    {
+        errdefer off.kill()
+        must(ask("${off.url}/", [])?.status == 404, "B10: --dashboard none did not disable installed dashboard")?
+    }
+    off.end()?
 }
 
 priv fn without_now(text: str) -> str { text.split(",\"now_ms\":")[0].clone() }

@@ -343,6 +343,17 @@ priv fn function_of(mut j: Json, at: u64) -> Function {
     }
 }
 
+priv fn profile_node_of(mut j: Json, at: u64) -> ProfileNode {
+    ProfileNode {
+        name: j.need_text(at, "name"),
+        file: j.text(at, "file"),
+        line: j.number(at, "line"),
+        parent: j.maybe_number(at, "parent"),
+        own: j.need_number(at, "self"),
+        total: j.need_number(at, "total"),
+    }
+}
+
 priv fn profiles_of(mut j: Json, at: u64) -> Profiles {
     Profiles {
         sample_type: j.need_text(at, "sample_type"),
@@ -355,6 +366,8 @@ priv fn profiles_of(mut j: Json, at: u64) -> Profiles {
         other_count: j.need_number(at, "other_count"),
         stopped_early: j.need_flag(at, "stopped_early"),
         damaged: j.number(at, "damaged"),
+        tree: [profile_node_of(mut j, q) for q in j.items(at, "tree", false)],
+        tree_dropped: j.number(at, "tree_dropped"),
     }
 }
 

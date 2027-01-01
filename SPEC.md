@@ -705,6 +705,13 @@ share the rest, the latter at most half of it.
   - Ordered by `self` descending, then `total` descending, then name ascending (`--sort total` sorts by `total`
     descending). At most 2,000 distinct functions are kept apart in memory; overflow is counted in `other_self`
     and `other_count` (P2, D5).
+  - With `--tree yes` (`tree=yes` over HTTP `/api/profiles`), the JSON also includes `tree` (a preorder array of call-tree
+    nodes rooted at callers down to leaves, each with `name`, `file`, `line`, optional `parent` index `< node index`,
+    `self`, and `total`) and `tree_dropped` (count of dropped samples or pruned nodes). At most 2,000 nodes are tracked
+    (stack depth capped at 128), and at most 1,000 nodes are returned, ordered heaviest-first per parent while preserving
+    ancestors. Invariants: `self <= total <= overall total`, `parent < index`, and when `tree_dropped == 0`, each node's
+    `total` equals `self` plus the sum of its children's `total`, and the sum of root `total`s equals overall `total` (for
+    non-empty stacks).
 - **D25** `--where` compares an attribute of a log or span with `=`, `!=`, `>=`, `<=`, `>` or `<`, and may be given up to
   8 times: all must hold.
   - `=` and `!=` compare text, and `!=` also keeps those without the attribute. The others compare numbers, also
@@ -974,6 +981,9 @@ For processing data elsewhere, or for your own frontend.
   - At most three quarters of the connections of a thread may wait. More get 503 with `Retry-After: 1`.
   - At the end of the program, those that wait are answered with `changed: false`.
 - **B10** `--dashboard <folder>` also shows the dashboard (X1) at `/`, on the same port, so it needs no `--cors-origin`.
+  - When `--dashboard` is omitted, `devour web` looks for an installed dashboard at `<binary folder>/../share/devour/dashboard`
+    (if `index.html` is there) and serves it with the same rules. `--dashboard none` disables serving the dashboard even when
+    one is installed.
   - Its files are read once, at the start: at most 64 files of known kinds, 8 MiB together, one folder deep. Anything else,
     such as a link, or a folder without `index.html`, ends the program with a reason. Names that begin with a dot are left out. A request
     never opens a file.
@@ -1006,7 +1016,7 @@ logins, and changes nothing in Devour. How it is built is in [dashboard/docs/ARC
   | Logs | search and LogsQL, levels over time, patterns, and groups by attribute | `logs`, `patterns`, `count`, `query` |
   | Traces | search; one trace as bars with its critical path and logs | `spans`, `logs`, `lens` |
   | Metrics | series as charts, added up by attribute | `series` |
-  | Profiles | functions by CPU, for a service, a trace or a span | `profiles` |
+  | Profiles | flame graph and functions by CPU, for a service, a trace or a span | `profiles` |
   | Uptime | checks, alerts, objectives and incidents | `uptime`, `slo` |
   | Dashboards | panels of your own (X9) | `count`, `logs`, `series`, `query`, `lens`, `uptime` |
 
@@ -1043,6 +1053,11 @@ logins, and changes nothing in Devour. How it is built is in [dashboard/docs/ARC
   - The critical path (D19) or only the failures can be shown. The spans above them stay, so that each still has its place.
   - Each service has one color. A failed span has a sign, and opened it shows its error first.
   - Four or more like spans in a row, with nothing below them, stand as one row with their number, and spread when a person asks.
+- **X16** The Profiles view shows an interactive flame graph from `/api/profiles?tree=yes` (D24) above the flat functions table.
+  - Each frame's width is proportional to its `total` time. Clicking or activating a frame via keyboard zooms into that frame
+    (stored in the URL as `focus`), showing its ancestors full-width above it and a reset control.
+  - Frames matching the search query are highlighted. Tiny omitted or `tree_dropped` frames are stated (X7). Colors come from
+    theme tokens, and every frame has its details as text and remains usable with the keyboard alone (X10).
 
 ### MCP (`devour mcp`)
 
@@ -1077,12 +1092,16 @@ The tools are `list_errors`, `list_error_groups`, `list_services`, `get_service`
   older one only with `--version`. `--check yes` asks only for the number. A program that was built from source does not
   know where releases are and needs `--from`.
 - **V2** Downloads use `curl` with `https` and time limits, and have a size limit. The program must have exactly one
-  SHA-256 in the list of the release, and it must match. This protects against damage, not against somebody who can change
-  the release.
+  SHA-256 in the list of the release, and it must match. Releases also ship `devour-dashboard.tar.gz` (the built
+  `dashboard/dist` files), listed in `SHA256SUMS`; when present it is verified the same way. This protects against damage,
+  not against somebody who can change the release.
 - **V3** The new program is run once before it is used, and must say the expected version. If anything fails, the old one
-  is unchanged and nothing is left behind.
+  is unchanged and nothing is left behind. When updating an already-installed dashboard, `devour-dashboard.tar.gz` is
+  extracted to a temporary directory and validated with B10 before replacing; any failure leaves the old dashboard intact.
 - **V4** The old program is kept as `<name>.old`, and the new one takes its place in one step, so there is a program at every
-  moment. A running `serve` goes on with the old one until it is restarted. `release/install.sh` obeys V2 and V3 too.
+  moment. A running `serve` goes on with the old one until it is restarted. `release/install.sh` obeys V2 and V3 too, and
+  installs `devour-dashboard.tar.gz` at `../share/devour/dashboard` (or `$DEVOUR_DASHBOARD_DIR`) when present unless
+  `DEVOUR_NO_DASHBOARD=1`.
 
 ## 8. Configuration
 

@@ -5,8 +5,8 @@ written.
 
 ## In `dev`, not released
 
-- **A dashboard for the browser (`X1`–`X15`):** nine views, a heatmap that answers what differs in a marked part, and your own panels,
-  in `dashboard/`. `devour web --dashboard <folder>` shows it (`B10`). Its files are not in a release yet.
+- **A dashboard for the browser (`X1`–`X16`):** nine views, a heatmap that answers what differs in a marked part, a flame graph in Profiles (`D24`, `X16`), and your own panels,
+  in `dashboard/`. Releases bundle `devour-dashboard.tar.gz`, `release/install.sh` and `devour update` keep it in `../share/devour/dashboard` (`V2`–`V4`), and `devour web` serves it automatically (`B10`, `--dashboard none` disables it).
 - **One entry for each trace (`D29`):** `devour spans --roots yes`, over HTTP and MCP too.
 - **Objectives over HTTP (`B11`):** `GET /api/slo`.
 - **Counting over time from the columns (`D27`):** `devour count --every` no longer reads the logs themselves, and the steps of a small group add up to its
@@ -55,7 +55,6 @@ written.
 
 ## 1. A daily overview
 
-- **The dashboard in a release,** so that nobody needs to build it, and flame graphs in it, which need stacks from `/api/profiles`.
 - **Dashboards** in the terminal, kept as files.
 - **Alerts on anomalies,** compared with the same hour and weekday.
 - **Container & filesystem metrics** alongside built-in CPU, memory, load, disk I/O, and network.
