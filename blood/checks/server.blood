@@ -257,7 +257,7 @@ priv fn slow_clients(program: str, folder: str) needs { std.sys.Net, std.sys.Fs,
 priv fn open_files(pid: u64) -> u64 needs { std.sys.Fs } { (std.sys.Fs.list("/proc/$pid/fd") ?? []).len() }
 
 /// H7, H8: one too many, many, and clients that vanish.
-priv fn crowds(program: str, folder: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+priv fn crowds(program: str, folder: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Failed } {
     let s = Server.start_with(program, "$folder-one", ["--max-connections", "1", "--client-timeout-ms", "3000"])?
     {
         errdefer s.kill()
@@ -364,7 +364,7 @@ priv fn big_bodies(program: str, folder: str) needs { std.sys.Net, std.sys.Fs, s
 }
 
 /// H18, Q5, P3: far more than fits, from many clients at once, with the settings it comes with.
-priv fn flood(program: str, folder: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+priv fn flood(program: str, folder: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Failed } {
     let c = Child.start(program, ["serve", "--listen", "127.0.0.1:0", "--data-dir", folder.clone()])?
     {
         errdefer c.kill()
@@ -485,7 +485,7 @@ priv fn refusals(program: str, folder: str) needs { std.sys.Net, std.sys.Fs, std
     s.end()?
 }
 
-pub fn check_server(program: str, root: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn check_server(program: str, root: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let good = true
     for i in 0u64..8 {
         let folder = "$root/server$i"

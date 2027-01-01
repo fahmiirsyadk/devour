@@ -442,7 +442,7 @@ priv fn put_series(mut out: std.bytes.Bytes, s: Series) {
     put_attributes(mut out, e.attributes)
 }
 
-priv fn web_command(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+priv fn web_command(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
     let (data_dir, port, threads) = ("devour-data", 4_319u64, WEB_DEFAULT_THREADS)
     let key: Option<aingest.KeyHash> = .None
     let cors_origin: Option<str> = .None
@@ -500,7 +500,7 @@ priv fn serve_leading(app: ApiApp, cache: TraceCache, own: WorkerState, primary:
     provide { Api(app, cache, own, stop), StoppingOnSignal(signals, stop), http.WorkerLane.None, http.SseHub.None, http.PipeLane.None } { http.serve_exchange_on(primary, options)? }
 }
 
-priv fn run_http_worker(app: ApiApp, cache: TraceCache, handover: std.sync.Channel<i32>, options: http.ServeOptions, stop: std.sync.WaitFlag) -> Option<std.sys.IoError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_http_worker(app: ApiApp, cache: TraceCache, handover: std.sync.Channel<i32>, options: http.ServeOptions, stop: std.sync.WaitFlag) -> Option<std.sys.IoError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
     let raw = match (try handover.recv()) {
         .Ok(r) => r
         .Err(_) => return .None
@@ -521,7 +521,7 @@ priv fn run_http_worker(app: ApiApp, cache: TraceCache, handover: std.sync.Chann
     failed
 }
 
-priv fn serve_http_rest(app: ApiApp, cache: TraceCache, handover: std.sync.Channel<i32>, primary: std.os.Fd, signals: std.sys.SignalWatcher, threads: u64, remaining: u64, stop: std.sync.WaitFlag) -> Option<std.sys.IoError> needs { std.sys.Host, std.tasks.Tasks } {
+priv fn serve_http_rest(app: ApiApp, cache: TraceCache, handover: std.sync.Channel<i32>, primary: std.os.Fd, signals: std.sys.SignalWatcher, threads: u64, remaining: u64, stop: std.sync.WaitFlag) -> Option<std.sys.IoError> needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
     if remaining > 0 {
         let options = web_options_for(threads, remaining)
         scope {
@@ -549,7 +549,7 @@ priv fn serve_http_rest(app: ApiApp, cache: TraceCache, handover: std.sync.Chann
     }
 }
 
-priv fn serve_http_app(app: ApiApp, port: u16, threads: u64, suffix: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn serve_http_app(app: ApiApp, port: u16, threads: u64, suffix: str) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
     let cache = TraceCache.new()
     defer TraceCache.release(move cache)
     let signals = std.sys.Signals.open([.Int, .Term])?

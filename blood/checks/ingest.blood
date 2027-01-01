@@ -201,7 +201,7 @@ priv fn fetching(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16)
     must(!r.err.contains("s3cret") && !r.out.contains("s3cret"), "U6: a secret in the output")?
 }
 
-pub fn check_ingest(program: str, root: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn check_ingest(program: str, root: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
     let a = told("gRPC, Prometheus and Loki", try walk_ingest(program, root))
     let hook = std.sync.Mutex.new(Hook {})
     let port = std.sync.Channel.new<u16>(1)
@@ -240,7 +240,7 @@ priv fn send_syslog(to: std.sys.SocketAddr, texts: Vec<str>, stream: str) needs 
     } catch { e => fail Failed { message: "H34: ${io(e)}" } }
 }
 
-priv fn many_senders(to: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+priv fn many_senders(to: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Failed } {
     let all: Vec<i32> = []
     for i in 0..300 {
         let c = std.sys.Net.connect(to, .None) ?? { fail Failed { message: "H34: connection $i" } }
@@ -252,7 +252,7 @@ priv fn many_senders(to: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Clock 
     for fd in all { std.sys.Net.close_quiet(move std.os.from_raw(fd)) }
 }
 
-priv fn other_senders(program: str, root: str) needs { std.sys.Net, std.sys.Process, std.sys.Clock } fails { Failed } {
+priv fn other_senders(program: str, root: str) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Failed } {
     let folder = "$root/others"
     let c = Child.start(program, ["serve", "--listen", "127.0.0.1:0", "--syslog", "127.0.0.1:0", "--syslog-offset", "7h", "--data-dir", folder.clone()])?
     {

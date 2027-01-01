@@ -7,7 +7,7 @@ dashboard/build.sh
 devour web --data-dir devour-data --uptime uptime.json --dashboard dashboard/dist
 ```
 
-Then open <http://localhost:4319>. It needs Blood 0.0.28, `git`, `clang`, and `wasm-ld` (from the package `lld`).
+Then open <http://localhost:4319>. It needs Blood 0.0.30, `git`, `clang`, and `wasm-ld` (from the package `lld`).
 
 | To | Read |
 |---|---|

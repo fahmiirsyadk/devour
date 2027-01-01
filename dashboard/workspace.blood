@@ -1,5 +1,5 @@
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: [
         ".blood-web/pkg/web",
         "src/tokens", "src/calc", "src/place", "src/wire", "src/feed", "src/draw", "src/kit", "src/blocks",

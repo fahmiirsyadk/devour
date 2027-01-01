@@ -505,7 +505,7 @@ priv fn handle_mcp_http(req: http.Request, config: McpHttpConfig) -> http.Respon
     answer
 }
 
-priv fn mcp_command(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+priv fn mcp_command(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
     let data_dir = "devour-data"
     let port: Option<u64> = .None
     let threads: Option<u64> = .None
