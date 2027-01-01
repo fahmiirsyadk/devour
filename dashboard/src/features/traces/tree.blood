@@ -74,7 +74,7 @@ pub fn tree_of(all: Vec<wire.Entry>, critical: Vec<wire.Critical>) -> Vec<Bar> {
     out
 }
 
-pub fn shown_of(all: Vec<wire.Entry>, tree: Vec<Bar>, only: Only, closed: Vec<str>) -> Vec<Bar> {
+pub fn shown_of(all: Vec<wire.Entry>, tree: Vec<Bar>, only: Only, closed: Vec<str>, find: str = "") -> Vec<Bar> {
     let n = tree.len()
     let keep = Vec.filled<bool>(n, false)
     let open: Vec<bool> = []
@@ -82,7 +82,7 @@ pub fn shown_of(all: Vec<wire.Entry>, tree: Vec<Bar>, only: Only, closed: Vec<st
         let k = n - 1 - i
         let (d, b) = (tree[k].depth, tree[k].clone())
         while open.len() < d + 2 { open.push(false) }
-        let fits = match only { .All => true, .Path => b.critical, .Failed => all[b.at].status == 2 }
+        let fits = match only { .All => true, .Path => b.critical, .Failed => all[b.at].status == 2 } && span_matches(all[b.at], find)
         keep[k] = fits || open[d + 1]
         for q in d + 1..open.len() { open[q] = false }
         if keep[k] { open[d] = true }
@@ -105,6 +105,28 @@ pub fn shown_of(all: Vec<wire.Entry>, tree: Vec<Bar>, only: Only, closed: Vec<st
         alive = (alive & above) | (1u64 << d)
     }
     out
+}
+
+pub fn span_matches(e: wire.Entry, query: str) -> bool {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q == "" { return true }
+    if std.text.ascii_lower_str(e.name).contains(q) { return true }
+    if std.text.ascii_lower_str(e.service).contains(q) { return true }
+    if std.text.ascii_lower_str(e.status_message).contains(q) { return true }
+    if std.text.ascii_lower_str(e.span_id).contains(q) { return true }
+    for a in e.attributes {
+        if std.text.ascii_lower_str(a.key).contains(q) || std.text.ascii_lower_str(a.value.text).contains(q) { return true }
+    }
+    false
+}
+
+pub fn count_matching(all: Vec<wire.Entry>, tree: Vec<Bar>, only: Only, find: str) -> u64 {
+    let n: u64 = 0
+    for b in tree {
+        let fits = match only { .All => true, .Path => b.critical, .Failed => all[b.at].status == 2 } && span_matches(all[b.at], find)
+        if fits { n += 1 }
+    }
+    n
 }
 
 pub fn cause_of(all: Vec<wire.Entry>, tree: Vec<Bar>) -> Option<u64> {

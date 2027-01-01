@@ -53,3 +53,24 @@ test "X17: one open field is counted with the filters of the list" {
     let asked = asks(at("/?v=logs&field=http.route&where=a%3D1"), State {})
     assert asked.len() == 3 && asked[2].path.contains("by=http.route") && asked[2].path.contains("where=a%3D1") && asked[2].path.contains("limit=10")
 }
+
+test "X21: NDJSON export escapes quotes, backslashes, and newlines" {
+    let e = wire.Entry { time_ns: wire.Ns { ns: TIME }, severity: 17, service: "pay", trace_id: "t1", span_id: "s1", body: wire.Loose { text: "said \"hi\"\npath\\to\tend" } }
+    let out = logs_ndjson([e])
+    assert out.contains("\"body\":\"said \\\"hi\\\"\\npath\\\\to\\tend\"")
+    assert out.contains("\"severity\":\"error\"") && out.contains("\"service\":\"pay\"")
+    let r = wire.Pairs { all: [("k", "a\"b\nc\\d")] }
+    assert rows_ndjson([r]) == "{\"k\":\"a\\\"b\\nc\\\\d\"}"
+}
+
+test "X22: log pagination limits step cleanly and older_place always produces a valid range" {
+    assert limit_of(place.Place.read("/?v=logs")) == 200
+    assert limit_of(place.Place.read("/?v=logs&limit=500")) == 500
+    assert limit_of(place.Place.read("/?v=logs&limit=1000")) == 1_000
+    assert limit_of(place.Place.read("/?v=logs&limit=123")) == 200
+    assert next_limit(200) == .Some(500) && next_limit(500) == .Some(1_000) && next_limit(1_000).is_none()
+    let p = older_place(place.Place.read("/?v=logs"), 1_000_000, 500_000)
+    assert p.range == calc.Range.Between(100_000, 500_000)
+    let p2 = older_place(place.Place.read("/?v=logs"), 1_000_000, 50_000)
+    assert p2.range == calc.Range.Between(0, 50_000)
+}

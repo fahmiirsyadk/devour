@@ -42,6 +42,14 @@ priv fn list<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M
             }
         }
         blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.more, shown: got.spans.len(), what: if cx.place.has("every") { "spans" } else { "traces" }, damaged: got.unreadable_batches })
+        if got.more {
+            let oldest = got.spans[0].start_ns.ms()
+            for e in got.spans { let ms = e.start_ns.ms(); if ms < oldest { oldest = ms } }
+            v.div(class: "traces__pager") { v =>
+                if next_limit(limit_of(cx.place)) is .Some(next) { kit.link_button(mut v, cx.set("limit", "$next"), "Show up to $next", .Ghost) }
+                if oldest > 0 { kit.link_button(mut v, older_place(cx.place, cx.now_ms, oldest).address(), "Older before ${calc.clock(oldest)}", .Ghost) }
+            }
+        }
     }
 }
 
@@ -84,14 +92,27 @@ priv fn one<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>
         kit.card(mut v, "Where the time went") { v => shares(mut v, by_service(got.spans, got.critical_path), colors, to - from) }
     }
     let only = only_of(cx)
-    let rows = grouped(got.spans, shown_of(got.spans, tree, only, s.closed), s.spread, cx.place.get("span"))
+    let active = cx.place.get("find")
+    let rows = grouped(got.spans, shown_of(got.spans, tree, only, s.closed, active), s.spread, cx.place.get("span"))
     let most = ROWS + s.extra
     kit.card(mut v, "Spans", flush: true) { v =>
         kit.tools(mut v) { v =>
             kit.segmented(mut v, "Spans", [kit.Segment { text: text.clone(), href: cx.set("only", name), on: only == o, count: if o == Only.Failed { .Some(failed) } else { .None } } for (o, name, text) in ONLY])
             if !foldable(got.spans, tree).is_empty() { kit.button(mut v, "fold", if s.closed.is_empty() { "Fold all" } else { "Unfold all" }, Host.lift<M>(.FoldAll), variant: .Ghost) }
         }
-        if rows.is_empty() { if only == Only.Failed { kit.calm(mut v, "Nothing failed", "Every span of this trace ended well.") } else { kit.empty(mut v, "No critical path", "The root span of this trace is not here.") { _v => () } }; return }
+        v.div(class: "traces__find") { v =>
+            kit.input(mut v, "find", "Find span", s.find, hint: "name, service, attribute, ID") { t => Host.lift<M>(.Find(t.clone())) }
+            if active != "" {
+                v.span(class: "traces__matches") { v => v.text("${count_matching(got.spans, tree, only, active)} matching") }
+                kit.link_button(mut v, cx.set("find", ""), "Clear", .Ghost)
+            }
+        }
+        if rows.is_empty() {
+            if active != "" { kit.empty(mut v, "No matching spans", "No span in this trace matches \"${calc.safe(active)}\".") { v => kit.link_button(mut v, cx.set("find", ""), "Clear search") } }
+            else if only == Only.Failed { kit.calm(mut v, "Nothing failed", "Every span of this trace ended well.") }
+            else { kit.empty(mut v, "No critical path", "The root span of this trace is not here.") { _v => () } }
+            return
+        }
         v.div(class: "falls") { v =>
             v.div(class: "falls__ruler", decorative: true) { v =>
                 v.span { v => v.text("Span") }

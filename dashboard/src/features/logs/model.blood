@@ -1,10 +1,10 @@
 namespace logs
 
 @derive(std.Eq, std.Show, std.Default)
-pub struct State { pub typed: str = "", pub by: str = "", pub open: Vec<u64> = [], pub narrow: blocks.Narrow = blocks.Narrow {} }
+pub struct State { pub typed: str = "", pub by: str = "", pub open: Vec<u64> = [], pub wrap: bool = false, pub narrow: blocks.Narrow = blocks.Narrow {} }
 
 @derive(std.Eq, std.Show)
-pub enum Msg { Typing(kit.Typing), Naming(kit.Typing), Narrow(kit.Picking), Toggle(u64) }
+pub enum Msg { Typing(kit.Typing), Naming(kit.Typing), Narrow(kit.Picking), Toggle(u64), Wrap }
 
 pub trait Host { fn lift(move m: Msg) -> Self }
 
@@ -31,8 +31,57 @@ priv fn filters(cx: blocks.Cx, level: bool) -> Vec<(str, str)> {
 
 priv fn with_more(cx: blocks.Cx, level: bool, more: Vec<(str, str)>) -> Vec<(str, str)> { let all = filters(cx, level); for m in more { all.push(m.clone()) }; all }
 
+pub fn limit_of(p: place.Place) -> u64 {
+    match p.get("limit") { "500" => 500, "1000" => 1_000, _ => 200 }
+}
+
+pub fn next_limit(cur: u64) -> Option<u64> {
+    if cur < 500 { .Some(500) } else if cur < 1_000 { .Some(1_000) } else { .None }
+}
+
+pub fn older_place(p: place.Place, now_ms: u64, oldest_ms: u64) -> place.Place {
+    let (from, until) = p.range.bounds(now_ms)
+    let span = std.num.max(until.saturating_sub(from), 1_000)
+    let new_until = std.num.max(oldest_ms, 1_000)
+    let new_from = if from < new_until { from } else { new_until.saturating_sub(span) }
+    p.within(calc.Range.Between(new_from, new_until))
+}
+
+priv fn json_esc(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+priv fn join_with(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}
+
+pub fn logs_ndjson(all: Vec<wire.Entry>) -> str {
+    let lines: Vec<str> = []
+    for e in all {
+        let level = blocks.severity_of(e.severity)
+        let row = "{\"time\":\"${calc.iso(e.time_ns.ms())}\",\"severity\":\"${json_esc(level)}\",\"service\":\"${json_esc(e.service)}\",\"trace_id\":\"${json_esc(e.trace_id)}\",\"span_id\":\"${json_esc(e.span_id)}\",\"body\":\"${json_esc(e.body.text)}\"}"
+        lines.push(row)
+    }
+    join_with(lines, "\n")
+}
+
+pub fn rows_ndjson(all: Vec<wire.Pairs>) -> str {
+    let lines: Vec<str> = []
+    for r in all {
+        let parts: Vec<str> = []
+        for (k, v) in r.all { parts.push("\"${json_esc(k)}\":\"${json_esc(v)}\"") }
+        lines.push("{${join_with(parts, ",")}}")
+    }
+    join_with(lines, "\n")
+}
+
 priv fn volume_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Counts, "count", with_more(cx, false, [("by", "severity"), ("every", wire.count_step(cx.place, 90))])) }
-priv fn lines_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Logs, "logs", with_more(cx, true, [("limit", "200")])) }
+priv fn lines_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Logs, "logs", with_more(cx, true, [("limit", "${limit_of(cx.place)}")])) }
 priv fn patterns_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Patterns, "patterns", with_more(cx, true, [("limit", "100")])) }
 priv fn groups_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Counts, "count", with_more(cx, true, [("by", cx.place.get("by")), ("limit", "100")])) }
 

@@ -8,5 +8,6 @@ pub fn on(mut s: State, cx: blocks.Cx, move m: Msg, mut c: web.Cmds<Msg>) {
         .Naming(.Enter) => c.navigate(cx.set("by", s.by.trim()))
         .Narrow(p) => { let all = offers(cx, s); s.narrow.on(cx.place, p, all, mut c) }
         .Toggle(key) => { if s.open.contains(key) { s.open.retain { k => k != key } } else { s.open.push(key) } }
+        .Wrap => s.wrap = !s.wrap
     }
 }

@@ -52,7 +52,13 @@ priv fn lines<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<
         if !blocks.guard(mut v, cx, ask) { return }
         let .Some(got) = cx.feed.logs(ask) else { return }
         if got.logs.is_empty() { kit.empty(mut v, NOTHING, NOTHING_WHY) { v => kit.link_button(mut v, cx.to(.Logs), "Clear the filters") }; return }
-        v.ul(class: blocks.lines_class(got.logs)) { v =>
+        let ndjson = logs_ndjson(got.logs)
+        kit.tools(mut v) { v =>
+            kit.button(mut v, "wrap", if s.wrap { "Unwrap" } else { "Wrap" }, Host.lift<M>(.Wrap), variant: .Ghost)
+            kit.button(mut v, "copy-json", if cx.copied == ndjson { "Copied" } else { "Copy JSON" }, blocks.Host.block<M>(.Copy(ndjson.clone())), variant: .Ghost)
+        }
+        let cls = if s.wrap { "${blocks.lines_class(got.logs)} lines--wrap" } else { blocks.lines_class(got.logs) }
+        v.ul(class: cls) { v =>
             let n = got.logs.len()
             for i in 0..n {
                 let e = got.logs[n - 1 - i].clone()
@@ -64,6 +70,14 @@ priv fn lines<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<
             }
         }
         blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.more, shown: got.logs.len(), what: "logs", damaged: got.unreadable_batches })
+        if got.more {
+            let oldest = got.logs[0].time_ns.ms()
+            for e in got.logs { let ms = e.time_ns.ms(); if ms < oldest { oldest = ms } }
+            v.div(class: "logs__pager") { v =>
+                if next_limit(limit_of(cx.place)) is .Some(next) { kit.link_button(mut v, cx.set("limit", "$next"), "Show up to $next", .Ghost) }
+                if oldest > 0 { kit.link_button(mut v, older_place(cx.place, cx.now_ms, oldest).address(), "Older before ${calc.clock(oldest)}", .Ghost) }
+            }
+        }
     }
 }
 
@@ -198,6 +212,10 @@ priv fn rows<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: 
         if !blocks.guard(mut v, cx, ask) { return }
         let .Some(got) = cx.feed.rows(ask) else { return }
         if got.rows.is_empty() { kit.empty(mut v, NO_ROWS, NO_ROWS_WHY) { _v => () }; return }
+        let ndjson = rows_ndjson(got.rows)
+        kit.tools(mut v) { v =>
+            kit.button(mut v, "copy-rows-json", if cx.copied == ndjson { "Copied" } else { "Copy JSON" }, blocks.Host.block<M>(.Copy(ndjson.clone())), variant: .Ghost)
+        }
         let names = columns_of(got.rows)
         kit.table(mut v, "Answer", [kit.Column { title: n } for n in names]) { v =>
             for i in 0..got.rows.len() {

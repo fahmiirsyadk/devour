@@ -1,6 +1,7 @@
 .lines { margin: 0; padding: 0; list-style: none; }
 .line__row { display: grid; grid-template-columns: 92px 62px 100px minmax(0, 1fr) 14px; gap: var(--space-3); align-items: baseline; width: 100%; padding: var(--space-1) var(--space-4); border: 0; background: none; color: var(--fg-muted); font-family: var(--font-mono); font-size: var(--text-small); text-align: left; cursor: pointer; }
 .line__service, .line__text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lines--wrap .line__text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .line__text { color: var(--fg); }
 .line__level { display: flex; align-items: baseline; gap: var(--space-1-5); }
 .line__level .icon { order: -1; width: 13px; height: 13px; translate: 0 2px; }

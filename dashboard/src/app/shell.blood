@@ -75,6 +75,7 @@ priv fn draw_bar(s: State, wall: bool, mut v: web.View<Msg>) {
                 for (n, _) in ranges { if n == now { known = true } }
                 if !known { ranges.push((now.clone(), p.range.words())) }
                 kit.select(mut v, "range", "Time", ranges, now) { n => .Range(n.clone()) }
+                kit.button(mut v, "exact-time", "Exact", .OpenTime, variant: if s.time_edit.is_some() { .Primary } else { .Ghost }, label: "Set exact UTC from and until times")
             }
         }
         v.div(class: "bar__end") { v =>
@@ -83,6 +84,19 @@ priv fn draw_bar(s: State, wall: bool, mut v: web.View<Msg>) {
             kit.button(mut v, "palette", "Search", .OpenPalette, icon: .Some(.Search), keys: "Ctrl K")
             kit.button(mut v, "theme", "", .Theme, variant: .Ghost, icon: .Some(if s.cx.dark { .Sun } else { .Moon }), label: if s.cx.dark { "Light colors" } else { "Dark colors" })
         }
+        if s.time_edit is .Some(te) { draw_time_edit(te, mut v) }
+    }
+}
+
+priv fn draw_time_edit(te: TimeEdit, mut v: web.View<Msg>) {
+    v.div(key: "time-edit", class: "bar__time") { v =>
+        v.div(class: "bar__time-fields") { v =>
+            kit.input(mut v, "time-from", "From (UTC)", te.from, mono: true, hint: "2027-01-01T18:00:00Z") { t => .TimeFrom(t.clone()) }
+            kit.input(mut v, "time-until", "Until (UTC)", te.until, mono: true, hint: "2027-01-01T18:15:00Z") { t => .TimeUntil(t.clone()) }
+            kit.button(mut v, "time-apply", "Apply", .ApplyTime, variant: .Primary)
+            kit.button(mut v, "time-cancel", "Cancel", .Close, variant: .Ghost)
+        }
+        if te.said != "" { kit.alert(mut v, .Bad, te.said) }
     }
 }
 

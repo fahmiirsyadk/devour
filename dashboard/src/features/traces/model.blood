@@ -1,18 +1,34 @@
 namespace traces
 
 @derive(std.Eq, std.Show, std.Default)
-pub struct State { pub typed: str = "", pub trace: str = "", pub closed: Vec<str> = [], pub spread: Vec<str> = [], pub open: Vec<u64> = [], pub peek: str = "", pub extra: u64 = 0, pub narrow: blocks.Narrow = blocks.Narrow {} }
+pub struct State { pub typed: str = "", pub find: str = "", pub trace: str = "", pub closed: Vec<str> = [], pub spread: Vec<str> = [], pub open: Vec<u64> = [], pub peek: str = "", pub extra: u64 = 0, pub narrow: blocks.Narrow = blocks.Narrow {} }
 
 @derive(std.Eq, std.Show)
-pub enum Msg { Typing(kit.Typing), Narrow(kit.Picking), Fold(str), Spread(str), FoldAll, Line(u64), Peek(str), More }
+pub enum Msg { Typing(kit.Typing), Find(kit.Typing), Narrow(kit.Picking), Fold(str), Spread(str), FoldAll, Line(u64), Peek(str), More }
 
 pub trait Host { fn lift(move m: Msg) -> Self }
 
 priv const LENS: str = "traces-lens"
 priv const SLOW: [(str, str); 5] = [("", "Any"), ("100", "> 100 ms"), ("500", "> 500 ms"), ("1000", "> 1 s"), ("5000", "> 5 s")]
 
+pub fn limit_of(p: place.Place) -> u64 {
+    match p.get("limit") { "500" => 500, "1000" => 1_000, _ => 200 }
+}
+
+pub fn next_limit(cur: u64) -> Option<u64> {
+    if cur < 500 { .Some(500) } else if cur < 1_000 { .Some(1_000) } else { .None }
+}
+
+pub fn older_place(p: place.Place, now_ms: u64, oldest_ms: u64) -> place.Place {
+    let (from, until) = p.range.bounds(now_ms)
+    let span = std.num.max(until.saturating_sub(from), 1_000)
+    let new_until = std.num.max(oldest_ms, 1_000)
+    let new_from = if from < new_until { from } else { new_until.saturating_sub(span) }
+    p.within(calc.Range.Between(new_from, new_until))
+}
+
 priv fn list_ask(cx: blocks.Cx) -> wire.Ask {
-    let more: Vec<(str, str)> = [("roots", if cx.place.has("every") { "" } else { "yes" }), ("contains", cx.place.get("q")), ("errors", cx.place.get("failed")), ("slower_than_ms", cx.place.get("slow")), ("limit", "200")]
+    let more: Vec<(str, str)> = [("roots", if cx.place.has("every") { "" } else { "yes" }), ("contains", cx.place.get("q")), ("errors", cx.place.get("failed")), ("slower_than_ms", cx.place.get("slow")), ("limit", "${limit_of(cx.place)}")]
     for w in cx.wheres() { more.push(("where", w.clone())) }
     if cx.marked() is .Some(m) {
         let p = cx.place.within(calc.Range.between(m.0, m.1))
@@ -39,6 +55,7 @@ pub fn figures(cx: blocks.Cx, _s: State) -> Vec<draw.Figure> { if cx.place.id ==
 
 pub fn enter(mut s: State, cx: blocks.Cx) {
     s.typed = cx.place.get("q")
+    s.find = cx.place.get("find")
     s.narrow = blocks.Narrow {}
     if s.trace == cx.place.id { return }
     s.trace = cx.place.id.clone()

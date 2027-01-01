@@ -1065,6 +1065,11 @@ logins, and changes nothing in Devour. How it is built is in [dashboard/docs/ARC
   Any other can be typed. Nothing is asked before a name is complete, and a condition that Devour would refuse is not sent.
 - **X19** An opened log leads to the 10 logs before it and the 10 after it in its stream (Y12), at an address of its own. It reads what was
   received from an hour before that log on, and says so when the log is not there.
+- **X20** Exact UTC time ranges and in-trace span search:
+  - The dashboard accepts explicit UTC `from` and `until` timestamps (ISO-8601, with or without seconds or `Z`), validates `from < until`, and writes them to the URL as a fixed range (`Between`). Invalid or reversed times are rejected with a clear message and never silently adjusted.
+  - Inside a single trace view, spans can be searched case-insensitively by name, service, status message, span ID, or attribute keys and values (`find` in the URL). Matching spans keep their ancestor chain visible so the call path stays intact; unrelated branches are hidden, and an empty result says so clearly.
+- **X21** Log row actions: an opened log entry offers a permalink copy (`Copy link` for its `around` address), the logs view provides a `Wrap` / `Unwrap` toggle for long lines, and both log lines and LogsQL table rows can be copied as NDJSON (`Copy JSON`) with proper JSON escaping.
+- **X22** Read-only paging on Logs and Traces: requests default to 200 rows and can be raised to 500 or 1,000 via the URL (`limit`). When `more` is true, the view offers `Show up to <next>` (up to 1,000) and `Older before <time>`, which steps the window's `until` boundary to the oldest row shown without modifying server data (B2, X1).
 
 ### MCP (`devour mcp`)
 

@@ -65,7 +65,11 @@ pub fn log_line<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: Cx, 
                 if stack != "" { kit.excerpt(mut v, calc.safe(stack), 16) } else if e.body.text.contains("\n") || e.body.text.len() > 600 { kit.excerpt(mut v, calc.safe(e.body.text)) }
                 v.div(class: "line__acts") { v =>
                     if e.trace_id != "" { kit.link_button(mut v, cx.to(.Traces, e.trace_id), "Open its trace") }
-                    if around_of(cx.place, e) is .Some(to) { kit.link_button(mut v, to.address(), "Logs around it") }
+                    if around_of(cx.place, e) is .Some(to) {
+                        let href = to.address()
+                        kit.link_button(mut v, href, "Logs around it")
+                        kit.button(mut v, "copy-link", if cx.copied == href { "Copied" } else { "Copy link" }, Host.block<M>(.Copy(href.clone())), variant: .Ghost)
+                    }
                     kit.button(mut v, "copy", if cx.copied == e.body.text { "Copied" } else { "Copy text" }, Host.block<M>(.Copy(e.body.text.clone())))
                     more(mut v)
                 }

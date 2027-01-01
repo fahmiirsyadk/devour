@@ -20,6 +20,7 @@ pub struct State {
     pub painted: Vec<(str, u64)> = [],
     pub tries: Vec<(str, u64)> = [],
     pub palette: Option<Palette> = .None,
+    pub time_edit: Option<TimeEdit> = .None,
     pub help: bool = false,
     pub overview: overview.State,
     pub services: services.State,
@@ -43,6 +44,9 @@ impl std.Default for State { fn default() -> Self { State { cx: std.Default.defa
 @derive(std.Eq, std.Show, std.Default)
 pub struct Palette { pub typed: str = "", pub at: u64 = 0 }
 
+@derive(std.Eq, std.Show, std.Default)
+pub struct TimeEdit { pub from: str = "", pub until: str = "", pub said: str = "" }
+
 pub enum Msg {
     Went(place.Place)
     Reply(web.RequestId, Result<web.Response, web.NetError>)
@@ -62,6 +66,10 @@ pub enum Msg {
     Service(str)
     Env(str)
     Range(str)
+    OpenTime
+    TimeFrom(kit.Typing)
+    TimeUntil(kit.Typing)
+    ApplyTime
     Wider
     Pause
     Theme

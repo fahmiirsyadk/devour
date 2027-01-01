@@ -153,3 +153,13 @@ test "X6: the command menu pauses and follows, and only a pause is shown" {
     t.send(.Pause)
     assert t.state().live.on && !t.render_html().contains("Paused")
 }
+
+test "X20: exact UTC range inputs accept ISO-8601 with or without seconds and reject reversed or malformed times" {
+    let .Ok(r1) = parse_range_inputs("2027-01-01T18:00:00Z", "2027-01-01T18:15:00Z") else { assert false; return }
+    let .Ok(r2) = parse_range_inputs("2027-01-01T18:00", "2027-01-01T18:15") else { assert false; return }
+    assert r1 == r2 && r1 == calc.Range.Between(1_798_826_400_000, 1_798_827_300_000)
+    assert parse_range_inputs("2027-01-01T18:15:00Z", "2027-01-01T18:00:00Z").is_err()
+    assert parse_range_inputs("2027-01-01T18:00:00Z", "2027-01-01T18:00:00Z").is_err()
+    assert parse_range_inputs("not-a-time", "2027-01-01T18:15:00Z").is_err()
+    assert parse_range_inputs("2027-01-01T18:00:00Z", "2027-02-30T18:15:00Z").is_err()
+}

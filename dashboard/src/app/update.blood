@@ -21,6 +21,7 @@ fn State.go(mut s: State, to: place.Place) {
     s.cx.drag = .None
     if !same_view { s.cx.numbers = "" }
     s.palette = .None
+    s.time_edit = .None
     s.help = false
     s.tries.clear()
     s.enter()
@@ -65,11 +66,18 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
             }
         }
         .Env(name) => c.navigate(s.cx.place.of_env(if name == "*" { .None } else { .Some(name) }).address())
-        .Range(name) => { if calc.parse_seconds(name) is .Some(n) { c.navigate(s.cx.place.within(.Last(n)).address()) } }
+        .Range(name) => {
+            if name == "custom" { s.open_time() }
+            else if calc.parse_seconds(name) is .Some(n) { s.time_edit = .None; c.navigate(s.cx.place.within(.Last(n)).address()) }
+        }
+        .OpenTime => s.open_time()
+        .TimeFrom(.Now(text)) => { if s.time_edit is .Some(te) { s.time_edit = .Some(TimeEdit { from: text, until: te.until.clone(), said: "" }) } }
+        .TimeUntil(.Now(text)) => { if s.time_edit is .Some(te) { s.time_edit = .Some(TimeEdit { from: te.from.clone(), until: text, said: "" }) } }
+        .TimeFrom(.Enter) | .TimeUntil(.Enter) | .ApplyTime => s.apply_time(mut c)
         .Wider => c.navigate(s.cx.place.within(s.cx.place.range.wider(s.cx.now_ms)).address())
         .Pause => s.pause()
-        .OpenPalette => { s.palette = if s.palette.is_some() { .None } else { .Some(Palette {}) }; s.help = false; if s.palette.is_some() { c.focus_target(.Doc("#palette")) } }
-        .Close => { s.palette = .None; s.help = false; s.cx.drag = .None }
+        .OpenPalette => { s.palette = if s.palette.is_some() { .None } else { .Some(Palette {}) }; s.time_edit = .None; s.help = false; if s.palette.is_some() { c.focus_target(.Doc("#palette")) } }
+        .Close => { s.palette = .None; s.time_edit = .None; s.help = false; s.cx.drag = .None }
         .Palette(.Now(text)) => s.palette = .Some(Palette { typed: text })
         .Palette(.Enter) => { if s.palette is .Some(p) { let all = palette_items(s, p.typed); if p.at < all.len() { let i = all[p.at].clone(); s.choose(i, mut c) } } }
         .Choose(at) => { if s.palette is .Some(p) { let all = palette_items(s, p.typed); if at < all.len() { let i = all[at].clone(); s.choose(i, mut c) } } }
@@ -86,6 +94,29 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
 fn State.flip(mut s: State, mut c: web.Cmds<Msg>) { s.cx.dark = !s.cx.dark; c.storage_set(LOOK, if s.cx.dark { "dark" } else { "light" }); s.wear(mut c) }
 
 fn State.pause(mut s: State) { s.live.on = !s.live.on; s.cx.live = s.live.on; if s.live.on { s.cx.feed.new_data() } }
+
+fn State.open_time(mut s: State) {
+    if s.time_edit.is_some() { s.time_edit = .None; return }
+    let (a, b) = s.cx.place.range.bounds(s.cx.now_ms)
+    s.time_edit = .Some(TimeEdit { from: calc.iso(a), until: calc.iso(b) })
+    s.palette = .None
+    s.help = false
+}
+
+pub fn parse_range_inputs(from: str, until: str) -> Result<calc.Range, str> {
+    let .Some(a) = calc.parse_iso(from.trim()) else { return .Err("From must be a valid UTC time like 2027-01-01T18:00:00Z.") }
+    let .Some(b) = calc.parse_iso(until.trim()) else { return .Err("Until must be a valid UTC time like 2027-01-01T18:15:00Z.") }
+    if a >= b { return .Err("From must be earlier than Until.") }
+    .Ok(calc.Range.Between(a, b))
+}
+
+fn State.apply_time(mut s: State, mut c: web.Cmds<Msg>) {
+    let .Some(te) = s.time_edit.clone() else { return }
+    match parse_range_inputs(te.from, te.until) {
+        .Ok(r) => { s.time_edit = .None; c.navigate(s.cx.place.within(r).address()) }
+        .Err(why) => s.time_edit = .Some(TimeEdit { from: te.from, until: te.until, said: why })
+    }
+}
 
 fn State.forget(mut s: State, mut c: web.Cmds<Msg>) { c.storage_remove(KEPT); s.door = Door { link: .Asking, said: "The key is forgotten." }; s.cx.feed.unlock() }
 

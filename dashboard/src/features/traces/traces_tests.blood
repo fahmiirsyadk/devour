@@ -144,3 +144,32 @@ test "D19: what a trace waited for is added up for each service" {
     let path: Vec<wire.Critical> = [wire.Critical { span_id: "1", service: "a", name: "", self_ns: wire.Ns { ns: 5 } }, wire.Critical { span_id: "2", service: "b", name: "", self_ns: wire.Ns { ns: 9 } }, wire.Critical { span_id: "3", service: "a", name: "", self_ns: wire.Ns { ns: 6 } }]
     assert by_service([], path) == [("a", 11), ("b", 9)]
 }
+
+test "X20: searching inside a trace keeps matching leaves and their ancestors, drops unrelated branches, and matches attributes" {
+    let r = span("root", "", 0, 100)
+    r.name = "GET /checkout"
+    let a = span("a", "root", 10, 40)
+    a.name = "auth"
+    let b = span("b", "root", 45, 95)
+    b.name = "db"
+    let c = span("c", "b", 50, 90)
+    c.name = "query"
+    c.attributes = [wire.Attribute { key: "db.table", value: wire.Loose { text: "Orders" } }]
+    let all: Vec<wire.Entry> = [r, a, b, c]
+    let tree = tree_of(all, [])
+    assert rows(shown_of(all, tree, .All, [], "orders")) == [0, 2, 3]
+    assert count_matching(all, tree, .All, "orders") == 1
+    assert rows(shown_of(all, tree, .All, [], "nonexistent")).is_empty()
+}
+
+test "X22: trace pagination limits step cleanly and older_place always produces a valid range" {
+    assert limit_of(place.Place.read("/?v=traces")) == 200
+    assert limit_of(place.Place.read("/?v=traces&limit=500")) == 500
+    assert limit_of(place.Place.read("/?v=traces&limit=1000")) == 1_000
+    assert limit_of(place.Place.read("/?v=traces&limit=9999")) == 200
+    assert next_limit(200) == .Some(500) && next_limit(500) == .Some(1_000) && next_limit(1_000).is_none()
+    let p = older_place(place.Place.read("/?v=traces"), 1_000_000, 500_000)
+    assert p.range == calc.Range.Between(100_000, 500_000)
+    let p2 = older_place(place.Place.read("/?v=traces"), 1_000_000, 50_000)
+    assert p2.range == calc.Range.Between(0, 50_000)
+}

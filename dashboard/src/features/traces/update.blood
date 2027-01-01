@@ -4,6 +4,8 @@ pub fn on(mut s: State, cx: blocks.Cx, move m: Msg, mut c: web.Cmds<Msg>) {
     match move m {
         .Typing(.Now(text)) => s.typed = text
         .Typing(.Enter) => c.navigate(cx.set("q", s.typed.trim()))
+        .Find(.Now(text)) => s.find = text
+        .Find(.Enter) => c.navigate(cx.set("find", s.find.trim()))
         .Narrow(p) => { let all = offers(cx, s); s.narrow.on(cx.place, p, all, mut c) }
         .Fold(id) => { if s.closed.contains(id) { s.closed.retain { x => x != id } } else { s.closed.push(id) } }
         .Spread(id) => s.spread.push(id)
