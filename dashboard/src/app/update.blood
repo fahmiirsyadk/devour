@@ -9,6 +9,7 @@ pub fn start(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
     s.cx.dark = env.dark
     c.storage_get(LOOK)
     c.storage_get(boards.KEPT)
+    c.storage_get(logs.KEPT_QUERIES)
     c.storage_get(KEPT)
     c.set_title(s.cx.place.title())
     s.enter()
@@ -46,6 +47,7 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
         }
         .Visible(on) => { s.live.visible = on; if on { s.tries.clear() } }
         .Boards(kept) => boards.loaded(mut s.boards, kept)
+        .Queries(kept) => logs.loaded_queries(mut s.logs, kept)
         .Look(kept) => { if kept is .Some(k) { s.cx.dark = k != "light" }; s.wear(mut c) }
         .Kept(kept) => {
             if kept is .Some(text) { let parts = text.split("\n"); if parts.len() == 2 { s.door.base = parts[0].clone(); s.door.key = parts[1].clone(); s.door.keep = true } }
@@ -190,6 +192,7 @@ pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     sub.responses { id, move r => .Reply(id, feed.whole(move r)) }
     sub.storage(LOOK) { move k => .Look(move k) }
     sub.storage(boards.KEPT) { move k => .Boards(move k) }
+    sub.storage(logs.KEPT_QUERIES) { move k => .Queries(move k) }
     sub.storage(KEPT) { move k => .Kept(move k) }
     sub.every("second", std.time.seconds(1), .Second)
     sub.clock("now") { e => .Clock(e) }

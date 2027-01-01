@@ -9,6 +9,10 @@
 .traces__find { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-4); border-top: 1px solid var(--border-muted); }
 .traces__matches { color: var(--fg-muted); font-size: var(--text-small); }
 .traces__pager { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: 0 var(--space-4) var(--space-3); }
+.traces__links { display: grid; gap: var(--space-1); }
+.traces__links-label { color: var(--fg-muted); font-size: var(--text-small); font-weight: var(--weight-strong); }
+.traces__link-item { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1-5); }
+.traces__link-attr { color: var(--fg-muted); font-family: var(--font-mono); font-size: var(--text-small); }
 .table__more .traces__acts, .traces__acts--in { padding-inline: 0; }
 .traces__none { margin: 0; padding: var(--space-2) var(--space-4) var(--space-4); color: var(--fg-muted); }
 .traces__head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: var(--space-2) var(--space-4); padding: 0 var(--space-1); }

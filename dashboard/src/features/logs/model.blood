@@ -1,10 +1,42 @@
 namespace logs
 
 @derive(std.Eq, std.Show, std.Default)
-pub struct State { pub typed: str = "", pub by: str = "", pub open: Vec<u64> = [], pub wrap: bool = false, pub narrow: blocks.Narrow = blocks.Narrow {} }
+pub struct State { pub typed: str = "", pub by: str = "", pub open: Vec<u64> = [], pub wrap: bool = false, pub narrow: blocks.Narrow = blocks.Narrow {}, pub saved: Vec<SavedQuery> = [], pub history: Vec<HistoryItem> = [], pub show_saved: bool = false, pub save_name: str = "", pub save_said: str = "" }
 
 @derive(std.Eq, std.Show)
-pub enum Msg { Typing(kit.Typing), Naming(kit.Typing), Narrow(kit.Picking), Toggle(u64), Wrap }
+pub enum Msg { Typing(kit.Typing), Naming(kit.Typing), Narrow(kit.Picking), Toggle(u64), Wrap, ToggleSaved, SaveName(kit.Typing), SaveQuery, RemoveSaved(str), ClearHistory }
+
+pub fn loaded_queries(mut s: State, kept: Option<str>) {
+    let .Some(text) = kept else { return }
+    match read_kept(text) {
+        .Ok((saved, history)) => { s.saved = saved; s.history = history; s.save_said = "" }
+        .Err(why) => s.save_said = why
+    }
+}
+
+pub const MAX_COLS: u64 = 4
+
+pub fn cols_of(p: place.Place) -> Vec<str> {
+    let raw = p.get("cols")
+    if raw == "" { return [] }
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let name = part.trim()
+        if name != "" && !out.contains(name) && out.len() < MAX_COLS { out.push(name.clone()) }
+    }
+    out
+}
+
+pub fn toggle_col(p: place.Place, name: str) -> place.Place {
+    let target = name.trim()
+    if target == "" { return p.clone() }
+    let cols = cols_of(p)
+    let next: Vec<str> = []
+    let found = false
+    for c in cols { if c == target { found = true } else { next.push(c.clone()) } }
+    if !found && next.len() < MAX_COLS { next.push(target.clone()) }
+    p.set("cols", join_with(next, ","))
+}
 
 pub trait Host { fn lift(move m: Msg) -> Self }
 

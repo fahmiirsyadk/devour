@@ -57,6 +57,7 @@ pub enum Msg {
     Kept(Option<str>)
     Look(Option<str>)
     Boards(Option<str>)
+    Queries(Option<str>)
     Block(blocks.Event)
     Base(kit.Typing)
     Key(kit.Typing)

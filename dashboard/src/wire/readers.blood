@@ -170,6 +170,14 @@ priv fn moment_of(mut j: Json, at: u64) -> Moment {
     }
 }
 
+priv fn span_link_of(mut j: Json, at: u64) -> SpanLink {
+    SpanLink {
+        trace_id: j.text(at, "trace_id"),
+        span_id: j.text(at, "span_id"),
+        attributes: [attribute_of(mut j, q) for q in j.items(at, "attributes", false)],
+    }
+}
+
 priv fn entry_of(mut j: Json, at: u64) -> Entry {
     Entry {
         time_ns: Ns { ns: j.long(at, "time_ns", false) },
@@ -191,6 +199,7 @@ priv fn entry_of(mut j: Json, at: u64) -> Entry {
         parent_id: j.text(at, "parent_id"),
         attributes: [attribute_of(mut j, q) for q in j.items(at, "attributes", false)],
         events: [moment_of(mut j, q) for q in j.items(at, "events", false)],
+        links: [span_link_of(mut j, q) for q in j.items(at, "links", false)],
     }
 }
 

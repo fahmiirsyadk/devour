@@ -52,3 +52,12 @@ test "W15 B4: what fires is read for each thing, and an answer of an older Devou
     let .Ok(.Uptime(o)) = try { read(.Uptime, std.bytes.of_str(old))? } else { assert false; return }
     assert o.alerts[0].firing.is_empty() && o.incidents[0].subject == ""
 }
+
+test "X23: OTLP span links with trace_id, span_id, and attributes are decoded" {
+    let text = "{\"spans\":[{\"start_ns\":\"100\",\"end_ns\":\"200\",\"name\":\"s\",\"links\":[{\"trace_id\":\"0af7651916cd43dd8448eb211c80319c\",\"span_id\":\"b7ad6b7169203331\",\"attributes\":[{\"key\":\"why\",\"value\":\"batch\"}]}]}],\"more\":false}"
+    let .Ok(.Spans(s)) = try { read(.Spans, std.bytes.of_str(text))? } else { assert false; return }
+    assert s.spans[0].links.len() == 1
+    let l = s.spans[0].links[0].clone()
+    assert l.trace_id == "0af7651916cd43dd8448eb211c80319c" && l.span_id == "b7ad6b7169203331"
+    assert l.attributes.len() == 1 && l.attributes[0].key == "why" && l.attributes[0].value.text == "batch"
+}

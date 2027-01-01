@@ -200,6 +200,23 @@ priv fn opened<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx
         let all: Vec<(str, str)> = [("began", "${calc.took((e.start_ns.ns - from).to_f64() / 1_000_000.0)} after the trace"), ("own time", calc.took(b.own_ns.to_f64() / 1_000_000.0)), ("kind", kind_word(e.kind)), ("span", e.span_id.clone()), ("parent", e.parent_id.clone())]
         for f in blocks.head_of(e) { all.push(f.clone()) }
         for q in e.events { all.push(("event ${calc.clock_fine(q.time_ns.ns)}", q.name.clone())) }
+        if !e.links.is_empty() {
+            v.div(class: "traces__links") { v =>
+                v.span(class: "traces__links-label") { v => v.text("Links") }
+                for l in e.links {
+                    let target = cx.place.to(.Traces, l.trace_id).set("span", l.span_id).address()
+                    let short_trace = calc.first_line(calc.safe(l.trace_id), 12)
+                    let label = if l.span_id != "" { "Link $short_trace · ${calc.first_line(calc.safe(l.span_id), 8)}" } else { "Link $short_trace" }
+                    v.div(class: "traces__link-item") { v =>
+                        kit.link_button(mut v, target, label, .Ghost)
+                        for a in l.attributes {
+                            let val = calc.safe(a.value.text)
+                            if val != "" { v.span(class: "traces__link-attr") { v => v.text("${calc.safe(a.key)}=$val") } }
+                        }
+                    }
+                }
+            }
+        }
         blocks.facts(mut v, cx, all, [a.clone() for a in e.attributes if error == "" || !a.key.starts_with("exception.")], .Some(cx.place.to(.Traces).set("every", "yes")))
     }
 }

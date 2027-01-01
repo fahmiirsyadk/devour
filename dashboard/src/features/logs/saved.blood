@@ -1,0 +1,104 @@
+namespace logs
+
+pub const KEPT_QUERIES: str = "devour.queries"
+pub const MAX_SAVED: u64 = 20
+pub const MAX_HISTORY: u64 = 20
+priv const MAX_QUERY_LEN: u64 = 2_000
+priv const MAX_NAME_LEN: u64 = 80
+priv const MAX_KEPT_BYTES: u64 = 65_536
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct SavedQuery { pub name: str = "", pub kind: str = "q", pub query: str = "" }
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct HistoryItem { pub kind: str = "q", pub query: str = "" }
+
+pub fn query_href(p: place.Place, kind: str, query: str) -> str {
+    if kind == "ql" { p.to(.Logs).set("ql", query).address() } else { p.to(.Logs).set("ql", "").set("q", query).address() }
+}
+
+pub fn record_history(history: Vec<HistoryItem>, kind: str, query: str) -> Vec<HistoryItem> {
+    let q = query.trim()
+    if q == "" || q.len() > MAX_QUERY_LEN { return history.clone() }
+    let k = if kind == "ql" { "ql" } else { "q" }
+    let out: Vec<HistoryItem> = [HistoryItem { kind: k.clone(), query: q.clone() }]
+    for item in history {
+        if out.len() >= MAX_HISTORY { break }
+        if item.kind == k && item.query == q { continue }
+        out.push(item.clone())
+    }
+    out
+}
+
+pub fn add_saved(saved: Vec<SavedQuery>, name: str, kind: str, query: str) -> Result<Vec<SavedQuery>, str> {
+    let n = name.trim()
+    let q = query.trim()
+    if n == "" { return .Err("Enter a name for this saved query.") }
+    if n.len() > MAX_NAME_LEN { return .Err("The name is too long (at most $MAX_NAME_LEN characters).") }
+    if q == "" { return .Err("Type a search or LogsQL query first.") }
+    if q.len() > MAX_QUERY_LEN { return .Err("The query is too long.") }
+    let k = if kind == "ql" { "ql" } else { "q" }
+    let out: Vec<SavedQuery> = []
+    let replaced = false
+    for s in saved {
+        if s.name == n { out.push(SavedQuery { name: n.clone(), kind: k.clone(), query: q.clone() }); replaced = true }
+        else { out.push(s.clone()) }
+    }
+    if !replaced {
+        if out.len() >= MAX_SAVED { return .Err("At most $MAX_SAVED saved queries can be kept.") }
+        out.push(SavedQuery { name: n.clone(), kind: k, query: q.clone() })
+    }
+    .Ok(out)
+}
+
+pub fn remove_saved(saved: Vec<SavedQuery>, name: str) -> Vec<SavedQuery> {
+    [s.clone() for s in saved if s.name != name]
+}
+
+pub fn write_kept(saved: Vec<SavedQuery>, history: Vec<HistoryItem>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"saved\":[")
+    for i in 0..saved.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, saved[i].name)
+        out.push_str(",\"kind\":")
+        std.json.push_str(mut out, saved[i].kind)
+        out.push_str(",\"query\":")
+        std.json.push_str(mut out, saved[i].query)
+        out.push_byte('}')
+    }
+    out.push_str("],\"history\":[")
+    for i in 0..history.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"kind\":")
+        std.json.push_str(mut out, history[i].kind)
+        out.push_str(",\"query\":")
+        std.json.push_str(mut out, history[i].query)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn read_kept(text: str) -> Result<(Vec<SavedQuery>, Vec<HistoryItem>), str> {
+    if text.len() > MAX_KEPT_BYTES { return .Err("Stored queries are larger than ${MAX_KEPT_BYTES / 1_024} KiB.") }
+    let j = try { wire.Json.read(std.bytes.of_str(text))? } catch { e => return .Err("Stored queries are not valid JSON: ${e.format()}") }
+    let saved: Vec<SavedQuery> = []
+    for at in j.items(0, "saved", false) {
+        if saved.len() >= MAX_SAVED { break }
+        let n = j.need_text(at, "name")
+        let k = j.text(at, "kind")
+        let q = j.need_text(at, "query")
+        if n.trim() != "" && q.trim() != "" { saved.push(SavedQuery { name: n, kind: if k == "ql" { "ql" } else { "q" }, query: q }) }
+    }
+    let history: Vec<HistoryItem> = []
+    for at in j.items(0, "history", false) {
+        if history.len() >= MAX_HISTORY { break }
+        let k = j.text(at, "kind")
+        let q = j.need_text(at, "query")
+        if q.trim() != "" { history.push(HistoryItem { kind: if k == "ql" { "ql" } else { "q" }, query: q }) }
+    }
+    if j.problem != "" { return .Err(j.problem.clone()) }
+    .Ok((saved, history))
+}

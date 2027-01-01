@@ -74,3 +74,39 @@ test "X22: log pagination limits step cleanly and older_place always produces a 
     let p2 = older_place(place.Place.read("/?v=logs"), 1_000_000, 50_000)
     assert p2.range == calc.Range.Between(0, 50_000)
 }
+
+test "X24: log column toggles deduplicate and cap at MAX_COLS" {
+    let p = place.Place.read("/?v=logs")
+    assert cols_of(p).is_empty()
+    p = toggle_col(p, "http.method")
+    p = toggle_col(p, "http.route")
+    p = toggle_col(p, "status")
+    p = toggle_col(p, "host")
+    assert cols_of(p) == ["http.method", "http.route", "status", "host"]
+    p = toggle_col(p, "extra")
+    assert cols_of(p).len() == MAX_COLS
+    p = toggle_col(p, "status")
+    assert cols_of(p) == ["http.method", "http.route", "host"]
+    assert cols_of(place.Place.read("/?v=logs&cols=a,b,a,c,d,e")) == ["a", "b", "c", "d"]
+}
+
+test "X25: saved queries and history round-trip, deduplicate, cap, and reject bad JSON" {
+    let h: Vec<HistoryItem> = []
+    h = record_history(h, "q", "timeout")
+    h = record_history(h, "ql", "* | stats count()")
+    h = record_history(h, "q", "timeout")
+    assert h.len() == 2 && h[0] == HistoryItem { kind: "q", query: "timeout" }
+    for i in 0u64..25 { h = record_history(h, "q", "q$i") }
+    assert h.len() == MAX_HISTORY && h[0].query == "q24"
+    let s: Vec<SavedQuery> = []
+    let .Ok(s1) = add_saved(s, "Errors", "q", "timeout") else { assert false; return }
+    let .Ok(s2) = add_saved(s1, "Errors", "ql", "error | count()") else { assert false; return }
+    assert s2.len() == 1 && s2[0].kind == "ql"
+    assert add_saved(s2, "", "q", "x").is_err()
+    assert add_saved(s2, "Name", "q", "").is_err()
+    let raw = write_kept(s2, h)
+    let .Ok((rs, rh)) = read_kept(raw) else { assert false; return }
+    assert rs == s2 && rh == h
+    assert remove_saved(rs, "Errors").is_empty()
+    assert read_kept("{not json").is_err()
+}

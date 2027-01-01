@@ -117,6 +117,9 @@ pub fn span_matches(e: wire.Entry, query: str) -> bool {
     for a in e.attributes {
         if std.text.ascii_lower_str(a.key).contains(q) || std.text.ascii_lower_str(a.value.text).contains(q) { return true }
     }
+    for l in e.links {
+        if std.text.ascii_lower_str(l.trace_id).contains(q) || std.text.ascii_lower_str(l.span_id).contains(q) { return true }
+    }
     false
 }
 

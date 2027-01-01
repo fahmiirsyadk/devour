@@ -59,12 +59,15 @@ pub struct Errors { pub since_ms: u64, pub groups: Vec<Group>, pub more: bool }
 pub struct Moment { pub time_ns: Ns = Ns {}, pub name: str = "", pub attributes: Vec<Attribute> = [] }
 
 @derive(std.Eq, std.Show, std.Default)
+pub struct SpanLink { pub trace_id: str = "", pub span_id: str = "", pub attributes: Vec<Attribute> = [] }
+
+@derive(std.Eq, std.Show, std.Default)
 pub struct Entry {
     pub time_ns: Ns = Ns {}, pub severity: u64 = 0, pub severity_text: str = "", pub event: str = "", pub body: Loose = Loose {},
     pub start_ns: Ns = Ns {}, pub end_ns: Ns = Ns {}, pub name: str = "", pub kind: u64 = 0, pub status: u64 = 0, pub status_message: str = "",
     pub service: str = "", pub environment: str = "", pub version: str = "",
     pub trace_id: str = "", pub span_id: str = "", pub parent_id: str = "",
-    pub attributes: Vec<Attribute> = [], pub events: Vec<Moment> = [],
+    pub attributes: Vec<Attribute> = [], pub events: Vec<Moment> = [], pub links: Vec<SpanLink> = [],
 }
 
 pub fn Entry.took_ns(e: Entry) -> u64 { e.end_ns.ns.saturating_sub(e.start_ns.ns) }

@@ -1070,6 +1070,9 @@ logins, and changes nothing in Devour. How it is built is in [dashboard/docs/ARC
   - Inside a single trace view, spans can be searched case-insensitively by name, service, status message, span ID, or attribute keys and values (`find` in the URL). Matching spans keep their ancestor chain visible so the call path stays intact; unrelated branches are hidden, and an empty result says so clearly.
 - **X21** Log row actions: an opened log entry offers a permalink copy (`Copy link` for its `around` address), the logs view provides a `Wrap` / `Unwrap` toggle for long lines, and both log lines and LogsQL table rows can be copied as NDJSON (`Copy JSON`) with proper JSON escaping.
 - **X22** Read-only paging on Logs and Traces: requests default to 200 rows and can be raised to 500 or 1,000 via the URL (`limit`). When `more` is true, the view offers `Show up to <next>` (up to 1,000) and `Older before <time>`, which steps the window's `until` boundary to the oldest row shown without modifying server data (B2, X1).
+- **X23** OTLP span links: an opened span in the Traces view displays its `links` (trace ID, span ID, and attributes) with a clickable link to the target trace and span, and in-trace span search matches link trace/span IDs.
+- **X24** Log columns: up to 4 attribute or standard fields can be pinned as inline columns on log rows via the `cols` URL parameter and toggled from the Fields sidebar or removed from the active column chips.
+- **X25** Saved queries and query history: the Logs view keeps up to 20 named saved queries and 20 recent submitted searches/LogsQL queries in browser `localStorage` (`devour.queries`). Corrupt stored JSON is reported without overwriting or losing state until the user saves a new entry.
 
 ### MCP (`devour mcp`)
 

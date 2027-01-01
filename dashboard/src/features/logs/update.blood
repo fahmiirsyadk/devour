@@ -3,11 +3,31 @@ namespace logs
 pub fn on(mut s: State, cx: blocks.Cx, move m: Msg, mut c: web.Cmds<Msg>) {
     match move m {
         .Typing(.Now(text)) => s.typed = text
-        .Typing(.Enter) => c.navigate(cx.set(if cx.place.has("ql") { "ql" } else { "q" }, s.typed.trim()))
+        .Typing(.Enter) => {
+            let kind = if cx.place.has("ql") { "ql" } else { "q" }
+            let q = s.typed.trim()
+            if q != "" {
+                s.history = record_history(s.history, kind, q)
+                c.storage_set(KEPT_QUERIES, write_kept(s.saved, s.history))
+            }
+            c.navigate(cx.set(kind, q))
+        }
         .Naming(.Now(text)) => s.by = text
         .Naming(.Enter) => c.navigate(cx.set("by", s.by.trim()))
         .Narrow(p) => { let all = offers(cx, s); s.narrow.on(cx.place, p, all, mut c) }
         .Toggle(key) => { if s.open.contains(key) { s.open.retain { k => k != key } } else { s.open.push(key) } }
         .Wrap => s.wrap = !s.wrap
+        .ToggleSaved => { s.show_saved = !s.show_saved; s.save_said = "" }
+        .SaveName(.Now(text)) => { s.save_name = text; s.save_said = "" }
+        .SaveName(.Enter) | .SaveQuery => {
+            let kind = if cx.place.has("ql") { "ql" } else { "q" }
+            let active = if s.typed.trim() != "" { s.typed.trim() } else if kind == "ql" { cx.place.get("ql") } else { cx.place.get("q") }
+            match add_saved(s.saved, s.save_name, kind, active) {
+                .Ok(next) => { s.saved = next; s.save_name = ""; s.save_said = ""; c.storage_set(KEPT_QUERIES, write_kept(s.saved, s.history)) }
+                .Err(why) => s.save_said = why
+            }
+        }
+        .RemoveSaved(name) => { s.saved = remove_saved(s.saved, name); c.storage_set(KEPT_QUERIES, write_kept(s.saved, s.history)) }
+        .ClearHistory => { s.history.clear(); c.storage_set(KEPT_QUERIES, write_kept(s.saved, s.history)) }
     }
 }
