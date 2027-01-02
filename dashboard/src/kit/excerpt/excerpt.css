@@ -1,4 +1,5 @@
-.excerpt { max-height: 420px; margin: 0; padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--bg-deep); color: var(--on-contrast); font-family: var(--font-mono); font-size: var(--text-small); line-height: 18px; overflow: auto; }
+.excerpt { max-height: 420px; margin: 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--border-base); border-radius: var(--radius-md); background: var(--bg-deep); color: var(--fg); font-family: var(--font-mono); font-size: var(--text-small); line-height: 18px; overflow: auto; }
 .excerpt__place { color: var(--viz-4); }
 .excerpt__rest { opacity: .7; }
-:root[data-theme=light] .excerpt { background: var(--bg-contrast); }
+:root[data-theme=light] .excerpt { background: var(--bg-layer-02); color: var(--fg); }
+:root[data-theme=light] .excerpt__place { color: var(--warning); }

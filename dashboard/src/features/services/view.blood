@@ -2,13 +2,13 @@ namespace services
 
 pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, _s: State, mut v: web.View<M>) {
     if cx.place.id != "" { one(mut v, cx); return }
-    kit.card(mut v, "All services", note: "trouble first", flush: true) { v => blocks.service_table(mut v, cx) }
+    kit.card(mut v, "All services", note: "sorted by health", flush: true) { v => blocks.service_table(mut v, cx) }
     net(mut v, cx)
 }
 
 priv fn net<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
     let ask = net_ask(cx)
-    kit.card(mut v, "Who calls whom", note: "a thicker line is more calls") { v =>
+    kit.card(mut v, "Service dependencies", note: "line width reflects call volume") { v =>
         if !blocks.guard(mut v, cx, ask) { return }
         let .Some(got) = cx.feed.net(ask) else { return }
         if got.edges.is_empty() { kit.empty(mut v, NO_CALLS, NO_CALLS_WHY) { _v => () }; return }
@@ -23,7 +23,7 @@ priv fn one<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>
         for r in all.services { if r.service == cx.place.id {
             let its = cx.place.of_service(r.service)
             kit.stats(mut v) { v =>
-                kit.stat(mut v, "Requests", blocks.per_second(r.requests_per_second), beside: [("In all", calc.short(r.requests.to_f64()))], href: its.to(.Traces).address())
+                kit.stat(mut v, "Requests", blocks.per_second(r.requests_per_second), beside: [("Total", calc.short(r.requests.to_f64()))], href: its.to(.Traces).address())
                 kit.stat(mut v, "Failed", calc.percent(blocks.part(r.failed, r.requests)), bad: blocks.is_sick(r), beside: [("Requests", calc.short(r.failed.to_f64()))], href: its.to(.Errors).address())
                 kit.stat(mut v, "Duration, p95", blocks.at_most(r.p95_ms_at_most), beside: [("p99", blocks.at_most(r.p99_ms_at_most)), ("p50", blocks.at_most(r.p50_ms_at_most))])
                 kit.stat(mut v, "Logs", calc.short(r.logs.to_f64()), beside: [("Errors", calc.short(r.error_logs.to_f64()))], href: its.to(.Logs).address())
@@ -32,13 +32,13 @@ priv fn one<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>
     }
     let svc_place = cx.place.of_service(cx.place.id)
     v.div(class: "services__links") { v =>
-        kit.link_button(mut v, svc_place.to(.Metrics).address(), "Metrics", .Ghost)
-        kit.link_button(mut v, svc_place.to(.Profiles).address(), "CPU profiles", .Ghost)
+        kit.link_button(mut v, svc_place.to(.Metrics).address(), "Metrics")
+        kit.link_button(mut v, svc_place.to(.Profiles).address(), "CPU profiles")
     }
     if rate(cx) is .Some(c) { kit.card(mut v, "Requests") { v => blocks.chart(mut v, cx, c) } }
     blocks.lens(mut v, at, LENS)
     let ask = detail_ask(cx)
-    kit.card(mut v, "What it answers", note: "by its part of the time", flush: true) { v =>
+    kit.card(mut v, "Inbound operations", note: "sorted by time share", flush: true) { v =>
         if !blocks.guard(mut v, cx, ask) { return }
         let .Some(got) = cx.feed.service(ask) else { return }
         if got.operations.is_empty() { kit.empty(mut v, NO_WORK, NO_WORK_WHY) { v => kit.link_button(mut v, cx.place.of_service(cx.place.id).to(.Logs).address(), "Its logs") }; return }
@@ -46,7 +46,7 @@ priv fn one<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>
         blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, other: got.operations_not_shown, damaged: got.unreadable_batches, what: "operations" })
     }
     if cx.feed.service(ask) is .Some(got) && !got.calls.is_empty() {
-        kit.card(mut v, "What it calls", note: "databases, queues and other services", flush: true) { v =>
+        kit.card(mut v, "Outbound calls", note: "databases, queues, and external services", flush: true) { v =>
             work(mut v, at, "Call", got.calls)
             blocks.honest(mut v, blocks.Flags { other: got.calls_not_shown, what: "calls" })
         }

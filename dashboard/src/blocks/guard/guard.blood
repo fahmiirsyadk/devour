@@ -17,7 +17,7 @@ pub struct Flags { pub stopped: bool = false, pub more: bool = false, pub shown:
 pub fn honest_words(f: Flags) -> Vec<str> {
     let all: Vec<str> = []
     if f.stopped { all.push(if f.since_ms is .Some(t) { "The search ran out of time: this holds from ${calc.stamp(t)} on." } else { "The search ran out of time: older ${f.what} are missing." }) }
-    else if f.more { all.push("There are more: these are the newest ${calc.count(f.shown)} ${f.what}.") }
+    else if f.more { all.push("Showing the latest ${calc.count(f.shown)} ${f.what} (more available).") }
     if f.other > 0 { all.push("${calc.count(f.other)} other ${f.what} are counted but not named.") }
     if f.partly { all.push("Some data has no complete count, so the numbers can be too low.") }
     if f.damaged > 0 { all.push("${calc.count(f.damaged)} damaged ${if f.damaged == 1 { "batch was" } else { "batches were" }} left out.") }

@@ -1,8 +1,8 @@
 namespace boards
 
 priv const EMPTY: str = "No dashboards yet"
-priv const EMPTY_WHY: str = "A dashboard is a page of your own panels. It is kept in this browser, and can be copied as text to another one."
+priv const EMPTY_WHY: str = "Create custom dashboards stored locally in this browser. Export or import as JSON to share."
 priv const NO_PANELS: str = "This dashboard is empty"
-priv const NO_PANELS_WHY: str = "Add a panel: a count of logs, a metric, or a LogsQL query."
-priv const GONE: str = "This dashboard is not in this browser"
-priv const GONE_WHY: str = "Dashboards are kept where they were made. Copy it there as text, and paste it here."
+priv const NO_PANELS_WHY: str = "Add a panel backed by logs, metrics, traces, or LogsQL."
+priv const GONE: str = "Dashboard not found"
+priv const GONE_WHY: str = "Dashboards are stored per browser. Export it as JSON from the source browser and import it here."

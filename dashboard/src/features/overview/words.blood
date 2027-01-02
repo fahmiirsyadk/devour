@@ -1,9 +1,9 @@
 namespace overview
 
-priv const CALM: str = "All is well"
-priv const QUIET: str = "Nothing arrives"
-priv const QUIET_WHY: str = "No service sent anything in this time. Point an OTLP exporter at port 4318, or take a longer time."
+priv const CALM: str = "All systems operational"
+priv const QUIET: str = "No telemetry received"
+priv const QUIET_WHY: str = "No services reported data in this time range. Point an OTLP exporter at port 4318 or expand the time range."
 priv const NO_ERRORS: str = "No errors"
-priv const NO_ERRORS_WHY: str = "Nothing failed in the last day."
+priv const NO_ERRORS_WHY: str = "No errors recorded in the last 24 hours."
 priv const NO_DEPLOYS: str = "No deploys"
-priv const NO_DEPLOYS_WHY: str = "A deploy is seen when a service begins to send another version."
+priv const NO_DEPLOYS_WHY: str = "Deploys are detected automatically when a service reports a new version."

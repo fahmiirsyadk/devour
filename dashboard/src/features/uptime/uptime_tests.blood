@@ -1,12 +1,12 @@
 namespace uptime
 
 test "X5: the sentence says how things are, in one line" {
-    assert summary(0, [], 0) == "Nothing is watched yet"
-    assert summary(3, [], 0) == "Everything answers"
+    assert summary(0, [], 0) == "No monitors configured"
+    assert summary(3, [], 0) == "All checks passing"
     assert summary(3, ["bank", "shop"], 0) == "2 of 3 checks are down: bank, shop"
     assert summary(3, ["bank"], 0) == "1 of 3 checks is down: bank"
-    assert summary(3, [], 1) == "1 alert fires"
-    assert summary(0, [], 1) == "1 alert fires"
+    assert summary(3, [], 1) == "1 firing alert"
+    assert summary(0, [], 1) == "1 firing alert"
     assert summary(3, ["bank", "shop"], 2) == "2 of 3 checks are down: bank, shop; 2 alerts fire"
     assert summary(5, ["a", "b", "c", "d"], 0) == "4 of 5 checks are down: a, b, c and 1 more"
     assert summary(1, ["a\u{202e}b"], 0) == "1 of 1 checks is down: a\\u{202e}b"

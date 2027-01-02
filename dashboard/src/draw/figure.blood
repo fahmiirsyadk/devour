@@ -37,7 +37,7 @@ priv fn Ink.put(mut k: Ink, role: tokens.Role, alpha: f32, b: Box) {
 
 priv fn y_of(v: f64, top: f64, r: Room) -> f32 { (1.0 - calc.clamp01((v / top).to_f32())) * r.h }
 
-priv fn grid(mut k: Ink, top: f64, r: Room) { for t in calc.ticks(0.0, top, 4) { k.put(.BorderBase, 1.0, Box { x: 0.0, y: std.f32.min(std.f32.floor(y_of(t, top, r)), std.f32.max(r.h - 1.0, 0.0)), w: r.w, h: std.f32.min(1.0, r.h) }) } }
+priv fn grid(mut k: Ink, top: f64, r: Room) { let want: u64 = if top <= 4.0 { std.num.max(top.to_u64(), 1) } else { 4 }; for t in calc.ticks(0.0, top, want) { k.put(.BorderBase, 1.0, Box { x: 0.0, y: std.f32.min(std.f32.floor(y_of(t, top, r)), std.f32.max(r.h - 1.0, 0.0)), w: r.w, h: std.f32.min(1.0, r.h) }) } }
 
 priv fn bars(mut k: Ink, all: Vec<Line>, top: f64, r: Room, partial: bool) {
     let n: u64 = 0

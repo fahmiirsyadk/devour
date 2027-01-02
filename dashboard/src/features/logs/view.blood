@@ -21,7 +21,7 @@ pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: 
         v.div(class: "logs__bar") { v =>
             v.div(class: "logs__bar-end") { v =>
                 let saved_label = if s.saved.is_empty() { "Saved" } else { "Saved (${s.saved.len()})" }
-                kit.button(mut v, "saved-toggle", saved_label, Host.lift<M>(.ToggleSaved), variant: if s.show_saved { .Primary } else { .Ghost })
+                kit.button(mut v, "saved-toggle", saved_label, Host.lift<M>(.ToggleSaved), pressed: .Some(s.show_saved))
             }
         }
         if s.show_saved { saved_panel(mut v, cx, s) }
@@ -33,7 +33,7 @@ pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: 
         kit.segmented(mut v, "View", [kit.Segment { text: text.clone(), href: cx.set("tab", name), on: tab == t } for (t, name, text) in TABS])
         v.div(class: "logs__bar-end") { v =>
             let saved_label = if s.saved.is_empty() { "Saved" } else { "Saved (${s.saved.len()})" }
-            kit.button(mut v, "saved-toggle", saved_label, Host.lift<M>(.ToggleSaved), variant: if s.show_saved { .Primary } else { .Ghost })
+            kit.button(mut v, "saved-toggle", saved_label, Host.lift<M>(.ToggleSaved), pressed: .Some(s.show_saved))
         }
     }
     if s.show_saved { saved_panel(mut v, cx, s) }
@@ -66,11 +66,11 @@ priv fn lines<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<
     kit.card(mut v, LINES, note: "newest first", flush: true) { v =>
         if !blocks.guard(mut v, cx, ask) { return }
         let .Some(got) = cx.feed.logs(ask) else { return }
-        if got.logs.is_empty() { kit.empty(mut v, NOTHING, NOTHING_WHY) { v => kit.link_button(mut v, cx.to(.Logs), "Clear the filters") }; return }
+        if got.logs.is_empty() { kit.empty(mut v, NOTHING, NOTHING_WHY) { v => kit.link_button(mut v, cx.to(.Logs), "Clear filters") }; return }
         let ndjson = logs_ndjson(got.logs)
         kit.tools(mut v) { v =>
-            kit.button(mut v, "wrap", if s.wrap { "Unwrap" } else { "Wrap" }, Host.lift<M>(.Wrap), variant: .Ghost)
-            kit.button(mut v, "copy-json", if cx.copied == ndjson { "Copied" } else { "Copy JSON" }, blocks.Host.block<M>(.Copy(ndjson.clone())), variant: .Ghost)
+            kit.button(mut v, "wrap", if s.wrap { "Unwrap" } else { "Wrap" }, Host.lift<M>(.Wrap))
+            kit.button(mut v, "copy-json", if cx.copied == ndjson { "Copied" } else { "Copy JSON" }, blocks.Host.block<M>(.Copy(ndjson.clone())))
         }
         let cols = cols_of(cx.place)
         if !cols.is_empty() {
@@ -288,13 +288,13 @@ priv fn groups<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View
 
 priv fn rows<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
     let ask = rows_ask(cx)
-    kit.card(mut v, "Answer", note: "LogsQL", flush: true) { v =>
+    kit.card(mut v, "Query results", note: "LogsQL", flush: true) { v =>
         if !blocks.guard(mut v, cx, ask) { return }
         let .Some(got) = cx.feed.rows(ask) else { return }
         if got.rows.is_empty() { kit.empty(mut v, NO_ROWS, NO_ROWS_WHY) { _v => () }; return }
         let ndjson = rows_ndjson(got.rows)
         kit.tools(mut v) { v =>
-            kit.button(mut v, "copy-rows-json", if cx.copied == ndjson { "Copied" } else { "Copy JSON" }, blocks.Host.block<M>(.Copy(ndjson.clone())), variant: .Ghost)
+            kit.button(mut v, "copy-rows-json", if cx.copied == ndjson { "Copied" } else { "Copy JSON" }, blocks.Host.block<M>(.Copy(ndjson.clone())))
         }
         let names = columns_of(got.rows)
         kit.table(mut v, "Answer", [kit.Column { title: n.clone() } for n in names]) { v =>

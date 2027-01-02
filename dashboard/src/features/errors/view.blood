@@ -13,7 +13,7 @@ priv fn list<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: 
         kit.Segment { text: OPEN, href: cx.set("all", ""), on: !all },
         kit.Segment { text: ALL, href: cx.set("all", "yes"), on: all },
     ])
-    kit.card(mut v, if all { "Every error" } else { "Open errors" }, note: LIST_NOTE, flush: true) { v =>
+    kit.card(mut v, if all { "All errors" } else { "Open errors" }, note: LIST_NOTE, flush: true) { v =>
         if !blocks.guard(mut v, cx, ask) { return }
         let .Some(got) = cx.feed.errors(ask) else { return }
         if got.groups.is_empty() {
@@ -59,7 +59,7 @@ priv fn one<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>
             v.p(class: "errors__kind") { v => kit.badge(mut v, state_chip(g.state.clone()), calc.safe(g.state.clone())); v.text(calc.safe(service_of(g.clone()))) }
         }
         if g.last_trace_id != "" { kit.link_button(mut v, cx.to(.Traces, g.last_trace_id.clone()), TRACE, .Primary) }
-        if g.message != "" { kit.link_button(mut v, cx.place.of_service(g.service).to(.Traces).set("q", g.message.clone()).address(), "Traces with these words") }
+        if g.message != "" { kit.link_button(mut v, cx.place.of_service(g.service).to(.Traces).set("q", g.message.clone()).address(), "Matching traces") }
         kit.link_button(mut v, cx.place.of_service(g.service).to(.Logs).set("q", g.message.clone()).address(), LOGS)
     }
     kit.stats(mut v) { v =>

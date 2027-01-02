@@ -1,7 +1,9 @@
-.select { position: relative; display: inline-flex; align-items: center; height: var(--control-sm); border-radius: var(--radius-sm); color: var(--fg-muted); }
+.select { position: relative; display: inline-flex; align-items: center; height: var(--control-sm); border-radius: var(--radius-sm); background: var(--bg-button); box-shadow: var(--shadow-button); color: var(--fg-muted); }
 .select:focus-within { outline: 2px solid var(--focus); }
 .select__label { padding-inline-start: var(--space-2); }
-.select__box { height: 100%; max-width: 190px; padding-inline: var(--space-1-5) var(--space-6); border: 0; outline: 0; appearance: none; background: none; color: var(--fg); font-weight: var(--weight-strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.select__box { height: 100%; max-width: 190px; padding-inline: var(--space-1-5) var(--space-6); border: 0; outline: 0; -webkit-appearance: none; -moz-appearance: none; appearance: none; background: none; background-image: none; color: var(--fg); font-weight: var(--weight-strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.select__box::-ms-expand { display: none; }
+.select__box::picker-icon { display: none; }
 .select__box option { background: var(--bg-layer-01); color: var(--fg); }
 .select .icon { position: absolute; inset-inline-end: 6px; width: 14px; height: 14px; pointer-events: none; }
 @media (hover: hover) { .select:hover { background: var(--bg-hover); } }

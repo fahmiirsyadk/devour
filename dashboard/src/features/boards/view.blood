@@ -11,9 +11,9 @@ pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: 
             kit.button(mut v, "add", "Add a panel", Host.lift<M>(.Edit(.None)), variant: .Primary)
             kit.select(mut v, "compare", "Compare", [(k.clone(), label.clone()) for (k, label, _) in COMPARES], compare_of(cx).0) { val => Host.lift<M>(.Compare(val.clone())) }
             let text = write([board.clone()])
-            kit.button(mut v, "copy", if cx.copied == text { "Copied" } else { "Copy as text" }, blocks.Host.block<M>(.Copy(text.clone())))
-            kit.link_button(mut v, cx.set("wall", "yes"), "On the wall")
-            kit.button(mut v, "delete", if s.sure { "Really delete it" } else { "Delete" }, Host.lift<M>(.Delete), variant: .Ghost)
+            kit.button(mut v, "copy", if cx.copied == text { "Copied" } else { "Export JSON" }, blocks.Host.block<M>(.Copy(text.clone())))
+            kit.link_button(mut v, cx.set("wall", "yes"), "Fullscreen")
+            kit.button(mut v, "delete", if s.sure { "Confirm delete" } else { "Delete" }, Host.lift<M>(.Delete))
         }
         let vars = vars_in_board(board)
         if !vars.is_empty() {
@@ -40,14 +40,14 @@ pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: 
 priv fn list<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State) {
     v.div(class: "boards__bar") { v =>
         kit.input(mut v, "name", "New dashboard", s.name, hint: "Checkout") { t => Host.lift<M>(.Name(t.clone())) }
-        kit.button(mut v, "make", "Make it", Host.lift<M>(.Make(false)), variant: .Primary)
-        kit.button(mut v, "starter", "With some panels", Host.lift<M>(.Make(true)))
-        kit.button(mut v, "paste", "Paste one", Host.lift<M>(.Pasting), pressed: .Some(s.pasting))
-        if !s.all.is_empty() { let text = write(s.all); kit.button(mut v, "copy", if cx.copied == text { "Copied" } else { "Copy all as text" }, blocks.Host.block<M>(.Copy(text.clone())), variant: .Ghost) }
+        kit.button(mut v, "make", "Create", Host.lift<M>(.Make(false)), variant: .Primary)
+        kit.button(mut v, "starter", "Create starter", Host.lift<M>(.Make(true)))
+        kit.button(mut v, "paste", "Import JSON", Host.lift<M>(.Pasting), pressed: .Some(s.pasting))
+        if !s.all.is_empty() { let text = write(s.all); kit.button(mut v, "copy", if cx.copied == text { "Copied" } else { "Export all JSON" }, blocks.Host.block<M>(.Copy(text.clone()))) }
     }
     if s.pasting { v.div(class: "boards__bar") { v =>
-        kit.input(mut v, "text", "Text", s.paste, wide: true, mono: true, hint: "{\"devour_dashboards\":1,…}") { t => Host.lift<M>(.Paste(t.clone())) }
-        kit.button(mut v, "take", "Take it", Host.lift<M>(.Take), variant: .Primary)
+        kit.input(mut v, "text", "JSON", s.paste, wide: true, mono: true, hint: "{\"devour_dashboards\":1,…}") { t => Host.lift<M>(.Paste(t.clone())) }
+        kit.button(mut v, "take", "Import", Host.lift<M>(.Take), variant: .Primary)
     } }
     if s.all.is_empty() { kit.empty(mut v, EMPTY, EMPTY_WHY) { _v => () }; return }
     v.div(class: "boards__list") { v =>
@@ -90,7 +90,7 @@ priv fn ranking<M: std.Storable>(mut v: web.View<M>, cx: blocks.Cx, p: Panel) {
 
 priv fn lines<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State, ask: wire.Ask) {
     let .Some(got) = cx.feed.logs(ask) else { return }
-    if got.logs.is_empty() { kit.empty(mut v, "No logs fit", "") { _v => () }; return }
+    if got.logs.is_empty() { kit.empty(mut v, "No matching logs", "") { _v => () }; return }
     let class = "${blocks.lines_class(got.logs)} boards__lines"
     v.ul(class: class) { v => for i in 0..got.logs.len() { let e = got.logs[got.logs.len() - 1 - i].clone(); let id = blocks.line_key(e); let name = "l$id"; blocks.log_line(mut v, cx, name, e, s.open.contains(id), { => Host.lift<M>(.Line(id)) }) { _v => () } } }
 }
@@ -143,32 +143,32 @@ priv fn rows<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, p: 
 
 priv fn edit<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State, old: bool) {
     let d = s.draft
-    kit.card(mut v, if old { "Change this panel" } else { "A new panel" }) { v =>
+    kit.card(mut v, if old { "Edit panel" } else { "Add panel" }) { v =>
         v.div(class: "boards__form") { v =>
             kit.input(mut v, "title", "Title", d.title, wide: true) { t => Host.lift<M>(.Put(.Title, t.clone())) }
             v.div(class: "boards__pick", role: "group", label: "From") { v => for (x, _, text, _, _) in SOURCES { let key = "s-$text"; kit.button(mut v, key, text, Host.lift<M>(.Source(x)), pressed: .Some(d.source == x)) } }
             match d.source {
                 .Logs => {
-                    kit.input(mut v, "text", "With the words", d.text, wide: true, hint: "payment failed") { t => Host.lift<M>(.Put(.Text, t.clone())) }
+                    kit.input(mut v, "text", "Contains", d.text, wide: true, hint: "payment failed") { t => Host.lift<M>(.Put(.Text, t.clone())) }
                     kit.input(mut v, "filter", "Where", d.filter, wide: true, mono: true, hint: "http.route=/checkout") { t => Host.lift<M>(.Put(.Filter, t.clone())) }
                     kit.input(mut v, "by", "Group by", d.by, wide: true, mono: true, hint: "severity, service or an attribute") { t => Host.lift<M>(.Put(.By, t.clone())) }
-                    kit.input(mut v, "sum", "Add up", d.sum, wide: true, mono: true, hint: "an attribute with numbers") { t => Host.lift<M>(.Put(.Sum, t.clone())) }
+                    kit.input(mut v, "sum", "Sum field", d.sum, wide: true, mono: true, hint: "numeric attribute name") { t => Host.lift<M>(.Put(.Sum, t.clone())) }
                     kit.select(mut v, "level", "Level", [("", "all"), ("warn", "warnings and worse"), ("error", "errors")], d.level) { x => Host.lift<M>(.Level(x.clone())) }
                 }
                 .Metric => {
                     kit.input(mut v, "text", "Name", d.text, wide: true, mono: true, hint: "http.requests") { t => Host.lift<M>(.Put(.Text, t.clone())) }
-                    kit.input(mut v, "by", "Add up by", d.by, wide: true, mono: true, hint: "method; empty shows every series") { t => Host.lift<M>(.Put(.By, t.clone())) }
+                    kit.input(mut v, "by", "Group by", d.by, wide: true, mono: true, hint: "method; empty shows every series") { t => Host.lift<M>(.Put(.By, t.clone())) }
                 }
                 .Query => kit.input(mut v, "text", "LogsQL", d.text, wide: true, mono: true, hint: "error | stats by (service) count() n") { t => Host.lift<M>(.Put(.Text, t.clone())) }
-                .Note => kit.input(mut v, "text", "Text", d.text, wide: true, long: true, hint: "Who to call, and where the runbook is") { t => Host.lift<M>(.Put(.Text, t.clone())) }
-                .Requests | .Uptime => v.p(class: "boards__about") { v => v.text(if d.source == Source.Requests { "Every request in the scope of the top bar. Lines show p95." } else { "Every check and alert, over the last 24 hours." }) }
+                .Note => kit.input(mut v, "text", "Text", d.text, wide: true, long: true, hint: "Runbook links or notes") { t => Host.lift<M>(.Put(.Text, t.clone())) }
+                .Requests | .Uptime => v.p(class: "boards__about") { v => v.text(if d.source == Source.Requests { "All requests matching the top-bar scope. Lines show p95." } else { "All checks and alerts over the last 24 hours." }) }
             }
             v.div(class: "boards__pick", role: "group", label: "Shown as") { v => for (x, _, text) in LOOKS { if !looks_of(d.source).contains(x) { continue }; let key = "l-$text"; kit.button(mut v, key, text, Host.lift<M>(.Look(x)), pressed: .Some(d.look == x)) } }
             kit.select(mut v, "wide", "Width", [("$w", text.clone()) for (w, text) in WIDTHS], "${d.wide}") { x => Host.lift<M>(.Wide(x.clone())) }
-            if d.look.is_chart() || d.look == Look.Number { kit.input(mut v, "limit", "Red from", d.limit, mono: true, hint: "250") { t => Host.lift<M>(.Put(.Limit, t.clone())) } }
+            if d.look.is_chart() || d.look == Look.Number { kit.input(mut v, "limit", "Alert threshold", d.limit, mono: true, hint: "250") { t => Host.lift<M>(.Put(.Limit, t.clone())) } }
             v.div(class: "boards__pick") { v =>
                 kit.button(mut v, "save", "Save", Host.lift<M>(.Save), variant: .Primary)
-                kit.button(mut v, "stop", "Leave it as it was", Host.lift<M>(.Stop))
+                kit.button(mut v, "stop", "Cancel", Host.lift<M>(.Stop))
                 if old { kit.button(mut v, "earlier", "Earlier", Host.lift<M>(.Shift(false)), variant: .Ghost); kit.button(mut v, "later", "Later", Host.lift<M>(.Shift(true)), variant: .Ghost); kit.button(mut v, "drop", "Remove", Host.lift<M>(.Drop), variant: .Ghost) }
             }
         }

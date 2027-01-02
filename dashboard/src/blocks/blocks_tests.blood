@@ -13,7 +13,7 @@ test "D13: every request of the lens is in one cell, and failed ones are never m
 test "X7: what is not whole is said" {
     assert honest_words(Flags {}).is_empty()
     assert honest_words(Flags { stopped: true, what: "logs" })[0] == "The search ran out of time: older logs are missing."
-    assert honest_words(Flags { more: true, shown: 200, what: "logs" })[0] == "There are more: these are the newest 200 logs."
+    assert honest_words(Flags { more: true, shown: 200, what: "logs" })[0] == "Showing the latest 200 logs (more available)."
     assert honest_words(Flags { other: 3, partly: true, damaged: 1, what: "logs" }).len() == 3
 }
 

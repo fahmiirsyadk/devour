@@ -6,8 +6,8 @@
 .button--ghost { background: transparent; box-shadow: none; color: var(--fg-muted); --lit: none; }
 .button--icon { width: var(--control-sm); padding: 0; }
 .button[aria-pressed=false] { color: var(--fg-muted); }
-.button[aria-pressed=true] { background: var(--bg-contrast); box-shadow: var(--shadow-button-contrast); color: var(--on-contrast); --lit: var(--shadow-button-lit); }
+.button[aria-pressed=true] { background: var(--bg-layer-03); box-shadow: inset 0 0 0 1px var(--border-strong); color: var(--fg); --lit: none; }
 .link { color: inherit; text-decoration: none; }
-@media (hover: hover) { .button:not(:disabled):hover { background: var(--bg-hover); color: var(--fg); } .button--primary:not(:disabled):hover, .button[aria-pressed=true]:hover { background: var(--bg-contrast); color: var(--on-contrast); filter: brightness(1.1); } .link:hover { text-decoration: underline; text-underline-offset: .2em; } }
+@media (hover: hover) { .button:not(:disabled):hover { background: var(--bg-hover); color: var(--fg); } .button--primary:not(:disabled):hover { background: var(--bg-contrast); color: var(--on-contrast); filter: brightness(1.1); } .button[aria-pressed=true]:hover { background: var(--bg-layer-03); color: var(--fg); } .link:hover { text-decoration: underline; text-underline-offset: .2em; } }
 @media (forced-colors: active) { .button::before { display: none; } }
 @media (pointer: coarse) { .button { height: var(--control-lg); } .button--icon { width: var(--control-lg); } }

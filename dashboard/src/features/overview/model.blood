@@ -90,8 +90,12 @@ pub fn verdict(s: Sum, services: u64, down: Vec<str>, firing: Vec<str>) -> (kit.
     if !down.is_empty() { why.push("${listed(down)} ${if down.len() == 1 { "is" } else { "are" }} down.") }
     if !firing.is_empty() { why.push("${if firing.len() == 1 { "Alert" } else { "Alerts" }}: ${std.text.join(firing, ", ")}.") }
     if !s.sick.is_empty() { why.push("${calc.count(s.failed)} of ${calc.count(s.requests)} requests failed.") }
-    if why.is_empty() { return (.Good, CALM, "$services ${if services == 1 { "service" } else { "services" }}, ${calc.count(s.requests)} requests, ${calc.percent(blocks.part(s.failed, s.requests))} failed.") }
-    (.Bad, if s.sick.is_empty() { "Something needs you" } else { "${listed(s.sick)} ${if s.sick.len() == 1 { "fails" } else { "fail" }}" }, std.text.join(why, " "))
+    if why.is_empty() {
+        let summary = "$services ${if services == 1 { "service" } else { "services" }}, ${calc.count(s.requests)} requests, ${calc.percent(blocks.part(s.failed, s.requests))} failed."
+        if s.failed > 0 { return (.Warn, "Elevated errors", summary) }
+        return (.Good, CALM, summary)
+    }
+    (.Bad, if s.sick.is_empty() { "Active incidents" } else { "Degraded: ${listed(s.sick)}" }, std.text.join(why, " "))
 }
 
 priv fn after_colon(text: str) -> str { let parts = text.split(": "); if parts.len() == 2 { parts[1].clone() } else { text.clone() } }

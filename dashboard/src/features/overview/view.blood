@@ -27,7 +27,7 @@ priv fn now<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: b
     let in_all = "Requests over time, ${s.requests} in all"
     let (to_all, to_failed) = (cx.to(.Traces), cx.place.to(.Traces).set("failed", "yes").address())
     kit.stats(mut v) { v =>
-        kit.stat(mut v, "Requests", blocks.per_second(s.rate), beside: [("In all", calc.short(s.requests.to_f64())), ("Services", "${all.services.len()}")], trend: REQUESTS, said: in_all, href: to_all)
+        kit.stat(mut v, "Requests", blocks.per_second(s.rate), beside: [("Total", calc.short(s.requests.to_f64())), ("Services", "${all.services.len()}")], trend: REQUESTS, said: in_all, href: to_all)
         kit.stat(mut v, "Failed", calc.percent(blocks.part(s.failed, s.requests)), bad: !s.sick.is_empty(), beside: [("Requests", calc.short(s.failed.to_f64())), ("Error logs", calc.short(s.error_logs.to_f64()))], trend: FAILED, said: "Part of the requests that failed, over time", href: to_failed)
         if cx.feed.lens(blocks.lens_ask(cx)) is .Some(l) { let t = blocks.took_of(l); kit.stat(mut v, "Duration, p95", blocks.at_most(t.p95), beside: [("p99", blocks.at_most(t.p99)), ("p50", blocks.at_most(t.p50))], trend: TOOK, said: "Upper bound of p95 over time", href: to_all) }
     }
@@ -35,7 +35,7 @@ priv fn now<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: b
 
 priv fn worst<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
     let ask = errors_ask(cx)
-    kit.card(mut v, "Most errored", note: "24h", href: cx.to(.Errors)) { v =>
+    kit.card(mut v, "Top errors", note: "24h", href: cx.to(.Errors)) { v =>
         if !blocks.guard(mut v, cx, ask) { return }
         let .Some(got) = cx.feed.errors(ask) else { return }
         let all = worst_of(got.groups)

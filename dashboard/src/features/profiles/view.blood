@@ -33,7 +33,11 @@ priv fn functions<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>,
         if !blocks.guard(mut v, cx, ask) { return }
         let .Some(got) = cx.feed.profiles(ask) else { return }
         if got.profiles == 0 {
-            kit.empty(mut v, NOTHING, NOTHING_WHY) { v => kit.link_button(mut v, cx.place.within(calc.Range.Last(86400)).address(), LAST_DAY) }
+            kit.empty(mut v, NOTHING, NOTHING_WHY) { v =>
+                if cx.place.range != calc.Range.Last(86_400) {
+                    kit.link_button(mut v, cx.place.within(calc.Range.Last(86_400)).address(), LAST_DAY)
+                }
+            }
             return
         }
         if got.functions.is_empty() { kit.empty(mut v, NO_FUNCTIONS, NO_FUNCTIONS_WHY) { _v => () }; return }

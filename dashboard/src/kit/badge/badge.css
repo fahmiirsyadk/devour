@@ -7,12 +7,14 @@
 .badge--new { background: var(--info-bg); color: var(--info); }
 .badge--plain { gap: var(--space-1-5); height: 20px; padding: 0; background: none; font-size: inherit; color: var(--fg-muted); }
 .badge--plain::before { display: none; }
+.badge--plain.badge--good { color: var(--success); }
 .badge--plain.badge--bad { color: var(--danger); }
 .badge--plain.badge--warn { color: var(--warning); }
 .badge--plain.badge--new { color: var(--info); }
 .badge__disc { display: grid; place-items: center; width: 16px; height: 16px; border-radius: var(--radius-full); }
-.badge--good .badge__disc { background: var(--border-strong); color: var(--bg-base); }
+.badge--good .badge__disc { background: var(--success); color: var(--bg-base); }
 .badge--bad .badge__disc { background: var(--danger); color: var(--bg-base); }
+.badge--warn .badge__disc { background: var(--warning); color: var(--bg-base); }
 .badge--new .badge__disc { background: var(--info); color: var(--bg-base); }
-.badge--good .badge__disc .icon, .badge--bad .badge__disc .icon, .badge--new .badge__disc .icon { width: 10px; height: 10px; stroke-width: 4; }
+.badge--good .badge__disc .icon, .badge--bad .badge__disc .icon, .badge--warn .badge__disc .icon, .badge--new .badge__disc .icon { width: 10px; height: 10px; stroke-width: 4; }
 .badge__disc .icon { width: 16px; height: 16px; }

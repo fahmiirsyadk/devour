@@ -111,7 +111,10 @@ pub fn chart<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: Cx, c: 
         if cx.numbers == c.id { numbers(mut v, c) } else {
             v.div(class: "chart__plot") { v =>
                 surface(mut v, cx, c.id, c.label, c.size, c.from_ms, c.until_ms, c.brush) { v => if cx.hover_id == c.id && cx.drag.is_none() && cx.hover_ms is .Some(ms) && ms >= c.from_ms && ms <= c.until_ms && c.steps() > 0 { tip(mut v, c, ms) } }
-                v.div(class: "chart__values", decorative: true) { v => for t in calc.ticks(0.0, top, 4) { v.span { v => v.attr("style", "bottom:${percent(t / top)}"); v.text(calc.tick(t, c.unit)) } } }
+                v.div(class: "chart__values", decorative: true) { v =>
+                    let want: u64 = if c.unit == "" && top <= 4.0 { std.num.max(top.to_u64(), 1) } else { 4 }
+                    for t in calc.ticks(0.0, top, want) { v.span { v => v.attr("style", "bottom:${percent(t / top)}"); v.text(calc.tick(t, c.unit)) } }
+                }
             }
             time_axis(mut v, c.from_ms, c.until_ms)
         }
