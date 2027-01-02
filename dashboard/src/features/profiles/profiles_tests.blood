@@ -1,0 +1,108 @@
+namespace profiles
+
+test "D24: a time in nanoseconds reads as time, any other unit as a number" {
+    assert value_text(1_500_000, "nanoseconds") == "1.5 ms"
+    assert value_text(131_000_000, "nanoseconds") == "131 ms"
+    assert value_text(0, "nanoseconds") == "0"
+    assert value_text(1_500, "count") == "1.5k"
+    assert value_text(999, "bytes") == "999"
+}
+
+test "D24: a percent from Devour is shared out as a fraction of one" {
+    assert share(25.0) == 0.25
+    assert calc.percent(share(12.5)) == "12.5%"
+    assert calc.percent(share(0.0)) == "0%"
+}
+
+test "D24: only total is sent as the sort, and anything else means own time" {
+    assert sort_word("total") == "total"
+    assert sort_word("") == ""
+    assert sort_word("self") == ""
+    assert sort_word("TOTAL") == ""
+}
+
+test "D24: the ask carries every address word that Devour takes" {
+    let p = place.Place {}
+    let cx = blocks.Cx { place: p.clone() }
+    assert profiles_ask(cx).kind == .Profiles
+    assert profiles_ask(cx).path == "profiles?since=15m&limit=100&tree=yes"
+    let typed = blocks.Cx { place: p.set("q", "parse request") }
+    assert profiles_ask(typed).path == "profiles?since=15m&contains=parse+request&limit=100&tree=yes"
+    let total = blocks.Cx { place: p.set("sort", "total") }
+    assert profiles_ask(total).path == "profiles?since=15m&sort=total&limit=100&tree=yes"
+    let own = blocks.Cx { place: p.set("sort", "self") }
+    assert profiles_ask(own).path == "profiles?since=15m&limit=100&tree=yes"
+    let typed_type = blocks.Cx { place: p.set("type", "cpu") }
+    assert profiles_ask(typed_type).path == "profiles?since=15m&type=cpu&limit=100&tree=yes"
+    let traced = blocks.Cx { place: p.set("trace", "abcd").set("span", "1234") }
+    assert profiles_ask(traced).path == "profiles?since=15m&trace=abcd&span=1234&limit=100&tree=yes"
+    let hour = blocks.Cx { place: p.within(calc.Range.Last(3_600)).of_service("checkout").set("q", "") }
+    assert profiles_ask(hour).path == "profiles?since=1h&service=checkout&limit=100&tree=yes"
+}
+
+test "D24: the ask is one per address, so the view and the feed agree" {
+    let cx = blocks.Cx { place: place.Place {}.set("q", "x") }
+    assert asks(cx, State {}) == [profiles_ask(cx)]
+}
+
+test "X16: flame graph lays out roots, zoom ancestors, and search highlights" {
+    let nodes: Vec<wire.ProfileNode> = [
+        wire.ProfileNode { name: "main", parent: .None, own: 10, total: 100 },
+        wire.ProfileNode { name: "handle", file: "http.go", line: 12, parent: .Some(0), own: 20, total: 60 },
+        wire.ProfileNode { name: "parse_json", file: "json.go", line: 4, parent: .Some(1), own: 40, total: 40 },
+        wire.ProfileNode { name: "flush", parent: .Some(0), own: 30, total: 30 },
+    ]
+    let full = layout(nodes, 100, .None, "PARSE")
+    assert full.rows.len() == 3
+    assert full.hidden == 0
+    assert full.rows[0].len() == 1 && full.rows[0][0].wide == 1.0
+    assert full.rows[1].len() == 2
+    assert full.rows[1][0].left == 0.0 && full.rows[1][0].wide == 0.6
+    assert full.rows[1][1].left == 0.6 && full.rows[1][1].wide == 0.3
+    assert full.rows[2][0].matched && !full.rows[0][0].matched
+
+    let zoomed = layout(nodes, 100, .Some(1), "")
+    assert zoomed.focused == .Some(1)
+    assert zoomed.trail == [0, 1]
+    assert zoomed.rows.len() == 3
+    assert zoomed.rows[0][0].ancestor && zoomed.rows[0][0].wide == 1.0
+    assert zoomed.rows[1][0].focused && zoomed.rows[1][0].wide == 1.0
+    assert zoomed.rows[2][0].index == 2 && zoomed.rows[2][0].wide > 0.66 && zoomed.rows[2][0].wide < 0.67
+
+    assert focus_of("2", 4) == .Some(2)
+    assert focus_of("4", 4).is_none()
+    assert focus_of("bad", 4).is_none()
+    assert focus_of("", 4).is_none()
+}
+
+test "X16 X7: flame graph hides tiny frames and counts them" {
+    let nodes: Vec<wire.ProfileNode> = [
+        wire.ProfileNode { name: "root", parent: .None, own: 999, total: 1_000 },
+        wire.ProfileNode { name: "tiny", parent: .Some(0), own: 1, total: 1 },
+    ]
+    let plan = layout(nodes, 1_000, .None, "")
+    assert plan.rows.len() == 1
+    assert plan.hidden == 1
+}
+
+test "X16: first_node_of picks the heaviest matching node" {
+    let nodes: Vec<wire.ProfileNode> = [
+        wire.ProfileNode { name: "parse", file: "a.go", line: 10, own: 10, total: 20 },
+        wire.ProfileNode { name: "parse", file: "a.go", line: 10, own: 50, total: 80 },
+        wire.ProfileNode { name: "other", file: "b.go", line: 1, own: 5, total: 5 },
+    ]
+    assert first_node_of(nodes, "parse", "a.go", 10) == .Some(1)
+    assert first_node_of(nodes, "parse", "", 0) == .Some(1)
+    assert first_node_of(nodes, "missing", "", 0).is_none()
+}
+
+test "X28: sorted_functions orders by own, total, samples, and function name" {
+    let fns: Vec<wire.Function> = [
+        wire.Function { name: "zeta", own: 10, total: 90, samples: 5 },
+        wire.Function { name: "alpha", own: 50, total: 60, samples: 12 },
+    ]
+    assert sorted_functions(fns, "own", false) == [1, 0]
+    assert sorted_functions(fns, "total", false) == [0, 1]
+    assert sorted_functions(fns, "samples", false) == [1, 0]
+    assert sorted_functions(fns, "function", true) == [1, 0]
+}

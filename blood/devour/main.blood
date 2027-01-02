@@ -88,7 +88,7 @@ priv fn store_batches(mut store: astore.SqliteStore, mut batches: [acore.Batch])
 
 /// One more server thread (H9). It has its own `Queued`, because a layer that
 /// borrows cannot be shared by threads; the queue behind it is the same.
-priv fn serve_more(helpers: aingest.Helpers, queue: IngestQueue, watch: Watch) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+priv fn serve_more(helpers: aingest.Helpers, queue: IngestQueue, watch: Watch) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let served = provide { Queued(queue, watch) } { try helpers.run(DRAIN_MS) }
     if served is .Err(e) { std.sys.Stdio.eprintln("devour serve: ${io_text(e)}") }
     served.is_ok()

@@ -1,0 +1,46 @@
+namespace blocks
+
+pub fn newest(points: Vec<wire.Point>) -> Option<f64> { for i in 0..points.len() { let p = points[points.len() - 1 - i]; if p.value.is_some() { return p.value } }; .None }
+
+pub fn series_name(s: wire.Series) -> str {
+    if s.attributes.is_empty() { return if s.service == "" { s.name.clone() } else { s.service.clone() } }
+    std.text.join(["${a.key}=${a.value.text}" for a in s.attributes], ", ")
+}
+
+pub fn on_grid(points: Vec<wire.Point>, from_ms: u64, until_ms: u64, steps: u64) -> Vec<Option<f64>> {
+    let out = Vec.filled<Option<f64>>(steps, .None)
+    let span = std.num.max(until_ms.saturating_sub(from_ms), 1)
+    for p in points { if p.value.is_some() && p.at_ms >= from_ms && p.at_ms <= until_ms { out[step_near(p.at_ms, from_ms, until_ms, steps)] = p.value } }
+    let last: Option<u64> = .None
+    for i in 0..steps {
+        if out[i].is_none() { continue }
+        if last is .Some(k) && i - k <= 4 { for q in k + 1..i { out[q] = out[k] } }
+        last = .Some(i)
+    }
+    out
+}
+
+pub fn series_chart(id: str, label: str, all: Vec<wire.Series>, most: u64) -> Chart {
+    let (from, until) = (std.u64.MAX, 0u64)
+    for s in all { for p in s.points { from = std.num.min(from, p.at_ms); until = std.num.max(until, p.at_ms) } }
+    if from > until { return Chart { id: id.clone(), label: label.clone(), from_ms: 0, until_ms: 1, lines: [] } }
+    let order = [i for i in 0..all.len()]
+    order.sort_by { a, b => let (x, y) = (newest(all[a].points) ?? -1.0, newest(all[b].points) ?? -1.0); if x > y { std.Ordering.Less } else if x < y { std.Ordering.Greater } else { std.Ord.cmp(a, b) } }
+    let lines: Vec<Named> = []
+    let steps = steps_for(all, [order[k] for k in 0..std.num.min(order.len(), most)])
+    for k in 0..std.num.min(order.len(), most) { let s = all[order[k]].clone(); lines.push(Named { name: calc.first_line(calc.safe(series_name(s)), 60), role: tokens.series(k), at: on_grid(s.points, from, until, steps), fill: order.len() == 1 }) }
+    Chart { id: id.clone(), label: label.clone(), unit: all[0].unit.clone(), from_ms: from, until_ms: until, lines }
+}
+
+pub const MOST_STEPS: u64 = 180
+
+pub fn steps_for(all: [wire.Series], picked: Vec<u64>) -> u64 {
+    let most: u64 = 2
+    for k in picked { let n: u64 = 0; for p in all[k].points { if p.value.is_some() { n += 1 } }; most = std.num.max(most, n) }
+    std.num.min(most, MOST_STEPS)
+}
+
+pub fn step_near(at_ms: u64, from_ms: u64, until_ms: u64, steps: u64) -> u64 {
+    let span = std.num.max(until_ms.saturating_sub(from_ms), 1)
+    std.num.min((at_ms.saturating_sub(from_ms) * (steps - 1) + span / 2) / span, steps - 1)
+}

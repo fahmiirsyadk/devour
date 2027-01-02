@@ -1,0 +1,6 @@
+Package {
+    name: "calc"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "web" }]
+}

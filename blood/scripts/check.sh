@@ -15,7 +15,7 @@ echo "lint: $(grep -c "warning lint\[" "$tmp/lint" || true) warnings"
 # needs the VM. So name the packages without it, and run devour in two parts.
 blood test --release acore astore aingest awatch checks
 blood test --release devour -k "real threads" -k "E3 E4" -k L1 -k "L2 C6" -k "L2 U7" -k S7 \
-    -k R5 -k R6 -k R8 -k R9 -k "E4: no new" -k "E3 L5" -k N1 -k N2 -k U5 -k U7 -k U11 -k U14 -k N10 -k M6 -k D7 -k D9 -k D10 -k T1 -k T2 -k T5 -k T11 -k T12 -k T13 -k T14 -k T15 -k T16 -k T27 -k T28 -k T29 -k D13 -k D16 -k T19 -k C19 -k H18 -k H34 -k D26 -k D27 -k D28 -k S14 -k V1 -k V2 -k W1 -k W2 -k W3 -k W5 -k W6 -k W9 -k W12 -k W13 -k W14 -k K1 -k K3 -k K8 -k K9 -k D2 -k J -k Y
+    -k R5 -k R6 -k R8 -k R9 -k "E4: no new" -k "E3 L5" -k N1 -k N2 -k U5 -k U7 -k U11 -k U14 -k N10 -k M6 -k D7 -k D9 -k D10 -k T1 -k T2 -k T5 -k T11 -k T12 -k T13 -k T14 -k T15 -k T16 -k T27 -k T28 -k T29 -k D13 -k D16 -k T19 -k C19 -k H18 -k H34 -k D26 -k D27 -k D28 -k B10 -k B11 -k S14 -k V1 -k V2 -k W1 -k W2 -k W3 -k W5 -k W6 -k W9 -k W12 -k W13 -k W14 -k K1 -k K3 -k K8 -k K9 -k D2 -k J -k Y
 blood test --engine vm devour -k "each order" --seeds 60
 
 # Without the names of functions in crash messages, to stay within P9.

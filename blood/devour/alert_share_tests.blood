@@ -75,6 +75,6 @@ test "W13: a share of two metrics for each service" {
         assert verdict(mut f, dir, t + 90_000, [])? is .None
         let g = devour.Follower.new(alerts("{\"name\":\"a\",\"metric\":\"nothing\",\"divided_by\":\"asked\",\"above\":0.1,\"within_seconds\":60},{\"name\":\"b\",\"metric\":\"failed\",\"above\":1,\"within_seconds\":60}")?)
         assert verdict(mut g, dir, t + 22_000, [])? == .Some(.None)
-        assert g.judge(1, acore.Millis { ms: t + 22_000 }, false).0 is .Some(.Some(why)) && why.starts_with("3/s above 1 (shop")
+        assert said_of(g.judge(1, acore.Millis { ms: t + 22_000 }, false, true)) is .Some(.Some(why)) && why.starts_with("3/s above 1 (shop")
     }
 }

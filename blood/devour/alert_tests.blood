@@ -59,7 +59,7 @@ test "W1 W4 W5: alerts on logs count what a look at every log counts, over midni
                         let fits = match i { 0 => true, 1 => x.service == "pay" && x.severity >= 17, _ => x.text.contains("slow") }
                         if fits && x.at / 1_000 >= from { n += 1 }
                     }
-                    let (said, _) = f.judge(i, acore.Millis { ms: now }, false)
+                    let said = said_of(f.judge(i, acore.Millis { ms: now }, false, true))
                     let .Some(why) = said else { std.test.fail_msg("not known"); return }
                     if n == 0 { assert why is .None } else { assert why is .Some(text) && text.starts_with("$n logs in ") }
                 }
@@ -69,11 +69,14 @@ test "W1 W4 W5: alerts on logs count what a look at every log counts, over midni
     }
 }
 
+/// Why the rule fails; `Some(None)` when it is fine, and `None` when nothing is known.
+priv fn said_of(look: acore.Look) -> Option<Option<str>> { if look == acore.Look.Unknown { .None } else { .Some(look.failure()) } }
+
 /// What the only alert says after these were stored and read.
 priv fn verdict(mut f: devour.Follower, dir: str, now: u64, all: Vec<acore.Batch>) -> Option<Option<str>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { astore.StoreError } {
     if !all.is_empty() { store_it(dir, all)? }
     let more = f.read(dir, acore.Millis { ms: now })?
-    f.judge(0, acore.Millis { ms: now }, more).0
+    said_of(f.judge(0, acore.Millis { ms: now }, more, true))
 }
 
 test "W2 W3: a metric over the limit, silence, and a series that comes back" {
@@ -144,7 +147,8 @@ test "W3: right after a start, no logs may only mean that nobody listened" {
         let t = 3 * DAY + 1_000_000
         for (after, unsure) in [(0u64, true), (59_999, true), (60_000, false), (90_000, false)] {
             let _ = f.read(tmp.path(), acore.Millis { ms: t + after })?
-            assert f.judge(0, acore.Millis { ms: t + after }, false) == (.Some(.None), unsure)
+            let look = f.judge(0, acore.Millis { ms: t + after }, false, false)
+            assert look == (if unsure { acore.Look.Found { seen: [], missing: .Unsure } } else { .Found { seen: [(acore.Subject.whole(), .Fine)], missing: .Silent } })
         }
     }
 }
@@ -168,24 +172,122 @@ test "W14: query alerts judge stats values, row counts, without_data, and recove
         let now = acore.Millis { ms: t + 5_000 }
         // 1. Numeric stats query with `above` fires when count (2) > 1.
         let a_above = alerts("{\"name\":\"q1\",\"query\":\"failed | stats count() n\",\"field\":\"n\",\"above\":1,\"within_seconds\":60}")?[0]
-        let r1 = devour.judge_query(dir, a_above, now, false)
-        assert r1 is .Some(.Some(msg)) && msg.contains("n 2 above 1")
+        let r1 = said_of(devour.judge_query(dir, a_above, now, false, true, true).0)
+        assert r1 is .Some(.Some(msg)) && msg == "n 2 above 1 (last 1m 0s)"
         // 2. When no matching logs exist, `above` is fine (without_data=false).
         let a_fine = alerts("{\"name\":\"q2\",\"query\":\"nosuchword | stats count() n\",\"above\":1,\"within_seconds\":60}")?[0]
-        assert devour.judge_query(dir, a_fine, now, false) == .Some(.None)
+        assert said_of(devour.judge_query(dir, a_fine, now, false, true, true).0) == .Some(.None)
         // 3. `at_least` counts returned rows (2 matching logs >= 2 -> broken; >= 3 -> fine).
         let a_rows_hit = alerts("{\"name\":\"q3\",\"query\":\"failed\",\"at_least\":2,\"within_seconds\":60}")?[0]
-        let r3 = devour.judge_query(dir, a_rows_hit, now, false)
+        let r3 = said_of(devour.judge_query(dir, a_rows_hit, now, false, true, true).0)
         assert r3 is .Some(.Some(msg)) && msg.contains("2 rows")
         let a_rows_ok = alerts("{\"name\":\"q4\",\"query\":\"failed\",\"at_least\":3,\"within_seconds\":60}")?[0]
-        assert devour.judge_query(dir, a_rows_ok, now, false) == .Some(.None)
+        assert said_of(devour.judge_query(dir, a_rows_ok, now, false, true, true).0) == .Some(.None)
         // 4. `below` with `alert_without_data: true` fires when query returns 0 rows.
         let a_empty = alerts("{\"name\":\"q5\",\"query\":\"nosuchword | stats by (service) count() n\",\"below\":1,\"alert_without_data\":true,\"within_seconds\":60}")?[0]
-        let r5 = devour.judge_query(dir, a_empty, now, false)
+        let r5 = said_of(devour.judge_query(dir, a_empty, now, false, true, true).0)
         assert r5 is .Some(.Some(msg)) && msg.contains("no data")
         // 5. After the window passes, the count alert recovers.
-        assert devour.judge_query(dir, a_rows_hit, acore.Millis { ms: t + 120_000 }, false) == .Some(.None)
+        assert said_of(devour.judge_query(dir, a_rows_hit, acore.Millis { ms: t + 120_000 }, false, true, true).0) == .Some(.None)
         // 6. When behind, below/fine reports Unknown (None) per W3.
-        assert devour.judge_query(dir, a_rows_ok, now, true) == .None
+        assert said_of(devour.judge_query(dir, a_rows_ok, now, true, true, true).0) == .None
+    }
+}
+
+/// The subjects that fail, the worst first, and those that are fine.
+priv fn subjects_of(look: acore.Look) -> (Vec<str>, Vec<str>, acore.Missing) {
+    let acore.Look.Found { seen, missing } = look else { return ([], ["${std.text.show(look)}"], .Unsure) }
+    ([s.text().to_owned() for (s, told) in seen if told is .Failed(_)], [s.text().to_owned() for (s, told) in seen if told == acore.Told.Fine], missing)
+}
+
+priv fn two_attributes(a: str, b: str) -> str { group("shop", "Metrics", "metrics", "{\"name\":\"q\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"1\",\"asDouble\":99,\"attributes\":[$a,$b]}]}}") }
+
+test "W2 W15: every series is judged for itself, and the order of its attributes does not matter" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-series")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = devour.Follower.new(alerts("{\"name\":\"a\",\"metric\":\"q\",\"above\":10,\"within_seconds\":60}")?)
+        let t = 3 * DAY + 1_000_000
+        store_it(tmp.path(), [stored(t, .Metrics, one_point("shop", "q", false, t, "20", "b")), stored(t, .Metrics, one_point("pay", "q", false, t, "30", "a")), stored(t, .Metrics, one_point("shop", "q", false, t, "1", "c"))])?
+        assert !f.read(tmp.path(), acore.Millis { ms: t })?
+        assert subjects_of(f.judge(0, acore.Millis { ms: t }, false, false)) == (["pay host=a", "shop host=b"], ["shop host=c"], .Silent)
+        // What is fine is only named when something is followed.
+        assert subjects_of(f.judge(0, acore.Millis { ms: t }, false, true)) == (["pay host=a", "shop host=b"], [], .Silent)
+        let (x, y) = ("{\"key\":\"x\",\"value\":{\"stringValue\":\"1\"}}", "{\"key\":\"y\",\"value\":{\"stringValue\":\"2\"}}")
+        for body in [two_attributes(x, y), two_attributes(y, x)] {
+            let g = devour.Follower.new(alerts("{\"name\":\"a\",\"metric\":\"q\",\"above\":50,\"within_seconds\":60}")?)
+            let own = std.path.join(tmp.path(), "x${body.len()}${if body.contains("[$x") { "a" } else { "b" }}")
+            store_it(own, [stored(t, .Metrics, body)])?
+            let _ = g.read(own, acore.Millis { ms: t })?
+            assert subjects_of(g.judge(0, acore.Millis { ms: t }, false, true)).0 == ["shop x=1 y=2"]
+        }
+    }
+}
+
+test "W10 W15: new errors are judged for each service, and one that has none is fine after a whole window" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-new-errors")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = alerts("{\"name\":\"a\",\"errors\":\"new\",\"within_seconds\":60}")?[0]
+        assert devour.judge_errors(tmp.path(), a, acore.Millis { ms: 5 }, false) == acore.Look.Found { seen: [], missing: .Unsure }
+        assert devour.judge_errors(tmp.path(), a, acore.Millis { ms: 5 }, true) == acore.Look.Found { seen: [], missing: .Fine }
+    }
+}
+
+priv fn query_look(dir: str, rule: str, now: acore.Millis, listened: bool) -> acore.Look needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { awatch.BadConfig } {
+    devour.judge_query(dir, alerts("{\"name\":\"q\",\"within_seconds\":60,$rule}")?[0], now, false, listened, false).0
+}
+
+test "W14 W15 W3: each group of a query is judged for itself, and one that is gone is fine" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-groups")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let t = 3 * DAY + 1_000_000
+        let all: Vec<acore.Batch> = []
+        for (service, n) in [("pay", 5u64), ("shop", 9), ("web", 1)] { for i in 0..n { all.push(stored(t + i, .Logs, one_log(service, 17, "declined"))) } }
+        store_it(dir, all)?
+        let now = acore.Millis { ms: t + 5_000 }
+        let by = "\"query\":\"declined | stats by (service) count() n\",\"above\":3"
+        assert subjects_of(query_look(dir, by, now, true)?) == (["service=shop", "service=pay"], ["service=web"], .Fine)
+        assert query_look(dir, by, now, true)?.failure() == .Some("n 9 above 3 (service=shop, last 1m 0s)")
+        // Nothing matches any more: no group is there, and that is known once the server listened for a window (W3).
+        let later = acore.Millis { ms: t + 120_000 }
+        assert query_look(dir, by, later, true)? == acore.Look.Found { seen: [], missing: .Fine } && query_look(dir, by, later, false)? == acore.Look.Found { seen: [], missing: .Unsure }
+        // With `below`, one that is gone says nothing.
+        assert subjects_of(query_look(dir, "\"query\":\"declined | stats by (service) count() n\",\"below\":3", now, true)?) == (["service=web"], ["service=pay", "service=shop"], .Silent)
+        assert query_look(dir, "\"query\":\"declined | stats by (service) count() n\",\"below\":3", later, true)? == acore.Look.Unknown
+        // A group without a number is there, but says nothing.
+        let empty = query_look(dir, "\"query\":\"declined | stats by (service) avg(nosuchfield) x\",\"above\":3", now, true)?
+        std.test.assert_msg(empty is .Found { seen, missing } && missing == acore.Missing.Fine && seen.len() == 3 && seen.all { x => x.1 == acore.Told.NoValue }, std.text.show(empty))
+        // The text of a log is never sent (W7), and a group that is dropped later cannot be told apart.
+        assert subjects_of(query_look(dir, "\"query\":\"declined | stats by (_msg, service) count() n\",\"above\":3", now, true)?).0 == ["service=shop", "service=pay"]
+        assert subjects_of(query_look(dir, "\"query\":\"declined | stats by (service) count() n | fields n\",\"above\":3", now, true)?).0 == ["", ""]
+    }
+}
+
+test "W14 W1: rows are counted without being kept, however many and with any pipe" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("devour-flood")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let t = 3 * DAY + 1_000_000
+        // 30 MiB of text, twice what one look may hold.
+        let record = "{\"severityNumber\":17,\"body\":{\"stringValue\":\"declined ${std.text.repeat("x", 1_000)}\"}}"
+        let many = "$record${std.text.repeat(",$record", 999)}"
+        store_it(dir, [stored(t + i, .Logs, group(if i < 20 { "pay" } else { "shop" }, "Logs", "logRecords", many)) for i in 0u64..30])?
+        let now = acore.Millis { ms: t + 5_000 }
+        for (query, need, want) in [
+            ("declined", 100u64, Option<str>.Some("30000 rows in 1m 0s, limit 100")), ("declined", 30_000, .Some("30000 rows in 1m 0s, limit 30000")), ("declined", 30_001, Option<str>.None),
+            ("declined | sort by (_time desc)", 100, .Some("30000 rows in 1m 0s, limit 100")), ("declined | sort by (_time) offset 10 limit 25000 | fields _time", 100, .Some("25000 rows in 1m 0s, limit 100")),
+            ("declined | fields service | filter service:pay", 100, .Some("20000 rows in 1m 0s, limit 100")), ("declined | stats by (service) count() n", 2, .Some("2 rows in 1m 0s, limit 2")),
+            ("declined | stats by (service) count() n | filter n:>15000", 1, .Some("1 rows in 1m 0s, limit 1")), ("declined | offset 29999", 1, .Some("1 rows in 1m 0s, limit 1")), ("nosuchword", 1, .None),
+        ] {
+            let (look, problem) = devour.judge_query(dir, alerts("{\"name\":\"q\",\"within_seconds\":60,\"query\":\"$query\",\"at_least\":$need}")?[0], now, false, true, false)
+            std.test.assert_msg(problem.is_none() && look != acore.Look.Unknown && look.failure() == want, "$query, $need: ${std.text.show(look)} ${std.text.show(problem)}")
+        }
+        // One that has to keep them says so, instead of nothing.
+        let (look, problem) = devour.judge_query(dir, alerts("{\"name\":\"q\",\"within_seconds\":60,\"query\":\"declined\",\"field\":\"x\",\"above\":1}")?[0], now, false, true, false)
+        assert look == acore.Look.Unknown && problem is .Some(why) && why.contains("16 MiB")
     }
 }

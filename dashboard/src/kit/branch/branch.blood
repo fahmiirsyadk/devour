@@ -1,0 +1,12 @@
+namespace kit
+
+pub const TURN: u64 = 6
+
+pub fn turn(x: u64, middle: u64, long: u64) -> str { "M$x 0V${middle - TURN}Q$x $middle ${x + TURN} ${middle}H${x + long}" }
+
+pub fn branch<M: std.Storable>(mut v: web.View<M>, last: bool, high: u64 = 28) {
+    v.el("svg", class: "branch", decorative: true) { v =>
+        if !last { v.el("path", class: "branch__trunk") { v => v.attr("d", "M5 0V$high") } }
+        v.el("path", class: "branch__turn") { v => v.attr("d", turn(5, high / 2, 11)) }
+    }
+}

@@ -1,0 +1,51 @@
+namespace kit
+
+@derive(std.Eq, std.Show)
+pub enum Picking { Now(str), Step(bool), Pick(u64), Enter, Shut }
+
+@derive(std.Eq, std.Show)
+pub struct Offer { pub text: str, pub note: str = "" }
+
+pub struct ComboOptions { pub hint: view str = "", pub at: Option<u64> = .None, pub open: bool = false }
+
+pub fn combo<M: std.Storable>(mut v: web.View<M>, id: str, label: str, value: str, offers: Vec<Offer>, o: ComboOptions = ComboOptions {}, tell: (Picking) -> M) {
+    let open = o.open && !offers.is_empty()
+    let list = "$id-list"
+    v.div(class: "combo") { v =>
+        v.label(class: "input input--wide input--mono") { v =>
+            v.span(class: "input__label") { v => v.text(label) }
+            v.el("input", key: id, id: id, class: "input__text", role: "combobox") { v =>
+                v.attr("type", "text")
+                v.attr("autocomplete", "off")
+                v.attr("spellcheck", "false")
+                if o.hint != "" { v.attr("placeholder", o.hint) }
+                v.aria(.Expanded(open))
+                v.aria(.Other("aria-autocomplete", "list"))
+                if open {
+                    v.aria(.Other("aria-controls", list.clone()))
+                    if o.at is .Some(i) { v.aria(.Other("aria-activedescendant", "$id-$i")) }
+                }
+                v.value(value)
+                v.on(web.INPUT) { e => if e.composing { .None } else { .Some(tell(.Now(e.value.clone()))) } }
+                v.on(web.KEY_DOWN) { e =>
+                    if e.composing { return .None }
+                    match e.key { "ArrowDown" => .Some(tell(.Step(true))), "ArrowUp" => .Some(tell(.Step(false))), "Enter" => .Some(tell(.Enter)), "Escape" => .Some(tell(.Shut)), _ => .None }
+                }
+            }
+        }
+        if open {
+            v.ul(id: list, class: "combo__list", role: "listbox", label: label) { v =>
+                for i in 0..offers.len() {
+                    let (key, on) = ("$id-$i", o.at == .Some(i))
+                    v.li(key: key, id: key, class: if on { "combo__one combo__one--on" } else { "combo__one" }, role: "option") { v =>
+                        v.attr("tabindex", "-1")
+                        v.aria(.Selected(on))
+                        v.on(web.CLICK) { _e => .Some(tell(.Pick(i))) }
+                        v.span(class: "combo__text") { v => v.text(offers[i].text) }
+                        if offers[i].note != "" { v.span(class: "combo__note") { v => v.text(offers[i].note) } }
+                    }
+                }
+            }
+        }
+    }
+}

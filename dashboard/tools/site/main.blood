@@ -1,0 +1,109 @@
+namespace site
+
+pub struct Stop { pub message: str }
+
+priv const HELP: str = "Writes the dashboard as plain files.
+
+USAGE: site <dashboard folder> <app.wasm> <new folder> [--draft]
+
+--draft allows more than the limit of X11, for a module that was built without optimisation.
+"
+priv const SCRIPTS: [str; 4] = ["blood-boot-prod.min.js", "blood-net.min.js", "blood-host.min.js", "blood-canvas2d.min.js"]
+pub const LAYERS: [str; 4] = ["src/kit", "src/blocks", "src/features", "src/app"]
+pub const MOST_KB: u64 = 600
+pub const FONTS: [(str, str); 1] = [("Geist", "geist.woff2")]
+
+fn stop(path: str, e: std.sys.IoError) -> Stop { Stop { message: "$path: ${std.sys.IoKind.message(e.kind)}" } }
+fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Stop } { try { std.sys.Fs.read(path)? } catch { e => fail stop(path, e) } }
+fn write(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Stop } { try { std.sys.Fs.write(path, bytes)? } catch { e => fail stop(path, e) } }
+fn make(folder: str) needs { std.sys.Fs } fails { Stop } { try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail stop(folder, e) } }
+
+pub fn files_under(folder: str, end: str) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let all = try { std.sys.Fs.list(folder)? } catch { e => fail stop(folder, e) }
+    let names: Vec<(str, bool)> = [(e.name.clone(), e.kind is .Dir) for e in all]
+    names.sort()
+    let out: Vec<str> = []
+    for (name, dir) in names {
+        if dir { for f in files_under("$folder/$name", end)? { out.push(f.clone()) } } else if name.ends_with(end) { out.push("$folder/$name") }
+    }
+    out
+}
+
+pub fn styles(from: str, fonts: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let out = ""
+    for (family, file) in FONTS { out.push("@font-face{font-family:\"$family\";src:url(./$fonts/$file) format(\"woff2\");font-weight:100 900;font-display:swap}\n") }
+    out.push(tokens.css())
+    out.push(std.text.from_utf8_lossy(read("$from/src/app/base.css")?))
+    for layer in LAYERS { for f in files_under("$from/$layer", ".css")? { if !f.ends_with("/base.css") { out.push(std.text.from_utf8_lossy(read(f)?)) } } }
+    out
+}
+
+fn hash_of(bytes: [u8]) -> str {
+    let h: u64 = web.FNV_OFFSET
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    let all = std.enc.hex_str([(h >> 40).to_u8(), (h >> 32).to_u8(), (h >> 24).to_u8(), (h >> 16).to_u8(), (h >> 8).to_u8(), h.to_u8()])
+    all
+}
+
+fn icon() -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"${kit.MARK_BOX}\"><style>path{fill:${tokens.Theme.Light.of(.Fg).hex()}}@media(prefers-color-scheme:dark){path{fill:${tokens.Theme.Dark.of(.Fg).hex()}}}</style><path fill-rule=\"evenodd\" d=\"${kit.MARK_BODY}\"/><path d=\"${kit.MARK_DROPS[0]}${kit.MARK_DROPS[1]}\"/></svg>"
+}
+
+pub fn components() -> str {
+    let out = "# Components\n\nWritten by `tools/site` from `src/kit/*/*_doc.blood`.\n"
+    for d in kit.DOCS { out.push("\n## ${d.name}\n\n${d.what}\n\n- **When:** ${d.when}\n- **Never:** ${d.never}\n\n```blood\n${d.call}\n```\n") }
+    out
+}
+
+fn build(from: str, wasm: str, out: str, limited: bool) -> str needs { std.sys.Fs } fails { Stop } {
+    let letters: Vec<u8> = []
+    for (_, file) in FONTS { for b in read("$from/assets/fonts/$file")? { letters.push(b) } }
+    let fonts = "font.${hash_of(letters)}"
+    make("$out/$fonts")?
+    for (_, file) in FONTS { write("$out/$fonts/$file", read("$from/assets/fonts/$file")?)? }
+    write("$out/licenses.txt", read("$from/assets/licenses.txt")?)?
+    let css = std.bytes.of_str(styles(from, fonts)?)
+    let module = read(wasm)?
+    let scripts: Vec<u8> = []
+    for s in SCRIPTS { for b in read("$from/.blood-web/js/$s")? { scripts.push(b) } }
+    let js = "js.${hash_of(scripts)}"
+    make("$out/$js")?
+    for s in SCRIPTS { write("$out/$js/$s", read("$from/.blood-web/js/$s")?)? }
+    let (css_name, wasm_name) = ("look.${hash_of(css)}.css", "app.${hash_of(module)}.wasm")
+    write("$out/$css_name", css)?
+    write("$out/$wasm_name", module)?
+    write("$out/icon.svg", std.bytes.of_str(icon()))?
+    write("$out/blood-web-license.txt", read("$from/.blood-web/LICENSE")?)?
+    write("$out/components.md", std.bytes.of_str(components()))?
+    write("$from/docs/COMPONENTS.md", std.bytes.of_str(components()))?
+    let head = web.Head {
+        title: "Devour", description: "Logs, traces, metrics and uptime of your own machine.", color_scheme: "dark light", theme_color: "#080808", noindex: true,
+        icons: web.Icons { svg: "./icon.svg" }, styles: ["./$css_name"],
+        more: [web.Head.Tag.script("./$js/blood-canvas2d.min.js"), web.Head.Tag.script("./$js/blood-boot-prod.min.js")],
+    }
+    let src = "./$wasm_name"
+    let html = web.page(head) { v =>
+        v.mount(app.app(), src: src, build_id: "1", class: "root")
+        v.el("noscript") { v => v.text("The dashboard needs JavaScript. `devour tui` and `devour logs` do not.") }
+    }
+    write("$out/index.html", std.bytes.of_str(html))?
+    let (app_size, script_size, css_size) = (packed(module), packed(scripts), packed(css))
+    let font_size = letters.len()
+    let total = app_size + script_size + css_size + font_size
+    let said = "$total bytes to load, compressed (limit $MOST_KB KB): app $app_size, scripts $script_size, styles $css_size, fonts $font_size"
+    if limited && total > MOST_KB * 1_000 { fail Stop { message: "$said (X11)" } }
+    said
+}
+
+fn packed(bytes: [u8]) -> u64 { std.compress.gzip.compress(bytes).len() }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 || args.len() > 4 || (args.len() == 4 && args[3] != "--draft") { std.sys.Stdio.eprintln(HELP.trim_end()); return 2 }
+        match (try build(args[0], args[1], args[2], args.len() == 3)) {
+            .Ok(said) => { std.sys.Stdio.eprintln(said); 0 }
+            .Err(e) => { std.sys.Stdio.eprintln("FAIL ${e.message}"); 1 }
+        }
+    }
+}

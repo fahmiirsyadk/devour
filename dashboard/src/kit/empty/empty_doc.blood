@@ -1,0 +1,9 @@
+namespace kit
+
+priv const EMPTY_DOC: Doc = Doc {
+    name: "empty",
+    what: "What stands where data would be: what is so, why, and what to do.",
+    when: "Nothing found, nothing sent yet, or broken.",
+    never: "A blank card, or `No data` without a reason.",
+    call: "kit.empty(mut v, \"No errors in this time\", \"Nothing failed.\") { _v => () }",
+}

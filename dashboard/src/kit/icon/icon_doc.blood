@@ -1,0 +1,9 @@
+namespace kit
+
+priv const ICON_DOC: Doc = Doc {
+    name: "icon",
+    what: "A line icon of 16 pixels from Lucide.",
+    when: "Beside a label, or alone in a button that has a `label`.",
+    never: "A path that you drew yourself, or an icon as the only sign of a state.",
+    call: "kit.icon(mut v, .Search)",
+}

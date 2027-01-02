@@ -1,0 +1,13 @@
+namespace kit
+
+pub fn select<M: std.Storable>(mut v: web.View<M>, key: str, label: str, all: Vec<(str, str)>, value: str, chosen: (str) -> M) {
+    v.label(class: "select") { v =>
+        v.span(class: "select__label") { v => v.text(label) }
+        v.el("select", key: key, class: "select__box") { v =>
+            v.value(value)
+            v.on(web.CHANGE) { e => .Some(chosen(e.value)) }
+            for (name, text) in all { v.el("option") { v => v.attr("value", name); if name == value { v.attr("selected", "") }; v.text(text) } }
+        }
+        icon(mut v, .Down)
+    }
+}

@@ -1,0 +1,6 @@
+namespace kit
+
+pub fn alert<M: std.Storable>(mut v: web.View<M>, state: State, text: str) {
+    let (class, which): (str, Icon) = match state { .Bad => ("alert alert--bad", .Bad), .Warn => ("alert alert--warn", .Warn), _ => ("alert", .Info) }
+    v.p(class: class, role: "status") { v => icon(mut v, which); v.span { v => v.text(text) } }
+}

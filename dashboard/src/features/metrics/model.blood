@@ -1,0 +1,51 @@
+namespace metrics
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct State { pub typed: str = "", pub by: str = "" }
+
+@derive(std.Eq, std.Show)
+pub enum Msg { Typing(kit.Typing), Naming(kit.Typing) }
+
+pub trait Host { fn lift(move m: Msg) -> Self }
+
+
+pub fn list_ask(cx: blocks.Cx) -> wire.Ask { wire.ask(.Series, "series", wire.limits(cx.place), cx.place.range.is_live()) }
+
+pub fn one_ask(cx: blocks.Cx) -> wire.Ask {
+    let all = wire.limits(cx.place)
+    all.push(("name", cx.place.id.clone()))
+    let by = cx.place.get("by")
+    if by != "" {
+        all.push(("sum_by", by))
+    } else if cx.place.get("sum") == "all" {
+        all.push(("sum_by", ""))
+    }
+    wire.ask(.Series, "series", all, cx.place.range.is_live())
+}
+
+pub fn asks(cx: blocks.Cx, _s: State) -> Vec<wire.Ask> {
+    if cx.place.id == "" { [list_ask(cx)] } else { [one_ask(cx)] }
+}
+
+pub fn figures(cx: blocks.Cx, _s: State) -> Vec<draw.Figure> {
+    let out: Vec<draw.Figure> = []
+    if cx.place.id == "" {
+        let ask = list_ask(cx)
+        let rev = cx.feed.rev(ask)
+        if cx.feed.series(ask) is .Some(got) {
+            for c in listing(got.series, cx.place.get("q")).cards { out.push(c.chart.figure(rev)) }
+        }
+    } else {
+        let ask = one_ask(cx)
+        let rev = cx.feed.rev(ask)
+        if cx.feed.series(ask) is .Some(got) {
+            if detail(got.series, cx.place.id) is .Some(b) { out.push(b.chart.figure(rev)) }
+        }
+    }
+    out
+}
+
+pub fn enter(mut s: State, cx: blocks.Cx) {
+    s.typed = cx.place.get("q")
+    s.by = cx.place.get("by")
+}

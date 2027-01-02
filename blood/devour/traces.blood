@@ -1,0 +1,195 @@
+/// What takes more of a trace than the spans that are shown: its critical path (SPEC D19), and which
+/// spans have a wanted one below them (D22).
+namespace devour
+
+/// The most spans of one trace that a critical path is made of.
+priv const TRACE_SPANS: u64 = 10_000
+/// Traces that are looked up in one go, as many as `previous_of_any` can tell apart.
+priv const TRACES_AT_ONCE: u64 = 64
+/// The most spans that are kept while they are looked up, of all these traces together.
+priv const LOOKED_UP_SPANS: u64 = 100_000
+/// After so many traces without a wanted span, those with one are listed.
+priv const MISSES: u64 = 64
+/// What is remembered of traces: how many, and how many of their spans.
+priv const REMEMBERED: u64 = 50_000
+/// The most traces with a wanted span that are listed: 8 MB.
+priv const LISTED: u64 = 1_000_000
+
+priv fn looks_below(o: ReadOptions) -> bool { o.child_contains.is_some() || o.child_error }
+
+/// What to read for the critical path when `found` lacks spans of the trace, because of the limit or
+/// another filter: all that is stored of it in the same time.
+priv fn outline_of(o: ReadOptions, found: Found<aingest.SpanEntry>) -> Option<ReadOptions> {
+    if o.filter.trace_id.is_none() || found.entries.is_empty() { return .None }
+    let f = o.filter.clone()
+    let all = f.service.is_none() && f.environment.is_none() && f.contains.is_none() && f.conditions.is_empty() && !f.errors && !f.roots && f.took_ns == 0
+    if all && !found.more && !looks_below(o) { return .None }
+    .Some(ReadOptions { data_dir: o.data_dir.clone(), day: o.day, limit: TRACE_SPANS, filter: aingest.Filter { trace_id: f.trace_id, outline: true }, since: o.since, until_at: o.until_at, until: o.until })
+}
+
+/// Which spans are above a wanted one, for `--child` and `--child-error`.
+///
+/// The traces of the spans that come up are looked up, many at once. When many had no wanted span, all
+/// traces with one are listed, so that the others are not looked up one after the other.
+priv struct Above {
+    /// The traces that were looked up, and of each the spans above a wanted one, in order.
+    priv traces: acore.KeyTable,
+    priv known: Vec<Vec<str>>,
+    /// How many traces and spans these are.
+    priv size: u64,
+    /// The hashes of all traces with a wanted span, in order.
+    priv listed: Option<Vec<u64>>,
+    /// Traces that were looked up for nothing. The list is made once, after this many.
+    priv misses: u64,
+    priv tried: bool,
+    /// Of a trace not all spans were looked at, because it has too many.
+    priv cut: bool,
+    priv most: AboveLimits,
+}
+
+/// Other numbers than these are only for tests.
+@derive(Copy)
+priv struct AboveLimits { priv at_once: u64 = TRACES_AT_ONCE, priv misses: u64 = MISSES, priv spans: u64 = LOOKED_UP_SPANS, priv remembered: u64 = REMEMBERED, priv listed: u64 = LISTED }
+
+fn Above.new(most: AboveLimits = AboveLimits {}) -> Above { Above { traces: acore.KeyTable.new(0), known: [], size: 0, listed: .None, misses: 0, tried: false, cut: false, most } }
+
+/// Of `read`, those above a wanted span. Stops when `found` has enough, or when there is no time.
+fn Above.those_above(mut a: Above, move read: Vec<aingest.SpanEntry>, o: ReadOptions, mut found: Found<aingest.SpanEntry>) -> Vec<aingest.SpanEntry> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let kept: Vec<aingest.SpanEntry> = []
+    if a.known.is_empty() { a.forget() }
+    for i in 0..read.len() {
+        let trace = read[i].trace_id.clone()
+        if read[i].span_id.is_empty() || a.lacks_wanted(trace) { continue }
+        if a.place_of(trace).is_none() {
+            if a.misses >= a.most.misses && !a.tried {
+                a.tried = true
+                a.listed = list_wanted(o, a.most.listed, mut found)?
+                if found.stopped { return kept }
+                if a.lacks_wanted(trace) { continue }
+            }
+            if a.size > a.most.remembered { a.forget() }
+            let ids: Vec<str> = []
+            for k in i..read.len() {
+                let id = read[k].trace_id.clone()
+                if ids.len() < a.most.at_once && !ids.contains(id) && a.place_of(id).is_none() && !a.lacks_wanted(id) { ids.push(id) }
+            }
+            a.look_up(ids, o, mut found)?
+            if found.stopped { return kept }
+        }
+        if a.place_of(trace) is .Some(at) && acore.is_in_order(a.known[at], read[i].span_id) {
+            kept.push(read[i].clone())
+            if found.entries.len() + kept.len() > o.limit { break }
+        }
+    }
+    kept
+}
+
+fn Above.place_of(a: Above, trace: str) -> Option<u64> { a.traces.find(std.bytes.of_str(trace)) }
+
+/// The senders choose the ids, so the seed is one that they cannot know (AGENTS.md, Practice).
+fn Above.forget(mut a: Above) needs { std.sys.Clock } { a.traces = acore.KeyTable.new(std.sys.Clock.now()); a.known = []; a.size = 0 }
+
+/// Whether it is known without a look that no span of the trace is wanted.
+fn Above.lacks_wanted(a: Above, trace: str) -> bool {
+    let .Some(hash) = trace_of(aingest.Filter { trace_id: .Some(trace.clone()) }) else { return true }
+    let .Some(all) = a.listed else { return false }
+    let (lo, hi) = (0u64, all.len())
+    while lo < hi { let mid = lo + (hi - lo) / 2; if all[mid] < hash { lo = mid + 1 } else { hi = mid } }
+    lo == all.len() || all[lo] != hash
+}
+
+fn Above.look_up(mut a: Above, ids: Vec<str>, o: ReadOptions, mut found: Found<aingest.SpanEntry>) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let parts: Vec<Vec<acore.StructSpan>> = [[] for _ in ids]
+    let room = a.most.spans
+    for day in days_of(o)? {
+        match (try look_up_day(day, ids, o, mut parts, mut room, mut found)) {
+            .Ok(_) => ()
+            .Err(e) => if !disappeared(o.data_dir, day) { fail e }
+        }
+        if found.stopped { return }
+        if room == 0 { break }
+    }
+    if room == 0 && ids.len() > 1 {
+        // Too much at once, so in halves.
+        let half = ids.len() / 2
+        a.look_up([ids[k].clone() for k in 0..half], o, mut found)?
+        if !found.stopped { a.look_up([ids[k].clone() for k in half..ids.len()], o, mut found)? }
+        return
+    }
+    // Of one trace larger than this, only its newest spans were looked at.
+    if room == 0 { a.cut = true }
+    for k in 0..ids.len() {
+        let above = acore.above_wanted(parts[k])
+        a.size += 1 + above.len()
+        if above.is_empty() { a.misses += 1 }
+        if a.traces.place(std.bytes.of_str(ids[k])).1 { a.known.push(above) }
+    }
+}
+
+priv fn look_up_day(day: acore.Day, ids: Vec<str>, o: ReadOptions, mut parts: Vec<Vec<acore.StructSpan>>, mut room: u64, mut found: Found<aingest.SpanEntry>) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(o.data_dir, day)?
+    defer reader.close()
+    let hashes = [trace_of(aingest.Filter { trace_id: .Some(id.clone()) }) ?? 0 for id in ids]
+    let unpacker = acore.Unpacker.new()
+    let before = start_of(mut reader, o)?
+    let floor = if o.since is .Some(t) { reader.before(t)? } else { 0 }
+    while reader.previous_of_any(.Traces, before, hashes, floor)? is .Some((batch, maybe)) {
+        if is_too_old(batch, o) { break }
+        if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; return }
+        before = batch.id
+        for k in 0..ids.len() {
+            if (maybe >> k.to_u32()) & 1 == 0 { continue }
+            // Damaged batches are counted by the search itself, which comes to all of them.
+            let some: Option<Vec<aingest.SpanEntry>> = try outline(mut unpacker, batch, aingest.Filter { trace_id: .Some(ids[k].clone()), outline: true })
+            for e in some ?? [] {
+                if room == 0 { return }
+                room -= 1
+                parts[k].push(acore.StructSpan { span_id: e.span_id.clone(), parent_id: e.parent_id.clone(), wanted: is_wanted(e, o) })
+            }
+        }
+    }
+}
+
+priv fn outline(mut unpacker: acore.Unpacker, batch: astore.Stored, filter: aingest.Filter) -> Vec<aingest.SpanEntry> fails { acore.Unreadable, aingest.Invalid } {
+    aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, filter)?
+}
+
+priv fn is_wanted(e: aingest.SpanEntry, o: ReadOptions) -> bool {
+    if o.child_error && e.status != 2 { return false }
+    if o.child_contains is .Some(part) { e.name.contains(part) || e.service.contains(part) } else { true }
+}
+
+/// The traces that have a wanted span below another one, or `None` when there are too many to list.
+priv fn list_wanted(o: ReadOptions, most: u64, mut found: Found<aingest.SpanEntry>) -> Option<Vec<u64>> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let all: Vec<u64> = []
+    for day in days_of(o)? {
+        match (try list_day(day, o, most, mut all, mut found)) {
+            .Ok(whole) => if !whole { return .None }
+            .Err(e) => if !disappeared(o.data_dir, day) { fail e }
+        }
+    }
+    sort_once(mut all)
+    .Some(all)
+}
+
+priv fn sort_once(mut all: Vec<u64>) { all.sort(); all.dedup() }
+
+priv fn list_day(day: acore.Day, o: ReadOptions, most: u64, mut all: Vec<u64>, mut found: Found<aingest.SpanEntry>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let reader = astore.Reader.open(o.data_dir, day)?
+    defer reader.close()
+    let unpacker = acore.Unpacker.new()
+    let before = start_of(mut reader, o)?
+    let (want, filter) = (acore.Want { level: if o.child_error { 17 } else { 0 } }, aingest.Filter { errors: o.child_error, trace_id: o.filter.trace_id.clone(), outline: true })
+    while reader.previous_with(.Traces, before, .None, want)? is .Some(batch) {
+        if is_too_old(batch, o) { break }
+        if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; return false }
+        before = batch.id
+        let some: Option<Vec<aingest.SpanEntry>> = try outline(mut unpacker, batch, filter)
+        for e in some ?? [] {
+            if e.parent_id.is_empty() || !is_wanted(e, o) { continue }
+            if trace_of(aingest.Filter { trace_id: .Some(e.trace_id.clone()) }) is .Some(hash) && (all.is_empty() || all[all.len() - 1] != hash) { all.push(hash) }
+        }
+        if all.len() > most { sort_once(mut all); if all.len() > most / 2 { return false } }
+    }
+    true
+}

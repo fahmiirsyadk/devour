@@ -19,18 +19,37 @@ pub struct CriticalStep {
     pub self_ns: u64,
 }
 
-priv fn has_span(spans: [TraceSpan], id: str) -> bool {
-    if id.is_empty() { return false }
-    for s in spans { if s.id == id { return true } }
-    false
+/// Where the first span with the id is, and which spans are right below each: `below[from[i]..from[i + 1]]`
+/// are the places of the children of span `i`.
+priv struct Family { priv has_parent: Vec<bool>, priv from: Vec<u64>, priv below: Vec<u64>, priv same: Vec<u64> }
+
+/// Spans that share an id also share their children, so all of them stand for the first one.
+priv fn family_of(spans: [TraceSpan]) -> Family {
+    let n = spans.len
+    let order = order_of_words([s.id.clone() for s in spans])
+    let same = Vec.filled<u64>(n, 0u64)
+    for k in 0..n { same[order[k]] = if k > 0 && spans[order[k]].id == spans[order[k - 1]].id { same[order[k - 1]] } else { order[k] } }
+    let parent = [std.u64.MAX for _ in 0..n]
+    let from = Vec.filled<u64>(n + 1, 0u64)
+    for i in 0..n {
+        let wanted = spans[i].parent_id.clone()
+        if wanted.is_empty() { continue }
+        let (lo, hi): (u64, u64) = (0, n)
+        while lo < hi { let mid = lo + (hi - lo) / 2; if spans[order[mid]].id < wanted { lo = mid + 1 } else { hi = mid } }
+        if lo < n && spans[order[lo]].id == wanted { parent[i] = order[lo]; from[order[lo] + 1] += 1 }
+    }
+    for i in 0..n { from[i + 1] += from[i] }
+    let (next, below) = (from.clone(), Vec.filled<u64>(from[n], 0u64))
+    for i in 0..n { if parent[i] < n { below[next[parent[i]]] = i; next[parent[i]] += 1 } }
+    Family { has_parent: [p < n for p in parent], from, below, same }
 }
 
 /// Picks the root span: no parent in `spans`, breaking ties by earliest `start_ns` then longest duration.
-priv fn find_root(spans: [TraceSpan]) -> Option<u64> {
+priv fn find_root(spans: [TraceSpan], family: Family) -> Option<u64> {
     if spans.len == 0 { return .None }
     let best: Option<u64> = .None
     for i in 0..spans.len {
-        if has_span(spans, spans[i].parent_id) { continue }
+        if family.has_parent[i] { continue }
         if best is .Some(b) {
             let (si, sb) = (spans[i].start_ns, spans[b].start_ns)
             let (di, db) = (spans[i].end_ns.saturating_sub(si), spans[b].end_ns.saturating_sub(sb))
@@ -48,56 +67,56 @@ priv fn find_root(spans: [TraceSpan]) -> Option<u64> {
     .Some(first)
 }
 
-priv fn add_self(mut out: Vec<CriticalStep>, index: u64, ns: u64) {
-    for i in 0..out.len() {
-        if out[i].index == index { out[i].self_ns = out[i].self_ns.saturating_add(ns); return }
-    }
-    out.push(CriticalStep { index, self_ns: ns })
-}
+/// A span on the way down: what ended last below it is looked for from `cur` back to `start`.
+@derive(Copy)
+priv struct Visit { priv index: u64, priv start: u64, priv cur: u64, priv self_ns: u64 }
 
-priv fn walk_critical(spans: [TraceSpan], idx: u64, win_start: u64, win_end: u64, mut visited: Vec<bool>, mut out: Vec<CriticalStep>) {
-    if win_end <= win_start || visited[idx] { return }
-    visited[idx] = true
-    let parent_id = spans[idx].id.clone()
-    let cur = win_end
-    let self_ns: u64 = 0
-    loop {
-        if cur <= win_start { break }
-        // Find the child whose clipped end within [win_start, cur] is the latest.
-        let best_child: Option<u64> = .None
+/// With a list of its own and not by recursion: a trace can be thousands of spans deep.
+priv fn walk_critical(spans: [TraceSpan], family: Family, root: u64) -> Vec<CriticalStep> {
+    let out: Vec<CriticalStep> = []
+    let visited = Vec.filled<bool>(spans.len, false)
+    visited[root] = true
+    let open: Vec<Visit> = [Visit { index: root, start: spans[root].start_ns, cur: spans[root].end_ns, self_ns: 0 }]
+    while !open.is_empty() {
+        let top = open.len() - 1
+        let v = open[top]
+        // Find the child whose clipped end within [start, cur] is the latest.
+        let best: Option<u64> = .None
         let best_end: u64 = 0
-        for i in 0..spans.len {
-            if visited[i] || spans[i].parent_id != parent_id { continue }
-            let cs = std.num.max(spans[i].start_ns, win_start)
-            let ce = std.num.min(spans[i].end_ns, cur)
-            if ce <= cs { continue }
-            if best_child.is_none() || ce > best_end {
-                best_child = .Some(i)
-                best_end = ce
+        if v.cur > v.start {
+            let first = family.same[v.index]
+            for k in family.from[first]..family.from[first + 1] {
+                let i = family.below[k]
+                if visited[i] { continue }
+                let cs = std.num.max(spans[i].start_ns, v.start)
+                let ce = std.num.min(spans[i].end_ns, v.cur)
+                if ce <= cs { continue }
+                if best.is_none() || ce > best_end { best = .Some(i); best_end = ce }
             }
         }
-        let .Some(child) = best_child else {
-            self_ns = self_ns.saturating_add(cur.saturating_sub(win_start))
-            break
+        if best is .Some(child) {
+            let child_start = std.num.max(spans[child].start_ns, v.start)
+            open[top].self_ns = v.self_ns.saturating_add(v.cur - best_end)
+            open[top].cur = child_start
+            visited[child] = true
+            open.push(Visit { index: child, start: child_start, cur: best_end, self_ns: 0 })
+        } else {
+            out.push(CriticalStep { index: v.index, self_ns: v.self_ns.saturating_add(v.cur - v.start) })
+            open.truncate(top)
         }
-        self_ns = self_ns.saturating_add(cur.saturating_sub(best_end))
-        let child_start = std.num.max(spans[child].start_ns, win_start)
-        walk_critical(spans, child, child_start, best_end, mut visited, mut out)
-        cur = child_start
     }
-    add_self(mut out, idx, self_ns)
+    out
 }
 
 /// Computes the critical path of `spans`, returning `(root_duration_ns, steps)` ordered by
 /// `self_ns` descending. The sum of `steps[i].self_ns` equals `root_duration_ns`.
 pub fn critical_path(spans: [TraceSpan]) -> (u64, Vec<CriticalStep>) {
-    let .Some(root) = find_root(spans) else { return (0, []) }
+    let family = family_of(spans)
+    let .Some(root) = find_root(spans, family) else { return (0, []) }
     let start = spans[root].start_ns
     let end = spans[root].end_ns
     if end <= start { return (0, []) }
-    let visited = Vec.filled<bool>(spans.len, false)
-    let out: Vec<CriticalStep> = []
-    walk_critical(spans, root, start, end, mut visited, mut out)
+    let out = walk_critical(spans, family, root)
     put_in_order(mut out, order_of([last_first(s.self_ns) for s in out]))
     (end - start, out)
 }

@@ -196,3 +196,69 @@ test "Y13 R5 R6 R7: running and total numbers are those of a plain sum, however 
     }
     assert planted > 500
 }
+
+test "Y1: rename and copy take their pairs one after the other, as VictoriaLogs does" {
+    let row: Vec<QueryRow> = [row_of([("a", "1"), ("b", "2"), ("x.p", "3"), ("x.q", "4")])]
+    let wrong = ""
+    for (pipe, want) in [
+        ("rename a as b, b as c", "{\"x.p\":\"3\",\"x.q\":\"4\",\"c\":\"1\"}"),
+        ("copy a as b, b as c", "{\"a\":\"1\",\"b\":\"1\",\"x.p\":\"3\",\"x.q\":\"4\",\"c\":\"1\"}"),
+        ("rename a as b, b as a", "{\"x.p\":\"3\",\"x.q\":\"4\",\"a\":\"1\"}"),
+        ("rename a as t, b as a, t as b", "{\"x.p\":\"3\",\"x.q\":\"4\",\"a\":\"2\",\"b\":\"1\"}"),
+        ("rename x.* as y.*, y.p as a", "{\"b\":\"2\",\"y.q\":\"4\",\"a\":\"3\"}"),
+        ("copy x.* as *, p as x.q", "{\"a\":\"1\",\"b\":\"2\",\"x.p\":\"3\",\"x.q\":\"3\",\"p\":\"3\",\"q\":\"4\"}"),
+        ("rename none as b, a as a", "{\"x.p\":\"3\",\"x.q\":\"4\",\"a\":\"1\"}"),
+        ("rename a as b, b as c | fields c, b", "{\"c\":\"1\"}"),
+    ] {
+        let got = parsed_rows(asked_of("* | $pipe", row)?)
+        if got != parsed_rows([want.clone()]) { wrong.push("$pipe\n  gave ${std.text.join(got, "\n")}\n  not  $want\n") }
+    }
+    assert wrong == ""
+}
+
+/// The fields of each row in the order of their names: LogsQL gives them no other order.
+priv fn parsed_rows(rows: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows {
+        let inner = r[1..r.len() - 1].clone()
+        let fields: Vec<str> = [f.clone() for f in inner.split(",\"")]
+        for i in 1..fields.len() { fields[i] = "\"${fields[i]}" }
+        fields.sort()
+        out.push(std.text.join(fields, ","))
+    }
+    out
+}
+
+/// One pair by the words of LogsQL: what is at `to` goes away, and what is at `from` comes there.
+priv fn moved(fields: Vec<(str, str)>, from: str, to: str, keep: bool) -> Vec<(str, str)> {
+    let value = ""
+    for (n, v) in fields { if n == from { value = v.clone() } }
+    let out = [(n.clone(), v.clone()) for (n, v) in fields if n != to && (keep || n != from)]
+    if value != "" { out.push((to.clone(), value)) }
+    out
+}
+
+test "Y1 R5 R6 R7: long chains of rename and copy agree with doing one pair at a time" (seed: u64) {
+    let (r, planted, names) = (std.rand.seeded(seed), 0u64, ["a", "b", "c", "d", "e"])
+    for _ in 0u64..60 {
+        let fields: Vec<(str, str)> = [(names[i].clone(), "v$i") for i in 0u64..5 if r.below(3) > 0]
+        if fields.is_empty() { continue }
+        let (keep, pairs) = (r.below(2) == 0, [(names[r.below(5)].clone(), names[r.below(5)].clone()) for _ in 0..1 + r.below(5)])
+        let query = "* | ${if keep { "copy" } else { "rename" }} ${std.text.join(["$a as $b" for (a, b) in pairs], ", ")}"
+        let (want, at_once) = (fields.clone(), fields.clone())
+        for (a, b) in pairs {
+            want = moved(want, a, b, keep)
+            // As before: every pair from the first row.
+            let value = ""
+            for (n, v) in fields { if n == a { value = v.clone() } }
+            at_once = [(n.clone(), v.clone()) for (n, v) in at_once if n != b]
+            if value != "" { at_once.push((b.clone(), value)) }
+        }
+        want.sort()
+        at_once.sort()
+        if want != at_once { planted += 1 }
+        let got = parsed_rows(asked_of(query, [row_of(fields)])?)
+        assert "$query: ${std.text.join(got, "")}" == "$query: ${std.text.join(["\"$n\":\"$v\"" for (n, v) in want], ",")}"
+    }
+    assert planted > 5
+}

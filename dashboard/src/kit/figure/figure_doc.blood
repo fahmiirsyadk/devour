@@ -1,0 +1,9 @@
+namespace kit
+
+priv const FIGURE_DOC: Doc = Doc {
+    name: "figure",
+    what: "The place of a picture. The feature names the same id in `figures`, and the app paints it.",
+    when: "Data that has a shape: lines, bars, a heatmap, small bars. The label says in words what it shows.",
+    never: "Text in the picture. Axes and values are HTML beside it.",
+    call: "kit.figure(mut v, \"errors-hours\", \"Errors in each hour, 312 in all\", \"figure--low\")",
+}

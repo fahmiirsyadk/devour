@@ -1,0 +1,59 @@
+namespace logs
+
+priv const HOUR_MS: u64 = 3_600_000
+priv const KNOWN: [str; 10] = ["_time", "_msg", "_stream", "severity_number", "severity_text", "event_name", "trace_id", "span_id", "scope.name", "scope.version"]
+
+pub fn around(cx: blocks.Cx) -> Option<u64> { let ns = std.num.parse_u64(cx.place.get(blocks.AROUND)) ?? { return .None }; if ns == 0 { .None } else { .Some(ns) } }
+
+priv fn nine(n: u64) -> str { let t = "$n"; while t.len() < 9 { t = "0$t" }; t }
+
+priv fn exact(ns: u64) -> str { "${calc.iso(ns / 1_000_000)}.${nine(ns % 1_000_000_000)}Z" }
+
+pub fn around_ask(cx: blocks.Cx, ns: u64) -> wire.Ask {
+    let (at, query) = (exact(ns), "")
+    if cx.place.service != "" { query.push("service:=${quoted(cx.place.service)} ") }
+    if cx.place.env is .Some(env) { query.push("environment:=${quoted(env)} ") }
+    query.push("_time:[$at,$at] | stream_context before 10 after 10")
+    wire.ask(.Rows, "query", [("since", calc.iso((ns / 1_000_000).saturating_sub(HOUR_MS))), ("query", query), ("limit", "200")]).slowly(10_000)
+}
+
+pub fn exact_ns(text: str) -> Option<u64> {
+    let whole = if text.ends_with("Z") { text[0..text.len() - 1].clone() } else { text.clone() }
+    let dot = whole.find(".") ?? whole.len()
+    let ms = calc.parse_iso(whole[0..dot].clone())?
+    if dot == whole.len() { return .Some(ms * 1_000_000) }
+    let part = whole[dot + 1..whole.len()].clone()
+    if part.is_empty() || part.len() > 9 { return .None }
+    while part.len() < 9 { part.push("0") }
+    .Some(ms * 1_000_000 + (std.num.parse_u64(part) ?? { return .None }))
+}
+
+priv fn is_known(key: str) -> bool { for k in KNOWN { if k == key { return true } }; false }
+
+priv fn of_stream(stream: str, key: str) -> bool { stream.contains("{$key=\"") || stream.contains(",$key=\"") }
+
+priv fn first_of(row: wire.Pairs, names: [str]) -> str { for n in names { let t = row.get(n); if t != "" { return t } }; "" }
+
+pub fn entry_of(row: wire.Pairs) -> Option<wire.Entry> {
+    let ns = exact_ns(row.get("_time"))?
+    let stream = row.get("_stream")
+    let e = wire.Entry {
+        time_ns: wire.Ns { ns }, severity: std.num.parse_u64(row.get("severity_number")) ?? 0, severity_text: row.get("severity_text"), event: row.get("event_name"), body: wire.Loose { text: row.get("_msg") },
+        service: first_of(row, ["service.name", "service_name"]), environment: first_of(row, ["deployment.environment.name", "deployment.environment", "deployment_environment", "environment", "env"]), version: first_of(row, ["service.version", "service_version"]),
+        trace_id: row.get("trace_id"), span_id: row.get("span_id"),
+    }
+    for (key, value) in row.all {
+        if is_known(key) || of_stream(stream, key) { continue }
+        e.attributes.push(wire.Attribute { key: key.clone(), value: wire.Loose { text: value.clone() } })
+    }
+    .Some(e)
+}
+
+pub fn neighbours(rows: Vec<wire.Pairs>, ns: u64) -> Option<Vec<wire.Entry>> {
+    let all: Vec<wire.Entry> = []
+    let here = false
+    for r in rows { if entry_of(r) is .Some(e) { if e.time_ns.ns == ns { here = true }; all.push(e.clone()) } }
+    if !here { return .None }
+    all.sort_by { a, b => std.Ord.cmp(b.time_ns.ns, a.time_ns.ns) }
+    .Some(all)
+}

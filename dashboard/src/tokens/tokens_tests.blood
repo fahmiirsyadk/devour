@@ -1,0 +1,34 @@
+namespace tokens
+
+test "X10: text has the contrast of WCAG AA on every ground that it may stand on, in both themes" {
+    for theme in [Theme.Dark, Theme.Light] {
+        for (text, grounds, n) in READ_ON { for i in 0..n {
+            let c = contrast(theme.of(text), theme.of(grounds[i]))
+            if c < 4.5 { dbg("${text.name()} on ${grounds[i].name()}: $c") }
+            assert c >= 4.5 && theme.of(text).a == 255 && theme.of(grounds[i]).a == 255
+        } }
+        for ground in [Role.Deep, Role.Base, Role.Layer1] { assert contrast(theme.of(.Focus), theme.of(ground)) >= 3.0 && (ground == Role.Deep || contrast(theme.of(.BorderStrong), theme.of(ground)) >= 3.0) }
+    }
+}
+
+test "X10: every line of a chart stands out in dark" { for role in SERIES { assert contrast(Theme.Dark.of(role), Theme.Dark.of(.Layer1)) >= 3.0 } }
+
+test "X10: the measure of contrast catches grey on grey" {
+    assert contrast(rgb(0x000000ff), rgb(0xffffffff)) > 20.9
+    assert contrast(rgb(0x777777ff), rgb(0x888888ff)) < 1.5
+}
+
+test "every role has one name and one value for each theme" {
+    let seen: Vec<str> = []
+    for (role, name, _, _) in ROLES {
+        assert !seen.contains(name.clone())
+        seen.push(name.clone())
+        assert role.name() == name
+        assert css().contains("--$name:${Theme.Dark.of(role).hex()};")
+    }
+    assert Theme.Dark.of(.Hover).hex() == "#ffffff1a" && Theme.Light.of(.Fg).hex() == "#151515"
+}
+
+test "X10: an excerpt reads in both themes" {
+    for (theme, ground) in [(Theme.Dark, Role.Deep), (Theme.Light, Role.Contrast)] { for text in [Role.OnContrast, Role.Viz4] { assert contrast(theme.of(text), theme.of(ground)) >= 4.5 } }
+}

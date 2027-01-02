@@ -1,0 +1,23 @@
+namespace overview
+
+test "T25: the services with the most errors come first, each with its largest ones" {
+    let all: Vec<wire.Group> = [wire.Group { id: "$i", state: "open", service: if i % 3 == 0 { "pay" } else if i % 3 == 1 { "shop" } else { "" }, message: if i == 2 { "" } else { "m$i" }, kind: "K", count: calc.hash(5, i) % 90, first_ms: 0, last_ms: 0 } for i in 0u64..40]
+    let out = worst_of(all)
+    let (sum, seen) = (0u64, 0u64)
+    for g in all { sum += g.count }
+    for w in out {
+        seen += w.count
+        let largest: u64 = 0
+        for g in all { if g.service == w.service { largest = std.num.max(largest, g.count) } }
+        assert w.top.len() == 2 && w.top[0].2 == largest && w.top[1].2 <= largest
+    }
+    assert out.len() == 3 && seen == sum && out[0].count >= out[1].count && out[1].count >= out[2].count && worst_of([]).is_empty()
+}
+
+test "X4: the numbers of the overview are the sum of its services" {
+    let all: Vec<wire.ServiceRow> = [wire.ServiceRow { service: "a", requests: 10, failed: 5, requests_per_second: 1.5, p50_ms_at_most: .None, p95_ms_at_most: .None, p99_ms_at_most: .None, spans: 0, logs: 3, error_logs: 1, metric_points: 0, requests_by_slot: [4, 0, 6], failed_by_slot: [1, 0, 4] }, wire.ServiceRow { service: "b", requests: 6, failed: 0, requests_per_second: 0.5, p50_ms_at_most: .None, p95_ms_at_most: .None, p99_ms_at_most: .None, spans: 0, logs: 0, error_logs: 0, metric_points: 0, requests_by_slot: [6] }]
+    let s = sum_of(all)
+    assert s.requests == 16 && s.failed == 5 && s.rate == 2.0 && s.sick == ["a"] && s.by_slot == [10, 0, 6]
+    let parts = s.failed_part()
+    assert parts[0] == .Some(0.1) && parts[1].is_none() && parts.len() == 3
+}

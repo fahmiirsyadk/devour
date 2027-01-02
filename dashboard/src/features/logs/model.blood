@@ -1,0 +1,182 @@
+namespace logs
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct State { pub typed: str = "", pub by: str = "", pub open: Vec<u64> = [], pub wrap: bool = false, pub narrow: blocks.Narrow = blocks.Narrow {}, pub saved: Vec<SavedQuery> = [], pub history: Vec<HistoryItem> = [], pub show_saved: bool = false, pub save_name: str = "", pub save_said: str = "" }
+
+@derive(std.Eq, std.Show)
+pub enum Msg { Typing(kit.Typing), Naming(kit.Typing), Narrow(kit.Picking), Toggle(u64), Wrap, ToggleSaved, SaveName(kit.Typing), SaveQuery, RemoveSaved(str), ClearHistory }
+
+pub fn loaded_queries(mut s: State, kept: Option<str>) {
+    let .Some(text) = kept else { return }
+    match read_kept(text) {
+        .Ok((saved, history)) => { s.saved = saved; s.history = history; s.save_said = "" }
+        .Err(why) => s.save_said = why
+    }
+}
+
+pub const MAX_COLS: u64 = 4
+
+pub fn cols_of(p: place.Place) -> Vec<str> {
+    let raw = p.get("cols")
+    if raw == "" { return [] }
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let name = part.trim()
+        if name != "" && !out.contains(name) && out.len() < MAX_COLS { out.push(name.clone()) }
+    }
+    out
+}
+
+pub fn toggle_col(p: place.Place, name: str) -> place.Place {
+    let target = name.trim()
+    if target == "" { return p.clone() }
+    let cols = cols_of(p)
+    let next: Vec<str> = []
+    let found = false
+    for c in cols { if c == target { found = true } else { next.push(c.clone()) } }
+    if !found && next.len() < MAX_COLS { next.push(target.clone()) }
+    p.set("cols", join_with(next, ","))
+}
+
+pub trait Host { fn lift(move m: Msg) -> Self }
+
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Tab { Lines, Patterns, Groups, Rows, Around }
+
+priv const TABS: [(Tab, str, str); 3] = [(.Lines, "", LINES), (.Patterns, "patterns", PATTERNS), (.Groups, "groups", GROUPS)]
+priv const LEVELS: [(str, str, Option<kit.Icon>); 3] = [("", "All", .None), ("warn", "Warn+", .Some(.Warn)), ("error", "Errors", .Some(.Bad))]
+
+priv fn tab_of(cx: blocks.Cx) -> Tab {
+    if around(cx).is_some() { return .Around }
+    if cx.place.has("ql") { return .Rows }
+    for (tab, name, _) in TABS { if name == cx.place.get("tab") { return tab } }
+    .Lines
+}
+
+priv fn filters(cx: blocks.Cx, level: bool) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [("contains", cx.place.get("q"))]
+    if level { all.push(("severity", cx.place.get("level"))) }
+    for w in cx.wheres() { all.push(("where", w.clone())) }
+    all
+}
+
+priv fn with_more(cx: blocks.Cx, level: bool, more: Vec<(str, str)>) -> Vec<(str, str)> { let all = filters(cx, level); for m in more { all.push(m.clone()) }; all }
+
+pub fn limit_of(p: place.Place) -> u64 {
+    match p.get("limit") { "500" => 500, "1000" => 1_000, _ => 200 }
+}
+
+pub fn next_limit(cur: u64) -> Option<u64> {
+    if cur < 500 { .Some(500) } else if cur < 1_000 { .Some(1_000) } else { .None }
+}
+
+pub fn older_place(p: place.Place, now_ms: u64, oldest_ms: u64) -> place.Place {
+    let (from, until) = p.range.bounds(now_ms)
+    let span = std.num.max(until.saturating_sub(from), 1_000)
+    let new_until = std.num.max(oldest_ms, 1_000)
+    let new_from = if from < new_until { from } else { new_until.saturating_sub(span) }
+    p.within(calc.Range.Between(new_from, new_until))
+}
+
+priv fn json_esc(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+priv fn join_with(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}
+
+pub fn logs_ndjson(all: Vec<wire.Entry>) -> str {
+    let lines: Vec<str> = []
+    for e in all {
+        let level = blocks.severity_of(e.severity)
+        let row = "{\"time\":\"${calc.iso(e.time_ns.ms())}\",\"severity\":\"${json_esc(level)}\",\"service\":\"${json_esc(e.service)}\",\"trace_id\":\"${json_esc(e.trace_id)}\",\"span_id\":\"${json_esc(e.span_id)}\",\"body\":\"${json_esc(e.body.text)}\"}"
+        lines.push(row)
+    }
+    join_with(lines, "\n")
+}
+
+pub fn rows_ndjson(all: Vec<wire.Pairs>) -> str {
+    let lines: Vec<str> = []
+    for r in all {
+        let parts: Vec<str> = []
+        for (k, v) in r.all { parts.push("\"${json_esc(k)}\":\"${json_esc(v)}\"") }
+        lines.push("{${join_with(parts, ",")}}")
+    }
+    join_with(lines, "\n")
+}
+
+priv fn volume_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Counts, "count", with_more(cx, false, [("by", "severity"), ("every", wire.count_step(cx.place, 90))])) }
+priv fn lines_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Logs, "logs", with_more(cx, true, [("limit", "${limit_of(cx.place)}")])) }
+priv fn patterns_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Patterns, "patterns", with_more(cx, true, [("limit", "100")])) }
+priv fn groups_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Counts, "count", with_more(cx, true, [("by", cx.place.get("by")), ("limit", "100")])) }
+
+priv fn rows_ask(cx: blocks.Cx) -> wire.Ask {
+    let with_scope = cx.place.get("ql")
+    if cx.place.service != "" { with_scope = "options(global_filter=(service:=${quoted(cx.place.service)})) $with_scope" }
+    let all = wire.times(cx.place)
+    all.push(("query", with_scope))
+    all.push(("limit", "200"))
+    wire.ask(.Rows, "query", all, cx.place.range.is_live())
+}
+
+priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+priv fn field_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(cx.place, .Counts, "count", with_more(cx, true, [("by", cx.place.get("field")), ("limit", "10")])).slowly(5_000) }
+priv fn values_ask(cx: blocks.Cx, key: str) -> wire.Ask { wire.ask_on(cx.place, .Counts, "count", with_more(cx, true, [("by", key.clone()), ("limit", "50")])).slowly(5_000) }
+
+pub fn asks(cx: blocks.Cx, s: State) -> Vec<wire.Ask> {
+    let all: Vec<wire.Ask> = match tab_of(cx) {
+        .Around => return if around(cx) is .Some(ns) { [around_ask(cx, ns)] } else { [] }
+        .Rows => return [rows_ask(cx)]
+        .Lines => [lines_ask(cx), volume_ask(cx)]
+        .Patterns => [patterns_ask(cx), volume_ask(cx)]
+        .Groups => if cx.place.get("by") == "" { [volume_ask(cx)] } else { [groups_ask(cx), volume_ask(cx)] }
+    }
+    if tab_of(cx) == Tab.Lines && cx.place.has("field") { all.push(field_ask(cx)) }
+    if s.narrow.key() != "" { all.push(values_ask(cx, s.narrow.key())) }
+    all
+}
+
+priv fn offers(cx: blocks.Cx, s: State) -> Vec<kit.Offer> {
+    let names: Vec<(str, u64)> = if cx.feed.logs(lines_ask(cx)) is .Some(got) { blocks.names_in(got.logs) } else { [] }
+    let key = s.narrow.key()
+    let values: Vec<(str, u64)> = if key == "" { [] } else if cx.feed.counts(values_ask(cx, key)) is .Some(got) { [(g.values.get(key), g.count) for g in got.groups] } else { [] }
+    s.narrow.offers(names, values)
+}
+
+priv fn volume(cx: blocks.Cx) -> Option<blocks.Chart> {
+    let ask = volume_ask(cx)
+    let .Some(c) = cx.feed.counts(ask) else { return .None }
+    let chart = blocks.counts_chart("logs-volume", "Logs by level over time", c, "severity", cx.now_ms)
+    chart.size = "figure--low"
+    chart.marks = cx.marks()
+    .Some(chart)
+}
+
+pub fn figures(cx: blocks.Cx, _s: State) -> Vec<draw.Figure> {
+    if tab_of(cx) == Tab.Rows || tab_of(cx) == Tab.Around { return [] }
+    if volume(cx) is .Some(c) { [c.figure(cx.feed.rev(volume_ask(cx)))] } else { [] }
+}
+
+pub fn enter(mut s: State, cx: blocks.Cx) {
+    s.typed = if cx.place.has("ql") { cx.place.get("ql") } else { cx.place.get("q") }
+    s.by = cx.place.get("by")
+    s.open.clear()
+    s.narrow = blocks.Narrow {}
+}
+
+
+priv fn level_total(c: wire.Counts, least: u64) -> u64 { let n: u64 = 0; for g in c.groups { if blocks.severity_rank(g.values.get("severity")) >= least && g.values.get("severity") != "" { n += g.count } }; n }
+
+priv fn columns_of(rows: Vec<wire.Pairs>) -> Vec<str> {
+    let names: Vec<str> = []
+    for r in rows { for (k, _) in r.all { if names.len() < 12 && !names.contains(k) { names.push(k.clone()) } } }
+    names
+}

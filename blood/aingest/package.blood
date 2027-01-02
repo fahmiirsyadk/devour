@@ -6,4 +6,6 @@ Package {
         Dep { name: "snappy", source: .Blood, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
+    // Only for `std.os.Libc` (`std.os.from_raw` and `std.os.peer_addr`). No C code of our own.
+    ffi: Ffi {}
 }

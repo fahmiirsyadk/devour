@@ -1,0 +1,11 @@
+namespace kit
+
+pub fn mark<M: std.Storable>(mut v: web.View<M>, class: str = "") {
+    let all = "mark $class"
+    v.el("svg", class: all, role: "img", label: "Devour") { v =>
+        v.attr("viewBox", MARK_BOX)
+        v.el("path") { v => v.attr("fill-rule", "evenodd"); v.attr("d", MARK_BODY) }
+        for i in 0..MARK_DROPS.len { v.el("path", class: if i == 0 { "mark__drop" } else { "mark__drop mark__drop--late" }) { v => v.attr("d", MARK_DROPS[i]) } }
+        v.el("circle", class: "mark__bead") { v => v.attr("cx", "131"); v.attr("cy", "200"); v.attr("r", "6") }
+    }
+}

@@ -31,6 +31,9 @@ from what its tests can show. Work that is not done yet is not a limitation; it 
   literal text or attribute key are skipped before decoding.
 - **LogsQL refuses storage details,** such as `value_type`, `_stream_id`, `block_stats`, `blocks_count` and
   `query_stats`. See [LOGSQL.md](LOGSQL.md).
+- **A latency SLO cannot tell requests near its limit** (D21): stored counts know a duration only to 12.5%. These count as too
+  slow, and `devour slo` says how many they are.
+- **Traces of more than 10,000 spans have no critical path** (D19), and the answer says so.
 - **Metrics.** Series can only be added up, and percentiles are upper bounds.
 - **Secret masking is a safety net** (G7). It misses secrets without a known name or form, and it does not mask numeric
   values.
@@ -40,7 +43,17 @@ from what its tests can show. Work that is not done yet is not a limitation; it 
 - **Quiet hours and pauses follow the wall clock.** A forward clock jump ends them early.
 - **A stalled write waits.** If writing `uptime.db` hangs, notices wait until the write completes or fails, and the stall is
   reported (L2, U7).
+- **An alert follows 200 things, and names 20** (W17). The rest share one incident, `the others`, whose text says how many
+  they are. Among more than 200 that fail at once, the text says "at least".
+- **A query alert with `above` or `below` on rows without `stats` keeps at most 16 MiB of them** (W14). With more it stays as it
+  was, and `serve` says once that it cannot be judged. `at_least` counts without keeping, and has no such limit.
 - **`dns` checks** look only at addresses and rely on the system resolver timeout.
+
+- **The dashboard is read-only (B2, X1).** It does not resolve errors, pause checks, acknowledge incidents, or edit alert rules from the browser.
+- **Log export uses the clipboard (X21).** Copying visible rows as NDJSON uses the browser clipboard rather than a file download, as the Wasm host exposes no file-download command.
+- **The dashboard shows the query of its address to the server that sends its files** (X5). With `devour web --dashboard` that is Devour itself.
+- **The dashboard asks again for whole answers.** With new data every second, an open tab costs `devour web` the time of three searches at most, every 2
+  seconds. A hidden or paused tab costs nothing.
 
 ## Not planned
 

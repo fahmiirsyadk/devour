@@ -1,0 +1,11 @@
+.services__links { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.net { overflow-x: auto; }
+.net__map { display: block; margin: 0 auto; }
+.net__wire { fill: none; stroke: var(--border-strong); stroke-opacity: .6; stroke-linecap: round; }
+.net__wire--bad { stroke: var(--danger); stroke-opacity: 1; }
+.net__spot rect { fill: var(--bg-layer-02); stroke: var(--border-base); }
+.net__spot--out rect { fill: none; stroke-dasharray: 3 3; }
+.net__name { fill: var(--fg); font-size: var(--text-body); font-weight: var(--weight-strong); }
+.net__more { fill: var(--fg-muted); font-size: var(--text-axis); white-space: pre; }
+.net__spot--bad .net__more { fill: var(--danger); }
+@media (hover: hover) { .net__wire:hover { stroke: var(--fg); } .net__spot a:hover rect { stroke: var(--border-strong); } }

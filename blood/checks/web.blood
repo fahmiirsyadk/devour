@@ -74,8 +74,9 @@ priv fn answers_alike(program: str, folder: str) needs { http.Client, std.sys.Pr
         errdefer w.kill()
         for (query, args) in [
             ("logs", "logs --limit 200"), ("logs?limit=3", "logs --limit 3"), ("logs?service=pay&severity=error", "logs --service pay --severity error --limit 200"), ("logs?contains=order+29&limit=1000", "logs --limit 1000 --contains order 29"),
-            ("logs?trace=$T1", "logs --limit 200 --trace $T1"), ("logs?day=2001-01-01", "logs --limit 200 --day 2001-01-01"), ("logs?env=", "logs --limit 200 --env "), ("spans", "spans --limit 200"), ("spans?errors=yes", "spans --limit 200 --errors yes"), ("spans?slower_than_ms=650", "spans --limit 200 --slower-than-ms 650"), ("spans?contains=GET%20%2F", "spans --limit 200 --contains GET /"),
+            ("logs?trace=$T1", "logs --limit 200 --trace $T1"), ("logs?day=2001-01-01", "logs --limit 200 --day 2001-01-01"), ("logs?env=", "logs --limit 200 --env "), ("spans", "spans --limit 200"), ("spans?errors=yes", "spans --limit 200 --errors yes"), ("spans?roots=yes", "spans --limit 200 --roots yes"), ("spans?slower_than_ms=650", "spans --limit 200 --slower-than-ms 650"), ("spans?contains=GET%20%2F", "spans --limit 200 --contains GET /"),
             ("errors?since=2026-12-25T00:00&limit=50", "errors --since 2026-12-25T00:00 --limit 50"), ("errors?since=2026-12-25T00:00&all=yes&limit=50", "errors --since 2026-12-25T00:00 --all --limit 50"), ("errors?since=2026-12-25T00:00&service=pay&env=&limit=50", "errors --since 2026-12-25T00:00 --service pay --env  --limit 50"),
+            ("profiles?tree=yes", "profiles --tree yes"),
         ] {
             let g = fetch("GET", "${w.url}/api/$query", [])?
             // A text with a space is one argument.
@@ -96,7 +97,7 @@ priv fn answers_alike(program: str, folder: str) needs { http.Client, std.sys.Pr
         must(text_at(svc, "service") == "shop" && items_at(svc, "operations").len() >= 1, "B4: service detail: ${cut(std.text.show(svc))}")?
         let dep = parsed(fetch("GET", "${w.url}/api/deploys?since=1h", [])?.body)?
         must(items_at(dep, "deploys").len() == 0 && text_at(dep, "more") == "false", "B4: deploys: ${cut(std.text.show(dep))}")?
-        for (query, part) in [("logs?limt=1", "limt"), ("logs?limit=0", "limit"), ("logs?limit=1001", "limit"), ("logs?limit=x", "limit"), ("logs?limit=1&limit=2", "twice"), ("logs?data-dir=/", "data-dir"), ("logs?data_dir=/", "data_dir"), ("logs?errors=yes", "errors"), ("spans?severity=error", "severity"), ("logs?severity=loud", "severity"), ("logs?trace=12", "trace"), ("logs?day=../x", "day"), ("series?trace=$T1", "trace"), ("series?points=yes", "points"), ("logs?contains=%ff", "damaged"), ("state?x=1", "parameters"), ("uptime?limit=1", "parameters"), ("lens?limit=5", "limit"), ("lens?since=x", "since"), ("story", "from"), ("story?from=1", "from"), ("story?from=x&to=5", "from"), ("story?from=1&from=2&to=5", "twice"), ("story?from=1&to=5&limit=2", "limit"), ("service", "service"), ("service?env=live", "service"), ("deploys?trace=$T1", "trace"), ("errors?all=maybe", "all"), ("errors?limit=0", "limit"), ("errors?env=a&env=b", "twice")] {
+        for (query, part) in [("logs?limt=1", "limt"), ("logs?limit=0", "limit"), ("logs?limit=1001", "limit"), ("logs?limit=x", "limit"), ("logs?limit=1&limit=2", "twice"), ("logs?data-dir=/", "data-dir"), ("logs?data_dir=/", "data_dir"), ("logs?errors=yes", "errors"), ("spans?severity=error", "severity"), ("logs?severity=loud", "severity"), ("logs?trace=12", "trace"), ("logs?day=../x", "day"), ("series?trace=$T1", "trace"), ("series?points=yes", "points"), ("logs?contains=%ff", "damaged"), ("state?x=1", "parameters"), ("uptime?limit=1", "parameters"), ("lens?limit=5", "limit"), ("lens?since=x", "since"), ("story", "from"), ("story?from=1", "from"), ("story?from=x&to=5", "from"), ("story?from=1&from=2&to=5", "twice"), ("story?from=1&to=5&limit=2", "limit"), ("service", "service"), ("service?env=live", "service"), ("deploys?trace=$T1", "trace"), ("errors?all=maybe", "all"), ("errors?limit=0", "limit"), ("errors?env=a&env=b", "twice"), ("profiles?tree=maybe", "tree")] {
             let g = fetch("GET", "${w.url}/api/$query", [])?
             must(g.status == 400 && text_at(parsed(g.body)?, "error").contains(part) && !g.body.contains("--"), "B4: $query: ${g.status} ${cut(g.body)}")?
         }
@@ -238,6 +239,134 @@ priv fn concurrent(program: str, folder: str) needs { http.Client, std.sys.Proce
     }
 }
 
+priv const DASH_PAGE: str = "<!doctype html><title>dash</title><script src=\"js.0123456789ab/a.js\"></script>"
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { Failed } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text)[..].to_vec())? } catch { e => fail Failed { message: io(e) } }
+}
+
+priv fn dashboard_folder(root: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let folder = "$root/dash"
+    std.sys.Fs.make_dir_all("$folder/js.0123456789ab") ?? { fail Failed { message: "cannot make $folder" } }
+    put_file("$folder/index.html", DASH_PAGE)?
+    put_file("$folder/look.0123456789ab.css", "body { color: black }")?
+    put_file("$folder/js.0123456789ab/a.js", "console.log(1)")?
+    folder
+}
+
+priv fn ask(url: str, headers: Vec<(str, str)>) -> http.ClientResponse needs { http.Client } fails { Failed } {
+    let r = http.ClientRequest.get(url)
+    for (k, v) in headers { r = r.with_header(k, v) ?? { fail Failed { message: "header $k" } } }
+    try { http.Client.execute(r)? } catch { e => fail Failed { message: "GET $url: ${std.text.show(e)}" } }
+}
+
+priv fn raw_get(port: str, path: str, host: str) -> str needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    raw_status(port, "GET $path HTTP/1.1\r\nhost: $host\r\nconnection: close\r\n\r\n")?
+}
+
+priv fn pages(program: str, root: str) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Failed } {
+    let folder = dashboard_folder(root)?
+    let w = web_start_with(program, "$root/pages", ["--dashboard", folder.clone()])?
+    {
+        errdefer w.kill()
+        let port = w.url["http://127.0.0.1:".len()..w.url.len()].clone()
+        let host = "127.0.0.1:$port"
+        let page = ask("${w.url}/", [])?
+        must(page.status == 200 && (page.text() ?? "") == DASH_PAGE, "B10: / is the page: ${page.status}")?
+        must(page.header("content-type") == .Some("text/html; charset=utf-8") && page.header("cache-control") == .Some("no-cache") && page.header("x-content-type-options") == .Some("nosniff") && page.header("cross-origin-resource-policy") == .Some("same-origin"), "B10: headers of /")?
+        let policy = page.header("content-security-policy") ?? ""
+        must(policy.contains("default-src 'none'") && policy.contains("script-src 'self'") && policy.contains("frame-ancestors 'none'") && policy.contains("connect-src 'self'"), "B10: policy of /: $policy")?
+        let css = ask("${w.url}/look.0123456789ab.css", [])?
+        must(css.status == 200 && css.header("content-type") == .Some("text/css; charset=utf-8") && css.header("cache-control") == .Some("public, max-age=31536000, immutable"), "B10: the css: ${css.status}")?
+        let js = ask("${w.url}/js.0123456789ab/a.js", [])?
+        must(js.status == 200 && js.header("content-type") == .Some("text/javascript; charset=utf-8") && js.header("cache-control") == .Some("public, max-age=31536000, immutable"), "B10: the js: ${js.status}")?
+        let state = ask("${w.url}/api/state", [])?
+        let api_policy = state.header("content-security-policy") ?? ""
+        must(state.status == 200 && api_policy.contains("default-src 'none'") && !api_policy.contains("unsafe") && !api_policy.contains("script-src") && api_policy != policy, "B10: /api/state keeps its own policy: $api_policy")?
+        must(raw_get(port, "/", "evil.example")? != "200" && raw_get(port, "/look.0123456789ab.css", "evil.example:$port")? != "200", "B10: a wrong Host gets a page")?
+        let cross = ask("${w.url}/", [("sec-fetch-site", "cross-site")])?
+        must(cross.status == 200, "B10: cross-site gets the page: ${cross.status}")?
+        must(ask("${w.url}/api/state", [("sec-fetch-site", "cross-site")])?.status != 200, "B10: cross-site gets /api/state")?
+        must(raw_get(port, "/%2e%2e/%2e%2e/etc/passwd", host)? != "200", "B10: an encoded dot-dot path")?
+        must(raw_get(port, "//etc/passwd", host)? != "200", "B10: //etc/passwd")?
+        must(raw_get(port, "/%2e%2e%2f%2e%2e%2fetc%2fpasswd", host)? != "200", "B10: an encoded slash")?
+        must(fetch("POST", "${w.url}/", [])?.status >= 400, "B10: POST / is accepted")?
+        put_file("$folder/index.html", "changed after the start")?
+        must((ask("${w.url}/", [])?.text() ?? "") == DASH_PAGE, "B10: a file changed after the start is sent again")?
+    }
+    w.end()?
+    let secret = "devour-test-secret-key"
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(secret)))
+    let keyed = web_start_with(program, "$root/pages", ["--dashboard", folder.clone(), "--api-key-hash", hash])?
+    {
+        errdefer keyed.kill()
+        must(ask("${keyed.url}/", [])?.status == 200, "B10: the page needs a key")?
+        must(ask("${keyed.url}/api/state", [])?.status == 401, "B10: /api/state needs no key")?
+        must(ask("${keyed.url}/api/state", [("authorization", "Bearer $secret")])?.status == 200, "B10: /api/state with the key")?
+    }
+    keyed.end()?
+    let plain = web_start(program, "$root/pages")?
+    {
+        errdefer plain.kill()
+        must(ask("${plain.url}/", [])?.status == 404, "B10: / without --dashboard is not 404")?
+    }
+    plain.end()?
+    std.sys.Fs.make_dir_all("$root/empty") ?? { fail Failed { message: "cannot make the empty folder" } }
+    let empty = run(program, ["web", "--port", "0", "--data-dir", "$root/pages", "--dashboard", "$root/empty"], .None)?
+    must(empty.code == 2 && empty.err.contains("there is no index.html"), "B10: an empty folder: ${empty.code} ${cut(empty.err)}")?
+
+    // Installed beside the binary in ../share/devour/dashboard (B10).
+    let bin_dir = "$root/installed/bin"
+    let dash_dir = "$root/installed/share/devour/dashboard"
+    std.sys.Fs.make_dir_all(bin_dir) ?? { fail Failed { message: "cannot make bin" } }
+    std.sys.Fs.make_dir_all(dash_dir) ?? { fail Failed { message: "cannot make dash" } }
+    let copied = "$bin_dir/devour"
+    let _ = std.sys.Fs.copy_file(program, copied) ?? 0
+    let _ = run("chmod", ["755", copied.clone()], .None)?
+    put_file("$dash_dir/index.html", DASH_PAGE)?
+    let auto = web_start(copied, "$root/pages")?
+    {
+        errdefer auto.kill()
+        let got = ask("${auto.url}/", [])?
+        must(got.status == 200 && (got.text() ?? "") == DASH_PAGE, "B10: installed dashboard not served automatically")?
+    }
+    auto.end()?
+    let off = web_start_with(copied, "$root/pages", ["--dashboard", "none"])?
+    {
+        errdefer off.kill()
+        must(ask("${off.url}/", [])?.status == 404, "B10: --dashboard none did not disable installed dashboard")?
+    }
+    off.end()?
+}
+
+priv fn without_now(text: str) -> str { text.split(",\"now_ms\":")[0].clone() }
+
+priv fn slo_endpoint(program: str, root: str) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let data = "$root/data"
+    fill(program, data, wall_ns())?.end()?
+    let plain = web_start(program, data)?
+    {
+        errdefer plain.kill()
+        let none = parsed(ask("${plain.url}/api/slo", [])?.text() ?? "")?
+        must(items_at(none, "slos").is_empty(), "B11: without --uptime: ${cut(std.text.show(none))}")?
+    }
+    plain.end()?
+    let file = "$root/uptime.json"
+    put_file(file, "{\"slos\":[{\"name\":\"shop\",\"service\":\"shop\",\"target_percent\":99.0},{\"name\":\"pay\",\"service\":\"pay\",\"target_percent\":95.5,\"window_days\":7,\"latency_ms\":500}]}")?
+    let w = web_start_with(program, data, ["--uptime", file.clone()])?
+    {
+        errdefer w.kill()
+        let got = ask("${w.url}/api/slo", [])?.text() ?? ""
+        let want = run(program, ["slo", "--uptime", file.clone(), "--data-dir", data.clone(), "--json"], .None)?
+        must(items_at(parsed(got)?, "slos").len() == 2, "B11: two slos: ${cut(got)}")?
+        must(without_now(got) == without_now(want.out.trim_end()), "B11: the same as devour slo\n got ${cut(got)}\nwant ${cut(want.out)}")?
+        put_file(file, "{\"slos\":[]}")?
+        let again = ask("${w.url}/api/slo", [])?.text() ?? ""
+        must(items_at(parsed(again)?, "slos").is_empty(), "B11: read again each time: ${cut(again)}")?
+    }
+    w.end()?
+}
+
 pub fn check_web(program: str, root: str) -> bool needs { http.Client, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let good = true
     good = told("who may ask", try guards(program, "$root/guards")) && good
@@ -247,5 +376,7 @@ pub fn check_web(program: str, root: str) -> bool needs { http.Client, std.sys.N
     good = told("auth and cors", try auth_and_cors(program, "$root/auth")) && good
     good = told("concurrent", try concurrent(program, "$root/concurrent")) && good
     good = told("requests that wait", try waiting(program, "$root/waiting")) && good
+    good = told("the dashboard", try pages(program, "$root/pages-check")) && good
+    good = told("the uptime endpoint", try slo_endpoint(program, "$root/slo")) && good
     good
 }

@@ -137,6 +137,7 @@ priv fn answers(program: str, folder: str) needs { http.Client, std.sys.Process,
         ("search_traces", "{}", "spans"),
         ("search_traces", "{\"slower_than_ms\":650}", "spans --slower-than-ms 650"),
         ("search_traces", "{\"errors_only\":true}", "spans --errors yes"),
+        ("search_traces", "{\"roots_only\":true}", "spans --roots yes"),
         ("search_traces", "{\"errors_only\":false,\"contains\":\"GET\"}", "spans --contains GET"),
         ("search_traces", "{\"day\":\"2001-01-01\"}", "spans --day 2001-01-01"),
         ("list_metrics", "{}", "metrics"),
@@ -177,7 +178,7 @@ priv fn wrong_arguments(program: str, folder: str) needs { http.Client, std.sys.
         ("search_logs", "{\"service\":null}", "string"), ("search_logs", "{\"severity\":\"loud\"}", "severity"), ("search_logs", "{\"day\":\"yesterday\"}", "day"),
         ("search_logs", "{\"--data-dir\":\"/\"}", "--data-dir"), ("search_logs", "{\"data_dir\":\"/\"}", "data_dir"), ("search_logs", "{\"limit\":1,\"limit\":2}", "twice"), ("search_logs", "[1]", "object"),
         ("count_logs", "{\"by\":\"a,a\"}", "twice"), ("count_logs", "{\"where\":[1]}", "text"), ("count_logs", "{\"where\":\"a>b\"}", "number"), ("count_logs", "{\"limit\":201}", "limit"),
-        ("search_traces", "{\"errors_only\":\"yes\"}", "boolean"), ("search_traces", "{\"severity\":\"warn\"}", "severity"), ("get_trace", "{}", "trace_id"),
+        ("search_traces", "{\"errors_only\":\"yes\"}", "boolean"), ("search_traces", "{\"roots_only\":\"yes\"}", "boolean"), ("search_traces", "{\"severity\":\"warn\"}", "severity"), ("get_trace", "{}", "trace_id"),
         ("get_trace", "{\"trace_id\":\"12\"}", "trace_id"), ("get_metric", "{}", "name"), ("list_metrics", "{\"severity\":\"warn\"}", "severity"), ("uptime_status", "{\"limit\":1}", "limit"),
     ] {
         let (said, bad) = c.call(tool, arguments)?

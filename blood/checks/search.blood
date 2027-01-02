@@ -269,11 +269,91 @@ priv fn few_reads(program: str, folder: str) needs { http.Client, std.sys.Proces
     }
 }
 
+/// D19: 60 fast calls came after the slow one, so none of these answers shows it among its spans.
+priv fn whole_path(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let (now, root) = (wall_ns(), "1111111111111111")
+    let s = Server.start(program, folder)?
+    {
+        errdefer s.kill()
+        s.send("/v1/traces", spans("pay", [span(now + 50_000_000, 900, "slow call", T1, "2222222222222222", root, 0)]))?
+        let rest = [span(now + 960_000_000 + i * 100_000, 0, "fast $i", T1, "33333333333333${10 + i}", root, 0) for i in 0u64..60]
+        rest.push(span(now, 1_000, "GET /checkout", T1, root, "", 0))
+        s.send("/v1/traces", spans("shop", rest))?
+    }
+    s.end()?
+    let agent = Agent.start(program, folder, false)?
+    let by_agent = { errdefer agent.kill(); agent.good("get_trace", "{\"trace_id\":\"$T1\"}")? }
+    agent.end()?
+    let w = web_start(program, folder)?
+    {
+        errdefer w.kill()
+        for (what, answer, most) in [
+            ("spans", parsed(shown(program, folder, "spans --trace $T1")?)?, 50u64),
+            ("of one service", parsed(shown(program, folder, "spans --trace $T1 --service shop --limit 5")?)?, 5),
+            ("over HTTP", parsed(fetch("GET", "${w.url}/api/spans?trace=$T1&limit=7", [])?.body)?, 7),
+            ("over MCP", at(parsed(by_agent)?, "spans"), 20),
+        ] {
+            must(items_at(answer, "spans").len() == most && !all_at(answer, "spans", "name").contains("slow call"), "D3: $what: ${cut(std.text.show(answer))}")?
+            must(all_at(answer, "critical_path", "name") == ["slow call", "GET /checkout"] && all_at(answer, "critical_path", "share") == ["90.0%", "10.0%"], "D19: $what: ${cut(std.text.show(at(answer, "critical_path")))}")?
+        }
+    }
+    w.end()?
+}
+
+/// D22: one trace with a failed call, and then 60 good ones.
+priv fn failed_below(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let s = Server.start(program, folder)?
+    {
+        errdefer s.kill()
+        for i in 0u64..61 {
+            let (trace, root) = (std.enc.hex_str(std.rand.stream_bytes(i + 1, 16)), "11111111111111${10 + i}")
+            s.send("/v1/traces", spans("shop", [span(wall_ns(), 30, "GET /$i", trace, root, "", 0), span(wall_ns(), 10, "charge card", trace, "22222222222222${10 + i}", root, if i == 0 { 2 } else { 0 })]))?
+        }
+    }
+    s.end()?
+    for (options, names, more) in [
+        ("--child-error yes", ["GET /0"][..].to_vec(), "false"),
+        ("--child-error yes --limit 1", ["GET /0"][..].to_vec(), "false"),
+        ("--child charge --limit 2", ["GET /59", "GET /60"][..].to_vec(), "true"),
+        ("--child nothing", [], "false"),
+    ] {
+        let answer = parsed(shown(program, folder, "spans $options")?)?
+        must(all_at(answer, "spans", "name") == names && text_at(answer, "more") == more, "D22: $options: ${cut(std.text.show(answer))}")?
+    }
+}
+
+/// D28, H38: ten calls of `pay`, of which Zipkin sends both halves with one id. D21: each took 260 ms.
+priv fn halves_and_limits(program: str, folder: str) needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let s = Server.start(program, folder)?
+    {
+        errdefer s.kill()
+        for i in 0u64..10 {
+            let (trace, call, at) = (std.enc.hex_str(std.rand.stream_bytes(i + 1, 16)), "22222222222222${10 + i}", wall_ns() / 1_000)
+            let half = "\"traceId\":\"$trace\",\"id\":\"$call\",\"parentId\":\"1111111111111111\",\"timestamp\":$at,\"duration\":260000"
+            let web = "{$half,\"kind\":\"CLIENT\",\"localEndpoint\":{\"serviceName\":\"web\"},\"remoteEndpoint\":{\"serviceName\":\"pay\"}},{\"traceId\":\"$trace\",\"id\":\"1111111111111111\",\"timestamp\":$at,\"duration\":300000,\"kind\":\"SERVER\",\"localEndpoint\":{\"serviceName\":\"web\"}}"
+            let pay = "{$half,\"kind\":\"SERVER\",\"shared\":true,\"localEndpoint\":{\"serviceName\":\"pay\"}}"
+            for sent in if i % 2 == 0 { [web, pay] } else { [pay, web] } { must(post(s.url, "/api/v2/spans", "[$sent]")? == 202, "H38: a half")? }
+        }
+    }
+    s.end()?
+    let map = asked(program, folder, "map")?
+    must(all_at(map, "edges", "calls") == ["10"] && text_at(map, "edges.0.from") == "web" && text_at(map, "edges.0.to") == "pay" && text_at(map, "edges.0.external") == "false", "D28: ${cut(std.text.show(map))}")?
+    let settings = "$folder-slo.json"
+    std.sys.Fs.write(settings, std.bytes.of_str("{\"slos\":[{\"name\":\"near\",\"service\":\"pay\",\"target_percent\":99,\"latency_ms\":250},{\"name\":\"far\",\"service\":\"pay\",\"target_percent\":99,\"latency_ms\":300}]}")) ?? { fail Failed { message: "no settings" } }
+    let slos = parsed(run(program, ["slo", "--json", "--uptime", settings.clone(), "--data-dir", folder.clone()], .None)?.out)?
+    must(all_at(slos, "slos", "good") == ["0", "10"] && all_at(slos, "slos", "unclear") == ["10", "0"], "D21: ${cut(std.text.show(slos))}")?
+    let words = run(program, ["slo", "--uptime", settings, "--data-dir", folder.clone()], .None)?
+    must(words.code == 3 && words.out.contains("near: 10 of 10 requests took 245.76 to 262.14 ms, too near to 250 ms to tell, and count as too slow") && !words.out.contains("far: "), "D21: ${words.code} ${cut(words.out)}")?
+}
+
 pub fn check_search(program: str, root: str) -> bool needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let a = told("searches and services, against going through everything", try alike(program, "$root/search"))
     let b = told("wrong times", try wrong_times(program, "$root/search"))
     let c = told("environments and deploys", try deployed(program, "$root/deploys"))
     let d = told("one service in detail", try one_service(program, "$root/detail"))
     let e = told("no table is read whole", try few_reads(program, "$root/ends"))
-    a && b && c && d && e
+    let f = told("the critical path of a whole trace", try whole_path(program, "$root/path"))
+    let g = told("spans with a failed one below them", try failed_below(program, "$root/below"))
+    let h = told("both halves of a call, and requests near a limit", try halves_and_limits(program, "$root/halves"))
+    a && b && c && d && e && f && g && h
 }

@@ -1,0 +1,103 @@
+namespace app
+
+fn State.asks(s: State) -> Vec<wire.Ask> {
+    let all = match s.cx.place.view {
+        .Overview => overview.asks(s.cx, s.overview)
+        .Services => services.asks(s.cx, s.services)
+        .Errors => errors.asks(s.cx, s.errors)
+        .Logs => logs.asks(s.cx, s.logs)
+        .Traces => traces.asks(s.cx, s.traces)
+        .Metrics => metrics.asks(s.cx, s.metrics)
+        .Profiles => profiles.asks(s.cx, s.profiles)
+        .Uptime => uptime.asks(s.cx, s.uptime)
+        .Boards => boards.asks(s.cx, s.boards)
+    }
+    all.push(blocks.uptime_ask())
+    if s.cx.place.view != place.View.Uptime {
+        let names = names_ask(s.cx)
+        let seen = false
+        for a in all { if a.kind == names.kind && a.path == names.path { seen = true } }
+        if !seen { all.push(names) }
+    }
+    all
+}
+
+fn State.figures(s: State) -> Vec<draw.Figure> {
+    match s.cx.place.view {
+        .Overview => overview.figures(s.cx, s.overview)
+        .Services => services.figures(s.cx, s.services)
+        .Errors => errors.figures(s.cx, s.errors)
+        .Logs => logs.figures(s.cx, s.logs)
+        .Traces => traces.figures(s.cx, s.traces)
+        .Metrics => metrics.figures(s.cx, s.metrics)
+        .Profiles => profiles.figures(s.cx, s.profiles)
+        .Uptime => uptime.figures(s.cx, s.uptime)
+        .Boards => boards.figures(s.cx, s.boards)
+    }
+}
+
+
+fn State.enter(mut s: State) {
+    match s.cx.place.view {
+        .Overview => overview.enter(mut s.overview, s.cx)
+        .Services => services.enter(mut s.services, s.cx)
+        .Errors => errors.enter(mut s.errors, s.cx)
+        .Logs => logs.enter(mut s.logs, s.cx)
+        .Traces => traces.enter(mut s.traces, s.cx)
+        .Metrics => metrics.enter(mut s.metrics, s.cx)
+        .Profiles => profiles.enter(mut s.profiles, s.cx)
+        .Uptime => uptime.enter(mut s.uptime, s.cx)
+        .Boards => boards.enter(mut s.boards, s.cx)
+    }
+}
+
+fn State.tell(mut s: State, move m: Inner, mut c: web.Cmds<Msg>) {
+    match m {
+        .Overview(q) => c.scope({ move x => Msg.Inner(Inner.Overview(move x)) }) { cc => overview.on(mut s.overview, s.cx, q.clone(), mut cc) }
+        .Services(q) => c.scope({ move x => Msg.Inner(Inner.Services(move x)) }) { cc => services.on(mut s.services, s.cx, q.clone(), mut cc) }
+        .Errors(q) => c.scope({ move x => Msg.Inner(Inner.Errors(move x)) }) { cc => errors.on(mut s.errors, s.cx, q, mut cc) }
+        .Logs(q) => c.scope({ move x => Msg.Inner(Inner.Logs(move x)) }) { cc => logs.on(mut s.logs, s.cx, q.clone(), mut cc) }
+        .Traces(q) => c.scope({ move x => Msg.Inner(Inner.Traces(move x)) }) { cc => traces.on(mut s.traces, s.cx, q.clone(), mut cc) }
+        .Metrics(q) => c.scope({ move x => Msg.Inner(Inner.Metrics(move x)) }) { cc => metrics.on(mut s.metrics, s.cx, q.clone(), mut cc) }
+        .Profiles(q) => c.scope({ move x => Msg.Inner(Inner.Profiles(move x)) }) { cc => profiles.on(mut s.profiles, s.cx, q.clone(), mut cc) }
+        .Uptime(q) => c.scope({ move x => Msg.Inner(Inner.Uptime(move x)) }) { cc => uptime.on(mut s.uptime, s.cx, q.clone(), mut cc) }
+        .Boards(q) => c.scope({ move x => Msg.Inner(Inner.Boards(move x)) }) { cc => boards.on(mut s.boards, s.cx, q.clone(), mut cc) }
+    }
+}
+
+priv fn draw_feature(s: State, mut v: web.View<Msg>) {
+    match s.cx.place.view {
+        .Overview => overview.draw<Msg>(s.cx, s.overview, mut v)
+        .Services => services.draw<Msg>(s.cx, s.services, mut v)
+        .Errors => errors.draw<Msg>(s.cx, s.errors, mut v)
+        .Logs => logs.draw<Msg>(s.cx, s.logs, mut v)
+        .Traces => traces.draw<Msg>(s.cx, s.traces, mut v)
+        .Metrics => metrics.draw<Msg>(s.cx, s.metrics, mut v)
+        .Profiles => profiles.draw<Msg>(s.cx, s.profiles, mut v)
+        .Uptime => uptime.draw<Msg>(s.cx, s.uptime, mut v)
+        .Boards => boards.draw<Msg>(s.cx, s.boards, mut v)
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum Inner {
+    Overview(overview.Msg)
+    Services(services.Msg)
+    Errors(errors.Msg)
+    Logs(logs.Msg)
+    Traces(traces.Msg)
+    Metrics(metrics.Msg)
+    Profiles(profiles.Msg)
+    Uptime(uptime.Msg)
+    Boards(boards.Msg)
+}
+
+impl overview.Host for Msg { fn lift(move m: overview.Msg) -> Self { .Inner(.Overview(move m)) } }
+impl services.Host for Msg { fn lift(move m: services.Msg) -> Self { .Inner(.Services(move m)) } }
+impl errors.Host for Msg { fn lift(move m: errors.Msg) -> Self { .Inner(.Errors(move m)) } }
+impl logs.Host for Msg { fn lift(move m: logs.Msg) -> Self { .Inner(.Logs(move m)) } }
+impl traces.Host for Msg { fn lift(move m: traces.Msg) -> Self { .Inner(.Traces(move m)) } }
+impl metrics.Host for Msg { fn lift(move m: metrics.Msg) -> Self { .Inner(.Metrics(move m)) } }
+impl profiles.Host for Msg { fn lift(move m: profiles.Msg) -> Self { .Inner(.Profiles(move m)) } }
+impl uptime.Host for Msg { fn lift(move m: uptime.Msg) -> Self { .Inner(.Uptime(move m)) } }
+impl boards.Host for Msg { fn lift(move m: boards.Msg) -> Self { .Inner(.Boards(move m)) } }

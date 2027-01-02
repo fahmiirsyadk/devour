@@ -1,0 +1,47 @@
+namespace services
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct State { pub none: bool = false }
+
+@derive(std.Eq, std.Show)
+pub enum Msg { None }
+
+pub trait Host { fn lift(move m: Msg) -> Self }
+
+priv const LENS: str = "service-lens"
+priv const RATE: str = "service-rate"
+
+priv fn here(cx: blocks.Cx) -> blocks.Cx { let c = cx.clone(); if cx.place.id != "" { c.place.service = cx.place.id.clone() }; c }
+
+priv fn detail_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(here(cx).place, .Service, "service", [("limit", "40")]).slowly(5_000) }
+
+priv fn net_ask(cx: blocks.Cx) -> wire.Ask { wire.ask_on(here(cx).place, .Net, "map").slowly(5_000) }
+
+pub fn asks(cx: blocks.Cx, _s: State) -> Vec<wire.Ask> {
+    if cx.place.id == "" { return [blocks.services_ask(cx), net_ask(cx)] }
+    let all: Vec<wire.Ask> = [blocks.services_ask(cx), detail_ask(cx), blocks.lens_ask(here(cx))]
+    if blocks.story_ask(here(cx)) is .Some(a) { all.push(a.clone()) }
+    all
+}
+
+priv fn rate(cx: blocks.Cx) -> Option<blocks.Chart> {
+    let .Some(all) = cx.feed.services(blocks.services_ask(cx)) else { return .None }
+    for r in all.services {
+        if r.service != cx.place.id || r.requests_by_slot.is_empty() { continue }
+        let good = [r.requests_by_slot[i].saturating_sub(if i < r.failed_by_slot.len() { r.failed_by_slot[i] } else { 0 }) for i in 0..r.requests_by_slot.len()]
+        return .Some(blocks.Chart {
+            id: RATE, label: "Requests of ${r.service} over time", from_ms: all.since_ms, until_ms: all.until_ms, bars: true, partial: true, size: "figure--low", marks: cx.marks(),
+            lines: [blocks.Named { name: "fine", role: .Viz1, at: blocks.floats(good) }, blocks.Named { name: "failed", role: .Danger, at: blocks.floats(r.failed_by_slot) }],
+        })
+    }
+    .None
+}
+
+pub fn figures(cx: blocks.Cx, _s: State) -> Vec<draw.Figure> {
+    if cx.place.id == "" { return blocks.service_figures(cx) }
+    let all = blocks.lens_figure(here(cx), LENS)
+    if rate(cx) is .Some(c) { all.push(c.figure(cx.feed.rev(blocks.services_ask(cx)))) }
+    all
+}
+
+pub fn enter(mut _s: State, _cx: blocks.Cx) {}

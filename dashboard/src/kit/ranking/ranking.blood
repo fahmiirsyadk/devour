@@ -1,0 +1,15 @@
+namespace kit
+
+pub struct Rank { pub name: str, pub value: str, pub part: f64, pub bad: bool = false, pub href: str = "" }
+
+pub fn ranking<M: std.Storable>(mut v: web.View<M>, label: str, all: Vec<Rank>) {
+    v.el("ol", class: "ranking", label: label) { v =>
+        for r in all {
+            v.li(class: "ranking__row") { v =>
+                if r.href != "" { v.link(r.href, class: "ranking__name link") { v => v.text(r.name) } } else { v.span(class: "ranking__name") { v => v.text(r.name) } }
+                v.span(class: "ranking__value") { v => v.text(r.value) }
+                progress(mut v, r.part, if r.bad { r.part } else { 0.0 })
+            }
+        }
+    }
+}

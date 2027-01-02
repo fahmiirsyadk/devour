@@ -17,6 +17,7 @@ USAGE: devour spans [options]
 OPTIONS:
   --contains <text>      only spans with this text in the name
   --errors yes           only failed spans
+  --roots yes            only spans without a parent: one for each trace
   --slower-than-ms <ms>  only spans that took this long or longer
   --child <text>         only spans with a descendant whose name or service contains <text>
   --child-error yes      only spans with a failed descendant in the same trace
@@ -112,6 +113,10 @@ priv fn parse_read(args: [str], what: What, now: acore.Millis) -> ReadOptions fa
                 if value != "yes" { fail BadOption { message: "--errors $value: only `yes` is possible" } }
                 o.filter.errors = true
             }
+            "--roots" if what == .Spans => {
+                if value != "yes" { fail BadOption { message: "--roots $value: only `yes` is possible" } }
+                o.filter.roots = true
+            }
             "--slower-than-ms" if what == .Spans => {
                 let ms = number(name, value)?
                 if ms > 86_400_000 { fail BadOption { message: "--slower-than-ms $value is more than a day" } }
@@ -198,9 +203,14 @@ priv fn add_logs(mut found: Found<aingest.LogEntry>, o: ReadOptions, day: acore.
 }
 
 priv fn find_spans(o: ReadOptions) -> Found<aingest.SpanEntry> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+    let above = Above.new()
+    find_spans_above(o, mut above)?
+}
+
+priv fn find_spans_above(o: ReadOptions, mut above: Above) -> Found<aingest.SpanEntry> needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let found: Found<aingest.SpanEntry> = Found {}
     for day in days_of(o)? {
-        match (try add_spans(mut found, o, day)) {
+        match (try add_spans(mut found, o, day, mut above)) {
             .Ok(_) => ()
             // Retention may delete a day at any moment (D6).
             .Err(e) => if !disappeared(o.data_dir, day) { fail e }
@@ -208,57 +218,20 @@ priv fn find_spans(o: ReadOptions) -> Found<aingest.SpanEntry> needs { std.sys.F
         if found.more { break }
     }
     acore.put_in_order(mut found.entries, acore.order_of([e.start_ns for e in found.entries]))
-    if o.child_contains.is_some() || o.child_error {
-        filter_by_descendant(mut found, o)?
-    }
+    if above.cut { found.more = true }
     found
 }
 
-/// Filters candidate spans to those with a matching descendant in their trace (SPEC D22).
-priv fn filter_by_descendant(mut found: Found<aingest.SpanEntry>, o: ReadOptions) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
-    let cache: Map<str, Vec<acore.StructSpan>> = Map.new<str, Vec<acore.StructSpan>>()
-    let kept: Vec<aingest.SpanEntry> = []
-    for e in move std.mem.take(mut found.entries) {
-        if e.trace_id.is_empty() || e.span_id.is_empty() { continue }
-        let trace_spans = match cache.get_cloned(e.trace_id) {
-            .Some(s) => s
-            .None => {
-                let q = ReadOptions {
-                    data_dir: o.data_dir.clone(),
-                    day: o.day,
-                    limit: 2_000,
-                    filter: aingest.Filter { trace_id: .Some(e.trace_id.clone()) },
-                    since: o.since,
-                    until_at: o.until_at,
-                    until: o.until,
-                }
-                let got = find_spans(q)?
-                let slim = [acore.StructSpan {
-                    span_id: s.span_id.clone(),
-                    parent_id: s.parent_id.clone(),
-                    name: s.name.clone(),
-                    service: s.service.clone(),
-                    error: s.status == 2,
-                } for s in got.entries]
-                let _ = cache.insert(e.trace_id.clone(), slim.clone())
-                slim
-            }
-        }
-        if acore.has_matching_descendant(trace_spans.view_of(), e.span_id, o.child_contains, o.child_error) {
-            kept.push(move e)
-        }
-    }
-    found.entries = move kept
-}
-
-priv fn decode_span_batch(mut unpacker: acore.Unpacker, batch: astore.Stored, day: acore.Day, o: ReadOptions, mut found: Found<aingest.SpanEntry>) {
+priv fn decode_span_batch(mut unpacker: acore.Unpacker, batch: astore.Stored, day: acore.Day, o: ReadOptions, mut found: Found<aingest.SpanEntry>, mut above: Above) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let read = try { aingest.read_spans(encoding_of_batch(batch)?, body_of(mut unpacker, batch)?, o.filter)? } catch { acore.Unreadable { .. } | aingest.Invalid { .. } => { found.damaged += 1; return } }
     acore.put_in_order(mut read, acore.order_of([acore.last_first(e.start_ns) for e in read]))
     for i in 0..read.len() { read[i].stored = .Some((day, batch.id)) }
+    // Before they are counted against the limit (D3, D22).
+    if looks_below(o) { read = Above.those_above(mut above, move read, o, mut found)? }
     for e in move read { if found.entries.len() < o.limit { found.entries.push(move e) } else { found.more = true } }
 }
 
-priv fn add_spans(mut found: Found<aingest.SpanEntry>, o: ReadOptions, day: acore.Day) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+priv fn add_spans(mut found: Found<aingest.SpanEntry>, o: ReadOptions, day: acore.Day, mut above: Above) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let reader = astore.Reader.open(o.data_dir, day)?
     defer reader.close()
     let (trace, want, unpacker) = (trace_of(o.filter), want_of(o.filter), acore.Unpacker.new())
@@ -268,7 +241,8 @@ priv fn add_spans(mut found: Found<aingest.SpanEntry>, o: ReadOptions, day: acor
         if found.entries.len() >= o.limit { found.more = true; break }
         if o.until is .Some(t) && std.sys.Clock.now() >= t { found.more = true; found.stopped = true; break }
         before = batch.id
-        decode_span_batch(mut unpacker, batch, day, o, mut found)
+        decode_span_batch(mut unpacker, batch, day, o, mut found, mut above)?
+        if found.stopped { break }
     }
 }
 
@@ -587,36 +561,54 @@ priv fn logs_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sys.
     (document("logs", logs_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped), found.damaged)
 }
 
-priv fn append_critical_path(mut doc: std.bytes.Bytes, entries: Vec<aingest.SpanEntry>) {
-    let nodes = [acore.TraceSpan { id: e.span_id.clone(), parent_id: e.parent_id.clone(), start_ns: e.start_ns, end_ns: e.end_ns } for e in entries]
-    let (total_ns, steps) = acore.critical_path(nodes)
-    if total_ns == 0 || steps.is_empty() || doc.len() == 0 { return }
-    let trimmed = doc.view_range(0, doc.len() - 1).to_vec()
-    let out = std.bytes.Bytes.from_vec(move trimmed)
-    out.push_str(",\"critical_path\":[")
-    for i in 0..steps.len() {
-        let s = steps[i]
-        let e = entries[s.index].clone()
-        let pct = (s.self_ns * 1_000 + total_ns / 2) / total_ns
-        if i > 0 { out.push_byte(',') }
-        out.push_byte('{')
-        put_field(mut out, "span_id", e.span_id)
-        put_field(mut out, "service", e.service)
-        put_field(mut out, "name", e.name)
-        out.push_str("\"self_ns\":\"${s.self_ns}\",\"share\":\"${pct / 10}.${pct % 10}%\"}")
+/// The trace of `whole` as its critical path, at the end of `doc` (D19).
+priv fn append_critical_path(mut doc: std.bytes.Bytes, whole: Found<aingest.SpanEntry>, most: u64) {
+    if doc.len() == 0 { return }
+    let out = std.bytes.Bytes.from_vec(doc.view_range(0, doc.len() - 1).to_vec())
+    if whole.more {
+        put_not_whole(mut out, if whole.stopped { "not enough time to read the whole trace" } else { "the trace has more than $TRACE_SPANS spans" })
+    } else {
+        let (total_ns, steps) = acore.critical_path([acore.TraceSpan { id: e.span_id.clone(), parent_id: e.parent_id.clone(), start_ns: e.start_ns, end_ns: e.end_ns } for e in whole.entries])
+        if total_ns == 0 || steps.is_empty() { return }
+        out.push_str(",\"critical_path\":[")
+        let (rest, rest_ns): (u64, u64) = (0, 0)
+        for i in 0..steps.len() {
+            let s = steps[i]
+            if i >= most { rest += 1; rest_ns += s.self_ns; continue }
+            let e = whole.entries[s.index].clone()
+            let pct = (s.self_ns * 1_000 + total_ns / 2) / total_ns
+            if i > 0 { out.push_byte(',') }
+            out.push_byte('{')
+            put_field(mut out, "span_id", e.span_id)
+            put_field(mut out, "service", e.service)
+            put_field(mut out, "name", e.name)
+            out.push_str("\"self_ns\":\"${s.self_ns}\",\"share\":\"${pct / 10}.${pct % 10}%\"}")
+        }
+        out.push_byte(']')
+        if rest > 0 { out.push_str(",\"critical_path_rest\":{\"spans\":$rest,\"self_ns\":\"$rest_ns\"}") }
     }
-    out.push_str("]}")
+    out.push_byte('}')
     doc = move out
 }
 
-priv fn spans_document_from(o: ReadOptions, found: Found<aingest.SpanEntry>) -> (std.bytes.Bytes, u64) {
+priv fn put_not_whole(mut out: std.bytes.Bytes, why: str) {
+    out.push_str(",\"critical_path_left_out\":")
+    std.json.push_str(mut out, why)
+}
+
+/// `whole` is what `outline_of` says to read, or `None` when `found` is all of the trace.
+priv fn spans_document_from(o: ReadOptions, found: Found<aingest.SpanEntry>, whole: Option<Found<aingest.SpanEntry>>) -> (std.bytes.Bytes, u64) {
     let doc = document("spans", spans_json(found.entries, o.max_bytes), found.more, found.newest, found.damaged, found.stopped)
-    if o.filter.trace_id.is_some() && !found.entries.is_empty() { append_critical_path(mut doc, found.entries) }
+    if o.filter.trace_id.is_some() && !found.entries.is_empty() {
+        if whole is .Some(all) { append_critical_path(mut doc, all, o.limit) } else { append_critical_path(mut doc, found, o.limit) }
+    }
     (move doc, found.damaged)
 }
 
 priv fn spans_document(o: ReadOptions) -> (std.bytes.Bytes, u64) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
-    spans_document_from(o, find_spans(o)?)
+    let found = find_spans(o)?
+    let whole: Option<Found<aingest.SpanEntry>> = if outline_of(o, found) is .Some(all) { .Some(find_spans(all)?) } else { .None }
+    spans_document_from(o, found, whole)
 }
 
 /// Prints and gives the exit code.

@@ -257,3 +257,36 @@ test "L2 U7: a hanging uptime.db write is reported as stalled, holds notices, an
         }
     }
 }
+
+test "E4 E5 W15: with alerts and an uptime.db that cannot be opened, nothing waits for what was open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for turn in 0u64..2 {
+            let tmp = std.r#test.TempDir.with_prefix("devour-closed")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            // One that is no database, and one of a later version.
+            let path = std.path.join(dir, astore.UPTIME_FILE)
+            if turn == 0 { std.sys.write_text(path, std.text.repeat("not a database ", 1_000))? } else {
+                let db = bsqlite.Database.open_rw(path)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("CREATE TABLE x (y); PRAGMA user_version = 99")?
+            }
+            provide { tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+                let config = awatch.Config.parse(std.bytes.of_str("{\"alerts\":[{\"name\":\"a\",\"at_least\":1,\"every_seconds\":1,\"within_seconds\":10}]}"))?
+                let watch = devour.Watch.new()
+                defer watch.release()
+                let opened = open_channel()
+                defer std.sync.Channel.release(move opened)
+                scope {
+                    let running = fork { watch.run_for(watch, config, dir, opened) }
+                    assert (opened.recv() ?? .None).is_some()
+                    watch_wait(300)
+                    let start = std.sys.Clock.now()
+                    watch.stop()
+                    assert watch.wait_done(2_000) && std.sys.Clock.now() - start < 1_000_000_000
+                    running.join_ok()
+                }
+            }
+        }
+    }
+}

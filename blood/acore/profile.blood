@@ -6,6 +6,12 @@ namespace acore
 
 /// Maximum distinct functions tracked individually per query (SPEC D24, P2).
 pub const MAX_PROFILE_FUNCTIONS: u64 = 2_000
+/// Maximum call-tree nodes tracked individually per query (SPEC D24, P2).
+pub const MAX_PROFILE_NODES: u64 = 2_000
+/// Maximum stack depth added to the call tree (SPEC D24, P2).
+pub const MAX_PROFILE_DEPTH: u64 = 128
+/// Maximum call-tree nodes emitted in the finished summary (SPEC D24, P2).
+pub const MAX_PROFILE_TREE_OUT: u64 = 1_000
 
 /// How functions are ordered in the output (SPEC D24).
 @derive(Copy, std.Eq, std.Show)
@@ -28,6 +34,16 @@ pub struct FunctionCost {
     pub samples: u64,
 }
 
+/// One node in the aggregated root-to-leaf call tree (SPEC D24).
+pub struct ProfileNode {
+    pub name: str,
+    pub file: str = "",
+    pub line: u64 = 0,
+    pub parent: Option<u64> = .None,
+    pub self_value: u64 = 0,
+    pub total_value: u64 = 0,
+}
+
 /// Final aggregated profile report.
 pub struct ProfileSummary {
     pub sample_type: str,
@@ -38,6 +54,8 @@ pub struct ProfileSummary {
     pub functions: Vec<FunctionCost>,
     pub other_self: u64,
     pub other_count: u64,
+    pub tree: Vec<ProfileNode> = [],
+    pub tree_dropped: u64 = 0,
 }
 
 /// Scale factor to convert a time unit to nanoseconds, or `None` for non-time units.
@@ -64,6 +82,10 @@ pub struct ProfileAggregator {
     priv other_self: u64 = 0,
     priv other_count: u64 = 0,
     priv max_functions: u64 = MAX_PROFILE_FUNCTIONS,
+    priv nodes: Vec<ProfileNode> = [],
+    priv node_index: std.Map<str, u64> = std.Map.new<str, u64>(),
+    priv tree_dropped: u64 = 0,
+    priv max_nodes: u64 = MAX_PROFILE_NODES,
 }
 
 pub fn ProfileAggregator.new() -> ProfileAggregator { ProfileAggregator {} }
@@ -71,6 +93,14 @@ pub fn ProfileAggregator.new() -> ProfileAggregator { ProfileAggregator {} }
 /// Custom cap, for tests that exercise overflow without 2,000 frames.
 pub fn ProfileAggregator.with_cap(cap: u64) -> ProfileAggregator {
     ProfileAggregator { max_functions: if cap == 0 { 1 } else { cap } }
+}
+
+/// Custom caps for both functions and call-tree nodes.
+pub fn ProfileAggregator.with_caps(max_functions: u64, max_nodes: u64) -> ProfileAggregator {
+    ProfileAggregator {
+        max_functions: if max_functions == 0 { 1 } else { max_functions },
+        max_nodes: if max_nodes == 0 { 1 } else { max_nodes },
+    }
 }
 
 /// Begins a profile with `sample_type` and `unit`.
@@ -108,6 +138,10 @@ priv fn ProfileAggregator.scale_all(mut a: ProfileAggregator, factor: u64) {
     for i in 0..a.functions.len() {
         a.functions[i].self_value = a.functions[i].self_value.saturating_mul(factor)
         a.functions[i].total_value = a.functions[i].total_value.saturating_mul(factor)
+    }
+    for i in 0..a.nodes.len() {
+        a.nodes[i].self_value = a.nodes[i].self_value.saturating_mul(factor)
+        a.nodes[i].total_value = a.nodes[i].total_value.saturating_mul(factor)
     }
 }
 
@@ -168,10 +202,147 @@ pub fn ProfileAggregator.add_sample(mut a: ProfileAggregator, weight: u64, stack
             }
         }
     }
+    a.add_tree_sample(weight, stack)
+}
+
+priv fn ProfileAggregator.add_tree_sample(mut a: ProfileAggregator, weight: u64, stack: [ProfileFrame]) {
+    let parent: Option<u64> = .None
+    let last_idx: Option<u64> = .None
+    let dropped = false
+    let limit = if stack.len > MAX_PROFILE_DEPTH { MAX_PROFILE_DEPTH } else { stack.len }
+    let truncated = stack.len > MAX_PROFILE_DEPTH
+    for step in 0..limit {
+        let pos = stack.len - 1 - step
+        let f = stack[pos]
+        let ptag = match parent { .None => "r", .Some(p) => "$p" }
+        let key = "$ptag:${frame_key(f)}"
+        let slot: Option<u64> = match (try a.node_index.get(key)) {
+            .Ok(idx) => .Some(idx),
+            .Err(_) => {
+                if a.nodes.len() < a.max_nodes {
+                    let idx = a.nodes.len()
+                    a.nodes.push(ProfileNode {
+                        name: f.name.clone(),
+                        file: f.file.clone(),
+                        line: f.line,
+                        parent,
+                        self_value: 0,
+                        total_value: 0,
+                    })
+                    let _ = a.node_index.insert(key, idx)
+                    .Some(idx)
+                } else {
+                    .None
+                }
+            }
+        }
+        match slot {
+            .Some(idx) => {
+                a.nodes[idx].total_value = a.nodes[idx].total_value.saturating_add(weight)
+                parent = .Some(idx)
+                last_idx = .Some(idx)
+            }
+            .None => {
+                a.tree_dropped += 1
+                dropped = true
+                break
+            }
+        }
+    }
+    if dropped { return }
+    if truncated {
+        a.tree_dropped += 1
+        return
+    }
+    if last_idx is .Some(leaf) {
+        a.nodes[leaf].self_value = a.nodes[leaf].self_value.saturating_add(weight)
+    }
+}
+
+priv fn build_preorder_tree(nodes: [ProfileNode], tree_limit: u64) -> (Vec<ProfileNode>, u64) {
+    let n = nodes.len
+    if n == 0 { return ([], 0) }
+    let keep: Vec<bool> = [false for _ in 0..n]
+    let kept: u64 = 0
+    if n <= tree_limit {
+        for i in 0..n { keep[i] = true }
+        kept = n
+    } else {
+        let rank: Vec<(u64, str, u64, u64)> = [
+            (last_first(nodes[i].total_value), frame_key(ProfileFrame { name: nodes[i].name.clone(), file: nodes[i].file.clone(), line: nodes[i].line }), nodes[i].line, i)
+            for i in 0..n
+        ]
+        rank.sort()
+        for r in rank {
+            let idx = r.3
+            if keep[idx] { continue }
+            let chain: Vec<u64> = []
+            let cur: Option<u64> = .Some(idx)
+            while cur is .Some(at) {
+                if keep[at] { break }
+                chain.push(at)
+                cur = nodes[at].parent
+            }
+            if kept + chain.len() <= tree_limit {
+                for at in chain {
+                    keep[at] = true
+                    kept += 1
+                }
+            }
+        }
+    }
+    let children: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let roots: Vec<u64> = []
+    for i in 0..n {
+        if !keep[i] { continue }
+        match nodes[i].parent {
+            .None => roots.push(i),
+            .Some(p) => if p < n && keep[p] { children[p].push(i) } else { roots.push(i) },
+        }
+    }
+    let out: Vec<ProfileNode> = []
+    let stack: Vec<(u64, Option<u64>)> = []
+    let sorted_roots = sort_node_ids(roots, nodes)
+    for step in 0..sorted_roots.len() {
+        let idx = sorted_roots[sorted_roots.len() - 1 - step]
+        stack.push((idx, .None))
+    }
+    while (try stack.pop()) is .Ok((idx, mapped_parent)) {
+        let me = out.len()
+        let node = nodes[idx]
+        out.push(ProfileNode {
+            name: node.name.clone(),
+            file: node.file.clone(),
+            line: node.line,
+            parent: mapped_parent,
+            self_value: node.self_value,
+            total_value: node.total_value,
+        })
+        let kids = sort_node_ids(children[idx], nodes)
+        for step in 0..kids.len() {
+            let k = kids[kids.len() - 1 - step]
+            stack.push((k, .Some(me)))
+        }
+    }
+    (out, n.saturating_sub(kept))
+}
+
+priv fn sort_node_ids(ids: [u64], nodes: [ProfileNode]) -> Vec<u64> {
+    let keys: Vec<(u64, str, u64, u64)> = [
+        (last_first(nodes[id].total_value), frame_key(ProfileFrame { name: nodes[id].name.clone(), file: nodes[id].file.clone(), line: nodes[id].line }), nodes[id].line, id)
+        for id in ids
+    ]
+    keys.sort()
+    [k.3 for k in keys]
 }
 
 /// Produces the sorted, limited summary.
 pub fn ProfileAggregator.finish(move a: ProfileAggregator, sort: ProfileSort, limit: u64) -> ProfileSummary {
+    a.finish_with_tree(sort, limit, MAX_PROFILE_TREE_OUT)
+}
+
+/// Produces the sorted, limited summary with a custom call-tree output limit.
+pub fn ProfileAggregator.finish_with_tree(move a: ProfileAggregator, sort: ProfileSort, limit: u64, tree_limit: u64) -> ProfileSummary {
     let keys: Vec<(u64, u64, str, u64)> = [
         (
             last_first(if sort is .SelfFirst { a.functions[i].self_value } else { a.functions[i].total_value }),
@@ -187,6 +358,7 @@ pub fn ProfileAggregator.finish(move a: ProfileAggregator, sort: ProfileSort, li
     if a.functions.len() > limit {
         a.functions.truncate(limit)
     }
+    let (tree, pruned) = build_preorder_tree(a.nodes, tree_limit)
     ProfileSummary {
         sample_type: a.sample_type,
         unit: a.unit,
@@ -196,6 +368,8 @@ pub fn ProfileAggregator.finish(move a: ProfileAggregator, sort: ProfileSort, li
         functions: a.functions,
         other_self: a.other_self,
         other_count: a.other_count,
+        tree,
+        tree_dropped: a.tree_dropped.saturating_add(pruned),
     }
 }
 

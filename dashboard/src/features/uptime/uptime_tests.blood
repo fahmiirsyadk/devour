@@ -1,0 +1,86 @@
+namespace uptime
+
+test "X5: the sentence says how things are, in one line" {
+    assert summary(0, [], 0) == "No monitors configured"
+    assert summary(3, [], 0) == "All checks passing"
+    assert summary(3, ["bank", "shop"], 0) == "2 of 3 checks are down: bank, shop"
+    assert summary(3, ["bank"], 0) == "1 of 3 checks is down: bank"
+    assert summary(3, [], 1) == "1 firing alert"
+    assert summary(0, [], 1) == "1 firing alert"
+    assert summary(3, ["bank", "shop"], 2) == "2 of 3 checks are down: bank, shop; 2 alerts fire"
+    assert summary(5, ["a", "b", "c", "d"], 0) == "4 of 5 checks are down: a, b, c and 1 more"
+    assert summary(1, ["a\u{202e}b"], 0) == "1 of 1 checks is down: a\\u{202e}b"
+    assert summary(3, [], 0, 2, 0) == "2 checks have not answered yet"
+    assert summary(3, [], 0, 1, 0) == "1 check has not answered yet"
+    assert summary(3, [], 0, 2, 2) == "2 open incidents"
+    assert summary(3, [], 0, 2, 1) == "1 open incident"
+}
+
+test "X5: a state of a check or an alert gets its chip" {
+    assert check_state("up") == kit.State.Good
+    assert check_state("down") == kit.State.Bad
+    assert check_state("paused") == kit.State.Off
+    assert check_state("up ") == kit.State.Warn
+    assert check_state("") == kit.State.Warn
+    assert alert_state("firing") == kit.State.Bad
+    assert alert_state("ok") == kit.State.Good
+    assert alert_state("paused") == kit.State.Warn
+    assert alert_state("up") == kit.State.Warn
+}
+
+test "U5: an incident is open until it ends, and takes as long as it lasted" {
+    assert took_ms(10, 25) == 15
+    assert took_ms(25, 10) == 0
+    assert incident_word(0, .None) == "open"
+    assert incident_word(0, .Some(120_000)) == "closed in 2 min"
+    assert incident_word(5, .Some(5)) == "closed in 0"
+}
+
+test "U5: empty tallies and unknown times are shown as unknown, never as up" {
+    let none = wire.Tally {}
+    assert none.part_up().is_none()
+    assert share_text(none.clone()) == "-"
+    assert share_parts(none.clone()) == (0.0, 0.0)
+    assert share_text(wire.Tally { up: 3, failed: 1 }) == "75%"
+    assert share_parts(wire.Tally { up: 3, failed: 1 }) == (0.75, 0.25)
+    assert answer_text(.None) == "-"
+    assert ago_text(.None, 1_000) == "-"
+    assert stamp_text(.None) == "-"
+    assert count_checks([], "down") == 0
+    assert open_incidents([]) == 0
+}
+
+test "X7: the newest incidents come first, and at most twenty are shown" {
+    let all: Vec<wire.Incident> = []
+    for i in 0u64..45 { all.push(wire.Incident { check: "c", since_ms: calc.hash(7, i) % 1_000_000, reason: "r" }) }
+    let shown = newest(all.clone())
+    assert shown.len() == 20
+    assert has_more(all)
+    for i in 1..shown.len() { assert shown[i - 1].since_ms >= shown[i].since_ms }
+    let few: Vec<wire.Incident> = [wire.Incident { alert: "a", since_ms: 1 }]
+    assert !has_more(few) && newest(few).len() == 1
+}
+
+test "X5: an incident is named by its check, else by its alert" {
+    assert incident_name(wire.Incident { check: "bank", since_ms: 1 }) == "bank"
+    assert incident_name(wire.Incident { alert: "payments fail", since_ms: 1 }) == "payments fail"
+    assert incident_name(wire.Incident { since_ms: 1 }) == "unnamed"
+    assert incident_name(wire.Incident { alert: "payments fail", subject: "shop", since_ms: 1 }) == "payments fail · shop"
+    assert incident_name(wire.Incident { alert: "payments fail", subject: "*", since_ms: 1 }) == "payments fail · the others"
+    assert incident_name(wire.Incident { alert: "a", subject: "b\u{202e}c", since_ms: 1 }) == "a · b\\u{202e}c"
+}
+
+test "W15: an alert has a line for each thing that fails, and one line where it names none" {
+    let two = wire.Alert { alert: "a", state: "firing", reason: "old", firing: [wire.Firing { subject: "shop", reason: "50% failed", since_ms: 0 }, wire.Firing { subject: "*", reason: "3 more are failing", since_ms: 0 }] }
+    let at = calc.stamp(0)
+    assert reason_lines(two) == ["shop since $at: 50% failed", "the others since $at: 3 more are failing"]
+    assert reason_lines(wire.Alert { alert: "a", state: "firing", reason: "12 logs", firing: [wire.Firing { reason: "12 logs", since_ms: 0 }] }) == ["12 logs"]
+    assert reason_lines(wire.Alert { alert: "a", state: "firing", reason: "12 logs" }) == ["12 logs"]
+    assert reason_lines(wire.Alert { alert: "a", state: "ok" }).is_empty()
+}
+
+test "D21: the budget left is kept between zero and one hundred" {
+    assert budget_left(-3.5) == 0.0
+    assert budget_left(42.0) == 42.0
+    assert budget_left(150.0) == 100.0
+}

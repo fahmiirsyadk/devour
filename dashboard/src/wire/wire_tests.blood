@@ -1,0 +1,63 @@
+namespace wire
+
+test "B4: answers that Devour gave are read" {
+    let count = "{\"by\":[\"severity\"],\"sum_of\":null,\"from_ms\":10,\"every_ms\":5,\"groups\":[{\"values\":{\"severity\":\"info\",\"tenant\":null},\"count\":3,\"counts\":[1,2]}],\"group_count\":1,\"total\":3,\"other_count\":0,\"more\":false,\"since_ms\":12,\"unreadable_batches\":0}"
+    let .Ok(.Counts(c)) = try { read(.Counts, std.bytes.of_str(count))? } else { assert false; return }
+    assert c.groups[0].values.get("severity") == "info" && c.groups[0].values.get("tenant") == "" && c.groups[0].counts == [1, 2] && !c.stopped_early
+    let series = "{\"series\":[{\"name\":\"a\",\"service\":\"b\",\"points\":[[1,null],[2,0.5]],\"attributes\":[{\"key\":\"k\",\"value\":5}]}],\"more\":false,\"unreadable_batches\":0,\"stopped_early\":true}"
+    let .Ok(.Series(s)) = try { read(.Series, std.bytes.of_str(series))? } else { assert false; return }
+    assert s.stopped_early && s.series[0].points == [Point { at_ms: 1, value: .None }, Point { at_ms: 2, value: .Some(0.5) }] && s.series[0].attributes[0].value.text == "5"
+}
+
+test "X8: times in nanoseconds are exact" {
+    let one = "{\"spans\":[{\"start_ns\":\"18446744073709551615\",\"end_ns\":\"9007199254740993\",\"name\":\"a\"}],\"more\":false}"
+    let .Ok(.Spans(s)) = try { read(.Spans, std.bytes.of_str(one))? } else { assert false; return }
+    assert s.spans[0].start_ns.ns == std.u64.MAX && s.spans[0].end_ns.ns == 9_007_199_254_740_993 && s.spans[0].took_ns() == 0
+}
+
+test "X7: an answer without its contents is refused, and never read as empty" {
+    let every: [(Kind, str); 7] = [(.Logs, "{\"more\":false}"), (.Errors, "{\"since_ms\":1,\"more\":false}"), (.Services, "{}"), (.Uptime, "{\"checks\":[]}"), (.Spans, "[]"), (.Rows, "{\"rows\":{},\"more\":false}"), (.Lens, "")]
+    for (kind, text) in every { assert (try { read(kind, std.bytes.of_str(text))? }).is_err() }
+}
+
+test "D11 D14: a place becomes the parameters of the API" {
+    let p = place.Place { service: "a&b", env: .Some(""), range: .Last(3_600) }
+    assert ask_on(p, .Logs, "logs", [("contains", "x y"), ("severity", "")]).path == "logs?since=1h&service=a%26b&env=&contains=x+y"
+    let q = place.Place { range: .Between(1_798_674_451_000, 1_798_674_460_000) }
+    let a = ask_on(q, .Lens, "lens")
+    assert a.path == "lens?since=2026-12-30T23%3A47%3A31&until=2026-12-30T23%3A47%3A40" && !a.live
+}
+
+test "B4: a profiles answer that counts damaged batches reads them" {
+    let text = "{\"sample_type\":\"cpu\",\"unit\":\"nanoseconds\",\"profiles\":1,\"samples\":2,\"total\":3,\"functions\":[],\"other_self\":0,\"other_count\":0,\"stopped_early\":false,\"damaged\":2}"
+    let .Ok(.Profiles(p)) = try { read(.Profiles, std.bytes.of_str(text))? } else { assert false; return }
+    assert p.damaged == 2 && p.tree.is_empty() && p.tree_dropped == 0
+}
+
+test "D24 B4: a profiles call tree is read and malformed nodes are refused" {
+    let text = "{\"sample_type\":\"cpu\",\"unit\":\"nanoseconds\",\"profiles\":1,\"samples\":2,\"total\":10,\"functions\":[],\"other_self\":0,\"other_count\":0,\"stopped_early\":false,\"tree\":[{\"name\":\"main\",\"file\":\"a.go\",\"line\":1,\"self\":2,\"total\":10},{\"name\":\"work\",\"file\":\"b.go\",\"line\":9,\"parent\":0,\"self\":8,\"total\":8}],\"tree_dropped\":3}"
+    let .Ok(.Profiles(p)) = try { read(.Profiles, std.bytes.of_str(text))? } else { assert false; return }
+    assert p.tree_dropped == 3 && p.tree.len() == 2
+    assert p.tree[0].parent.is_none() && p.tree[0].total == 10
+    assert p.tree[1].parent == .Some(0) && p.tree[1].own == 8
+    let bad = "{\"sample_type\":\"cpu\",\"unit\":\"nanoseconds\",\"profiles\":1,\"samples\":2,\"total\":10,\"functions\":[],\"other_self\":0,\"other_count\":0,\"stopped_early\":false,\"tree\":[{\"file\":\"a.go\",\"self\":1,\"total\":1}]}"
+    assert (try { read(.Profiles, std.bytes.of_str(bad))? }).is_err()
+}
+
+test "W15 B4: what fires is read for each thing, and an answer of an older Devour is read too" {
+    let text = "{\"checks\":[],\"alerts\":[{\"alert\":\"a\",\"state\":\"firing\",\"reason\":\"r\",\"last_look_ms\":9,\"firing_since_ms\":5,\"paused_until_ms\":null,\"firing\":[{\"subject\":\"shop\",\"reason\":\"r\",\"since_ms\":5},{\"subject\":\"pay\",\"reason\":\"q\",\"since_ms\":7}]}],\"incidents\":[{\"alert\":\"a\",\"subject\":\"pay\",\"reason\":\"q\",\"since_ms\":7,\"until_ms\":null}],\"notices_waiting\":0}"
+    let .Ok(.Uptime(u)) = try { read(.Uptime, std.bytes.of_str(text))? } else { assert false; return }
+    assert u.alerts[0].firing == [Firing { subject: "shop", reason: "r", since_ms: 5 }, Firing { subject: "pay", reason: "q", since_ms: 7 }] && u.incidents[0].subject == "pay"
+    let old = "{\"checks\":[],\"alerts\":[{\"alert\":\"a\",\"state\":\"ok\"}],\"incidents\":[{\"alert\":\"a\",\"reason\":\"\",\"since_ms\":7,\"until_ms\":8}],\"notices_waiting\":0}"
+    let .Ok(.Uptime(o)) = try { read(.Uptime, std.bytes.of_str(old))? } else { assert false; return }
+    assert o.alerts[0].firing.is_empty() && o.incidents[0].subject == ""
+}
+
+test "X23: OTLP span links with trace_id, span_id, and attributes are decoded" {
+    let text = "{\"spans\":[{\"start_ns\":\"100\",\"end_ns\":\"200\",\"name\":\"s\",\"links\":[{\"trace_id\":\"0af7651916cd43dd8448eb211c80319c\",\"span_id\":\"b7ad6b7169203331\",\"attributes\":[{\"key\":\"why\",\"value\":\"batch\"}]}]}],\"more\":false}"
+    let .Ok(.Spans(s)) = try { read(.Spans, std.bytes.of_str(text))? } else { assert false; return }
+    assert s.spans[0].links.len() == 1
+    let l = s.spans[0].links[0].clone()
+    assert l.trace_id == "0af7651916cd43dd8448eb211c80319c" && l.span_id == "b7ad6b7169203331"
+    assert l.attributes.len() == 1 && l.attributes[0].key == "why" && l.attributes[0].value.text == "batch"
+}

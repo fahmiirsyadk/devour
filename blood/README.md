@@ -1,6 +1,6 @@
 # The program
 
-Written in [Blood](https://github.com/anomalyco/blood) 0.0.28. Behavior is defined in [SPEC.md](../SPEC.md).
+Written in [Blood](https://github.com/anomalyco/blood) 0.0.30. Behavior is defined in [SPEC.md](../SPEC.md).
 
 ## Packages
 

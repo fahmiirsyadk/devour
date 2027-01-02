@@ -1,0 +1,115 @@
+namespace blocks
+
+pub struct Heat { pub lowest: u64, pub span: u64, pub rows: u64, pub cells: Vec<(u64, u64, u64, u64)>, pub most: u64, pub total: u64 }
+
+priv const MOST_ROWS: u64 = 44
+
+pub fn lens_ask(cx: Cx) -> wire.Ask { wire.ask_on(cx.place, .Lens, "lens") }
+
+pub fn story_ask(cx: Cx) -> Option<wire.Ask> {
+    let .Some(m) = cx.marked() else { return .None }
+    let all = wire.limits(cx.place)
+    all.push(("from", "${m.0}"))
+    all.push(("to", "${m.1}"))
+    .Some(wire.ask(.Story, "story", all, cx.place.range.is_live()).slowly(10_000))
+}
+
+pub fn heat_of(l: wire.Lens) -> Heat {
+    let (low, high, total) = (std.u64.MAX, 0u64, 0u64)
+    for column in l.took { for i in 0..column.len() / 2 { low = std.num.min(low, column[i * 2]); high = std.num.max(high, column[i * 2]); total += column[i * 2 + 1] } }
+    if low > high { return Heat { lowest: 0, span: 1, rows: 1, cells: [], most: 0, total: 0 } }
+    low = low.saturating_sub(2)
+    high += 2
+    let span = high - low + 1
+    let rows = std.num.min(span, MOST_ROWS)
+    let (cells, most): (Vec<(u64, u64, u64, u64)>, u64) = ([], 0)
+    for c in 0..l.took.len() {
+        let (all, bad) = (Vec.filled<u64>(rows, 0), Vec.filled<u64>(rows, 0))
+        for i in 0..l.took[c].len() / 2 { let r = (l.took[c][i * 2] - low) * rows / span; all[r] += l.took[c][i * 2 + 1] }
+        if c < l.failed_took.len() { for i in 0..l.failed_took[c].len() / 2 { let b = l.failed_took[c][i * 2]; if b >= low && b <= high { bad[(b - low) * rows / span] += l.failed_took[c][i * 2 + 1] } } }
+        for r in 0..rows { if all[r] > 0 { cells.push((c, r, all[r], std.num.min(bad[r], all[r]))); most = std.num.max(most, all[r]) } }
+    }
+    Heat { lowest: low, span, rows, cells, most, total }
+}
+
+pub fn lens_figure(cx: Cx, id: str) -> Vec<draw.Figure> {
+    let ask = lens_ask(cx)
+    let .Some(l) = cx.feed.lens(ask) else { return [] }
+    let h = heat_of(l)
+    let wide = std.num.max(l.until_ms - l.since_ms, 1).to_f64()
+    let marks = [(at - l.since_ms).to_f64() / wide for (at, _) in cx.marks() if at >= l.since_ms && at <= l.until_ms]
+    [draw.Figure { id: id.clone(), rev: cx.feed.rev(ask), shape: .Heat { columns: l.took.len(), rows: h.rows, cells: h.cells.clone(), most: h.most, marks } }]
+}
+
+pub fn heatmap<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: Cx, l: wire.Lens, id: str, brush: Brush) {
+    let h = heat_of(l)
+    if h.total == 0 { kit.empty(mut v, "No requests in this time", "Requests are spans of the kind server or consumer, and those without a parent.") { _v => () }; return }
+    v.div(class: "chart") { v =>
+        v.div(class: "chart__plot") { v =>
+            surface(mut v, cx, id, "Requests by time and duration, failed ones in red", "figure--tall", l.since_ms, l.until_ms, brush) { _v => () }
+            v.div(class: "chart__values", decorative: true) { v =>
+                for i in 0..5 {
+                    let k = i.to_f64() / 4.0
+                    let bucket = std.num.min(h.lowest + (k * (h.span - 1).to_f64()).to_u64(), l.bucket_ms.len().saturating_sub(1))
+                    v.span { v => v.attr("style", "bottom:${percent(k)}"); v.text(if bucket < l.bucket_ms.len() { calc.took(l.bucket_ms[bucket]) } else { "" }) }
+                }
+            }
+        }
+        time_axis(mut v, l.since_ms, l.until_ms)
+    }
+}
+
+pub fn lens<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: Cx, id: str) {
+    let ask = lens_ask(cx)
+    kit.card(mut v, "Duration", note: "drag across a part to see what differs") { v =>
+        if cx.marked() is .Some(m) { kit.tools(mut v) { v =>
+            kit.link_button(mut v, cx.place.set(MARK, "").within(calc.Range.between(m.0, m.1)).address(), "Zoom in")
+            kit.link_button(mut v, cx.set(MARK, ""), "Clear", .Ghost)
+        } }
+        if !guard(mut v, cx, ask) { return }
+        let .Some(l) = cx.feed.lens(ask) else { return }
+        heatmap(mut v, cx, l, id, .Mark)
+        story(mut v, cx)
+        honest(mut v, Flags { stopped: l.stopped_early, partly: l.partly_counted, what: "requests" })
+    }
+}
+
+priv fn story<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: Cx) {
+    let .Some(ask) = story_ask(cx) else { return }
+    v.div(class: "lens__story", role: "status") { v =>
+        match cx.feed.look(ask) {
+            .Waiting => v.text("Comparing")
+            .Broken(why) => v.text(why)
+            _ => if cx.feed.story(ask) is .Some(s) {
+                kit.badge(mut v, if s.bad { .Bad } else { .Good }, if s.bad { "differs" } else { "as usual" })
+                v.p(class: "lens__text") { v => v.text(calc.safe(s.text)) }
+                if s.service != "" { kit.link_button(mut v, cx.to(.Services, s.service), "Open ${calc.safe(s.service)}") }
+            }
+        }
+    }
+}
+
+pub struct Took { pub p50: Option<f64>, pub p95: Option<f64>, pub p99: Option<f64>, pub total: u64, pub by_column: Vec<Option<f64>> }
+
+priv fn at_part(counts: Vec<u64>, part: f64, bucket_ms: Vec<f64>) -> Option<f64> {
+    let all: u64 = 0
+    for n in counts { all += n }
+    if all == 0 { return .None }
+    let want = std.num.max(std.f64.ceil(all.to_f64() * part).to_u64(), 1)
+    let seen: u64 = 0
+    for i in 0..counts.len() { seen += counts[i]; if seen >= want { return if i < bucket_ms.len() { .Some(bucket_ms[i]) } else { .None } } }
+    .None
+}
+
+pub fn took_of(l: wire.Lens) -> Took {
+    let n = l.bucket_ms.len()
+    let whole = Vec.filled<u64>(n, 0)
+    let (total, by): (u64, Vec<Option<f64>>) = (0, [])
+    let step = std.num.max(l.took.len() / 60, 1)
+    for c in 0..(l.took.len() + step - 1) / step {
+        let part = Vec.filled<u64>(n, 0)
+        for k in c * step..std.num.min((c + 1) * step, l.took.len()) { for i in 0..l.took[k].len() / 2 { let b = l.took[k][i * 2]; if b < n { part[b] += l.took[k][i * 2 + 1]; whole[b] += l.took[k][i * 2 + 1]; total += l.took[k][i * 2 + 1] } } }
+        by.push(at_part(part, 0.95, l.bucket_ms))
+    }
+    Took { p50: at_part(whole, 0.5, l.bucket_ms), p95: at_part(whole, 0.95, l.bucket_ms), p99: at_part(whole, 0.99, l.bucket_ms), total, by_column: by }
+}

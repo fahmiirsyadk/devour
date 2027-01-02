@@ -1,0 +1,9 @@
+namespace kit
+
+priv const RANKING_DOC: Doc = Doc {
+    name: "ranking",
+    what: "Names from the largest to the smallest, each with its number and a bar against the largest.",
+    when: "Which service, route or level has the most. Up to twelve rows.",
+    never: "Values over time, or parts that a person must compare exactly: use a table.",
+    call: "kit.ranking(mut v, \"Errors by service\", [kit.Rank { name: \"pay\", value: \"1,204\", part: 1.0 }])",
+}

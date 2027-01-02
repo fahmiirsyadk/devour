@@ -1,0 +1,23 @@
+name: dashboard
+on:
+  push:
+    branches: [main, "feat/**"]
+    paths: ["dashboard/**", ".github/workflows/dashboard.yml", ".github/blood.sh"]
+  pull_request:
+    paths: ["dashboard/**", ".github/workflows/dashboard.yml", ".github/blood.sh"]
+permissions:
+  contents: read
+concurrency:
+  group: dashboard-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: sh .github/blood.sh "$RUNNER_TEMP/blood" && echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - run: dashboard/build.sh
+      - name: The list of components is the one in the code
+        run: git diff --exit-code dashboard/docs/COMPONENTS.md

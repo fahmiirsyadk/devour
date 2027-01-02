@@ -29,6 +29,29 @@ test "N1 N4: the three formats are JSON, and mention nobody" {
     assert d.content.contains(name) && d.allowed_mentions.parse.is_empty()
 }
 
+priv fn of(name: str, until: Option<u64>, reason: str) -> acore.Notice {
+    acore.Notice { check: "failures", since: acore.Millis { ms: 60_000 }, until: if until is .Some(ms) { .Some(acore.Millis { ms }) } else { .None }, reason: reason.clone(), alert: true, subject: acore.Subject.read(name) }
+}
+
+test "N1 N4 W15: a notice says what it is about, and two of one moment stay apart" {
+    let begin = of("pay <!channel>", .None, "50% failed above 5% (pay <!channel>, last 10s)")
+    let j = hook("json")?.body(begin)
+    assert j.contains("\"id\":\"failures@60000#pay <!channel>\"") && j.contains("\"subject\":\"pay <!channel>\"")
+    assert awatch.sentence(begin) == "ALERT: failures (50% failed above 5% (pay <!channel>, last 10s)) since 1970-01-01T00:01:00.000Z"
+    assert awatch.sentence(of("pay", .Some(125_000), "")) == "RESOLVED: failures, pay after 1m 5s, since 1970-01-01T00:01:00.000Z"
+    assert awatch.sentence(of("pay", .Some(125_000), acore.SILENT_END)).starts_with("RESOLVED: failures, pay (no data for 1h 0m) after")
+    assert awatch.sentence(of("*", .Some(125_000), "")).starts_with("RESOLVED: failures, the others after")
+    assert acore.SILENT_END == "no data for ${awatch.long(acore.SILENT_END_MS)}"
+    // A name from outside mentions nobody, also in the reason.
+    assert !hook("slack")?.body(begin).contains("<!channel>") && !hook("slack")?.body(of("<!channel>", .Some(125_000), "")).contains("<!channel>")
+    // Without a subject everything is as before, so what is open during an update still ends.
+    let old = of("", .None, "3 logs in 10s, limit 3")
+    assert awatch.notice_id(old) == "failures@60000" && awatch.notice_key(old) == "failures@60000" && !hook("json")?.body(old).contains("subject")
+    let keys = [awatch.notice_key(of(name, .None, "")) for name in ["pay", "shop", "*", std.text.repeat("x", 4_000)]]
+    for i in 0..keys.len() { assert keys[i].len() <= 255 && keys[i] == awatch.notice_key(of(["pay", "shop", "*", std.text.repeat("x", 4_000)][i], .Some(125_000), "")); for k in 0..i { assert keys[k] != keys[i] } }
+    assert awatch.notice_key(acore.Notice { check: std.text.repeat("n", 300), ..begin }).len() <= 255
+}
+
 test "N2: pauses double up to a minute" {
     assert [awatch.pause_ms(n) for n in 1u32..10] == [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000]
     assert awatch.pause_ms(std.u32.MAX) == 60_000

@@ -3,9 +3,11 @@
 #
 #   curl -fsSL <release address>/latest/download/install.sh | sh
 #
-# DEVOUR_DIR      where to put it; default ~/.local/bin, or /usr/local/bin for root
-# DEVOUR_VERSION  such as 0.1.0; default the newest
-# DEVOUR_FROM     another place for releases
+# DEVOUR_DIR            where to put it; default ~/.local/bin, or /usr/local/bin for root
+# DEVOUR_DASHBOARD_DIR  where to put the browser dashboard; default <prefix>/share/devour/dashboard
+# DEVOUR_NO_DASHBOARD   set to 1 to skip installing the dashboard
+# DEVOUR_VERSION        such as 0.1.0; default the newest
+# DEVOUR_FROM           another place for releases
 set -eu
 
 # Everything is in a function, so that a download that breaks off runs nothing.
@@ -51,6 +53,29 @@ main() {
     mv -f "$tmp/devour" "$dir/devour"
 
     echo "Installed $dir/devour"
+    dash_want=$(awk '$2 == "devour-dashboard.tar.gz" || $2 == "*devour-dashboard.tar.gz" { print $1 }' "$tmp/SHA256SUMS")
+    if [ -n "$dash_want" ] && [ "${DEVOUR_NO_DASHBOARD:-0}" != "1" ]; then
+        command -v tar >/dev/null || stop "tar is needed for the dashboard (or set DEVOUR_NO_DASHBOARD=1)"
+        get "$base/devour-dashboard.tar.gz" "$tmp/devour-dashboard.tar.gz"
+        dash_have=$($hasher "$tmp/devour-dashboard.tar.gz" | awk '{ print $1 }')
+        [ "${#dash_want}" = 64 ] && [ "$dash_want" = "$dash_have" ] || stop "the dashboard checksum is wrong; nothing was changed"
+        mkdir -p "$tmp/dash-unpack"
+        tar -xzf "$tmp/devour-dashboard.tar.gz" -C "$tmp/dash-unpack" || stop "cannot unpack the dashboard archive"
+        [ -f "$tmp/dash-unpack/dashboard/index.html" ] || stop "the dashboard archive has no index.html"
+        dash_dir=${DEVOUR_DASHBOARD_DIR:-$(dirname "$dir")/share/devour/dashboard}
+        dash_parent=$(dirname "$dash_dir")
+        mkdir -p "$dash_parent"
+        dash_old="$dash_dir.old.$$"
+        rm -rf "$dash_old"
+        if [ -e "$dash_dir" ]; then mv "$dash_dir" "$dash_old"; fi
+        if mv "$tmp/dash-unpack/dashboard" "$dash_dir"; then
+            rm -rf "$dash_old"
+        else
+            if [ -e "$dash_old" ]; then mv "$dash_old" "$dash_dir"; fi
+            stop "cannot install the dashboard in $dash_dir"
+        fi
+        echo "Installed dashboard in $dash_dir"
+    fi
     case ":$PATH:" in *":$dir:"*) ;; *) echo "Add it to your PATH: export PATH=\"$dir:\$PATH\"" ;; esac
     echo "Begin with: devour serve"
     echo "How to set it up, for agents and people: devour guide"

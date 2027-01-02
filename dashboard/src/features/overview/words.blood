@@ -1,0 +1,9 @@
+namespace overview
+
+priv const CALM: str = "All systems operational"
+priv const QUIET: str = "No telemetry received"
+priv const QUIET_WHY: str = "No services reported data in this time range. Point an OTLP exporter at port 4318 or expand the time range."
+priv const NO_ERRORS: str = "No errors"
+priv const NO_ERRORS_WHY: str = "No errors recorded in the last 24 hours."
+priv const NO_DEPLOYS: str = "No deploys"
+priv const NO_DEPLOYS_WHY: str = "Deploys are detected automatically when a service reports a new version."

@@ -1,0 +1,3 @@
+.progress { position: relative; display: block; height: 6px; min-width: 72px; border-radius: var(--radius-full); background: var(--bg-layer-03); overflow: hidden; }
+.progress::before, .progress::after { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--part); border-radius: inherit; background: color-mix(in srgb, var(--fg) 82%, var(--bg-layer-03)); box-shadow: var(--shadow-chip-lit); }
+.progress::after { width: var(--bad); background: var(--danger); }

@@ -1,0 +1,16 @@
+namespace calc
+
+@overflow(wrap)
+pub fn hash(a: u64, b: u64) -> u64 {
+    let n = a * 0x9e37_79b9_7f4a_7c15 + b * 0xc2b2_ae3d_27d4_eb4f
+    n = (n ^ (n >> 31)) * 0xbf58_476d_1ce4_e5b9
+    n ^ (n >> 29)
+}
+
+pub fn grain(a: u64, b: u64) -> f32 { (hash(a, b) & 0xffff).to_f32() / 65_535.0 }
+
+pub fn mix(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+
+pub fn clamp01(x: f32) -> f32 { std.f32.min(1.0, std.f32.max(0.0, x)) }
+
+pub fn smooth(a: f32, b: f32, x: f32) -> f32 { let k = clamp01((x - a) / (b - a)); k * k * (3.0 - 2.0 * k) }

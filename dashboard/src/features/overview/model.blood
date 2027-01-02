@@ -1,0 +1,101 @@
+namespace overview
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct State { pub none: bool = false }
+
+@derive(std.Eq, std.Show)
+pub enum Msg { None }
+
+pub trait Host { fn lift(move m: Msg) -> Self }
+
+priv const REQUESTS: str = "overview-requests"
+priv const FAILED: str = "overview-failed"
+priv const TOOK: str = "overview-took"
+priv const WORST: u64 = 4
+priv const UNDER: u64 = 2
+
+priv fn errors_ask(cx: blocks.Cx) -> wire.Ask {
+    let all: Vec<(str, str)> = [("since", "24h"), ("limit", "100")]
+    if cx.place.service != "" { all.push(("service", cx.place.service.clone())) }
+    if cx.place.env is .Some(e) { all.push(("env", e.clone())) }
+    wire.ask(.Errors, "errors", all).slowly(5_000)
+}
+
+pub fn asks(cx: blocks.Cx, _s: State) -> Vec<wire.Ask> { [blocks.services_ask(cx), blocks.lens_ask(cx), errors_ask(cx), blocks.uptime_ask(), cx.deploys()] }
+
+pub fn figures(cx: blocks.Cx, _s: State) -> Vec<draw.Figure> {
+    let all = blocks.service_figures(cx)
+    let ask = blocks.services_ask(cx)
+    if cx.feed.services(ask) is .Some(got) {
+        let s = sum_of(got.services)
+        let rev = cx.feed.rev(ask)
+        all.push(draw.Figure { id: REQUESTS, rev, shape: .Trend { at: blocks.floats(s.by_slot), role: .Viz1 } })
+        all.push(draw.Figure { id: FAILED, rev, shape: .Trend { at: s.failed_part(), role: if s.sick.is_empty() { .Viz1 } else { .Danger } } })
+    }
+    if cx.feed.lens(blocks.lens_ask(cx)) is .Some(l) { all.push(draw.Figure { id: TOOK, rev: cx.feed.rev(blocks.lens_ask(cx)), shape: .Trend { at: blocks.took_of(l).by_column, role: .Viz1 } }) }
+    all
+}
+
+pub fn enter(mut _s: State, _cx: blocks.Cx) {}
+
+@derive(std.Eq, std.Show)
+pub struct Sum { pub requests: u64 = 0, pub failed: u64 = 0, pub rate: f64 = 0.0, pub logs: u64 = 0, pub error_logs: u64 = 0, pub sick: Vec<str> = [], pub by_slot: Vec<u64> = [], pub failed_by_slot: Vec<u64> = [] }
+
+priv fn add_slots(mut to: Vec<u64>, from: Vec<u64>) { for i in 0..from.len() { if i < to.len() { to[i] += from[i] } else { to.push(from[i]) } } }
+
+pub fn sum_of(all: Vec<wire.ServiceRow>) -> Sum {
+    let s = Sum {}
+    for i in blocks.by_trouble(all) {
+        let r = all[i].clone()
+        s.requests += r.requests
+        s.failed += r.failed
+        s.rate += r.requests_per_second
+        s.logs += r.logs
+        s.error_logs += r.error_logs
+        add_slots(mut s.by_slot, r.requests_by_slot)
+        add_slots(mut s.failed_by_slot, r.failed_by_slot)
+        if blocks.is_sick(r) { s.sick.push(r.service.clone()) }
+    }
+    s
+}
+
+pub fn Sum.failed_part(s: Sum) -> Vec<Option<f64>> { [if s.by_slot[i] == 0 { .None } else { .Some(blocks.part(if i < s.failed_by_slot.len() { s.failed_by_slot[i] } else { 0 }, s.by_slot[i])) } for i in 0..s.by_slot.len()] }
+
+@derive(std.Eq, std.Show)
+pub struct Worst { pub service: str, pub count: u64, pub groups: u64 = 0, pub top: Vec<(str, str, u64)> }
+
+pub fn worst_of(all: Vec<wire.Group>) -> Vec<Worst> {
+    let out: Vec<Worst> = []
+    let order = [i for i in 0..all.len()]
+    order.sort_by { a, b => if all[a].count != all[b].count { std.Ord.cmp(all[b].count, all[a].count) } else { std.Ord.cmp(all[a].id, all[b].id) } }
+    for i in order {
+        let g = all[i].clone()
+        let at: Option<u64> = .None
+        for k in 0..out.len() { if out[k].service == g.service { at = .Some(k) } }
+        if at.is_none() { out.push(Worst { service: g.service.clone(), count: 0, top: [] }) }
+        let k = at ?? out.len() - 1
+        out[k].count += g.count
+        out[k].groups += 1
+        if out[k].top.len() < UNDER { out[k].top.push((g.id.clone(), if g.message == "" { g.kind.clone() } else { g.message.clone() }, g.count)) }
+    }
+    out.sort_by { a, b => if a.count != b.count { std.Ord.cmp(b.count, a.count) } else { std.Ord.cmp(a.service, b.service) } }
+    out
+}
+
+pub fn listed(all: Vec<str>) -> str { if all.len() > 3 { "${all.len()} services" } else if all.len() < 2 { std.text.join(all, "") } else { "${std.text.join([all[i].clone() for i in 0..all.len() - 1], ", ")} and ${all[all.len() - 1]}" } }
+
+pub fn verdict(s: Sum, services: u64, down: Vec<str>, firing: Vec<str>) -> (kit.State, str, str) {
+    if services == 0 && down.is_empty() && firing.is_empty() { return (.Off, QUIET, QUIET_WHY) }
+    let why: Vec<str> = []
+    if !down.is_empty() { why.push("${listed(down)} ${if down.len() == 1 { "is" } else { "are" }} down.") }
+    if !firing.is_empty() { why.push("${if firing.len() == 1 { "Alert" } else { "Alerts" }}: ${std.text.join(firing, ", ")}.") }
+    if !s.sick.is_empty() { why.push("${calc.count(s.failed)} of ${calc.count(s.requests)} requests failed.") }
+    if why.is_empty() {
+        let summary = "$services ${if services == 1 { "service" } else { "services" }}, ${calc.count(s.requests)} requests, ${calc.percent(blocks.part(s.failed, s.requests))} failed."
+        if s.failed > 0 { return (.Warn, "Elevated errors", summary) }
+        return (.Good, CALM, summary)
+    }
+    (.Bad, if s.sick.is_empty() { "Active incidents" } else { "Degraded: ${listed(s.sick)}" }, std.text.join(why, " "))
+}
+
+priv fn after_colon(text: str) -> str { let parts = text.split(": "); if parts.len() == 2 { parts[1].clone() } else { text.clone() } }

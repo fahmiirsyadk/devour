@@ -1,0 +1,178 @@
+namespace rules
+
+@derive(std.Eq, std.Show)
+pub struct File { pub path: str, pub text: str }
+
+@derive(std.Eq, std.Show)
+pub struct Fault { pub rule: str, pub path: str, pub line: u64, pub why: str }
+
+priv const LAYERS: [(str, u64); 10] = [("tokens", 0), ("calc", 0), ("place", 1), ("wire", 2), ("feed", 3), ("draw", 1), ("kit", 4), ("blocks", 5), ("features", 6), ("app", 7)]
+priv const MOST_LINES: u64 = 800
+priv const FEATURE_FILES: [str; 5] = ["package", "model", "update", "view", "words"]
+priv const LOOSE: [str; 14] = [".service", ".message", ".body.text", ".name", ".pattern", ".reason", ".check", ".alert", ".environment", ".version", ".kind", ".file", ".sample", ".status_message"]
+
+priv const RAW: [str; 7] = ["v.el(\"button\"", "v.el(\"input\"", "v.el(\"select\"", "v.el(\"textarea\"", "v.button(", "v.checkbox(", "v.input("]
+priv const SPACED: [str; 4] = ["padding", "margin", "gap", "border-radius"]
+
+priv fn layer_of(path: str) -> str { let parts = path.split("/"); if parts.len() > 2 && parts[0] == "src" { parts[1].clone() } else { "" } }
+
+priv fn folder_of(path: str) -> str { let parts = path.split("/"); if parts.len() > 3 { parts[2].clone() } else { "" } }
+
+priv fn stem_of(path: str) -> str { let parts = path.split("/"); let last = parts[parts.len() - 1].clone(); last[0..last.find(".") ?? last.len()].clone() }
+
+priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' }
+
+priv fn without_strings(line: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let (inside, i) = (false, 0u64)
+    while i < line.len() {
+        let b = line.byte(i)
+        if inside && b == '\\' { i += 2; continue }
+        if b == '"' { inside = !inside; out.push_byte('"') } else if !inside { out.push_byte(b) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn has_hex(line: str) -> bool {
+    let from: u64 = 0
+    while (try line.find_from("#", from)) is .Ok(at) {
+        let n: u64 = 0
+        while at + 1 + n < line.len() && std.text.is_ascii_hexdigit(line.byte(at + 1 + n)) { n += 1 }
+        let stops = at + 1 + n >= line.len() || !is_word(line.byte(at + 1 + n))
+        if stops && (n == 3 || n == 4 || n == 6 || n == 8) { return true }
+        from = at + 1
+    }
+    false
+}
+
+pub fn classes_of(css: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    for line in css.split("\n") {
+        let head = line[0..line.find("{") ?? line.len()].clone()
+        if depth == 0 || head.trim().starts_with(".") {
+            let i: u64 = 0
+            while i < head.len() {
+                if head.byte(i) != '.' || i + 1 >= head.len() || !((head.byte(i + 1) >= 'a' && head.byte(i + 1) <= 'z')) { i += 1; continue }
+                let to = i + 1
+                while to < head.len() && is_word(head.byte(to)) { to += 1 }
+                out.push(head[i + 1..to].clone())
+                i = to
+            }
+        }
+        for k in 0..line.len() { if line.byte(k) == '{' { depth += 1 } else if line.byte(k) == '}' && depth > 0 { depth -= 1 } }
+    }
+    out
+}
+
+priv const SHARED: [str; 9] = ["lines", "line", "facts", "wheres", "plate", "field", "pick", "button", "link"]
+
+pub fn check(files: Vec<File>, documented: Vec<str>) -> Vec<Fault> {
+    let out: Vec<Fault> = []
+    for f in files {
+        let (layer, folder, code) = (layer_of(f.path), folder_of(f.path), f.path.ends_with(".blood") && !f.path.ends_with("package.blood"))
+        let lines = f.text.split("\n")
+        if lines.len() > MOST_LINES { out.push(Fault { rule: "G25", path: f.path.clone(), line: MOST_LINES, why: "a file has at most $MOST_LINES lines" }) }
+        for i in 0..lines.len() {
+            let line = lines[i].clone()
+            let plain = without_strings(line)
+            if code {
+                if plain.contains("//") { out.push(fault("G25", f, i, "no comments: say it with a name, or in docs/")) }
+                if plain.contains(".html(") && !f.path.starts_with("tools/") { out.push(fault("X8", f, i, "text is never markup: use v.text")) }
+                if plain.contains("Rgb {") && layer != "tokens" { out.push(fault("G3", f, i, "colors are in src/tokens")) }
+                if layer != "kit" && layer != "" { for word in RAW { if line.contains(word) { out.push(fault("G32", f, i, "a control comes from src/kit: button, press, input, combo, check or select")) } } }
+                if layer == "features" { for word in ["c.fetch(", "c.canvas2d(", "web.Request.", "Canvas2d."] { if plain.contains(word) { out.push(fault("X14", f, i, "a feature names what it needs in `asks` and `figures`; the app does the rest")) } } }
+                if layer == "features" && stem_of(f.path) == "view" { for end in LOOSE { if raw_text(plain, end) { out.push(fault("G26", f, i, "text from outside goes through calc.safe before v.text")) } } }
+                if layer == "features" && stem_of(f.path) == "model" && plain.contains("mut v: web.View") { out.push(fault("X14", f, i, "the model draws nothing")) }
+            }
+            if f.path.ends_with(".css") {
+                if has_near_px(line) { out.push(fault("G31", f, i, "space and corners are the --space-… and --radius-… of src/tokens")) }
+                if has_hex(line) { out.push(fault("G3", f, i, "colors are in src/tokens: use var(--…)")) }
+                if (line.contains("font-size:") || line.contains("font:")) && has_text_px(line) { out.push(fault("G3", f, i, "text sizes are the --text-… of src/tokens")) }
+            }
+        }
+        if f.path.ends_with(".css") && folder != "" && (layer == "kit" || layer == "features") {
+            for c in classes_of(f.text) { if !c.starts_with(folder) && !c.starts_with(folder[0..std.num.min(folder.len(), folder.len() - 1)]) && !own(c, files, layer, folder) { out.push(Fault { rule: "G17", path: f.path.clone(), line: 0, why: ".$c does not begin with $folder" }) } }
+        }
+        if layer == "kit" && folder != "" && f.path.ends_with(".blood") && stem_of(f.path) == folder {
+            for end in ["$folder.css", "${folder}_doc.blood"] { let want = "src/kit/$folder/$end"; if !has(files, want) { out.push(Fault { rule: "G16", path: want, line: 0, why: "a component has code, styles and a doc" }) } }
+            if !documented.contains(folder) { out.push(Fault { rule: "G16", path: f.path.clone(), line: 0, why: "$folder is not in kit.DOCS" }) }
+        }
+        if f.path.ends_with("package.blood") && layer != "" { for bad in wrong_deps(f, layer, folder) { out.push(bad.clone()) } }
+        if layer == "features" && stem_of(f.path) == "package" { for name in FEATURE_FILES { let want = "src/features/$folder/$name.blood"; if !has(files, want) { out.push(Fault { rule: "X14", path: want, line: 0, why: "a feature has the same five files as every other" }) } } }
+    }
+    out
+}
+
+priv fn fault(rule: str, f: File, i: u64, why: str) -> Fault { Fault { rule: rule.clone(), path: f.path.clone(), line: i + 1, why: why.clone() } }
+
+priv fn has(files: Vec<File>, path: str) -> bool { for f in files { if f.path == path { return true } }; false }
+
+priv fn own(class: str, files: Vec<File>, layer: str, folder: str) -> bool {
+    for s in SHARED { if class == s || class.starts_with("${s}__") { return true } }
+    for f in files { if f.path.ends_with(".css") && !(layer_of(f.path) == layer && folder_of(f.path) == folder) { let named = folder_of(f.path); if named != "" && (class == named || class.starts_with("${named}_") || class.starts_with("$named-")) { return layer_of(f.path) == "kit" } } }
+    layer == "features" && (folder == "traces" && (class.starts_with("fall")) || folder == "services" && class.starts_with("net"))
+}
+
+priv fn has_text_px(line: str) -> bool {
+    let at = line.find("font-size:") ?? line.find("font:") ?? line.len()
+    let end = at
+    while end < line.len() && line.byte(end) != ';' { end += 1 }
+    let part = line[at..end].clone()
+    let size = part.find("px") ?? part.len()
+    size < part.len() && !line.contains("svg") && !line.contains("fill:") && !line.contains("__sign")
+}
+
+priv fn has_near_px(line: str) -> bool {
+    for part in line.replace("{", ";").replace("}", ";").split(";") {
+        let at = part.find(":") ?? { continue }
+        let name = part[0..at].trim()
+        let spaced = false
+        for s in SPACED { if name.starts_with(s) || name.ends_with("-$s") { spaced = true } }
+        if !spaced { continue }
+        let value = part[at + 1..part.len()].clone()
+        let n: u64 = 0
+        for i in 0..value.len() {
+            let b = value.byte(i)
+            if b >= '0' && b <= '9' { n = n * 10 + (b - '0').to_u64(); continue }
+            if n >= 2 && n <= 16 && value[i..value.len()].starts_with("px") { return true }
+            n = 0
+        }
+    }
+    false
+}
+
+priv fn raw_text(plain: str, end: str) -> bool {
+    let from: u64 = 0
+    while (try plain.find_from("v.text(", from)) is .Ok(at) {
+        let i = at + 7
+        let to = i
+        while to < plain.len() && (is_word(plain.byte(to)) || plain.byte(to) == '.' || plain.byte(to) == '[' || plain.byte(to) == ']') { to += 1 }
+        if to < plain.len() && plain.byte(to) == ')' && plain[i..to].ends_with(end) { return true }
+        from = to
+    }
+    false
+}
+
+priv fn wrong_deps(f: File, layer: str, folder: str) -> Vec<Fault> {
+    let out: Vec<Fault> = []
+    let mine: Option<u64> = .None
+    for (name, n) in LAYERS { if name == layer { mine = .Some(n) } }
+    let .Some(level) = mine else { return out }
+    let from: u64 = 0
+    while (try f.text.find_from("Dep { name: \"", from)) is .Ok(at) {
+        let i = at + 13
+        let to = f.text.find_from("\"", i) ?? f.text.len()
+        let dep = f.text[i..to].clone()
+        from = to
+        if dep == "web" { continue }
+        let other: Option<u64> = .None
+        for (name, n) in LAYERS { if name == dep { other = .Some(n) } }
+        if layer == "app" { continue }
+        if other is .Some(n) && n < level { continue }
+        if layer == "wire" && dep == "place" || layer == "draw" && dep == "tokens" { continue }
+        out.push(Fault { rule: "X14", path: f.path.clone(), line: 0, why: if other.is_some() { "$layer may not use $dep, which is not below it" } else { "${if folder == "" { layer } else { folder }} may not use $dep: no view knows another" } })
+    }
+    out
+}

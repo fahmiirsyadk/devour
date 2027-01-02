@@ -1,0 +1,132 @@
+namespace blocks
+
+pub const MOST_OFFERS: u64 = 12
+pub const MOST_WHERES: u64 = 8
+pub const WHERE: str = "where"
+pub const WHERE_HINT: str = "http.route=/checkout"
+priv const LONGEST: u64 = 500
+priv const HOW: str = "Write a name and a value, such as http.route=/checkout. !=, >=, <=, > and < work too, the last four with numbers."
+priv const FULL: str = "At most 8 filters hold at once. Take one away first."
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct Narrow { pub typed: str = "", pub at: Option<u64> = .None, pub open: bool = false, pub said: str = "" }
+
+pub fn with_where(p: place.Place, condition: str) -> place.Place {
+    let text = p.get(WHERE)
+    let all: Vec<str> = if text == "" { [] } else { text.split("\n") }
+    if !all.contains(condition) && all.len() < MOST_WHERES { all.push(condition.clone()) }
+    p.set(WHERE, std.text.join(all, "\n"))
+}
+
+pub fn scope_of(p: place.Place, key: str, value: str) -> Option<place.Place> { match key { "service" => .Some(p.of_service(value)), "environment" => .Some(p.of_env(.Some(value.clone()))), _ => .None } }
+
+pub fn can_narrow(key: str, value: str) -> bool {
+    if key == "" || key.trim() != key || value.len() > LONGEST || value.contains("\n") { return false }
+    for bad in ["=", "<", ">", "!", "\n"] { if key.contains(bad) { return false } }
+    true
+}
+
+pub fn parts_of(typed: str) -> Option<(str, str, str)> {
+    for i in 0..typed.len() {
+        let b = typed.byte(i)
+        let two = i + 1 < typed.len() && typed.byte(i + 1) == '='
+        if b != '=' && b != '<' && b != '>' && !(b == '!' && two) { continue }
+        let end = i + (if b != '=' && two { 2 } else { 1 })
+        return .Some((typed[0..i].trim().clone(), typed[i..end].clone(), typed[end..typed.len()].clone()))
+    }
+    .None
+}
+
+pub fn condition_of(typed: str) -> Option<str> {
+    let (key, how, value) = parts_of(typed)?
+    let text = value.trim()
+    if !can_narrow(key, text) || text == "" { return .None }
+    if how != "=" && how != "!=" && !is_number(text) { return .None }
+    .Some("$key$how$text")
+}
+
+priv fn is_number(text: str) -> bool {
+    let digits = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' { digits = true; continue }
+        if b == '-' || b == '.' || (digits && (b == '+' || b == 'e' || b == 'E')) { continue }
+        return false
+    }
+    if !digits { return false }
+    let x = std.num.parse_f64(text) ?? { return false }
+    x == x && std.f64.abs(x) <= std.f64.MAX
+}
+
+pub fn Narrow.key(n: Narrow) -> str { if n.open && parts_of(n.typed) is .Some((key, how, _)) && (how == "=" || how == "!=") && can_narrow(key, "") { key } else { "" } }
+
+pub fn names_in(all: Vec<wire.Entry>) -> Vec<(str, u64)> {
+    let keys: Vec<str> = []
+    for e in all { for a in e.attributes { if can_narrow(a.key, "") { keys.push(a.key.clone()) } } }
+    counted(keys)
+}
+
+pub fn values_in(all: Vec<wire.Entry>, key: str) -> Vec<(str, u64)> { counted([e.attribute(key) for e in all if e.attribute(key) != ""]) }
+
+priv fn counted(move all: Vec<str>) -> Vec<(str, u64)> {
+    all.sort()
+    let out: Vec<(str, u64)> = []
+    for x in all {
+        let n = out.len()
+        if n > 0 && out[n - 1].0 == x { out[n - 1].1 += 1 } else { out.push((x.clone(), 1)) }
+    }
+    out.sort_by { a, b => std.Ord.cmp(b.1, a.1) }
+    out
+}
+
+pub fn Narrow.offers(n: Narrow, names: Vec<(str, u64)>, values: Vec<(str, u64)>) -> Vec<kit.Offer> {
+    let out: Vec<kit.Offer> = []
+    if !n.open { return out }
+    let parts = parts_of(n.typed)
+    let named = parts.is_some()
+    let want = std.text.ascii_lower_str(if parts is .Some((_, _, value)) { value.trim().clone() } else { n.typed.trim().clone() })
+    if named && n.key() == "" { return out }
+    for (text, count) in if named { values } else { names } {
+        if out.len() >= MOST_OFFERS { break }
+        if text == "" || (named && !can_narrow("a", text)) || !std.text.ascii_lower_str(text).contains(want) { continue }
+        out.push(kit.Offer { text: text.clone(), note: if named { calc.count(count) } else { "" } })
+    }
+    out
+}
+
+pub fn Narrow.on<M>(mut n: Narrow, p: place.Place, move m: kit.Picking, offers: Vec<kit.Offer>, mut c: web.Cmds<M>) {
+    match move m {
+        .Now(text) => { n.typed = text; n.open = true; n.at = .None; n.said = "" }
+        .Shut => { n.open = false; n.at = .None }
+        .Step(down) => {
+            c.prevent_default()
+            n.open = true
+            let many = offers.len()
+            if many > 0 { n.at = .Some(if n.at is .Some(i) { (i + (if down { 1 } else { many - 1 })) % many } else if down { 0 } else { many - 1 }) }
+        }
+        .Pick(i) => n.pick(p, i, offers, mut c)
+        .Enter => if n.at is .Some(i) { n.pick(p, i, offers, mut c) } else if condition_of(n.typed) is .Some(x) { n.add(p, x, mut c) } else { n.said = if n.typed.trim() == "" { "" } else { HOW } }
+    }
+}
+
+fn Narrow.pick<M>(mut n: Narrow, p: place.Place, i: u64, offers: Vec<kit.Offer>, mut c: web.Cmds<M>) {
+    if i >= offers.len() { return }
+    let text = offers[i].text.clone()
+    if parts_of(n.typed) is .Some((key, how, _)) { n.add(p, "$key$how$text", mut c); return }
+    n.typed = "$text="
+    n.at = .None
+    n.open = true
+    c.focus_target(.Doc("#$WHERE"))
+}
+
+fn Narrow.add<M>(mut n: Narrow, p: place.Place, condition: str, mut c: web.Cmds<M>) {
+    let next = with_where(p, condition)
+    if next.get(WHERE) == p.get(WHERE) && !p.get(WHERE).split("\n").contains(condition) { n.said = FULL; return }
+    n = Narrow {}
+    c.navigate(next.address())
+}
+
+pub fn narrow<M: std.Storable>(mut v: web.View<M>, n: Narrow, offers: Vec<kit.Offer>, tell: (kit.Picking) -> M) {
+    let shown = [kit.Offer { text: calc.first_line(calc.safe(o.text), 120), note: o.note.clone() } for o in offers]
+    kit.combo(mut v, WHERE, "Where", n.typed, shown, hint: WHERE_HINT, at: n.at, open: n.open) { p => tell(p) }
+}

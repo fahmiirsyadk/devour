@@ -1,0 +1,152 @@
+namespace uptime
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct State { pub open: str = "" }
+
+@derive(std.Eq, std.Show)
+pub enum Msg { Open(str) }
+
+pub trait Host { fn lift(move m: Msg) -> Self }
+
+
+priv const INCIDENT_LIMIT: u64 = 20
+
+
+pub fn slo_ask() -> wire.Ask { wire.ask(.Slos, "slo", []).slowly(30_000) }
+
+pub fn asks(_cx: blocks.Cx, _s: State) -> Vec<wire.Ask> { [blocks.uptime_ask(), slo_ask()] }
+
+pub fn figures(_cx: blocks.Cx, _s: State) -> Vec<draw.Figure> { [] }
+
+pub fn enter(mut s: State, _cx: blocks.Cx) { s.open = "" }
+
+pub fn summary(total: u64, down: Vec<str>, firing: u64, unknown: u64 = 0, open: u64 = 0) -> str {
+    if total == 0 && firing == 0 { return NOTHING_WATCHED.clone() }
+    let parts: Vec<str> = []
+    if !down.is_empty() { parts.push(down_words(total, down)) }
+    if firing == 1 { parts.push(ALERT_ONE.clone()) } else if firing > 1 { parts.push("${calc.count(firing)} alerts fire") }
+    if parts.is_empty() {
+        if open > 0 { return if open == 1 { "1 open incident".clone() } else { "${calc.count(open)} open incidents" } }
+        if unknown > 0 { return if unknown == 1 { "1 check has not answered yet".clone() } else { "${calc.count(unknown)} checks have not answered yet" } }
+        EVERYTHING.clone()
+    } else {
+        std.text.join(parts, "; ")
+    }
+}
+
+priv fn down_words(total: u64, down: Vec<str>) -> str {
+    let n = down.len()
+    let names = names_of(down)
+    if n == 1 { "1 of $total checks is down: $names" } else { "$n of $total checks are down: $names" }
+}
+
+priv fn names_of(names: Vec<str>) -> str {
+    let all = names.len()
+    let shown: Vec<str> = []
+    for n in names { if shown.len() < 3 { shown.push(calc.safe(n)) } }
+    let text = std.text.join(shown, ", ")
+    if all > 3 { "$text and ${all - 3} more" } else { text }
+}
+
+pub fn check_state(state: str) -> kit.State {
+    match state {
+        "up" => .Good
+        "down" => .Bad
+        "paused" => .Off
+        _ => .Warn
+    }
+}
+
+pub fn alert_state(state: str) -> kit.State {
+    match state {
+        "firing" => .Bad
+        "ok" => .Good
+        _ => .Warn
+    }
+}
+
+pub fn count_checks(all: Vec<wire.Check>, state: str) -> u64 { let n: u64 = 0; for c in all { if c.state == state { n += 1 } }; n }
+
+pub fn count_alerts(all: Vec<wire.Alert>, state: str) -> u64 { let n: u64 = 0; for a in all { if a.state == state { n += 1 } }; n }
+
+pub fn down_names(all: Vec<wire.Check>) -> Vec<str> { [c.check.clone() for c in all if c.state == "down"] }
+
+pub fn open_incidents(all: Vec<wire.Incident>) -> u64 { let n: u64 = 0; for i in all { if i.until_ms.is_none() { n += 1 } }; n }
+
+pub fn share_text(t: wire.Tally) -> str {
+    match t.part_up() {
+        .Some(p) => calc.percent(p)
+        .None => NONE
+    }
+}
+
+pub fn share_parts(t: wire.Tally) -> (f64, f64) {
+    match t.part_up() {
+        .Some(p) => (p, 1.0 - p)
+        .None => (0.0, 0.0)
+    }
+}
+
+pub fn answer_text(ms: Option<u64>) -> str {
+    match ms {
+        .Some(x) => calc.took(x.to_f64())
+        .None => NONE
+    }
+}
+
+pub fn ago_text(at: Option<u64>, now_ms: u64) -> str {
+    match at {
+        .Some(t) => calc.ago(t, now_ms)
+        .None => NONE
+    }
+}
+
+pub fn stamp_text(at: Option<u64>) -> str {
+    match at {
+        .Some(t) => calc.stamp(t)
+        .None => NONE
+    }
+}
+
+pub fn took_ms(since_ms: u64, until_ms: u64) -> u64 { until_ms.saturating_sub(since_ms) }
+
+pub fn incident_word(since_ms: u64, until_ms: Option<u64>) -> str {
+    match until_ms {
+        .None => OPEN
+        .Some(end) => "closed in ${calc.took(took_ms(since_ms, end).to_f64())}"
+    }
+}
+
+pub fn subject_name(subject: str) -> str { if subject == REST { THE_OTHERS } else { calc.safe(subject) } }
+
+pub fn reason_lines(a: wire.Alert) -> Vec<str> {
+    let each = ["${subject_name(f.subject)} since ${calc.stamp(f.since_ms)}: ${calc.safe(f.reason)}" for f in a.firing if f.named()]
+    if each.is_empty() && a.reason != "" { [calc.safe(a.reason)] } else { each }
+}
+
+pub fn incident_name(i: wire.Incident) -> str {
+    let name = if i.check != "" { calc.safe(i.check) } else if i.alert != "" { calc.safe(i.alert) } else { UNNAMED }
+    if i.subject == "" { name } else { "$name · ${subject_name(i.subject)}" }
+}
+
+pub fn incident_row(i: wire.Incident) -> kit.Happening {
+    let open = i.until_ms.is_none()
+    kit.Happening { when: calc.stamp(i.since_ms), title: incident_name(i), text: calc.safe(i.reason), state: if open { kit.State.Bad } else { kit.State.Good }, word: incident_word(i.since_ms, i.until_ms) }
+}
+
+pub fn newest(move all: Vec<wire.Incident>) -> Vec<wire.Incident> {
+    let sorted = all
+    sorted.sort_by { a, b => std.Ord.cmp(b.since_ms, a.since_ms) }
+    let out: Vec<wire.Incident> = []
+    for i in sorted { if out.len() < INCIDENT_LIMIT { out.push(i.clone()) } }
+    out
+}
+
+pub fn has_more(all: Vec<wire.Incident>) -> bool { all.len() > INCIDENT_LIMIT }
+
+pub fn budget_left(percent: f64) -> f64 { std.f64.clamp(percent, 0.0, 100.0) }
+
+pub fn facts(s: wire.Slo) -> str {
+    let env = if s.environment == "" { "" } else { "${calc.safe(s.environment)} · " }
+    "${env}target ${calc.fixed(s.target_percent, 2)}% · measured ${calc.fixed(s.sli_percent, 2)}% · burn ${calc.fixed(s.burn_rate, 2)}× · ${s.window_days} days"
+}

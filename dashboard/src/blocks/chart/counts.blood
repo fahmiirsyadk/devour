@@ -1,0 +1,22 @@
+namespace blocks
+
+pub fn floats(all: Vec<u64>) -> Vec<Option<f64>> { [.Some(n.to_f64()) for n in all] }
+
+pub fn severity_role(word: str) -> tokens.Role { match word { "fatal" | "error" => .Danger, "warn" => .Warning, "info" => .Viz1, "debug" => .Viz7, _ => .Faint } }
+
+pub fn severity_rank(word: str) -> u64 { match word { "trace" => 0, "debug" => 1, "info" => 2, "warn" => 3, "error" => 4, "fatal" => 5, _ => 6 } }
+
+pub fn severity_of(n: u64) -> str { if n == 0 { "" } else if n < 5 { "trace" } else if n < 9 { "debug" } else if n < 13 { "info" } else if n < 17 { "warn" } else if n < 21 { "error" } else { "fatal" } }
+
+pub fn counts_chart(id: str, label: str, c: wire.Counts, by: str, now_ms: u64) -> Chart {
+    let lines: Vec<Named> = []
+    let steps: u64 = 1
+    for g in c.groups { steps = std.num.max(steps, g.counts.len()) }
+    for i in 0..std.num.min(c.groups.len(), MAX_LINES) {
+        let name = c.groups[i].values.get(by)
+        lines.push(Named { name: if name == "" { if by == "" { "all" } else { "none" } } else { calc.first_line(calc.safe(name), 40) }, role: if by == "severity" { severity_role(name) } else { tokens.series(i) }, at: floats(c.groups[i].counts) })
+    }
+    if by == "severity" { lines.sort_by { a, b => std.Ord.cmp(severity_rank(a.name), severity_rank(b.name)) } }
+    let until = c.from_ms + steps * c.every_ms
+    Chart { id: id.clone(), label: label.clone(), from_ms: c.from_ms, until_ms: until, lines, bars: true, partial: now_ms < until }
+}

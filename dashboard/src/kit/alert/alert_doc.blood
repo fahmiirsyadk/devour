@@ -1,0 +1,9 @@
+namespace kit
+
+priv const ALERT_DOC: Doc = Doc {
+    name: "alert",
+    what: "One sentence beside data that is not whole, or that is old.",
+    when: "`stopped_early`, `more`, `other_count`, a failed request. `blocks.honest` writes most of them.",
+    never: "Good news, or a sentence that is always there.",
+    call: "kit.alert(mut v, .Warn, \"The search stopped after 3 seconds: older logs are not here.\")",
+}

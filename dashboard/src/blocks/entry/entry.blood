@@ -1,0 +1,108 @@
+namespace blocks
+
+pub fn facts<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: Cx, all: Vec<(str, str)>, attributes: Vec<wire.Attribute> = [], narrow: Option<place.Place> = .None) {
+    v.el("dl", class: "facts") { v =>
+        for (key, value) in all {
+            if value == "" { continue }
+            let to: Option<place.Place> = if narrow is .Some(p) { scope_of(p, key, value) } else { .None }
+            fact(mut v, cx, "copy-$key", key, value) { v => if to is .Some(q) { act(mut v, q.address(), "only", "Only $value") } }
+        }
+        for a in attributes {
+            let value = a.value.text.clone()
+            if value == "" { continue }
+            fact(mut v, cx, "copy-a-${a.key}", a.key, value) { v => if narrow is .Some(p) { narrowing(mut v, p, a.key, value) } }
+        }
+    }
+}
+
+priv fn fact<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: Cx, id: str, key: str, value: str, acts: (mut web.View<M>) -> ()) {
+    v.div(class: "facts__one") { v =>
+        v.el("dt") { v => v.text(calc.safe(key)) }
+        v.el("dd") { v =>
+            v.span(class: "facts__value") { v => v.text(calc.safe(value)) }
+            acts(mut v)
+            kit.button(mut v, id, if cx.copied == value { "Copied" } else { "Copy" }, Host.block<M>(.Copy(value.clone())), variant: .Ghost)
+        }
+    }
+}
+
+priv fn act<M: std.Storable>(mut v: web.View<M>, href: str, text: str, label: str) { let said = calc.safe(label); v.link(href, class: "facts__act link", label: said) { v => v.text(text) } }
+
+pub fn narrowing<M: std.Storable>(mut v: web.View<M>, p: place.Place, key: str, value: str) {
+    if !can_narrow(key, value) { return }
+    act(mut v, with_where(p, "$key=$value").address(), "only", "Only $key=$value")
+    act(mut v, with_where(p, "$key!=$value").address(), "not", "Leave out $key=$value")
+}
+
+pub fn head_of(e: wire.Entry) -> Vec<(str, str)> { [("service", e.service.clone()), ("environment", e.environment.clone()), ("version", e.version.clone()), ("event", e.event.clone())] }
+
+pub fn facts_of(e: wire.Entry) -> Vec<(str, str)> { let all = head_of(e); for a in e.attributes { all.push((a.key.clone(), a.value.text.clone())) }; all }
+
+pub fn logs_place(cx: Cx) -> place.Place { if cx.place.view == place.View.Logs && !cx.place.has("ql") && !cx.place.has(AROUND) { cx.place.clone() } else { cx.place.to(.Logs) } }
+
+pub const AROUND: str = "at"
+
+pub fn around_of(p: place.Place, e: wire.Entry) -> Option<place.Place> {
+    let at = "${e.time_ns.ns}"
+    if e.time_ns.ns == 0 || p.get(AROUND) == at { return .None }
+    .Some(p.to(.Logs).of_service(e.service).of_env(if e.environment == "" { p.env.clone() } else { .Some(e.environment.clone()) }).set(AROUND, at))
+}
+
+pub fn entry_field(e: wire.Entry, name: str) -> str {
+    match name {
+        "environment" => e.environment.clone()
+        "version" => e.version.clone()
+        "event" => e.event.clone()
+        "trace_id" => e.trace_id.clone()
+        "span_id" => e.span_id.clone()
+        "service" => e.service.clone()
+        _ => e.attribute(name)
+    }
+}
+
+pub fn log_line<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: Cx, key: str, e: wire.Entry, open: bool, toggle: () -> M, more: (mut web.View<M>) -> (), cols: Vec<str> = []) {
+    let level = severity_of(e.severity)
+    let class = "line line--${if level == "" { "none" } else { level }}${if open { " line--open" } else { "" }}"
+    v.li(key: key, class: class) { v =>
+        kit.press(mut v, "row", "line__row", toggle(), open: .Some(open)) { v =>
+            v.span(class: "line__time") { v => v.text(calc.clock_fine(e.time_ns.ns)) }
+            v.span(class: "line__level") { v => if e.severity >= 13 { kit.icon(mut v, if e.severity >= 17 { .Failed } else { .Warn }) }; v.span { v => v.text(level) } }
+            v.span(class: "line__service") { v => v.text(calc.safe(e.service)) }
+            v.span(class: "line__text") { v =>
+                if !cols.is_empty() {
+                    v.span(class: "line__cols") { v =>
+                        for col in cols {
+                            let val = entry_field(e, col)
+                            if val != "" { v.span(class: "line__col", title: calc.safe(col)) { v => v.text(calc.first_line(calc.safe(val), 40)) } }
+                        }
+                    }
+                }
+                v.text(calc.first_line(calc.safe(e.body.text), 600))
+            }
+            kit.icon(mut v, .Down)
+        }
+        if open {
+            v.div(class: "line__more") { v =>
+                let stack = e.attribute("exception.stacktrace")
+                if stack != "" { kit.excerpt(mut v, calc.safe(stack), 16) } else if e.body.text.contains("\n") || e.body.text.len() > 600 { kit.excerpt(mut v, calc.safe(e.body.text)) }
+                v.div(class: "line__acts") { v =>
+                    if e.trace_id != "" { kit.link_button(mut v, cx.to(.Traces, e.trace_id), "Open trace") }
+                    if around_of(cx.place, e) is .Some(to) {
+                        let href = to.address()
+                        kit.link_button(mut v, href, "View context")
+                        kit.button(mut v, "copy-link", if cx.copied == href { "Copied" } else { "Copy link" }, Host.block<M>(.Copy(href.clone())))
+                    }
+                    kit.button(mut v, "copy", if cx.copied == e.body.text { "Copied" } else { "Copy text" }, Host.block<M>(.Copy(e.body.text.clone())))
+                    more(mut v)
+                }
+                let all: Vec<(str, str)> = [("time", "${calc.date(e.time_ns.ms())} ${calc.clock_fine(e.time_ns.ns)} UTC"), ("trace", e.trace_id.clone()), ("span", e.span_id.clone())]
+                for f in head_of(e) { all.push(f.clone()) }
+                facts(mut v, cx, all, [a.clone() for a in e.attributes if a.key != "exception.stacktrace"], .Some(logs_place(cx)))
+            }
+        }
+    }
+}
+
+pub fn line_key(e: wire.Entry) -> u64 { web.wire_hash(web.wire_mix(e.time_ns.ns, e.severity), "${e.service}|${e.span_id}|${e.body.text}") }
+
+pub fn lines_class(all: Vec<wire.Entry>) -> str { for e in all { if e.severity < 13 { return "lines" } }; "lines lines--same" }

@@ -12,7 +12,7 @@ priv fn ask(address: std.sys.SocketAddr) -> str needs { std.sys.Net } fails { st
 }
 
 priv fn run_with(move server: Server, taken: std.sync.Mutex<Taken>) -> bool needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc
 } {
     provide { Fake(taken) } {
         try { Server.run(move server, 1000)? == Stopped { cut: 0, accept_errors: 0 } } catch { std.sys.IoError { .. } => false }
@@ -20,7 +20,7 @@ priv fn run_with(move server: Server, taken: std.sync.Mutex<Taken>) -> bool need
 }
 
 test "E4 another task can stop the server" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let server = Server.bind(test_config(1024)?)?
         let address = server.addresses()[0]
         assert address.port() != 0
@@ -45,7 +45,7 @@ test "E4 another task can stop the server" {
 }
 
 test "E4 a stop before the start is kept" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let server = Server.bind(test_config(1024)?)?
         let stopper = server.stopper()
         stopper.stop()
@@ -57,7 +57,7 @@ test "E4 a stop before the start is kept" {
     }
 }
 
-priv fn help_with(helpers: Helpers, taken: std.sync.Mutex<Taken>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn help_with(helpers: Helpers, taken: std.sync.Mutex<Taken>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     provide { Fake(taken) } {
         try { helpers.run(1000)? == Stopped { cut: 0, accept_errors: 0 } } catch { std.sys.IoError { .. } => false }
     }
@@ -79,7 +79,7 @@ priv fn without_events(files: str) -> str { std.text.join([f.clone() for f in fi
 priv const ROUNDS: u64 = 20
 
 test "H9 E4 threads share one socket, and one stop ends them all" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let files = open_files()?
         for _ in 0..ROUNDS {
             let server = Server.bind(test_config(1024)?.with_threads(3)?)?
@@ -120,7 +120,7 @@ test "H9 E4 threads share one socket, and one stop ends them all" {
 }
 
 test "H9: what a server has not given back is seen, both sockets and pollers" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let files = open_files()?
         let server = Server.bind(test_config(1024)?.with_threads(2)?)?
         let (sockets, pollers, events) = (0u64, 0u64, 0u64)
@@ -138,7 +138,7 @@ test "H9: what a server has not given back is seen, both sockets and pollers" {
 }
 
 test "H9 threads that were never started leave nothing open" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let files = open_files()?
         let config = test_config(1024)?.with_threads(4)?
         Server.close(Server.bind(config)?)
@@ -163,7 +163,7 @@ priv layer FailingPoll(): std.sys.Poll needs { std.sys.Poll } {
 }
 
 test "H9: if a single helper thread fails, all threads stop and leave nothing open" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let files = open_files()?
         let server = Server.bind(test_config(1024)?.with_threads(3)?)?
         let address = server.addresses()[0]
@@ -185,7 +185,7 @@ test "H9: if a single helper thread fails, all threads stop and leave nothing op
 }
 
 test "H9: if the first server thread fails, all helper threads stop and leave nothing open" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let files = open_files()?
         let server = Server.bind(test_config(1024)?.with_threads(3)?)?
         let address = server.addresses()[0]

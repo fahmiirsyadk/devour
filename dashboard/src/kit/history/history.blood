@@ -1,0 +1,10 @@
+namespace kit
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Slot { Quiet, Bad, Unknown }
+
+pub fn history<M: std.Storable>(mut v: web.View<M>, label: str, all: Vec<Slot>) {
+    v.span(class: "history", role: "img", label: label) { v =>
+        for s in all { v.el("i", class: match s { .Quiet => "history__slot", .Bad => "history__slot history__slot--bad", .Unknown => "history__slot history__slot--unknown" }) { _v => () } }
+    }
+}

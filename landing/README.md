@@ -13,7 +13,7 @@ Written in Blood with [blood-web](https://github.com/anomalyco/blood-web). `buil
 
 ## Build
 
-It needs Blood 0.0.28, `git`, `clang`, and `wasm-ld` (from the package `lld`):
+It needs Blood 0.0.30, `git`, `clang`, and `wasm-ld` (from the package `lld`):
 
 ```bash
 landing/build.sh

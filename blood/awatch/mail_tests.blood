@@ -177,5 +177,5 @@ test "N1 N4 N7: no name can add a header, and a repeat has the same id" {
     let packed = ""
     let rest = text[end + 4..text.len()].clone()
     for line in rest.split("\r\n") { packed.push(line.clone()) }
-    assert std.text.from_utf8_lossy(std.enc.base64_decode_vec(packed, .Standard)?) == "${awatch.sentence(odd, odd.check)}\n"
+    assert std.text.from_utf8_lossy(std.enc.base64_decode_vec(packed, .Standard)?) == "${awatch.sentence(odd)}\n"
 }

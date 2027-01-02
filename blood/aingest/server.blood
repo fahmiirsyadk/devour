@@ -79,7 +79,7 @@ pub struct Stopped {
 /// tells which). From here on SIGTERM and SIGINT no longer end the process,
 /// but stop `run`. Call this before starting other threads, because the signals
 /// are blocked for the calling thread and the threads it starts later.
-pub fn Server.bind(config: ServerConfig) -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+pub fn Server.bind(config: ServerConfig) -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc } fails { std.sys.IoError } {
     let listeners: Vec<i32> = []
     errdefer close_raw(listeners)
     let addresses: Vec<std.sys.SocketAddr> = []
@@ -118,7 +118,7 @@ priv fn listen_on(a: std.sys.SocketAddr, mut listeners: Vec<i32>) -> std.sys.Soc
     real
 }
 
-priv fn close_raw(listeners: Vec<i32>) needs { std.sys.Net } {
+priv fn close_raw(listeners: Vec<i32>) needs { std.sys.Net, std.os.Libc } {
     for raw in listeners { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
 }
 
@@ -134,7 +134,7 @@ pub fn Server.addresses(s: Server) -> Vec<std.sys.SocketAddr> { s.addresses.clon
 pub fn Server.stopper(s: Server) -> Stopper { s.stopper.share() }
 
 /// Gives everything back without serving.
-pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Signals } {
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc } {
     let Server { first, others, signals, stopper, .. } = move s
     let _ = Loop.finish(move first, .Ok(()))
     finish_all(move others)
@@ -198,7 +198,7 @@ priv struct Loop {
 /// is closed when this returns, also after a failure. Uses one thread, unless
 /// `helpers` was called before.
 pub fn Server.run(move s: Server, drain_ms: u64) -> Stopped needs {
-    Intake, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals
+    Intake, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc
 } fails { std.sys.IoError } {
     let Server { first, others, signals, stopper, .. } = move s
     finish_all(move others)
@@ -231,7 +231,7 @@ pub fn Server.helpers(mut s: Server) -> Helpers {
 }
 
 /// When all threads have ended.
-pub fn Helpers.release(move h: Helpers) needs { std.sys.Net, std.sys.Poll } {
+pub fn Helpers.release(move h: Helpers) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let Helpers { waiting, stopper } = move h
     finish_all(move std.sync.Mutex.into_inner(move waiting))
     stopper.release()
@@ -240,19 +240,19 @@ pub fn Helpers.release(move h: Helpers) needs { std.sys.Net, std.sys.Poll } {
 /// Serves as one more thread until the server stops. Returns at once if there
 /// are enough already. If one thread fails, all stop.
 pub fn Helpers.run(h: Helpers, drain_ms: u64) -> Stopped needs {
-    Intake, std.sys.Net, std.sys.Poll, std.sys.Clock
+    Intake, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc
 } fails { std.sys.IoError } {
     match serve_other(h.waiting, h.stopper, drain_ms) { .Ok(done) => done, .Err(e) => fail e }
 }
 
 /// Gives back loops that never served.
-priv fn finish_all(move loops: Vec<Loop>) needs { std.sys.Net, std.sys.Poll } {
+priv fn finish_all(move loops: Vec<Loop>) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     for l in move loops { let _ = Loop.finish(move l, .Ok(())) }
 }
 
 /// Takes one of the waiting loops, if there is one, and serves with it.
 priv fn serve_other(others: std.sync.Mutex<Vec<Loop>>, stopper: Stopper, drain_ms: u64) -> Result<Stopped, std.sys.IoError> needs {
-    Intake, std.sys.Net, std.sys.Poll, std.sys.Clock
+    Intake, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc
 } {
     let taken = others.with { mut o => try o.pop() }
     let .Ok(l) = move taken else { return .Ok(Stopped { cut: 0, accept_errors: 0 }) }
@@ -272,7 +272,7 @@ priv fn serve_other(others: std.sync.Mutex<Vec<Loop>>, stopper: Stopper, drain_m
 
 /// The loop that also hears the signals.
 priv fn serve_first(move l: Loop, signals: std.sys.SignalWatcher, stopper: Stopper, drain_ms: u64) -> Result<Stopped, std.sys.IoError> needs {
-    Intake, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals
+    Intake, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc
 } {
     let result = try {
         let date = http.DateCache.new()
@@ -303,7 +303,7 @@ priv fn Loop.wait(mut l: Loop, now_ms: u64, has_signal_fd: bool, mut date: http.
 }
 
 /// Everything that can be done now.
-priv fn Loop.turn(mut l: Loop, now: http.Now, ready: Vec<std.sys.PollEvent>) needs { Intake, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Loop.turn(mut l: Loop, now: http.Now, ready: Vec<std.sys.PollEvent>) needs { Intake, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     for event in ready {
         if event.token.raw >= FIRST_LISTENER && event.token.raw < FIRST_PEER {
             l.accept(event.token.raw - FIRST_LISTENER, now.ms)
@@ -325,7 +325,7 @@ priv fn Loop.turn(mut l: Loop, now: http.Now, ready: Vec<std.sys.PollEvent>) nee
 }
 
 /// Closes everything of this thread.
-priv fn Loop.finish(move l: Loop, move result: Result<(), std.sys.IoError>) -> Result<Stopped, std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
+priv fn Loop.finish(move l: Loop, move result: Result<(), std.sys.IoError>) -> Result<Stopped, std.sys.IoError> needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let cut: u64 = 0
     for i in 0..l.slots.len() {
         if l.slots[i].fd is .Some(_) {
@@ -374,7 +374,7 @@ priv fn Loop.watch_listener(mut l: Loop, now_ms: u64) needs { std.sys.Poll } fai
 }
 
 /// Once the last thread has done this, the kernel refuses new clients (E4).
-priv fn Loop.close_listeners(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
+priv fn Loop.close_listeners(mut l: Loop) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if l.listeners.len() == 0 { return }
     let listeners = std.mem.take(mut l.listeners)
     if l.listening { for raw in listeners { std.sys.Poll.deregister(mut l.poll, raw) ?? () } }
@@ -383,7 +383,7 @@ priv fn Loop.close_listeners(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
     if before == 1 { close_raw(listeners) }
 }
 
-priv fn Loop.accept(mut l: Loop, which: u64, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Loop.accept(mut l: Loop, which: u64, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if which >= l.listeners.len() { return }
     let listener = std.os.from_raw(l.listeners[which])
     defer { let _ = std.os.into_raw(move listener) }
@@ -410,7 +410,7 @@ priv fn Loop.accept(mut l: Loop, which: u64, now_ms: u64) needs { std.sys.Net, s
 }
 
 /// E4: from now on nothing new is accepted, and idle connections are closed.
-priv fn Loop.begin_drain(mut l: Loop, now_ms: u64, drain_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Loop.begin_drain(mut l: Loop, now_ms: u64, drain_ms: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     l.drain_until = .Some(now_ms + drain_ms)
     l.close_listeners()
     for i in 0..l.slots.len() {
@@ -423,7 +423,7 @@ priv fn Loop.begin_drain(mut l: Loop, now_ms: u64, drain_ms: u64) needs { std.sy
 
 /// Reads and writes until the socket has to be waited for, or the connection
 /// had its share of this turn.
-priv fn Loop.move_bytes(mut l: Loop, i: u64, now: http.Now) needs { Intake, std.sys.Net, std.sys.Clock } {
+priv fn Loop.move_bytes(mut l: Loop, i: u64, now: http.Now) needs { Intake, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let .Some(fd) = l.slots[i].fd else { return }
     let stopping = l.drain_until is .Some(_)
     let config = conn_config(l.config)
@@ -459,7 +459,7 @@ priv fn Loop.move_bytes(mut l: Loop, i: u64, now: http.Now) needs { Intake, std.
 }
 
 /// Waits for what the connection needs next, or closes it.
-priv fn Loop.settle(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Loop.settle(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let .Some(fd) = l.slots[i].fd else { return }
     l.owed += no_longer_reserved(mut l.slots[i].peer, false)
     let phase = l.slots[i].peer.conn.phase()
@@ -495,7 +495,7 @@ priv fn Loop.settle(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
     l.timers.set(i, phase.deadline())
 }
 
-priv fn Loop.close_slot(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Loop.close_slot(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let .Some(fd) = l.slots[i].fd else { return }
     std.sys.Poll.deregister(mut l.poll, fd) ?? ()
     std.sys.Net.close_quiet(move std.os.from_raw(fd))
@@ -508,19 +508,19 @@ priv fn Loop.close_slot(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll }
 
 // `http.SocketTransport` has these too, but reads only 4 KiB at a time.
 
-priv fn read_some(raw: i32, mut into: std.bytes.Bytes) -> http.Flow needs { std.sys.Net } {
+priv fn read_some(raw: i32, mut into: std.bytes.Bytes) -> http.Flow needs { std.sys.Net, std.os.Libc } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     flow(try std.sys.Net.recv_upto(fd, mut into, READ_SIZE))
 }
 
-priv fn write_some(raw: i32, from: std.bytes.Bytes, at: u64) -> http.Flow needs { std.sys.Net } {
+priv fn write_some(raw: i32, from: std.bytes.Bytes, at: u64) -> http.Flow needs { std.sys.Net, std.os.Libc } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     flow(try std.sys.Net.send_from(fd, from, at))
 }
 
-priv fn shut_write(raw: i32) needs { std.sys.Net } {
+priv fn shut_write(raw: i32) needs { std.sys.Net, std.os.Libc } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     std.sys.Net.shutdown_write(fd) ?? ()

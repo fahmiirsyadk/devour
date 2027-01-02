@@ -1,0 +1,74 @@
+namespace app
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Act { Go, Theme, Pause, Keys, Forget }
+
+pub struct Item { pub title: str, pub hint: str, pub href: str = "", pub act: Act = .Go }
+
+priv fn is_trace(text: str) -> bool { if text.len() != 32 { return false }; for i in 0..32 { if !std.text.is_ascii_hexdigit(text.byte(i)) { return false } }; true }
+
+pub fn palette_items(s: State, typed: str) -> Vec<Item> {
+    let want = std.text.ascii_lower_str(typed.trim())
+    let all: Vec<Item> = []
+    if is_trace(want) { all.push(Item { title: "Open trace $want", hint: "Traces", href: s.cx.to(.Traces, want) }) }
+    for (view, _, title, key) in place.VIEWS { all.push(Item { title: title.clone(), hint: std.text.ascii_upper_str(key), href: s.cx.to(view) }) }
+    let (services, envs) = s.names()
+    for name in services { all.push(Item { title: name.clone(), hint: "Service", href: s.cx.to(.Services, name) }) }
+    for name in envs { all.push(Item { title: if name == "" { "Only data without environment" } else { "Only $name" }, hint: "Environment", href: s.cx.place.of_env(.Some(name.clone())).address() }) }
+    for (name, n) in calc.RANGES { all.push(Item { title: "Last $name", hint: "Time", href: s.cx.place.within(.Last(n)).address() }) }
+    all.push(Item { title: if s.live.on { "Pause new data" } else { "Follow new data" }, hint: ".", act: .Pause })
+    all.push(Item { title: if s.cx.dark { "Light colors" } else { "Dark colors" }, hint: "I", act: .Theme })
+    all.push(Item { title: "Keyboard shortcuts", hint: "?", act: .Keys })
+    if s.door.base != "" || s.door.key != "" { all.push(Item { title: "Forget the address and key", hint: "Devour", act: .Forget }) }
+    let hits: Vec<Item> = []
+    for i in all { if want == "" || is_trace(want) && i.hint == "Traces" || std.text.ascii_lower_str("${i.title} ${i.hint}").contains(want) { hits.push(i.clone()) } }
+    if want != "" && !is_trace(want) { hits.push(Item { title: "Search logs for “${calc.first_line(typed.trim(), 60)}”", hint: "Logs", href: s.cx.place.to(.Logs).set("q", typed.trim()).address() }) }
+    hits.truncate(if want == "" { 9 } else { 12 })
+    hits
+}
+
+fn State.choose(mut s: State, i: Item, mut c: web.Cmds<Msg>) {
+    s.palette = .None
+    match i.act {
+        .Go => c.navigate(i.href)
+        .Theme => s.flip(mut c)
+        .Pause => s.pause()
+        .Keys => s.help = true
+        .Forget => s.forget(mut c)
+    }
+}
+
+priv fn draw_palette(s: State, p: Palette, mut v: web.View<Msg>) {
+    v.div(key: "palette", class: "veil") { v =>
+        v.div(class: "palette", role: "dialog", label: "Search") { v =>
+            v.aria(.Other("aria-modal", "true"))
+            kit.input(mut v, "palette", "Go to", p.typed, wide: true, id: "palette", hint: "a view, a service, a trace ID, or words in logs") { t => .Palette(t.clone()) }
+            v.ul(class: "palette__list") { v =>
+                let all = palette_items(s, p.typed)
+                for i in 0..all.len() {
+                    let (key, class) = ("i$i", if i == p.at { "palette__one palette__one--on" } else { "palette__one" })
+                    v.li(key: key) { v =>
+                        if all[i].act == Act.Go { v.link(all[i].href, class: class) { v => item(mut v, all[i]) } } else { kit.press(mut v, "act", class, .Choose(i)) { v => item(mut v, all[i]) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn item(mut v: web.View<Msg>, i: Item) { v.span { v => v.text(calc.safe(i.title)) }; v.span(class: "palette__hint") { v => v.text(i.hint) } }
+
+priv const HELP: [(str, str); 7] = [("Ctrl K", "Search"), ("/", "Search in this view"), (".", "Pause or follow new data"), ("Z", "Twice the time"), ("I", "Dark or light"), ("?", "This list"), ("Esc", "Close")]
+
+priv fn draw_help(s: State, mut v: web.View<Msg>) {
+    v.div(key: "help", class: "veil") { v =>
+        v.div(class: "palette", role: "dialog", label: "Keyboard shortcuts") { v =>
+            v.div(class: "palette__head") { v => v.h2 { v => v.text("Keyboard shortcuts") }; kit.button(mut v, "close", "", .Close, variant: .Ghost, icon: .Some(.Close), label: "Close") }
+            v.el("dl", class: "keys") { v =>
+                for (key, text) in HELP { v.div { v => v.el("dt") { v => kit.kbd(mut v, key) }; v.el("dd") { v => v.text(text) } } }
+                for (_, _, title, key) in place.VIEWS { v.div { v => v.el("dt") { v => kit.kbd(mut v, std.text.ascii_upper_str(key)) }; v.el("dd") { v => v.text(title) } } }
+            }
+            v.p(class: "keys__note") { v => v.text("Drag across a chart to look closer. A copied address shows the same view. This is Devour ${s.door.version}.") }
+        }
+    }
+}

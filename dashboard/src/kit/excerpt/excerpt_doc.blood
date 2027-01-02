@@ -1,0 +1,9 @@
+namespace kit
+
+priv const EXCERPT_DOC: Doc = Doc {
+    name: "excerpt",
+    what: "Text of a machine on a dark ground, where the file and line of each frame stand out.",
+    when: "Errors and stack traces. With `most` only the first lines, and how many are left out.",
+    never: "Sentences for people, or text that did not go through `calc.safe`.",
+    call: "kit.excerpt(mut v, calc.safe(stack), 6)",
+}

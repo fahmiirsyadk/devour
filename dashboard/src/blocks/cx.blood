@@ -1,0 +1,76 @@
+namespace blocks
+
+@derive(std.Eq, std.Show)
+pub struct Cx {
+    pub place: place.Place,
+    pub feed: feed.Feed = feed.none(),
+    pub now_ms: u64 = 0,
+    pub hover_ms: Option<u64> = .None,
+    pub hover_id: str = "",
+    pub drag: Option<Drag> = .None,
+    pub numbers: str = "",
+    pub live: bool = true,
+    pub dark: bool = true,
+    pub copied: str = "",
+}
+
+impl std.Default for Cx { fn default() -> Self { Cx { place: place.Place {}, feed: feed.none() } } }
+
+@derive(std.Eq, std.Show)
+pub struct Drag { pub id: str, pub from_ms: u64, pub to_ms: u64, pub brush: Brush }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Brush { Zoom, Mark }
+
+@derive(std.Eq, std.Show)
+pub enum Event {
+    Hover(str, u64)
+    Leave
+    Down { id: str, at_ms: u64, brush: Brush }
+    Move(u64)
+    Up(u64)
+    Numbers(str)
+    Retry
+    Copy(str)
+}
+
+pub const MARK: str = "mark"
+
+pub fn Cx.marked(cx: Cx) -> Option<(u64, u64)> {
+    let parts = cx.place.get(MARK).split("-")
+    if parts.len() != 2 { return .None }
+    let (a, b) = (std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0)
+    if a < b { .Some((a, b)) } else { .None }
+}
+
+pub trait Host { fn block(move e: Event) -> Self }
+
+pub fn Cx.to(cx: Cx, view: place.View, id: str = "") -> str { cx.place.to(view, id).address() }
+
+pub fn Cx.set(cx: Cx, key: str, value: str) -> str { cx.place.set(key, value).address() }
+
+pub fn Cx.deploys(cx: Cx) -> wire.Ask {
+    let p = cx.place.within(if cx.place.range is .Last(s) && s < 86_400 { .Last(86_400) } else { cx.place.range })
+    wire.ask_on(p, .Deploys, "deploys").slowly(20_000)
+}
+
+pub fn Cx.marks(cx: Cx) -> Vec<(u64, str)> {
+    let ask = cx.deploys()
+    if cx.feed.deploys(ask) is .Some(d) { [(x.at_ms, "${x.service} ${x.version}") for x in d.deploys if cx.place.service == "" || x.service == cx.place.service] } else { [] }
+}
+
+pub fn Cx.wheres(cx: Cx) -> Vec<str> { let all = cx.place.get("where"); if all == "" { [] } else { all.split("\n") } }
+
+pub fn Cx.and_where(cx: Cx, condition: str) -> str { with_where(cx.place, condition).address() }
+
+pub fn Cx.without_where(cx: Cx, i: u64) -> str { let all = cx.wheres(); cx.set("where", std.text.join([all[k].clone() for k in 0..all.len() if k != i], "\n")) }
+
+pub fn wheres<M: std.Storable>(mut v: web.View<M>, cx: Cx) {
+    let all = cx.wheres()
+    if all.is_empty() { return }
+    v.div(class: "wheres") { v =>
+        for i in 0..all.len() {
+            v.link(cx.without_where(i), class: "wheres__one", title: "Remove this filter") { v => v.text(calc.safe(all[i])); kit.icon(mut v, .Close) }
+        }
+    }
+}

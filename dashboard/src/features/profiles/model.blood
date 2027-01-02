@@ -1,0 +1,52 @@
+namespace profiles
+
+@derive(std.Eq, std.Show, std.Default)
+pub struct State { pub typed: str = "", pub kind: str = "" }
+
+@derive(std.Eq, std.Show)
+pub enum Msg { Typing(kit.Typing), Kind(kit.Typing) }
+
+pub trait Host { fn lift(move m: Msg) -> Self }
+
+
+pub fn is_nanoseconds(unit: str) -> bool { unit == "nanoseconds" }
+
+pub fn value_text(value: u64, unit: str) -> str {
+    if is_nanoseconds(unit) { calc.took(value.to_f64() / 1_000_000.0) } else { calc.short(value.to_f64()) }
+}
+
+pub fn share(percent: f64) -> f64 { percent / 100.0 }
+
+pub fn sort_word(word: str) -> str { if word == "total" { "total" } else { "" } }
+
+pub fn profiles_ask(cx: blocks.Cx) -> wire.Ask {
+    wire.ask_on(cx.place, .Profiles, "profiles", [
+        ("trace", cx.place.get("trace")),
+        ("span", cx.place.get("span")),
+        ("contains", cx.place.get("q")),
+        ("sort", sort_word(cx.place.get("sort"))),
+        ("type", cx.place.get("type")),
+        ("limit", "100"),
+        ("tree", "yes"),
+    ])
+}
+
+pub fn asks(cx: blocks.Cx, _s: State) -> Vec<wire.Ask> { [profiles_ask(cx)] }
+
+pub fn figures(_cx: blocks.Cx, _s: State) -> Vec<draw.Figure> { [] }
+
+pub fn enter(mut s: State, cx: blocks.Cx) { s.typed = cx.place.get("q"); s.kind = cx.place.get("type") }
+
+pub fn sorted_functions(all: Vec<wire.Function>, by: str, asc: bool) -> Vec<u64> {
+    let order = [i for i in 0..all.len()]
+    order.sort_by { a, b =>
+        let cmp = match by {
+            "function" => std.Ord.cmp(std.text.ascii_lower_str(all[a].name), std.text.ascii_lower_str(all[b].name))
+            "total" => std.Ord.cmp(all[a].total, all[b].total)
+            "samples" => std.Ord.cmp(all[a].samples, all[b].samples)
+            _ => std.Ord.cmp(all[a].own, all[b].own)
+        }
+        if asc { cmp } else { cmp.reverse() }
+    }
+    order
+}

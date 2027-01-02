@@ -1,0 +1,186 @@
+namespace traces
+
+priv fn span(id: str, parent: str, from: u64, to: u64) -> wire.Entry { wire.Entry { span_id: id.clone(), parent_id: parent.clone(), start_ns: wire.Ns { ns: from }, end_ns: wire.Ns { ns: to }, service: "s$id" } }
+
+priv fn rows(bars: Vec<Bar>) -> Vec<u64> { [b.at for b in bars] }
+
+priv fn some(seed: u64) -> Vec<wire.Entry> {
+    let n = calc.hash(seed, 1) % 24 + 1
+    let all: Vec<wire.Entry> = []
+    for i in 0..n {
+        let id = calc.hash(seed, i * 5 + 2) % 26
+        let parent = calc.hash(seed, i * 5 + 3) % 30
+        let from = calc.hash(seed, i * 5 + 4) % 1_000
+        let e = span(if id == 0 { "" } else { "$id" }, if parent < 4 { "" } else { "$parent" }, from, from + calc.hash(seed, i * 5 + 5) % 500)
+        e.status = calc.hash(seed, i + 900) % 3
+        all.push(e)
+    }
+    all
+}
+
+priv fn wrong(all: Vec<wire.Entry>, bars: Vec<Bar>) -> str {
+    if bars.len() != all.len() { return "${bars.len()} rows for ${all.len()} spans" }
+    let seen = Vec.filled<bool>(all.len(), false)
+    for b in bars {
+        if seen[b.at] { return "one span twice" }
+        seen[b.at] = true
+        if b.left < 0.0 || b.left + b.wide > 1.0001 { return "a bar outside" }
+    }
+    placed(all, bars)
+}
+
+priv fn placed(all: Vec<wire.Entry>, bars: Vec<Bar>) -> str {
+    for i in 0..bars.len() {
+        if i == 0 && bars[0].depth != 0 { return "the first row is not at the edge" }
+        if i > 0 && bars[i].depth > bars[i - 1].depth + 1 { return "a child without its parent above" }
+        let (k, later) = (i + 1, false)
+        while k < bars.len() && bars[k].depth >= bars[i].depth { if bars[k].depth == bars[i].depth { later = true }; k += 1 }
+        if bars[i].last == later { return "a line that ends too early or too late" }
+        for d in 0u64..bars[i].depth {
+            let (q, goes_on) = (i + 1, false)
+            while q < bars.len() && bars[q].depth >= d { if bars[q].depth == d { goes_on = true }; q += 1 }
+            if ((bars[i].rails >> d.to_u8()) & 1 == 1) != goes_on { return "a line beside the wrong row" }
+        }
+        let up = i
+        while up > 0 && bars[up].depth >= bars[i].depth { up -= 1 }
+        let e = all[bars[i].at].clone()
+        if bars[i].depth > 0 && all[bars[up].at].span_id != e.parent_id { return "a span below another's parent" }
+    }
+    ""
+}
+
+test "X15: every span has one row below its parent, with the right lines, also with circles, twins and lost parents" {
+    for seed in 0u64..400 { let all = some(seed); assert wrong(all, shown_of(all, tree_of(all, []), .All, [])) == "" }
+}
+
+test "X15: the checker of rows catches a lost span, a moved one and a wrong line" {
+    let all: Vec<wire.Entry> = [span("1", "", 0, 10), span("2", "1", 2, 5), span("3", "2", 3, 4), span("4", "1", 6, 9)]
+    let good = shown_of(all, tree_of(all, []), .All, [])
+    assert wrong(all, good) == "" && rows(good) == [0, 1, 2, 3]
+    let few = good.clone()
+    let _ = few.pop()?
+    let line = good.clone()
+    line[2].rails = 0
+    let moved = good.clone()
+    moved[3].depth = 2
+    for bad in [few, line, moved] { assert wrong(all, bad) != "" }
+}
+
+test "X15: a folded span hides what is below it and nothing else, and says how many" {
+    let all: Vec<wire.Entry> = [span("1", "", 0, 10), span("2", "1", 2, 5), span("3", "2", 3, 4), span("4", "1", 6, 9)]
+    let tree = tree_of(all, [])
+    assert tree[0].below == 3 && tree[0].children == 2 && tree[1].below == 1 && tree[3].below == 0
+    assert rows(shown_of(all, tree, .All, ["2"])) == [0, 1, 3]
+    assert rows(shown_of(all, tree, .All, ["1"])) == [0]
+    for seed in 0u64..200 {
+        let some = some(seed)
+        let t = tree_of(some, [])
+        for b in t { if b.children == 0 || some[b.at].span_id == "" { continue }; let twin = 0u64; for e in some { if e.span_id == some[b.at].span_id { twin += 1 } }; if twin == 1 { assert shown_of(some, t, .All, [some[b.at].span_id.clone()]).len() == t.len() - b.below } }
+    }
+}
+
+test "X15: with only failures every failure is there, and every other row leads to one" {
+    for seed in 0u64..200 {
+        let all = some(seed)
+        let out = shown_of(all, tree_of(all, []), .Failed, [])
+        let (failed, there) = (0u64, 0u64)
+        for e in all { if e.status == 2 { failed += 1 } }
+        for i in 0..out.len() {
+            if all[out[i].at].status == 2 { there += 1; continue }
+            let (k, leads) = (i + 1, false)
+            while k < out.len() && out[k].depth > out[i].depth { if all[out[k].at].status == 2 { leads = true }; k += 1 }
+            assert leads
+        }
+        assert failed == there && placed(all, out) == ""
+    }
+}
+
+test "X15: own time is what no child covers, counted nanosecond by nanosecond" {
+    for seed in 0u64..300 {
+        let e = span("p", "", 100, 100 + calc.hash(seed, 1) % 300)
+        let kids: Vec<(u64, u64)> = [(calc.hash(seed, i * 2 + 5) % 450, calc.hash(seed, i * 2 + 6) % 450) for i in 0u64..calc.hash(seed, 2) % 8]
+        for i in 0..kids.len() { if kids[i].1 < kids[i].0 { kids[i] = (kids[i].1, kids[i].0) } }
+        kids.sort()
+        let mine: u64 = 0
+        for t in e.start_ns.ns..e.end_ns.ns { let covered = false; for (a, b) in kids { if t >= a && t < b { covered = true } }; if !covered { mine += 1 } }
+        let (sum, parts) = own_parts(e, kids)
+        assert sum == mine && (kids.is_empty() || parts.len() <= kids.len() + 1)
+        for i in 0..parts.len() { assert parts[i].0 >= 0.0 && parts[i].1 <= 1.0 && parts[i].0 < parts[i].1 && (i == 0 || parts[i].0 >= parts[i - 1].1) }
+    }
+}
+
+test "X15: the cause is the deepest failure that names its error" {
+    let (a, b, c) = (span("1", "", 0, 10), span("2", "1", 1, 9), span("3", "2", 2, 8))
+    a.status = 2
+    b.status = 2
+    b.attributes = [wire.Attribute { key: "exception.type", value: wire.Loose { text: "BankTimeout" } }, wire.Attribute { key: "exception.message", value: wire.Loose { text: "no answer" } }]
+    c.status = 2
+    c.status_message = "timeout"
+    let all: Vec<wire.Entry> = [a, b, c]
+    assert cause_of(all, tree_of(all, [])) == .Some(1) && error_of(all[1]) == "BankTimeout: no answer" && error_of(all[2]) == "timeout"
+    assert cause_of([span("1", "", 0, 1)], tree_of([span("1", "", 0, 1)], [])).is_none()
+}
+
+test "X15: each service has one color, and none looks like a failure" {
+    let all: Vec<wire.Entry> = [span("$i", "", i, i + 1) for i in 0u64..9]
+    let colors = colors_of(all, tree_of(all, []))
+    assert colors.len() == 9
+    for (_, role) in colors { assert role != tokens.Role.Danger && role != tokens.Role.Viz8 && role != tokens.Role.Viz2 }
+}
+
+test "X15: like spans in a row stand as one, and every span is still counted" {
+    let all: Vec<wire.Entry> = [span("r", "", 0, 100)]
+    for i in 0u64..12 { let e = span("c$i", "r", 1 + i * 7, 5 + i * 7); e.name = if i == 6 { "other" } else { "q" }; e.service = "s"; if i == 9 { e.status = 2 }; all.push(e) }
+    let rows = shown_of(all, tree_of(all, []), .All, [])
+    let out = grouped(all, rows, [], "")
+    let sum: u64 = 0
+    for b in out { sum += b.times }
+    assert sum == 13 && out.len() == 8 && out[1].times == 6 && out[1].own_ns == 24 && out[1].work.len() == 6 && placed(all, out) == ""
+    assert grouped(all, rows, ["c0"], "").len() == 13 && grouped(all, rows, [], "c3").len() == 13
+    for seed in 0u64..200 { let some = some(seed); let r = shown_of(some, tree_of(some, []), .All, []); let g = grouped(some, r, [], ""); let n: u64 = 0; for b in g { n += b.times }; assert n == some.len() && placed(some, g) == "" }
+}
+
+test "D19: what a trace waited for is added up for each service" {
+    let path: Vec<wire.Critical> = [wire.Critical { span_id: "1", service: "a", name: "", self_ns: wire.Ns { ns: 5 } }, wire.Critical { span_id: "2", service: "b", name: "", self_ns: wire.Ns { ns: 9 } }, wire.Critical { span_id: "3", service: "a", name: "", self_ns: wire.Ns { ns: 6 } }]
+    assert by_service([], path) == [("a", 11), ("b", 9)]
+}
+
+test "X20: searching inside a trace keeps matching leaves and their ancestors, drops unrelated branches, and matches attributes" {
+    let r = span("root", "", 0, 100)
+    r.name = "GET /checkout"
+    let a = span("a", "root", 10, 40)
+    a.name = "auth"
+    let b = span("b", "root", 45, 95)
+    b.name = "db"
+    let c = span("c", "b", 50, 90)
+    c.name = "query"
+    c.attributes = [wire.Attribute { key: "db.table", value: wire.Loose { text: "Orders" } }]
+    let all: Vec<wire.Entry> = [r, a, b, c]
+    let tree = tree_of(all, [])
+    assert rows(shown_of(all, tree, .All, [], "orders")) == [0, 2, 3]
+    assert count_matching(all, tree, .All, "orders") == 1
+    assert rows(shown_of(all, tree, .All, [], "nonexistent")).is_empty()
+}
+
+test "X22: trace pagination limits step cleanly and older_place always produces a valid range" {
+    assert limit_of(place.Place.read("/?v=traces")) == 200
+    assert limit_of(place.Place.read("/?v=traces&limit=500")) == 500
+    assert limit_of(place.Place.read("/?v=traces&limit=1000")) == 1_000
+    assert limit_of(place.Place.read("/?v=traces&limit=9999")) == 200
+    assert next_limit(200) == .Some(500) && next_limit(500) == .Some(1_000) && next_limit(1_000).is_none()
+    let p = older_place(place.Place.read("/?v=traces"), 1_000_000, 500_000)
+    assert p.range == calc.Range.Between(100_000, 500_000)
+    let p2 = older_place(place.Place.read("/?v=traces"), 1_000_000, 50_000)
+    assert p2.range == calc.Range.Between(0, 50_000)
+}
+
+test "X28: sorted_spans orders by took, name, and began ascending or descending" {
+    let a = span("1", "", 100, 500)
+    a.name = "zebra"
+    let b = span("2", "", 300, 400)
+    b.name = "alpha"
+    let all: Vec<wire.Entry> = [a, b]
+    assert sorted_spans(all, "began", false) == [1, 0]
+    assert sorted_spans(all, "took", false) == [0, 1]
+    assert sorted_spans(all, "name", true) == [1, 0]
+}

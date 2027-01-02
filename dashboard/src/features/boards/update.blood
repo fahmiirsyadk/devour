@@ -1,0 +1,85 @@
+namespace boards
+
+pub fn on(mut s: State, cx: blocks.Cx, move m: Msg, mut c: web.Cmds<Msg>) {
+    s.said = ""
+    match move m {
+        .Name(.Now(text)) => s.name = text
+        .Name(.Enter) => make(mut s, cx, false, mut c)
+        .Make(filled) => make(mut s, cx, filled, mut c)
+        .Pasting => s.pasting = !s.pasting
+        .Paste(.Now(text)) => s.paste = text
+        .Paste(.Enter) | .Take => take(mut s, mut c)
+        .Delete => { if !s.sure { s.sure = true; return }; s.all.retain { b => b.name != cx.place.id }; keep(s, mut c); c.navigate(cx.to(.Boards)) }
+        .Edit(at) => {
+            let .Some(i) = s.board(cx.place.id) else { return }
+            if at.is_none() && s.all[i].panels.len() >= MOST_PANELS { s.said = "A dashboard has at most $MOST_PANELS panels."; return }
+            s.draft = if at is .Some(k) && k < s.all[i].panels.len() { s.all[i].panels[k].clone() } else { Panel { title: "New panel" } }
+            s.editing = .Some(at ?? s.all[i].panels.len())
+        }
+        .Stop => s.editing = .None
+        .Put(slot, .Now(text)) => match slot { .Title => s.draft.title = text, .Text => s.draft.text = text, .By => s.draft.by = text, .Sum => s.draft.sum = text, .Filter => s.draft.filter = text, .Limit => s.draft.limit = text }
+        .Put(_, .Enter) | .Save => save(mut s, cx, mut c)
+        .Source(x) => { s.draft.source = x; if !looks_of(x).contains(s.draft.look) { s.draft.look = looks_of(x)[0] } }
+        .Look(x) => s.draft.look = x
+        .Line(id) => { if s.open.contains(id) { s.open.retain { k => k != id } } else { s.open.push(id) } }
+        .Level(x) => s.draft.level = x
+        .Wide(x) => s.draft.wide = std.num.parse_u64(x) ?? 6
+        .Drop => { let (.Some(i), .Some(k)) = (s.board(cx.place.id), s.editing) else { return }; if k < s.all[i].panels.len() { let _ = s.all[i].panels.remove(k) ?? Panel {} }; s.editing = .None; keep(s, mut c) }
+        .Shift(later) => {
+            let (.Some(i), .Some(k)) = (s.board(cx.place.id), s.editing) else { return }
+            let n = s.all[i].panels.len()
+            if k >= n || (later && k + 1 >= n) || (!later && k == 0) { return }
+            let to = if later { k + 1 } else { k - 1 }
+            let (a, b) = (s.all[i].panels[k].clone(), s.all[i].panels[to].clone())
+            s.all[i].panels[k] = b
+            s.all[i].panels[to] = a
+            s.editing = .Some(to)
+            keep(s, mut c)
+        }
+        .Var(name, .Now(text)) => {
+            s.var_drafts.retain { x => x.0 != name }
+            s.var_drafts.push((name, text))
+        }
+        .Var(name, .Enter) => {
+            let val = s.var_draft(cx, name).trim()
+            s.var_drafts.retain { x => x.0 != name }
+            c.navigate(cx.set("var.$name", val))
+        }
+        .Compare(val) => c.navigate(cx.set("compare", val))
+    }
+}
+
+priv fn keep(s: State, mut c: web.Cmds<Msg>) { c.storage_set(KEPT, write(s.all)) }
+
+priv fn make(mut s: State, cx: blocks.Cx, filled: bool, mut c: web.Cmds<Msg>) {
+    let name = s.name.trim()
+    if name == "" { name = if filled { "Start" } else { "" } }
+    if name == "" { s.said = "A dashboard needs a name."; return }
+    if name.len() > 80 { s.said = "That name is too long."; return }
+    if s.board(name).is_some() { s.said = "There is one with this name already."; return }
+    if s.all.len() >= MOST_BOARDS { s.said = "At most $MOST_BOARDS dashboards fit here."; return }
+    s.all.push(Board { name: name.clone(), panels: if filled { starter() } else { [] } })
+    s.name = ""
+    keep(s, mut c)
+    c.navigate(cx.to(.Boards, name))
+}
+
+priv fn take(mut s: State, mut c: web.Cmds<Msg>) {
+    let more = match (try { read(s.paste)? }) { .Ok(all) => all, .Err(e) => { s.said = "This text was not taken: ${e.why}."; return } }
+    let all = [b.clone() for b in s.all]
+    for b in more { let at: Option<u64> = .None; for i in 0..all.len() { if all[i].name == b.name { at = .Some(i) } }; if at is .Some(i) { all[i] = b.clone() } else { all.push(b.clone()) } }
+    if all.len() > MOST_BOARDS { s.said = "This text was not taken: that would be more than $MOST_BOARDS dashboards."; return }
+    s.all = all
+    s.paste = ""
+    s.pasting = false
+    s.said = "Taken: ${more.len()} ${if more.len() == 1 { "dashboard" } else { "dashboards" }}."
+    keep(s, mut c)
+}
+
+priv fn save(mut s: State, cx: blocks.Cx, mut c: web.Cmds<Msg>) {
+    if wrong(s.draft) is .Some(why) { s.said = why; return }
+    let (.Some(i), .Some(k)) = (s.board(cx.place.id), s.editing) else { return }
+    if k < s.all[i].panels.len() { s.all[i].panels[k] = s.draft.clone() } else if s.all[i].panels.len() < MOST_PANELS { s.all[i].panels.push(s.draft.clone()) }
+    s.editing = .None
+    keep(s, mut c)
+}

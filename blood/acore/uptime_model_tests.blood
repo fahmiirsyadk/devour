@@ -84,7 +84,7 @@ priv fn UptimeModel.book(m: UptimeModel, d: Disk, paused: Option<u64>) -> acore.
     if d.last is .Some(ms) {
         let hour = d.hour
         if m.bug == .CountsAgain && hour is .Some(h) { hour = .Some(acore.HourCount { up: h.up + 1, ..h }) }
-        known.push(acore.Remembered { check: "a", last_at: acore.Millis { ms }, open: if m.bug == .ForgetsOpen { .None } else { d.open.clone() }, hour })
+        known.push(acore.Remembered { check: "a", last_at: acore.Millis { ms }, open: if m.bug != .ForgetsOpen && d.open is .Some(i) { [i.clone()] } else { [] }, hour })
     }
     let b = acore.UptimeBook.new([m.config.clone()], known, if m.bug == .ForgetsNotices { [] } else { [acore.Notice { held: n.held && m.bug != .ForgetsHeld, ..n.clone() } for n in d.notices] })
     b.pause(pauses(paused), acore.Millis { ms: paused ?? 0 })

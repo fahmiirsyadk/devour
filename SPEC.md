@@ -48,7 +48,7 @@ several regions.
 | `awatch` | network checks, webhooks, scraping of `/metrics` | Yes |
 | `devour` | the program: commands, views, wiring | Yes |
 
-The dashboard (X1) is not one of them: it is a package of its own in `dashboard/`, and runs in the browser.
+The dashboard (X1) is not one of them: it is a workspace of its own in `dashboard/`, and runs in the browser.
 
 Every decision, such as when an incident opens or what retention deletes, is made in `acore`. The
 other packages only translate between the outside world and the core.
@@ -94,7 +94,8 @@ A check has exactly one of `url`, `tcp`, `dns`, `certificate` or `heartbeat`.
 - **U3** Private, loopback and link-local addresses are refused unless `allow_private_addresses` is
   `true`. What is checked is the address that is really contacted, not the name.
 - **U4** Stored for each check: its last state, its incidents, and exact counts for each UTC hour (succeeded,
-  failed, response time), but not single observations. Counts and closed incidents are deleted after 400 days.
+  failed, response time), but not single observations. Counts and closed incidents are deleted after 400 days, and
+  closed incidents beyond the newest 100,000 before that.
   They live in `uptime.db`, which retention does not touch (R4).
 - **U5** Uptime is computed only from observations that exist. Time without any shows as unknown. Percentages
   are rounded down, so 100% means that nothing failed.
@@ -125,23 +126,24 @@ A check has exactly one of `url`, `tcp`, `dns`, `certificate` or `heartbeat`.
 ### Alerts
 
 An alert is a rule in the same settings file (`alerts`) that looks at stored data. Its evaluations go into the
-same state machine as a check, so I1 to I5, U7, N1 to N4 and E5 hold for alerts too.
+same state machine as a check, one for each thing that it judges (W15), so I1 to I5 hold for each of them, and U7,
+N1 to N4 and E5 hold for alerts too.
 
 - **W1** A log rule counts logs that match (`service`, `severity` or worse, `contains`) and were *received* in
   the last `within_seconds` by the server's clock, to the second. It is violated at `at_least` or more.
 - **W2** A metric rule looks at every series of one `metric` (the whole name) and `service`, with the value that
   T11 draws: the rate per second for a growing sum, the average for a histogram or summary, else the value
-  itself. It is violated when any one series is over `above` or under `below`. A series keeps its last value for
-  `within_seconds`.
+  itself. A series is violated when it is over `above` or under `below`; each is judged on its own (W15). It keeps
+  its last value for `within_seconds`.
 - **W12** With `percentile` (such as 95), the value of a histogram is the upper bound (D10) of that percentile of what
   came between its last two points. Beyond the last bucket it is the largest value, or else the last bound.
 - **W13** With `divided_by`, the values of all series of `metric` are added up and divided by those of that other
   metric, for each service and environment. One without series of `metric` is 0; without the other metric, or at
   zero, nothing is known (W3).
 - **W3** Unknown is not good. A metric without a value in `within_seconds`, or a partition that cannot be read,
-  leaves the alert as it is. With `alert_without_data`, a silent metric is a violation. Zero logs is a known
-  count once the server has run for one `within_seconds`; until then a firing log alert is not closed. A damaged
-  batch is skipped and reported.
+  leaves the alert as it is. With `alert_without_data`, a metric of which every series is silent is a violation of the
+  whole rule. Zero logs is a known count once the server has run for one `within_seconds`; until then a firing log
+  alert is not closed. A damaged batch is skipped and reported.
 - **W4** After a restart the window is read again from the partitions, so logs from before it still count.
 - **W5** Each batch is read once for all rules. When reading falls behind, that is reported, and no rule is
   found good until it has caught up. A log rule can still be found violated.
@@ -151,25 +153,43 @@ same state machine as a check, so I1 to I5, U7, N1 to N4 and E5 hold for alerts 
   and attributes of the series. The text of a log is never sent.
 - **W8** Alerts and checks are kept apart in `uptime.db` (since schema 2; older files are upgraded), in the
   views, and in notices (`alert` and `resolved` instead of `down` and `recovered`). An alert has no uptime
-  percentage.
+  percentage. Since schema 5 an incident is stored with what it is about (W15), which the views and notices show as
+  `subject`. An older program refuses such a file (S6).
 - **W9** A request rule (`requests`) judges the requests of a service in the last `within_seconds`, from notes
   only (S12): `p50_ms`, `p95_ms`, `p99_ms` (upper bounds, D12), `failed_percent` or `per_second`, with `above`
   or `below`.
-  - Without `service`, each is judged on its own, at most 200, and one is enough.
+  - Without `service`, each is judged on its own (W15), at most 200.
   - One with fewer than `at_least` requests (default 10) is not judged. With nothing to judge, W3 applies.
   - `per_second` ignores `at_least`: no requests is a known zero after one `within_seconds`, so `below` needs a
-    `service`.
+    `service`, and with `above` a service without requests is fine.
   - Time is precise to a sixtieth of the window, at least one second.
-- **W10** An error rule (`errors: "new"`) is violated while an error group (K1) was first seen, or came
-  back after it was resolved, within `within_seconds`. The notice names the kind of error and the
-  service, not the message (W7). Ignored groups do not count.
+- **W10** An error rule (`errors: "new"`) is violated by a service while an error group (K1) of it was first seen, or
+  came back after it was resolved, within `within_seconds`. The notice names the kind of error and the
+  service, not the message (W7). Ignored groups do not count. A second new error in the same service in that time
+  belongs to the same incident.
 - **W11** `environment` limits an alert of any kind to data of one environment (D14).
 - **W14** A query rule (`query`) runs a LogsQL query (Y1–Y14) over the last `within_seconds` (using columns where
   they tell it, Y9, with a 2-second time limit and bounded 16 MiB memory). The query is parsed when settings are
   loaded (C12); invalid syntax is refused. With `above` or `below`, every numeric value in the result rows (from
   `field` if named, else the first numeric field of each row) is judged against the limit and `alert_without_data`
-  (W2, W3). With `at_least`, the number of result rows is judged as a count (W1). If the query fails, times out, or
-  cannot read a partition, the result is unknown (W3).
+  (W2, W3), for each group of the last `stats` on its own (W15). With `at_least`, the number of result rows is judged
+  as a count (W1): rows are counted and not kept, so any number of logs fits in the memory, and when time runs out, as
+  many as were found are enough to violate the rule, if more logs can only add rows. Otherwise, when the query fails,
+  times out, needs more memory, or cannot read a partition, the result is unknown (W3), and that is reported once until
+  it works again.
+- **W15** An alert that judges several things has one incident for each, its *subject*: a service (W9, W10; W13, with its
+  environment if there is one), a series (W2, W12: service, environment if there is one, and attributes) or a group of a
+  query (W14: the fields in `by` of the last `stats`, without `_msg` (W7) and `_time`, and only when no later pipe
+  changes them). I1 to I5 hold for each. A rule that is one count, or names its `service` in W9, has one incident and no
+  subject. A subject has at most 200 characters; a longer one is cut and ends with a hash of the whole. If two things have
+  the same subject, the worse one counts.
+- **W16** Something without a value keeps its incident (W3). After an hour without one, in which the same rule had a
+  value for something else, the incident is closed, and the notice says that data is missing. When the whole rule is
+  silent, nothing is closed and that time does not count. For W10, `per_second` with `above`, and W14 with `above`,
+  a thing that a finished look does not find is fine, as zero logs are in W3.
+- **W17** At most 200 failing things of one rule are followed, and at most 20 have an incident of their own, the worst
+  first. The others share one, which says how many they were when it opened. When one of the 20 closes, the next gets its
+  own.
 
 ### Error groups (`devour errors`)
 
@@ -212,7 +232,8 @@ same state machine as a check, so I1 to I5, U7, N1 to N4 and E5 hold for alerts 
 
 - **N1** Every `Down` and `Recovered` is sent to each destination, in order for one check, *at least once*: it
   counts as sent only after the destination accepts it, so it can arrive twice. The `id` is the same for a
-  repeat, and for the `Down` and `Recovered` of one incident.
+  repeat, and for the `Down` and `Recovered` of one incident. It also holds the subject (W15), if there is one, so
+  two that begin in the same moment stay apart.
 - **N2** A failed notice is tried again after 1 second, doubling up to 60 seconds, also after a restart. It is
   dropped and reported when it is older than 24 hours and has been tried for an hour since the start.
 - **N3** At most 1,000 notices wait for each destination. Beyond that the oldest is dropped and reported.
@@ -508,23 +529,29 @@ the exporter sends it again, or `drop_oldest`, where the oldest batch is dropped
   `/insert/splunk/services/collector/event`, taking one or more JSON event objects (`time`, `host`, `source`,
   `sourcetype`, `index`, `event`, `fields`), with `gzip` or plain, H5 auth (`Authorization: Splunk <key>` or
   `Authorization: Bearer <key>`), and H32 overrides. Answers `200 {"text":"Success","code":0}`.
+  - An event without `event`, or whose time is unclear, is skipped. The answer then also has `skipped` and the `first` reason,
+    as in H31, or is 400 when no event could be read.
 - **H38** Zipkin v2 traces at `POST /api/v2/spans` and `POST /insert/zipkin/api/v2/spans`, taking a JSON array of
   Zipkin v2 span objects (`traceId`, `id`, `parentId`, `name`, `kind`, `timestamp`, `duration`, `localEndpoint`,
   `remoteEndpoint`, `tags`, `annotations`), with `gzip` or plain, H5 auth, H4 body limit, G1 masking, and H20 trace
   sampling. 64-bit `traceId` values are left-padded with zeros to 128 bits, microsecond times are converted to
   nanoseconds, `tags.error` marks status error, and `remoteEndpoint` maps to `peer.service`/`server.address`.
   Answers `202 Accepted`.
+  - A span whose `traceId` or `id` is not hexadecimal is skipped. The answer then has `skipped` and the `first` reason, or is
+    400 when no span could be read.
   - What shippers ask first is answered as by Elasticsearch 8.9: `GET /insert/elasticsearch`, `_license`, and `{}` for
     `_ilm/policy`, `_index_template`, `_ingest`, `_nodes`, `_rollup` and `logstash`.
 - **H34** `--syslog` (C21) listens for syslog on UDP and TCP, and `--syslog-unix <path>` listens on a local Unix-domain
   stream socket (mode `0660`, removed on clean exit): RFC 3164 and 5424, CEF and `@cee:`, read as in Y13. On TCP and Unix
   stream sockets a message ends at a line break or has its length in front (RFC 6587), and has at most 256 KiB.
+  - Over UDP a datagram is one message with all its line breaks (RFC 5426), so a stack trace stays whole.
   - `hostname`, `app_name`, `proc_id` and the device of CEF are the stream. `message` is the text, and `timestamp` the time.
   - Messages are gathered for at most a second, then stored as one batch. Syslog has no answer: what is lost while the queue
     is full or in a crash is not sent again. On TCP the sender waits instead.
 - **H35** Of a log from H31, H33 or H34, `service.name` is the first of `service.name`, `service_name`, `service`, `app`, `application`,
   `app_name`, `kubernetes.container.name` and `container_name`, else `unknown_service`.
   - The level is `level`, `log.level`, `detected_level` or `severity`, else as in H14. The numbers 10 to 60 of pino are levels too.
+    `status` is one only from Datadog (H36): elsewhere it is mostly that of an HTTP answer, or of an order.
   - A valid `trace_id` or `trace.id` is its trace, and `span_id` or `span.id` its span. H4 to H8, G1 and `gzip` hold as elsewhere, and any
     media type is taken.
 
@@ -635,6 +662,11 @@ share the rest, the latter at most half of it.
 - **D19** One trace (`devour spans --trace <id> --json`, `GET /api/spans?trace=<id>`, or MCP `get_trace`) comes
   with its `critical_path`: the spans that determined how long the root span took, each with its blocking
   `self_ns` and `share`. Their `self_ns` add up to the duration of the root span.
+  - It is made of all spans of the trace that are stored in the asked time, also those that `--limit` or another filter
+    leaves out. At most `--limit` of its spans are shown, those with the most time first, and `critical_path_rest` has the
+    number (`spans`) and the `self_ns` of the others.
+  - A trace of more than 10,000 spans, or one for which the time runs out (B4, M6), has no `critical_path`, and
+    `critical_path_left_out` says why.
 - **D20** `devour export --day <YYYY-MM-DD> [--signal logs|spans|metrics|all] [--service <name>] [--env <name>]` writes
   one UTC day to stdout as NDJSON, the oldest batch first, one batch at a time (D5), also while `serve` writes
   (D1). With `--signal all`, each line has `"signal":"log"`, `"span"` or `"metric"`. Unreadable batches are
@@ -645,6 +677,9 @@ share the rest, the latter at most half of it.
   - `devour slo --uptime <file> [--json]` computes `good`, `total`, `sli_percent`, `budget_remaining_percent`
     and `burn_rate` from notes (S12). It exits with code 3 when a budget is used up (`budget_remaining_percent <
     0`).
+  - With `latency_ms`, notes know a duration only by its bucket (S12), at most 12.5% wide. Requests in the bucket that holds
+    `latency_ms` are `unclear`: they count as not good, and the text says between which times they took. So no request over
+    the limit is ever good.
 - **D23** `devour metrics --sum-by <attributes>` (`sum_by` over HTTP and MCP, `a` in the terminal) adds up the series
   of one metric, service and environment with the same values of these attributes, or all for an empty text.
   - Gauges add values, and growing sums rates (D9), each the last one of 5 minutes. A delta counts evenly over
@@ -652,6 +687,9 @@ share the rest, the latter at most half of it.
 - **D22** `devour spans --child <text>` keeps only spans with a descendant in the same trace, up to 64 levels
   below, whose name or service contains the text. `--child-error yes` keeps only those with a failed descendant.
   Both can be combined with any other filter.
+  - The limit counts the spans that have such a descendant (D3), however many others came after them. A descendant counts
+    when it was received in the asked time.
+  - Of one trace the newest 100,000 spans are looked at. If it has more, `more` is `true`.
 - **D24** `devour profiles` shows the functions using the most CPU (or another `sample_type` chosen with
   `--type`) in the time range (default: the last hour, or `--since`/`--until`/`--day`), filtered by
   `--service`, `--env`, `--trace`, `--span`, `--type`, and `--contains`.
@@ -667,6 +705,13 @@ share the rest, the latter at most half of it.
   - Ordered by `self` descending, then `total` descending, then name ascending (`--sort total` sorts by `total`
     descending). At most 2,000 distinct functions are kept apart in memory; overflow is counted in `other_self`
     and `other_count` (P2, D5).
+  - With `--tree yes` (`tree=yes` over HTTP `/api/profiles`), the JSON also includes `tree` (a preorder array of call-tree
+    nodes rooted at callers down to leaves, each with `name`, `file`, `line`, optional `parent` index `< node index`,
+    `self`, and `total`) and `tree_dropped` (count of dropped samples or pruned nodes). At most 2,000 nodes are tracked
+    (stack depth capped at 128), and at most 1,000 nodes are returned, ordered heaviest-first per parent while preserving
+    ancestors. Invariants: `self <= total <= overall total`, `parent < index`, and when `tree_dropped == 0`, each node's
+    `total` equals `self` plus the sum of its children's `total`, and the sum of root `total`s equals overall `total` (for
+    non-empty stacks).
 - **D25** `--where` compares an attribute of a log or span with `=`, `!=`, `>=`, `<=`, `>` or `<`, and may be given up to
   8 times: all must hold.
   - `=` and `!=` compare text, and `!=` also keeps those without the attribute. The others compare numbers, also
@@ -687,7 +732,8 @@ share the rest, the latter at most half of it.
   `sums`, one for each step of that length.
   - Steps begin at multiples of the duration since 1970, so a chart does not shift when it is read again. `from_ms` is the
     beginning of the first one, and `every_ms` the length.
-  - A log is in the step in which it was *received* (D11), so the steps of a group add up to its count.
+  - A log is in the step in which it was *received* (D11), so the steps of a group add up to its count. They come from the columns (S14) as
+    in D26, cut where a step begins.
   - At most 240 steps. More are refused, and the message names the shortest duration that fits.
 - **D28** `devour map` (also `GET /api/map`) builds the service dependency graph (`caller -> callee`) from stored spans
   received in the time window (default last 15 minutes; `--since`, `--until`, `--service`, `--env`, `--data-dir`, `--json`).
@@ -698,9 +744,15 @@ share the rest, the latter at most half of it.
     `span.service -> target` (`external: true`). The first of these that is not empty is the target.
   - Each edge aggregates `calls`, `errors`, `p50_ms`, and `p95_ms` (upper bounds via `took_at_most`). At most 200,000 spans,
     16 MiB of their IDs and names, and 512 edges are kept in memory. If one more came, `truncated` is `true`.
-  - The newest spans are kept. Of two with the same trace and ID, the one that was read first is the parent.
+  - Zipkin can give both halves of a call one ID (`shared`). A span that is not `CLIENT` and has the ID of a `CLIENT` span of
+    another service was called by that one, whatever its `parent_id` says, and this is one call.
+  - The newest spans are kept. Of several with the ID of a parent, one of the service of the span itself comes first (then
+    there is no call), then one that is not `CLIENT`, then the one that was read first. Of more than 16, the first 16 count.
   - Edges are ordered by `calls` descending, then `from` and `to` ascending. With `--service <name>`, only edges where
     `from == name` or `to == name` are returned.
+
+- **D29** `devour spans --roots yes` (`roots=yes` over HTTP, `roots_only` over MCP) keeps only spans without a `parent_id`: one for
+  each trace, unless its sender lost it. It goes with every other filter.
 
 ### Queries (`devour query`)
 
@@ -907,7 +959,7 @@ For processing data elsewhere, or for your own frontend.
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`,
   and `Cache-Control: no-store`.
 - **B4** The API is `GET
-  /api/{services,service,map,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,status,state,events}`.
+  /api/{services,service,map,deploys,errors,patterns,count,query,lens,story,logs,spans,series,profiles,uptime,slo,status,state,events}`.
   - `logs`, `spans`, `service`, `map`, `deploys`, `errors`, `count`, `profiles` and `uptime` equal `--json` (D1 to D6, D14 to D16, D24, D26, D28, K1).
   - Telemetry and errors accept `env` (D14), `/api/service` requires `service`, and `/api/errors` accepts
     `all=yes|no`, or `id`, alone or with `since`, for one group (K8). A wrong, unknown or repeated parameter gets 400 with a reason; only `where` may repeat (D25).
@@ -928,17 +980,29 @@ For processing data elsewhere, or for your own frontend.
     disk at most every 100 ms, however many wait.
   - At most three quarters of the connections of a thread may wait. More get 503 with `Retry-After: 1`.
   - At the end of the program, those that wait are answered with `changed: false`.
+- **B10** `--dashboard <folder>` also shows the dashboard (X1) at `/`, on the same port, so it needs no `--cors-origin`.
+  - When `--dashboard` is omitted, `devour web` looks for an installed dashboard at `<binary folder>/../share/devour/dashboard`
+    (if `index.html` is there) and serves it with the same rules. `--dashboard none` disables serving the dashboard even when
+    one is installed.
+  - Its files are read once, at the start: at most 64 files of known kinds, 8 MiB together, one folder deep. Anything else,
+    such as a link, or a folder without `index.html`, ends the program with a reason. Names that begin with a dot are left out. A request
+    never opens a file.
+  - The files hold no data, so they need no key and a link from another site opens them. `Host` is checked as in B2, and `/api` keeps
+    every rule.
+  - They carry their own policy: scripts, styles, fonts and requests only from here. Names with a hash may be kept for a year, the others are
+    asked for again. `gzip` is sent to who takes it.
+- **B11** `GET /api/slo` equals `devour slo --json` (D21) for the settings in `--uptime <file>`, read again each time. Without the option
+  the list is empty. After 3 seconds the rest is left out, and `partial` is `true`.
 
 ### Dashboard (`dashboard/`)
 
-For browsers, written in Blood with blood-web: plain static files that any web server can send. *Not built yet.* The first
-version has no logins, changes nothing in Devour, and has no query language.
+For browsers, written in Blood with blood-web: plain static files that any web server can send, or `devour web` itself (B10). It has no
+logins, and changes nothing in Devour. How it is built is in [dashboard/docs/ARCHITECTURE.md](dashboard/docs/ARCHITECTURE.md).
 
-- **X1** It is its own package, and gets data only from the HTTP JSON API. Devour and the website build without it. It loads
-  nothing from other sites, and sends requests only to the address that the person entered.
-- **X2** To connect, a person enters the address and the key of `devour web` (B2). It asks `/api/state` and says what is
-  wrong: a wrong key, a version of Devour that is too old (B6), or no answer. For no answer it shows the
-  `--cors-origin` that this page needs.
+- **X1** It is its own workspace, and gets data only from the HTTP JSON API. Devour and the website build without it, and a change in it
+  starts only its own checks. It loads nothing from other sites, and sends requests only to the address that the person entered.
+- **X2** It asks `/api/state` where it came from. If Devour is not there, or wants a key, a person enters the address and the key of
+  `devour web` (B2). It says what is wrong: a wrong key, a version of Devour that is too old (B6), or no answer.
   - Plain `http://` is refused, except to `localhost`, `127.0.0.1` and `[::1]`.
 - **X3** The key stays in the memory of the tab. Only when the person asks for it is it kept in the browser, until they
   choose to forget it. It is never in a URL, a title, an exported file or a message.
@@ -946,36 +1010,72 @@ version has no logins, changes nothing in Devour, and has no query language.
 
   | View | Shows | From |
   |---|---|---|
-  | Overview | services with their trouble first, newest errors, deploys, and checks that are down | `services`, `errors`, `deploys`, `uptime` |
-  | Services | requests, part failed, p50, p95 and p99 over time; one service with its operations and calls | `services`, `service`, `lens`, `story` |
+  | Overview | what is wrong in one sentence, requests, failures and p95 with their course, services with their trouble first, the services with the most errors, deploys | `services`, `lens`, `errors`, `deploys`, `uptime` |
+  | Services | who calls whom; one service with its operations and calls | `services`, `service`, `map`, `lens` |
   | Errors | groups by the hour; one with its stack trace and last trace | `errors` |
-  | Logs | search, levels over time, patterns, and groups by attribute | `logs`, `patterns`, `count` |
-  | Spans | search; one trace as bars with its critical path and logs | `spans`, `logs` |
+  | Logs | search and LogsQL, levels over time, patterns, and groups by attribute | `logs`, `patterns`, `count`, `query` |
+  | Traces | search; one trace as bars with its critical path and logs | `spans`, `logs`, `lens` |
   | Metrics | series as charts, added up by attribute | `series` |
-  | Profiles | functions by CPU, for a service, a trace or a span | `profiles` |
-  | Uptime | checks, alerts and incidents | `uptime` |
+  | Profiles | flame graph and functions by CPU, for a service, a trace or a span | `profiles` |
+  | Uptime | checks, alerts, objectives and incidents | `uptime`, `slo` |
+  | Dashboards | panels of your own (X9) | `count`, `logs`, `series`, `query`, `lens`, `uptime` |
 
 - **X5** Service, environment and time hold in every view, except that uptime has none of them. The view and its filters are in the
-  part of the address after `#`, which no server sees. Reloading, going back and opening a copied address show the
-  same.
+  query of the address. Reloading, going back and opening a copied address show the same. A server that only sends the files sees that
+  query when the page is loaded, so with B10 it reaches nobody but Devour.
 - **X6** While the tab is visible and the time has no end, it waits for new data (B9) and reads again what is on screen, at
-  most every 2 seconds. A person can pause it, and an opened entry never moves.
+  most every 2 seconds. A person can pause it, and an opened entry never moves. Only a pause and a Devour that does not answer are shown.
   - One request waits, and at most 3 others run at once. When a filter changes, older ones are cancelled, and a late
     answer is never shown.
 - **X7** It never shows less than it knows as if it were all: `stopped_early`, `more`, `other_count`, `partly_counted` and
   `unreadable_batches` are said beside the data. The newest step of a chart is marked while it is not complete.
   - When reading fails, the old data stays, with its age and the reason. An empty view says why.
+  - An answer without a field that must be there is an error, and is never read as zero or empty.
 - **X8** Text from outside is only ever text: never markup, a style or a link. Control characters and marks that
   reverse direction show as in D4. Times in nanoseconds, IDs and whole numbers of 64 bits are exact.
-- **X9** A person can make dashboards of panels. A panel is a count (D26, D27) or a metric (D23) with its filters, drawn as
-  lines, bars, one number or a table.
-  - At most 20 dashboards with 24 panels each. They are kept in the browser, and go in and out as one JSON file.
-  - A file that is damaged, too large or has unknown fields is refused whole, and changes nothing.
+- **X9** A person can make dashboards of panels. Each source has its own looks, and no other is taken:
+  - logs: bars, lines, area, number, ranking, table, log lines; a metric (D23): the same without log lines;
+    LogsQL (Y1): table, ranking, number; requests (D13): heatmap, p95 as a line, number; uptime: incidents of a day; a note.
+  - At most 20 dashboards with 24 panels each. They are kept in the browser, and go in and out as one JSON text.
+  - A text that is damaged, too large or has unknown fields is refused whole, and changes nothing.
 - **X10** Everything works with the keyboard alone, from 360 pixels of width, in light and dark, and with contrast as in WCAG 2.2
   AA. Color is never the only sign, each chart also has its numbers as a table, and nothing moves with
   `prefers-reduced-motion`.
-- **X11** Limits: 200 rows in a list, 20 lines and 240 steps in a chart, 4 MiB for one answer, and at most 300 KB to load,
-  compressed. More rows or lines are counted and said.
+- **X11** Limits: 200 rows in a list, 20 lines and 240 steps in a chart, 4 MiB for one answer, and at most 600 KB to load,
+  compressed with gzip. `dashboard/tools/site` refuses more. More rows or lines are counted and said.
+- **X12** A picture is data that one place paints, in flat shapes and the colors of the theme, at most 24,000 in one picture. A line is cut where
+  a value is missing. A day of a check has 48 slots: with an incident, without one, or not known.
+- **X13** Dragging across a chart chooses that time. Dragging across the heatmap of durations asks what differs there (D13).
+- **X14** Every view is built from the same layers, and none knows another. `blood check` and `dashboard/tools/rules` refuse the opposite.
+- **X15** One trace is a tree. Each span stands below its parent, with lines that show whose child it is, and folds with all below it, whose number
+  is said.
+  - A bar is solid where the span itself works, and pale where one of its children runs. Its own time is the sum of the solid parts.
+  - The critical path (D19) or only the failures can be shown. The spans above them stay, so that each still has its place.
+  - Each service has one color. A failed span has a sign, and opened it shows its error first.
+  - Four or more like spans in a row, with nothing below them, stand as one row with their number, and spread when a person asks.
+- **X16** The Profiles view shows an interactive flame graph from `/api/profiles?tree=yes` (D24) above the flat functions table.
+  - Each frame's width is proportional to its `total` time. Clicking or activating a frame via keyboard zooms into that frame
+    (stored in the URL as `focus`), showing its ancestors full-width above it and a reset control.
+  - Frames matching the search query are highlighted. Tiny omitted or `tree_dropped` frames are stated (X7). Colors come from
+    theme tokens, and every frame has its details as text and remains usable with the keyboard alone (X10).
+- **X17** Logs and spans are narrowed by what they hold. An attribute of an opened one can be kept or left out (D25), and its service and
+  environment become the scope. The lines on screen name their fields, and one of them shows its ten most frequent values, counted in the whole
+  time with the same filters (D26).
+- **X18** While a condition is typed, at most 12 names, then values, are offered. Names are those of the entries on screen, and the view says so.
+  Any other can be typed. Nothing is asked before a name is complete, and a condition that Devour would refuse is not sent.
+- **X19** An opened log leads to the 10 logs before it and the 10 after it in its stream (Y12), at an address of its own. It reads what was
+  received from an hour before that log on, and says so when the log is not there.
+- **X20** Exact UTC time ranges and in-trace span search:
+  - The dashboard accepts explicit UTC `from` and `until` timestamps (ISO-8601, with or without seconds or `Z`), validates `from < until`, and writes them to the URL as a fixed range (`Between`). Invalid or reversed times are rejected with a clear message and never silently adjusted.
+  - Inside a single trace view, spans can be searched case-insensitively by name, service, status message, span ID, or attribute keys and values (`find` in the URL). Matching spans keep their ancestor chain visible so the call path stays intact; unrelated branches are hidden, and an empty result says so clearly.
+- **X21** Log row actions: an opened log entry offers a permalink copy (`Copy link` for its `around` address), the logs view provides a `Wrap` / `Unwrap` toggle for long lines, and both log lines and LogsQL table rows can be copied as NDJSON (`Copy JSON`) with proper JSON escaping.
+- **X22** Read-only paging on Logs and Traces: requests default to 200 rows and can be raised to 500 or 1,000 via the URL (`limit`). When `more` is true, the view offers `Show up to <next>` (up to 1,000) and `Older before <time>`, which steps the window's `until` boundary to the oldest row shown without modifying server data (B2, X1).
+- **X23** OTLP span links: an opened span in the Traces view displays its `links` (trace ID, span ID, and attributes) with a clickable link to the target trace and span, and in-trace span search matches link trace/span IDs.
+- **X24** Log columns: up to 4 attribute or standard fields can be pinned as inline columns on log rows via the `cols` URL parameter and toggled from the Fields sidebar or removed from the active column chips.
+- **X25** Saved queries and query history: the Logs view keeps up to 20 named saved queries and 20 recent submitted searches/LogsQL queries in browser `localStorage` (`devour.queries`). Corrupt stored JSON is reported without overwriting or losing state until the user saves a new entry.
+- **X26** Board template variables: `{{name}}` placeholders in a panel's `title`, `text`, `filter`, `by`, or `sum` (up to 8 distinct variables per board) surface an input bar on the board view backed by `var.<name>` URL parameters. Set values are substituted before querying; filter lines with unresolved placeholders are omitted rather than sent literally.
+- **X27** Period-over-period comparison on Boards: a `compare` URL parameter (`1h`, `24h`, `7d`) fetches the same window shifted earlier and overlays a muted previous-period aggregate series on line/area charts, or displays the previous value and percentage delta beside Number panels.
+- **X28** Sortable table headers: tables in Services, Errors, Traces, and Profiles allow sorting by clicking column headers, stored in the URL as `sort` and `dir` (`asc`/`desc`, X5), with `aria-sort` and keyboard access (X10).
 
 ### MCP (`devour mcp`)
 
@@ -1010,12 +1110,16 @@ The tools are `list_errors`, `list_error_groups`, `list_services`, `get_service`
   older one only with `--version`. `--check yes` asks only for the number. A program that was built from source does not
   know where releases are and needs `--from`.
 - **V2** Downloads use `curl` with `https` and time limits, and have a size limit. The program must have exactly one
-  SHA-256 in the list of the release, and it must match. This protects against damage, not against somebody who can change
-  the release.
+  SHA-256 in the list of the release, and it must match. Releases also ship `devour-dashboard.tar.gz` (the built
+  `dashboard/dist` files), listed in `SHA256SUMS`; when present it is verified the same way. This protects against damage,
+  not against somebody who can change the release.
 - **V3** The new program is run once before it is used, and must say the expected version. If anything fails, the old one
-  is unchanged and nothing is left behind.
+  is unchanged and nothing is left behind. When updating an already-installed dashboard, `devour-dashboard.tar.gz` is
+  extracted to a temporary directory and validated with B10 before replacing; any failure leaves the old dashboard intact.
 - **V4** The old program is kept as `<name>.old`, and the new one takes its place in one step, so there is a program at every
-  moment. A running `serve` goes on with the old one until it is restarted. `release/install.sh` obeys V2 and V3 too.
+  moment. A running `serve` goes on with the old one until it is restarted. `release/install.sh` obeys V2 and V3 too, and
+  installs `devour-dashboard.tar.gz` at `../share/devour/dashboard` (or `$DEVOUR_DASHBOARD_DIR`) when present unless
+  `DEVOUR_NO_DASHBOARD=1`.
 
 ## 8. Configuration
 
@@ -1142,7 +1246,8 @@ and longer requests. F1 and F3 are not built yet (batch-level tail-aware samplin
   `wait_ms`, unless another request keeps its thread busy.
 - **L10** The dashboard shows new data at most 3 seconds after it can be read, while its tab is visible and no search takes
   longer. A request without an answer for 10 seconds, or 20 for one that waits, is cancelled and said (X7). It tries
-  again after 1 second, then twice as long each time, at most 30, also when `devour web` was started again.
+  again after 1 second, then twice as long each time, at most 30, also when `devour web` was started again. What Devour
+  refuses (400 to 499) waits 30 seconds.
 
 - **L11** A syslog message is offered to the queue at most a second after its last byte came. With 256 connections, the one that was
   silent longest is closed for a new one.
@@ -1158,7 +1263,7 @@ and longer requests. F1 and F3 are not built yet (batch-level tail-aware samplin
 - **E4** SIGTERM: waiting batches are written until a deadline. What is left is counted as lost and reported.
   From the start of shutdown new batches get 503. A batch whose write is still stuck at the deadline counts
   as lost, although it may still be stored.
-- **E5** Restart: an open incident is restored from `uptime.db`. There is no second `Down`, and `Recovered`
+- **E5** Restart: every open incident is restored from `uptime.db`. There is no second `Down`, and `Recovered`
   names the original `down_since`. Counts that had not reached their threshold begin again. Unsent notices
   are sent. The incident of a check that is no longer in the settings is closed without a notice.
 - **E6** DNS or the network fails during a check: it counts as `Failed` and never crashes the checker. So if

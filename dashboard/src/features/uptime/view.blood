@@ -1,0 +1,80 @@
+namespace uptime
+
+pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, _s: State, mut v: web.View<M>) {
+    let ask = blocks.uptime_ask()
+    if !blocks.guard(mut v, cx, ask) { return }
+    let .Some(got) = cx.feed.uptime(ask) else { return }
+    if got.checks.is_empty() && got.alerts.is_empty() { kit.card(mut v, CHECKS) { v => kit.empty(mut v, NO_CHECKS, WHERE_FILE) { _v => () } }; objectives(mut v, cx); return }
+    v.p(key: "sentence", class: "uptime__sentence") { v => v.text(summary(got.checks.len(), down_names(got.checks), count_alerts(got.alerts, "firing"), count_checks(got.checks, "unknown"), open_incidents(got.incidents))) }
+    if !got.checks.is_empty() { checks(mut v, cx, got.checks, got.incidents) }
+    if !got.alerts.is_empty() { alerts(mut v, cx, got.alerts, got.incidents) }
+    v.div(key: "two", class: "uptime__two") { v => incidents(mut v, got); objectives(mut v, cx) }
+}
+
+priv fn checks<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, all: Vec<wire.Check>, past: Vec<wire.Incident>) {
+    kit.card(mut v, CHECKS, flush: true) { v =>
+        kit.table(mut v, CHECKS, [kit.Column { title: CHECK, wide: true }, kit.Column { title: STATE }, kit.Column { title: PAST, small: true }, kit.Column { title: DAY, number: true }, kit.Column { title: MONTH, number: true, small: true }, kit.Column { title: ANSWER, number: true, small: true }, kit.Column { title: LOOK, small: true }]) { v =>
+            for i in 0..all.len() {
+                let c = all[i].clone()
+                kit.row(mut v, "c$i") { v =>
+                    kit.cell_of(mut v, "table__strong") { v => v.text(calc.safe(c.check)); if c.state == "down" && c.reason != "" { v.div(class: "uptime__reason") { v => v.text(calc.safe(c.reason)) } } }
+                    kit.cell_of(mut v, "") { v => kit.status(mut v, check_state(c.state), calc.safe(c.state)) }
+                    kit.cell_of(mut v, "table__small") { v => blocks.day_history(mut v, cx, past, c.check, c.last_check_ms) }
+                    kit.number(mut v, share_text(c.last_24_hours), c.last_24_hours.failed > 0)
+                    kit.cell(mut v, share_text(c.last_30_days), "table__number table__small")
+                    kit.cell(mut v, answer_text(c.answer_ms), "table__number table__small")
+                    kit.cell(mut v, ago_text(c.last_check_ms, cx.now_ms), "table__small table__time")
+                }
+            }
+        }
+    }
+}
+
+priv fn alerts<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, all: Vec<wire.Alert>, past: Vec<wire.Incident>) {
+    kit.card(mut v, ALERTS, flush: true) { v =>
+        kit.table(mut v, ALERTS, [kit.Column { title: ALERT, wide: true }, kit.Column { title: STATE }, kit.Column { title: PAST, small: true }, kit.Column { title: SINCE, small: true }, kit.Column { title: LOOK, small: true }]) { v =>
+            for i in 0..all.len() {
+                let a = all[i].clone()
+                kit.row(mut v, "a$i") { v =>
+                    kit.cell_of(mut v, "table__strong") { v => v.text(calc.safe(a.alert)); for line in reason_lines(a) { v.div(class: "uptime__reason") { v => v.text(line) } } }
+                    kit.cell_of(mut v, "") { v => kit.status(mut v, alert_state(a.state), calc.safe(a.state)) }
+                    kit.cell_of(mut v, "table__small") { v => blocks.day_history(mut v, cx, past, a.alert, a.last_look_ms) }
+                    kit.cell(mut v, stamp_text(a.firing_since_ms), "table__small table__time")
+                    kit.cell(mut v, ago_text(a.last_look_ms, cx.now_ms), "table__small table__time")
+                }
+            }
+        }
+    }
+}
+
+priv fn objectives<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let ask = slo_ask()
+    let .Some(got) = cx.feed.slos(ask) else { return }
+    if got.slos.is_empty() { return }
+    kit.card(mut v, OBJECTIVES, note: OBJECTIVES_NOTE) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        v.ul(class: "uptime__objectives") { v =>
+            for i in 0..got.slos.len() {
+                let s = got.slos[i].clone()
+                let left = budget_left(s.budget_remaining_percent)
+                let key = "s$i"
+                v.li(key: key) { v =>
+                    v.div(class: "uptime__objective") { v => v.span(class: "uptime__name") { v => v.text(calc.safe(s.name)) }; v.span(class: if left < 20.0 { "uptime__left uptime__left--bad" } else { "uptime__left" }) { v => v.text("${calc.fixed(left, 1)}% left") } }
+                    kit.scale(mut v, left / 100.0, "${calc.fixed(left, 1)}% of the budget is left", ("Used up", "Whole"))
+                    v.p(class: "uptime__facts") { v =>
+                        if s.service != "" { kit.link(mut v, cx.to(.Services, s.service), calc.safe(s.service)); v.text(" · ") }
+                        v.text(facts(s))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn incidents<M: std.Storable>(mut v: web.View<M>, got: wire.Uptime) {
+    let shown = newest(got.incidents.clone())
+    kit.card(mut v, INCIDENTS, flush: true) { v =>
+        if shown.is_empty() { kit.calm(mut v, NO_INCIDENTS, "") } else { kit.activity(mut v, INCIDENTS, [incident_row(i) for i in shown]) }
+        blocks.honest(mut v, blocks.Flags { more: has_more(got.incidents), shown: shown.len(), what: "incidents" })
+    }
+}

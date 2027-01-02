@@ -2,7 +2,7 @@
 namespace checks
 
 /// Paths and what is there.
-priv struct Shelf { files: Vec<(str, str)> = [], asked: Vec<str> = [], hang: bool = false, over: bool = false }
+priv struct Shelf { files: Vec<(str, Vec<u8>)> = [], asked: Vec<str> = [], hang: bool = false, over: bool = false }
 
 priv fn serve_shelf(shelf: std.sync.Mutex<Shelf>, port: std.sync.Channel<u16>) needs { std.sys.Net, std.sys.Clock } {
     let .Some(listener) = move open_local(port) else { return }
@@ -25,12 +25,13 @@ priv fn serve_shelf(shelf: std.sync.Mutex<Shelf>, port: std.sync.Channel<u16>) n
                 let path = if words.len() > 1 { words[1].clone() } else { "" }
                 let page = shelf.with { mut s =>
                     s.asked.push(path.clone())
-                    let found: Option<str> = .None
-                    for (name, text) in s.files { if name == path { found = .Some(text.clone()) } }
+                    let found: Option<Vec<u8>> = .None
+                    for (name, bytes) in s.files { if name == path { found = .Some(bytes.clone()) } }
                     found
                 }
-                let text = if page is .Some(p) { "HTTP/1.1 200 OK\r\ncontent-length: ${p.len()}\r\nconnection: close\r\n\r\n$p" } else { "HTTP/1.1 404 x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n" }
-                std.sys.Net.send(fd, std.bytes.of_str(text)) ?? ()
+                let head = if page is .Some(p) { "HTTP/1.1 200 OK\r\ncontent-length: ${p.len()}\r\nconnection: close\r\n\r\n" } else { "HTTP/1.1 404 x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n" }
+                std.sys.Net.send(fd, std.bytes.of_str(head)) ?? ()
+                if page is .Some(p) { std.sys.Net.send(fd, p) ?? () }
                 std.sys.Net.close_quiet(move fd)
             }
             .Err(_) => pause(5)
@@ -48,7 +49,28 @@ priv fn release_of(version: str, says: str, sums: Option<str>) -> Vec<(str, str)
     [("/latest/download/VERSION", "$version\n"), ("/download/v$version/SHA256SUMS", list), ("/download/v$version/${asset()}", program)]
 }
 
-priv fn put_out(shelf: std.sync.Mutex<Shelf>, move files: Vec<(str, str)>) { shelf.with { mut s => s.files = files.clone(); s.asked.clear() } }
+priv fn make_dashboard_tar(root: str, name: str, html: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Failed } {
+    let src = "$root/dash-src-$name"
+    let tar_path = "$root/dash-$name.tar.gz"
+    let _ = try std.os.remove_all(src)
+    let _ = try std.sys.Fs.remove(tar_path)
+    std.sys.Fs.make_dir_all("$src/dashboard") ?? { fail Failed { message: "dash dir" } }
+    std.sys.Fs.write("$src/dashboard/index.html", std.bytes.of_str(html)) ?? { fail Failed { message: "dash index" } }
+    let r = run("tar", ["-czf", tar_path.clone(), "-C", src.clone(), "dashboard"], .None)?
+    must(r.code == 0, "tar failed: ${r.err}")?
+    let bytes = std.sys.Fs.read(tar_path) ?? { fail Failed { message: "read tar" } }
+    let _ = try std.os.remove_all(src)
+    bytes
+}
+
+priv fn put_out(shelf: std.sync.Mutex<Shelf>, move files: Vec<(str, str)>) {
+    let raw: Vec<(str, Vec<u8>)> = [(k.clone(), std.bytes.of_str(v)) for (k, v) in files]
+    shelf.with { mut s => s.files = move raw; s.asked.clear() }
+}
+
+priv fn put_out_bytes(shelf: std.sync.Mutex<Shelf>, move files: Vec<(str, Vec<u8>)>) {
+    shelf.with { mut s => s.files = files.clone(); s.asked.clear() }
+}
 
 priv fn updates(program: str, root: str, shelf: std.sync.Mutex<Shelf>, from: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
     let folder = "$root/update"
@@ -132,7 +154,56 @@ priv fn installs(root: str, shelf: std.sync.Mutex<Shelf>, from: str) needs { std
     must(run("$folder/devour", ["version"], .None)?.out.trim() == "devour 9.10.1" && (std.sys.Fs.list(folder) ?? []).len() == 1, "V4: installed")?
 }
 
-pub fn check_update(program: str, root: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn dashboard_updates(program: str, root: str, shelf: std.sync.Mutex<Shelf>, from: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Failed } {
+    let script = std.sys.Fs.resolve("../release/install.sh") ?? { fail Failed { message: "run this in the folder blood" } }
+    let bin = "$root/prefix/bin"
+    let dash = "$root/prefix/share/devour/dashboard"
+    let v1_tar = make_dashboard_tar(root, "v1", "<html>v1</html>")?
+    let v1_sum = std.enc.hex_32(std.crypto.sha256(v1_tar))
+    let prog_v1 = "#!/bin/sh\necho 'devour 9.10.1'\n"
+    let prog_v1_sum = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(prog_v1)))
+    let sums_v1 = "$prog_v1_sum  ${asset()}\n$v1_sum  devour-dashboard.tar.gz\n"
+    put_out_bytes(shelf, [
+        ("/latest/download/VERSION", std.bytes.of_str("9.10.1\n")),
+        ("/download/v9.10.1/SHA256SUMS", std.bytes.of_str(sums_v1)),
+        ("/download/v9.10.1/${asset()}", std.bytes.of_str(prog_v1)),
+        ("/download/v9.10.1/devour-dashboard.tar.gz", v1_tar),
+    ])
+    let r = run("sh", ["-c", "DEVOUR_DIR=$bin DEVOUR_FROM=$from sh $script"], .None)?
+    must(r.code == 0 && r.out.contains("Installed dashboard in $dash"), "V4: install dashboard: ${r.out}${r.err}")?
+    must(std.text.from_utf8_lossy(std.sys.Fs.read("$dash/index.html") ?? []) == "<html>v1</html>", "V4: dashboard v1 installed")?
+
+    // Now test devour update with a real binary and a tampered dashboard archive (V3), then a good one.
+    let me = "$bin/devour"
+    let _ = std.sys.Fs.copy_file(program, me) ?? 0
+    let own = run(me, ["version"], .None)?.out.trim()["devour ".len()..].clone()
+    let v2_tar = make_dashboard_tar(root, "v2", "<html>v2</html>")?
+    let v2_sum = std.enc.hex_32(std.crypto.sha256(v2_tar))
+    let bad_prog = "#!/bin/sh\necho 'devour 9.9.9'\n"
+    let bad_prog_sum = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(bad_prog)))
+    put_out_bytes(shelf, [
+        ("/download/v9.9.9/SHA256SUMS", std.bytes.of_str("$bad_prog_sum  ${asset()}\n${std.text.repeat("0", 64)}  devour-dashboard.tar.gz\n")),
+        ("/download/v9.9.9/${asset()}", std.bytes.of_str(bad_prog)),
+        ("/download/v9.9.9/devour-dashboard.tar.gz", v2_tar.clone()),
+    ])
+    let failed = run(me, ["update", "--from", from.clone(), "--version", "9.9.9"], .None)?
+    must(failed.code == 1 && failed.err.contains("dashboard checksum is wrong"), "V3: tampered dashboard: ${failed.code} ${failed.err}")?
+    must(std.text.from_utf8_lossy(std.sys.Fs.read("$dash/index.html") ?? []) == "<html>v1</html>", "V3: old dashboard kept")?
+    must(run(me, ["version"], .None)?.out.trim() == "devour $own", "V3: old binary kept")?
+
+    let good_prog = "#!/bin/sh\necho 'devour 9.9.9'\n"
+    let good_prog_sum = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(good_prog)))
+    put_out_bytes(shelf, [
+        ("/download/v9.9.9/SHA256SUMS", std.bytes.of_str("$good_prog_sum  ${asset()}\n$v2_sum  devour-dashboard.tar.gz\n")),
+        ("/download/v9.9.9/${asset()}", std.bytes.of_str(good_prog)),
+        ("/download/v9.9.9/devour-dashboard.tar.gz", v2_tar),
+    ])
+    let ok = run(me, ["update", "--from", from.clone(), "--version", "9.9.9"], .None)?
+    must(ok.code == 0, "V4: update with dashboard: ${ok.out}${ok.err}")?
+    must(std.text.from_utf8_lossy(std.sys.Fs.read("$dash/index.html") ?? []) == "<html>v2</html>", "V4: dashboard v2 installed")?
+}
+
+pub fn check_update(program: str, root: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
     let shelf = std.sync.Mutex.new(Shelf {})
     let port = std.sync.Channel.new<u16>(1)
     defer std.sync.Channel.release(move port)
@@ -141,9 +212,10 @@ pub fn check_update(program: str, root: str) -> bool needs { std.sys.Net, std.sy
         let from = "http://127.0.0.1:${port.recv() ?? 0}"
         let a = told("updates", try updates(program, root, shelf, from))
         let b = told("the installer", try installs(root, shelf, from))
+        let c = told("the dashboard", try dashboard_updates(program, root, shelf, from))
         shelf.with { mut s => s.over = true }
         serving.join_ok()
-        a && b
+        a && b && c
     }
     let _ = std.sync.Mutex.into_inner(move shelf)
     good

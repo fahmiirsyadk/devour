@@ -1,0 +1,190 @@
+namespace metrics
+
+priv fn point(at_ms: u64, value: Option<f64>) -> wire.Point { wire.Point { at_ms, value } }
+
+priv fn span(to_ms: u64) -> Span { Span { from_ms: 0, until_ms: to_ms } }
+
+priv fn series(move name: str, move service: str, move unit: str, move points: Vec<wire.Point>) -> wire.Series {
+    wire.Series { name, service, unit, points }
+}
+
+priv fn attribute(move key: str, move text: str) -> wire.Attribute { wire.Attribute { key, value: wire.Loose { text } } }
+
+priv fn sample(seed: u64, count: u64) -> Vec<wire.Point> {
+    let all: Vec<wire.Point> = []
+    for i in 0..count {
+        let at = 1_700_000_000_000 + calc.hash(seed, i) % 3_600_000
+        let value: Option<f64> = if calc.hash(seed + 1, i) % 5 == 0 { .None } else { .Some(calc.grain(seed, i).to_f64() * 100.0) }
+        all.push(point(at, value))
+    }
+    all
+}
+
+test "T11: the grid always has 180 steps, and every value in it was seen" {
+    for seed in 0u64..300 {
+        let points = sample(seed, 1 + calc.hash(seed, 999) % 60)
+        let s = span_of([series("m", "svc", "", points.clone())], [0])
+        let steps = grid(points.clone(), s, 180)
+        assert steps.len() == 180
+        for step in steps {
+            if step is .Some(x) {
+                let seen = false
+                for p in points { if p.value == .Some(x) { seen = true } }
+                assert seen
+            }
+        }
+    }
+}
+
+test "T11: a gap of up to three steps is held from the earlier value" {
+    let steps = grid([point(0, .Some(1.0)), point(40, .Some(2.0))], span(1_790), 180)
+    assert steps[0] == .Some(1.0) && steps[1] == .Some(1.0) && steps[2] == .Some(1.0) && steps[3] == .Some(1.0)
+    assert steps[4] == .Some(2.0) && steps[5].is_none()
+}
+
+test "T11: a gap of more than three steps is not held" {
+    let steps = grid([point(0, .Some(1.0)), point(50, .Some(2.0))], span(1_790), 180)
+    assert steps[0] == .Some(1.0) && steps[1].is_none() && steps[4].is_none()
+    assert steps[5] == .Some(2.0)
+}
+
+test "T11: the last known value of a step wins, and a step without points is empty" {
+    let steps = grid([point(0, .Some(1.0)), point(1, .Some(2.0)), point(1_790, .Some(3.0))], span(1_790), 180)
+    assert steps[0] == .Some(2.0)
+    assert steps[179] == .Some(3.0)
+    assert steps[100].is_none()
+}
+
+test "T11: a value that is none does not hide the value before it" {
+    let steps = grid([point(0, .Some(1.0)), point(2, .None)], span(1_790), 180)
+    assert steps[0] == .Some(1.0)
+}
+
+test "T11: a series without points is an empty grid of 180 steps" {
+    let steps = grid([], span(1_000), 180)
+    assert steps.len() == 180
+    for step in steps { assert step.is_none() }
+}
+
+test "T11: the time of the chart runs from the first point to the last" {
+    for seed in 0u64..200 {
+        let a = sample(seed, 1 + calc.hash(seed, 1) % 30)
+        let b = sample(seed + 500, 1 + calc.hash(seed, 2) % 30)
+        let s = span_of([series("m", "a", "", a.clone()), series("m", "b", "", b.clone())], [0, 1])
+        let lowest = std.u64.MAX
+        let highest = 0
+        for p in a { lowest = std.num.min(lowest, p.at_ms); highest = std.num.max(highest, p.at_ms) }
+        for p in b { lowest = std.num.min(lowest, p.at_ms); highest = std.num.max(highest, p.at_ms) }
+        assert s.from_ms == lowest && s.until_ms == highest
+    }
+}
+
+test "T11: a chart without any point still has a span" {
+    let s = span_of([series("m", "a", "", [])], [0])
+    assert s.until_ms > s.from_ms
+}
+
+test "T11: the summary holds the newest, the least, the most and the mean" {
+    let s = summary([point(1, .Some(1.0)), point(2, .Some(5.0)), point(3, .Some(3.0)), point(4, .None)])
+    assert s.newest == .Some(3.0) && s.least == .Some(1.0) && s.most == .Some(5.0) && s.mean == .Some(3.0)
+    let empty = summary([point(1, .None)])
+    assert empty.newest.is_none() && empty.mean.is_none()
+}
+
+test "T11: the newest value is the one with the latest time" {
+    assert newest([point(20, .Some(2.0)), point(10, .Some(9.0))]) == .Some(2.0)
+}
+
+test "X5: names are found without case, and an empty search finds all" {
+    assert lower("HTTP.Requests") == "http.requests"
+    assert contains_text("http.requests", "HTTP") && contains_text("http.requests", "") && !contains_text("queue", "http")
+}
+
+test "T11: one card per name and service, in the order of the answer" {
+    let all = [
+        series("HTTP.requests", "shop", "", []),
+        series("http.requests", "shop", "", []),
+        series("http.requests", "cart", "", []),
+        series("queue.size", "shop", "", []),
+    ]
+    assert groups(all, "http").len() == 3
+    assert groups(all, "").len() == 4
+    assert groups(all, "QUEUE").len() == 1
+}
+
+test "T11: a series with attributes is one line of its group, grouped with the same name" {
+    let all = [
+        series("http.requests", "shop", "", []),
+        series("http.requests", "shop", "", []),
+    ]
+    let found = groups(all, "")
+    assert found.len() == 1 && found[0].picked.len() == 2
+}
+
+test "T11: the list has at most 24 cards and says how many are left out" {
+    let all: Vec<wire.Series> = []
+    for i in 0..30 { all.push(series("m$i", "svc", "", [point(1_000, .Some(i.to_f64()))])) }
+    let page = listing(all, "")
+    assert page.cards.len() == 24 && page.groups == 30 && page.left_out == 6
+    assert page.cards[0].name == "m0" && page.cards[0].chart.id == "metric-0" && page.cards[23].chart.id == "metric-23"
+    assert page.cards[0].chart.quiet && page.cards[0].chart.size == "figure--low"
+}
+
+test "T11: a card shows the newest value of its largest line" {
+    let all = [series("m", "svc", "ms", [point(1_000, .Some(1.0))]), series("m", "svc", "ms", [point(1_000, .Some(7.0))])]
+    let page = listing(all, "")
+    assert page.cards[0].newest == .Some(7.0) && page.cards[0].count == 2
+}
+
+test "T11: a line is named by its attributes, or by its service when it has none" {
+    assert line_name([], "shop") == "shop"
+    assert line_name([], "") == "(no service)"
+    assert line_name([attribute("method", "GET"), attribute("route", "/a b")], "shop") == "method=GET, route=/a b"
+}
+
+test "T11: a chart has at most twelve lines, the largest newest first, and counts the rest" {
+    let all: Vec<wire.Series> = []
+    for i in 0..15 { all.push(series("m", "s$i", "", [point(1_000, .Some(i.to_f64()))])) }
+    let picked: Vec<u64> = []
+    for i in 0..15 { picked.push(i) }
+    let built = chart_for(all, ranked(all, picked), "metric-detail", "m", "", false, "figure--tall")
+    assert built.chart.lines.len() == 12 && built.left_out == 3
+    assert built.chart.lines[0].name == "s14" && built.chart.lines[11].name == "s3"
+    for l in built.chart.lines { assert l.at.len() >= 2 }
+}
+
+test "T11: the detail takes only series with the name, and is none without one" {
+    let all = [series("a", "x", "", [point(1, .Some(1.0))]), series("ab", "x", "", [point(1, .Some(2.0))])]
+    assert named(all, "a") == [0]
+    assert detail(all, "a").is_some() && detail(all, "zzz").is_none()
+}
+
+test "D23: the question asks for the series of one name, added up by the chosen word" {
+    let p = place.Place.read("/?v=metrics&id=http.requests&by=method")
+    let ask = one_ask(blocks.Cx { place: p })
+    assert ask.path.contains("name=http.requests") && ask.path.contains("sum_by=method")
+}
+
+test "D23: an empty sum is asked for as an empty sum_by, and nothing else adds it" {
+    let all = place.Place.read("/?v=metrics&id=http.requests&sum=all")
+    assert one_ask(blocks.Cx { place: all }).path.contains("sum_by=")
+    let none = place.Place.read("/?v=metrics&id=http.requests")
+    assert !one_ask(blocks.Cx { place: none }).path.contains("sum_by")
+}
+
+test "X5: the list asks for the series of the time and the scope, and no name" {
+    let p = place.Place.read("/?v=metrics&last=15m&service=shop&q=http")
+    let ask = list_ask(blocks.Cx { place: p })
+    assert ask.path.starts_with("series?") && ask.path.contains("since=15m") && ask.path.contains("service=shop")
+    assert !ask.path.contains("name=") && !ask.path.contains("q=")
+}
+
+test "T11: a line of few points is whole, also when they come a little early or late" {
+    for n in [2u64, 9, 40, 179] {
+        let points = [wire.Point { at_ms: 10_000 + i * 15_000 + calc.hash(3, i) % 900, value: .Some(i.to_f64()) } for i in 0..n]
+        let all = [wire.Series { name: "a", service: "b", points }]
+        let built = chart_for(all, [0], "x", "x", "", true, "")
+        assert built.chart.steps() == n
+        for i in 0..n { assert built.chart.lines[0].at[i] == .Some(i.to_f64()) }
+    }
+}

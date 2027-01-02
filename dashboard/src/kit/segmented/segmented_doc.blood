@@ -1,0 +1,9 @@
+namespace kit
+
+priv const SEGMENTED_DOC: Doc = Doc {
+    name: "segmented",
+    what: "Two to five choices side by side, each with an optional icon and count. One is on. As `chips` they stand apart, to filter a list.",
+    when: "Parts of the same list: all, errors, warnings. Each one is an address.",
+    never: "More than five choices, or names of services: use `select`.",
+    call: "kit.segmented(mut v, \"Level\", [kit.Segment { text: \"All\", href, on: true, count: .Some(143) }])",
+}

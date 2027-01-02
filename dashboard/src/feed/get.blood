@@ -1,0 +1,27 @@
+namespace feed
+
+@derive(std.Eq, std.Show)
+pub enum Look { Waiting, Shown, Old(str, u64), Broken(str) }
+
+pub fn Feed.look(f: Feed, ask: wire.Ask) -> Look {
+    let .Some(i) = f.find(ask) else { return .Waiting }
+    if f.slots[i].problem == "" { if f.slots[i].answer.is_some() { .Shown } else { .Waiting } } else if f.slots[i].answer.is_some() { .Old(f.slots[i].problem.clone(), f.slots[i].got_ms) } else { .Broken(f.slots[i].problem.clone()) }
+}
+
+pub fn Feed.services(f: Feed, ask: wire.Ask) -> Option<view wire.Services> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Services(x)) { .Some(x) } else { .None } }
+pub fn Feed.service(f: Feed, ask: wire.Ask) -> Option<view wire.Service> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Service(x)) { .Some(x) } else { .None } }
+pub fn Feed.net(f: Feed, ask: wire.Ask) -> Option<view wire.Net> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Net(x)) { .Some(x) } else { .None } }
+pub fn Feed.deploys(f: Feed, ask: wire.Ask) -> Option<view wire.Deploys> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Deploys(x)) { .Some(x) } else { .None } }
+pub fn Feed.errors(f: Feed, ask: wire.Ask) -> Option<view wire.Errors> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Errors(x)) { .Some(x) } else { .None } }
+pub fn Feed.group(f: Feed, ask: wire.Ask) -> Option<view wire.Group> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Group(x)) { .Some(x) } else { .None } }
+pub fn Feed.logs(f: Feed, ask: wire.Ask) -> Option<view wire.Logs> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Logs(x)) { .Some(x) } else { .None } }
+pub fn Feed.patterns(f: Feed, ask: wire.Ask) -> Option<view wire.Patterns> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Patterns(x)) { .Some(x) } else { .None } }
+pub fn Feed.counts(f: Feed, ask: wire.Ask) -> Option<view wire.Counts> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Counts(x)) { .Some(x) } else { .None } }
+pub fn Feed.rows(f: Feed, ask: wire.Ask) -> Option<view wire.Rows> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Rows(x)) { .Some(x) } else { .None } }
+pub fn Feed.lens(f: Feed, ask: wire.Ask) -> Option<view wire.Lens> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Lens(x)) { .Some(x) } else { .None } }
+pub fn Feed.story(f: Feed, ask: wire.Ask) -> Option<view wire.Story> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Story(x)) { .Some(x) } else { .None } }
+pub fn Feed.spans(f: Feed, ask: wire.Ask) -> Option<view wire.Spans> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Spans(x)) { .Some(x) } else { .None } }
+pub fn Feed.series(f: Feed, ask: wire.Ask) -> Option<view wire.AllSeries> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Series(x)) { .Some(x) } else { .None } }
+pub fn Feed.profiles(f: Feed, ask: wire.Ask) -> Option<view wire.Profiles> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Profiles(x)) { .Some(x) } else { .None } }
+pub fn Feed.uptime(f: Feed, ask: wire.Ask) -> Option<view wire.Uptime> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Uptime(x)) { .Some(x) } else { .None } }
+pub fn Feed.slos(f: Feed, ask: wire.Ask) -> Option<view wire.Slos> from { f } { if f.find(ask) is .Some(i) && f.slots[i].answer is .Some(.Slos(x)) { .Some(x) } else { .None } }

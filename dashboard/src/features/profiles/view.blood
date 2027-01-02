@@ -1,0 +1,151 @@
+namespace profiles
+
+pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: State, mut v: web.View<M>) {
+    let sort = sort_word(cx.place.get("sort"))
+    v.div(class: "profiles__bar") { v =>
+        kit.input(mut v, "q", SEARCH, s.typed, wide: true, hint: SEARCH_HINT, id: "search") { t => Host.lift<M>(.Typing(t.clone())) }
+        kit.input(mut v, "type", TYPE, s.kind, mono: true, hint: TYPE_HINT) { t => Host.lift<M>(.Kind(t.clone())) }
+        kit.segmented(mut v, SORT, [
+            kit.Segment { text: OWN, href: cx.set("sort", ""), on: sort != "total" },
+            kit.Segment { text: CALLS, href: cx.set("sort", "total"), on: sort == "total" },
+        ])
+    }
+    let trace = cx.place.get("trace")
+    let span = cx.place.get("span")
+    if trace != "" || span != "" {
+        v.div(class: "profiles__scope") { v =>
+            if trace != "" { kit.badge(mut v, .Off, "Trace ${calc.first_line(calc.safe(trace), 12)}") }
+            if span != "" { kit.badge(mut v, .Off, "Span ${calc.first_line(calc.safe(span), 12)}") }
+            kit.link_button(mut v, cx.place.set("trace", "").set("span", "").set("focus", "").address(), CLEAR_TRACE, .Ghost)
+        }
+    }
+    if cx.feed.profiles(profiles_ask(cx)) is .Some(got) && got.profiles > 0 {
+        let focused = focus_of(cx.place.get("focus"), got.tree.len())
+        summary(mut v, got, focused)
+        if !got.tree.is_empty() { flame_card(mut v, cx, got) }
+    }
+    functions(mut v, cx)
+}
+
+priv fn functions<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let ask = profiles_ask(cx)
+    kit.card(mut v, FUNCTIONS, flush: true) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.profiles(ask) else { return }
+        if got.profiles == 0 {
+            kit.empty(mut v, NOTHING, NOTHING_WHY) { v =>
+                if cx.place.range != calc.Range.Last(86_400) {
+                    kit.link_button(mut v, cx.place.within(calc.Range.Last(86_400)).address(), LAST_DAY)
+                }
+            }
+            return
+        }
+        if got.functions.is_empty() { kit.empty(mut v, NO_FUNCTIONS, NO_FUNCTIONS_WHY) { _v => () }; return }
+        table(mut v, cx, got)
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, other: got.other_count, what: SAMPLES, damaged: got.damaged })
+    }
+}
+
+priv fn summary<M: std.Storable>(mut v: web.View<M>, got: view wire.Profiles, focused: Option<u64>) {
+    kit.stats(mut v) { v =>
+        kit.stat(mut v, PROFILES, calc.count(got.profiles))
+        kit.stat(mut v, "Samples", calc.count(got.samples))
+        kit.stat(mut v, TOTAL, value_text(got.total, got.unit))
+        if focused is .Some(idx) && idx < got.tree.len() {
+            let node = got.tree[idx].clone()
+            let pct = if got.total > 0 { node.total.to_f64() / got.total.to_f64() } else { 0.0 }
+            kit.stat(mut v, FOCUSED, value_text(node.total, got.unit), beside: [("Share", calc.percent(pct)), ("Own", value_text(node.own, got.unit))])
+        }
+    }
+}
+
+priv fn flame_card<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, got: view wire.Profiles) {
+    let query = cx.place.get("q").trim()
+    let focus = focus_of(cx.place.get("focus"), got.tree.len())
+    let plan = layout(got.tree, got.total, focus, query)
+    let has_query = query != ""
+    kit.card(mut v, FLAME, flush: true) { v =>
+        if plan.focused.is_some() {
+            kit.tools(mut v) { v => kit.link_button(mut v, cx.set("focus", ""), RESET_ZOOM, .Ghost) }
+        }
+        v.div(class: "profiles__meta") { v =>
+            match plan.focused {
+                .Some(idx) => {
+                    let node = got.tree[idx].clone()
+                    let pct = if got.total > 0 { node.total.to_f64() / got.total.to_f64() } else { 0.0 }
+                    let loc = if node.file != "" { " (${calc.safe(node.file)}:${node.line})" } else { "" }
+                    v.span(class: "profiles__focus") { v =>
+                        v.text("${calc.first_line(calc.safe(node.name), 120)}$loc — ${value_text(node.total, got.unit)} (${calc.percent(pct)}), ${std.text.ascii_lower_str(OWN_VALUE)}: ${value_text(node.own, got.unit)}")
+                    }
+                }
+                .None => {
+                    v.span(class: "profiles__hint") { v => v.text(FLAME_HINT) }
+                }
+            }
+        }
+        v.div(class: "profiles__flame", label: FLAME) { v =>
+            for r in 0..plan.rows.len() {
+                let row_key = "r$r"
+                v.div(key: row_key, class: "profiles__row") { v =>
+                    for b in 0..plan.rows[r].len() {
+                        let bar = plan.rows[r][b].clone()
+                        let node = got.tree[bar.index].clone()
+                        let frame_key = "n${bar.index}"
+                        let next_focus = if bar.focused { "" } else { "${bar.index}" }
+                        let class = "profiles__frame${if bar.ancestor { " profiles__frame--ancestor" } else { "" }}${if bar.focused { " profiles__frame--focused" } else { "" }}${if bar.matched { " profiles__frame--match" } else if has_query { " profiles__frame--dim" } else { "" }}"
+                        let pct = if got.total > 0 { node.total.to_f64() / got.total.to_f64() } else { 0.0 }
+                        let loc = if node.file != "" { " [${calc.safe(node.file)}:${node.line}]" } else { "" }
+                        let label = "${calc.first_line(calc.safe(node.name), 120)} — ${value_text(node.total, got.unit)} (${calc.percent(pct)}), ${std.text.ascii_lower_str(OWN_VALUE)}: ${value_text(node.own, got.unit)}$loc"
+                        let style = "--tone:${bar.tone.css()};left:${calc.fixed(bar.left * 100.0, 3)}%;width:${calc.fixed(bar.wide * 100.0, 3)}%"
+                        v.link(cx.set("focus", next_focus), key: frame_key, class: class, title: label) { v =>
+                            v.attr("style", style)
+                            v.span(class: "profiles__label") { v => v.text(calc.first_line(calc.safe(node.name), 120)) }
+                        }
+                    }
+                }
+            }
+        }
+        if plan.hidden > 0 || got.tree_dropped > 0 {
+            let parts: Vec<str> = []
+            if plan.hidden > 0 { parts.push("${calc.count(plan.hidden)} tiny or deep frames hidden") }
+            if got.tree_dropped > 0 { parts.push("${calc.count(got.tree_dropped)} frames dropped by limit") }
+            v.p(class: "profiles__note") { v => v.text(std.text.join(parts, "; ")) }
+        }
+    }
+}
+
+priv fn table<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, got: view wire.Profiles) {
+    let (by, asc) = (place.sort_key(cx.place, "own"), place.sort_asc(cx.place, false))
+    kit.table(mut v, FUNCTIONS, [
+        kit.Column { title: FUNCTION, wide: true, href: place.sort_href(cx.place, "function", "own", false), sort: place.sort_mark(cx.place, "function", "own", false) },
+        kit.Column { title: OWN_SHARE, small: true },
+        kit.Column { title: OWN_VALUE, number: true, href: place.sort_href(cx.place, "own", "own", false), sort: place.sort_mark(cx.place, "own", "own", false) },
+        kit.Column { title: TOTAL_SHARE, small: true },
+        kit.Column { title: TOTAL_VALUE, number: true, href: place.sort_href(cx.place, "total", "own", false), sort: place.sort_mark(cx.place, "total", "own", false) },
+        kit.Column { title: SAMPLE_COUNT, number: true, href: place.sort_href(cx.place, "samples", "own", false), sort: place.sort_mark(cx.place, "samples", "own", false) },
+    ]) { v =>
+        for i in sorted_functions(got.functions, by, asc) {
+            let f = got.functions[i].clone()
+            let key = "f$i"
+            let node_idx = first_node_of(got.tree, f.name, f.file, f.line)
+            kit.row(mut v, key) { v =>
+                kit.cell_of(mut v, "table__mono table__strong") { v =>
+                    match node_idx {
+                        .Some(idx) => kit.link(mut v, cx.set("focus", "$idx"), calc.first_line(calc.safe(f.name), 240))
+                        .None => v.text(calc.first_line(calc.safe(f.name), 240))
+                    }
+                    if f.file != "" { v.div(class: "profiles__file") { v => v.text("${calc.safe(f.file)}:${f.line}") } }
+                }
+                kit.cell_of(mut v, "table__small") { v =>
+                    v.div(class: "profiles__share") { v => kit.progress(mut v, share(f.self_percent)); v.span { v => v.text(calc.percent(share(f.self_percent))) } }
+                }
+                kit.number(mut v, value_text(f.own, got.unit))
+                kit.cell_of(mut v, "table__small") { v =>
+                    v.div(class: "profiles__share") { v => kit.progress(mut v, share(f.total_percent)); v.span { v => v.text(calc.percent(share(f.total_percent))) } }
+                }
+                kit.number(mut v, value_text(f.total, got.unit))
+                kit.number(mut v, calc.count(f.samples))
+            }
+        }
+    }
+}

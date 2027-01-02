@@ -1,0 +1,189 @@
+namespace profiles
+
+pub const MAX_ROWS: u64 = 48
+pub const MAX_BARS: u64 = 600
+priv const MIN_WIDE: f64 = 0.002
+
+@derive(std.Eq, std.Show)
+pub struct FlameBar {
+    pub index: u64,
+    pub depth: u64,
+    pub left: f64,
+    pub wide: f64,
+    pub ancestor: bool,
+    pub focused: bool,
+    pub matched: bool,
+    pub tone: tokens.Role,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FlameLayout {
+    pub rows: Vec<Vec<FlameBar>>,
+    pub hidden: u64,
+    pub root_total: u64,
+    pub focused: Option<u64>,
+    pub trail: Vec<u64>,
+}
+
+priv struct WorkItem {
+    priv index: u64,
+    priv depth: u64,
+    priv left: f64,
+    priv wide: f64,
+}
+
+pub fn focus_of(word: str, len: u64) -> Option<u64> {
+    if word == "" { return .None }
+    let idx = std.num.parse_u64(word) ?? { return .None }
+    if idx < len { .Some(idx) } else { .None }
+}
+
+pub fn first_node_of(nodes: [wire.ProfileNode], name: str, file: str, line: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_total: u64 = 0
+    for i in 0..nodes.len {
+        let n = nodes[i]
+        if n.name == name && n.file == file && n.line == line && (best.is_none() || n.total > best_total) {
+            best = .Some(i)
+            best_total = n.total
+        }
+    }
+    if best.is_some() { return best }
+    for i in 0..nodes.len {
+        let n = nodes[i]
+        if n.name == name && (best.is_none() || n.total > best_total) {
+            best = .Some(i)
+            best_total = n.total
+        }
+    }
+    best
+}
+
+priv fn tone_of(name: str) -> tokens.Role {
+    let h: u64 = 5381
+    for i in 0..name.len() {
+        h = h.wrapping_mul(33).wrapping_add(name.byte(i).to_u64())
+    }
+    tokens.series(h)
+}
+
+priv fn matches_query(node: view wire.ProfileNode, lowered: str) -> bool {
+    if lowered == "" { return false }
+    std.text.ascii_lower_str(node.name).contains(lowered) || std.text.ascii_lower_str(node.file).contains(lowered)
+}
+
+priv fn add_bar(mut rows: Vec<Vec<FlameBar>>, move bar: FlameBar) {
+    while rows.len() <= bar.depth { rows.push([]) }
+    rows[bar.depth].push(move bar)
+}
+
+pub fn layout(nodes: [wire.ProfileNode], total: u64, focus: Option<u64>, query: str) -> FlameLayout {
+    let n = nodes.len
+    if n == 0 {
+        return FlameLayout { rows: [], hidden: 0, root_total: 0, focused: .None, trail: [] }
+    }
+    let lowered = std.text.ascii_lower_str(query.trim())
+    let children: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let roots: Vec<u64> = []
+    let root_sum: u64 = 0
+    for i in 0..n {
+        match nodes[i].parent {
+            .Some(p) => if p < i { children[p].push(i) } else { roots.push(i); root_sum = root_sum.saturating_add(nodes[i].total) },
+            .None => { roots.push(i); root_sum = root_sum.saturating_add(nodes[i].total) },
+        }
+    }
+    let target: Option<u64> = match focus {
+        .Some(idx) => if idx < n { .Some(idx) } else { .None },
+        .None => .None,
+    }
+    let rows: Vec<Vec<FlameBar>> = []
+    let trail: Vec<u64> = []
+    let stack: Vec<WorkItem> = []
+    let hidden: u64 = 0
+    let bars_count: u64 = 0
+    let denom: u64 = 1
+
+    match target {
+        .Some(t) => {
+            let rev: Vec<u64> = []
+            let cur: Option<u64> = .Some(t)
+            let steps: u64 = 0
+            while cur is .Some(at) && steps < MAX_ROWS {
+                rev.push(at)
+                steps += 1
+                cur = match nodes[at].parent {
+                    .Some(p) => if p < at { .Some(p) } else { .None },
+                    .None => .None,
+                }
+            }
+            for k in 0..rev.len() {
+                trail.push(rev[rev.len() - 1 - k])
+            }
+            let base = if nodes[t].total > 0 { nodes[t].total } else { 1 }
+            denom = base
+            for d in 0..(trail.len().saturating_sub(1)) {
+                let idx = trail[d]
+                add_bar(mut rows, FlameBar {
+                    index: idx,
+                    depth: d,
+                    left: 0.0,
+                    wide: 1.0,
+                    ancestor: true,
+                    focused: false,
+                    matched: matches_query(nodes[idx], lowered),
+                    tone: tone_of(nodes[idx].name),
+                })
+                bars_count += 1
+            }
+            stack.push(WorkItem { index: t, depth: trail.len().saturating_sub(1), left: 0.0, wide: 1.0 })
+        }
+        .None => {
+            let base = std.num.max(total, root_sum)
+            denom = if base > 0 { base } else { 1 }
+            let cursor = 0.0
+            let pending: Vec<WorkItem> = []
+            for r in roots {
+                let w = nodes[r].total.to_f64() / denom.to_f64()
+                pending.push(WorkItem { index: r, depth: 0, left: cursor, wide: w })
+                cursor += w
+            }
+            for k in 0..pending.len() {
+                let item = pending[pending.len() - 1 - k]
+                stack.push(WorkItem { index: item.index, depth: item.depth, left: item.left, wide: item.wide })
+            }
+        }
+    }
+
+    while (try stack.pop()) is .Ok(item) {
+        if item.depth >= MAX_ROWS || bars_count >= MAX_BARS || item.wide < MIN_WIDE {
+            hidden += 1
+            continue
+        }
+        let is_focused = target == .Some(item.index)
+        add_bar(mut rows, FlameBar {
+            index: item.index,
+            depth: item.depth,
+            left: item.left,
+            wide: item.wide,
+            ancestor: false,
+            focused: is_focused,
+            matched: matches_query(nodes[item.index], lowered),
+            tone: tone_of(nodes[item.index].name),
+        })
+        bars_count += 1
+        let cursor = item.left
+        let kids = children[item.index]
+        let pending: Vec<WorkItem> = []
+        for k in kids {
+            let w = nodes[k].total.to_f64() / denom.to_f64()
+            pending.push(WorkItem { index: k, depth: item.depth + 1, left: cursor, wide: w })
+            cursor += w
+        }
+        for i in 0..pending.len() {
+            let child = pending[pending.len() - 1 - i]
+            stack.push(WorkItem { index: child.index, depth: child.depth, left: child.left, wide: child.wide })
+        }
+    }
+
+    FlameLayout { rows, hidden, root_total: denom, focused: target, trail }
+}

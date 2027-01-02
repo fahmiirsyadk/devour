@@ -1,0 +1,7 @@
+Package {
+    name: "site"
+    entry: "site.main"
+    caps: [.Fs, .Stdio, .Env]
+    test_caps: []
+    deps: [Dep { name: "tokens", caps: [] }, Dep { name: "kit", caps: [] }, Dep { name: "draw", caps: [] }, Dep { name: "app", caps: [] }, Dep { name: "web", caps: [] }]
+}

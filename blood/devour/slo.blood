@@ -13,20 +13,24 @@ OPTIONS:
 Exit code is 3 when any SLO has exhausted its error budget (remaining < 0%).
 "
 
-priv fn eval_one_slo(data_dir: str, spec: acore.SloSpec, now: acore.Millis) -> (acore.SloReport, bool) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
+priv struct SloResult { priv spec: acore.SloSpec, priv report: acore.SloReport, priv unclear: u64, priv partly: bool }
+
+priv fn eval_one_slo(data_dir: str, spec: acore.SloSpec, now: acore.Millis, until: Option<u64> = .None) -> SloResult needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
     let window_ms = spec.window_days.saturating_mul(86_400_000)
     let since = acore.Millis { ms: now.ms.saturating_sub(window_ms) }
     let o = ReadOptions {
         data_dir: data_dir.clone(),
+        until,
         filter: aingest.Filter { service: .Some(spec.service.clone()), environment: spec.environment.clone() },
     }
-    let (good, total): (u64, u64) = (0, 0)
+    let (good, unclear, total): (u64, u64, u64) = (0, 0, 0)
     let walked = each_tally(o, since, now, false) { _, t =>
-        let (g, tot) = acore.slo_good_in_tally(t, spec.latency_ms)
+        let (g, near, tot) = acore.slo_good_in_tally(t, spec.latency_ms)
+        unclear = unclear.saturating_add(near)
         good = good.saturating_add(g)
         total = total.saturating_add(tot)
     }?
-    (acore.evaluate_slo(good, total, spec.target_percent), walked.partly)
+    SloResult { spec: spec.clone(), report: acore.evaluate_slo(good, total, spec.target_percent), unclear, partly: walked.partly || walked.stopped }
 }
 
 priv fn fmt_pct(v: f64) -> str {
@@ -39,6 +43,35 @@ priv fn fmt_pct(v: f64) -> str {
 priv fn fmt_burn(v: f64) -> str {
     let hundredths = (v * 100.0 + 0.5).to_u64()
     "${hundredths / 100}.${if hundredths % 100 < 10 { "0" } else { "" }}${hundredths % 100}x"
+}
+
+priv fn slo_json(results: Vec<SloResult>, now: acore.Millis) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"slos\":[")
+    for idx in 0..results.len() {
+        let SloResult { spec: s, report: r, unclear, partly } = results[idx].clone()
+        if idx > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        put_field(mut out, "name", s.name)
+        put_field(mut out, "service", s.service)
+        if s.environment is .Some(env) { put_field(mut out, "environment", env) }
+        out.push_str("\"target_percent\":${s.target_percent},\"window_days\":${s.window_days},")
+        if s.latency_ms is .Some(ms) { out.push_str("\"latency_ms\":$ms,\"unclear\":$unclear,") }
+        out.push_str("\"good\":${r.good},\"total\":${r.total},\"sli_percent\":${r.sli_percent},\"budget_remaining_percent\":${r.budget_remaining_percent},\"burn_rate\":${r.burn_rate},\"partial\":$partly}")
+    }
+    out.push_str("],\"now_ms\":${now.ms}}")
+    out
+}
+
+fn slo_document(data_dir: str, settings: Option<str>, until: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { BadOption, astore.StoreError } {
+    let now = wall_now()
+    let results: Vec<SloResult> = []
+    if settings is .Some(path) {
+        let raw = try { std.sys.Fs.read(path)? } catch { e => fail BadOption { message: io_text(e) } }
+        let config = try { awatch.Config.parse(raw)? } catch { e => fail BadOption { message: "$path: ${e.message}" } }
+        if !without_data(data_dir)? { for s in config.slos { results.push(eval_one_slo(data_dir, s, now, .Some(until))?) } }
+    }
+    slo_json(results, now)
 }
 
 priv fn slo_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -69,38 +102,35 @@ priv fn slo_command(args: [str], json: bool) -> u8 needs { std.sys.Fs, std.sys.C
     }
     if no_folder("slo", data_dir) { return 1 }
     let now = wall_now()
-    let results: Vec<(acore.SloSpec, acore.SloReport, bool)> = []
+    let results: Vec<SloResult> = []
     let exhausted = false
     for s in cfg.slos {
-        let (rep, partly) = try { eval_one_slo(data_dir, s, now)? } catch {
+        let one = try { eval_one_slo(data_dir, s, now)? } catch {
             e => { std.sys.Stdio.eprintln("devour slo: ${e.message()}"); return 1 }
         }
-        if rep.budget_remaining_percent < 0.0 { exhausted = true }
-        results.push((s.clone(), rep, partly))
+        if one.report.budget_remaining_percent < 0.0 { exhausted = true }
+        results.push(one)
     }
     if json {
-        let out = std.bytes.Bytes.new()
-        out.push_str("{\"slos\":[")
-        for idx in 0..results.len() {
-            let (s, r, partly) = results[idx].clone()
-            if idx > 0 { out.push_byte(',') }
-            out.push_byte('{')
-            put_field(mut out, "name", s.name)
-            put_field(mut out, "service", s.service)
-            if s.environment is .Some(env) { put_field(mut out, "environment", env) }
-            out.push_str("\"target_percent\":${s.target_percent},\"window_days\":${s.window_days},")
-            if s.latency_ms is .Some(ms) { out.push_str("\"latency_ms\":$ms,") }
-            out.push_str("\"good\":${r.good},\"total\":${r.total},\"sli_percent\":${r.sli_percent},\"budget_remaining_percent\":${r.budget_remaining_percent},\"burn_rate\":${r.burn_rate},\"partial\":$partly}")
-        }
-        out.push_str("],\"now_ms\":${now.ms}}\n")
+        let out = slo_json(results, now)
+        out.push_byte('\n')
         std.sys.Stdio.write_out(out) ?? ()
     } else if results.is_empty() {
         say("no slos configured in $path")
     } else {
         say("SLO                     SERVICE     TARGET   SLI      BUDGET    BURN    REQUESTS")
-        for (s, r, _) in results {
+        for one in results {
+            let (s, r) = (one.spec.clone(), one.report)
             say("${padded(plain(s.name), 22)}  ${padded(plain(s.service), 10)}  ${padded(fmt_pct(s.target_percent), 7)}  ${padded(fmt_pct(r.sli_percent), 7)}  ${padded(fmt_pct(r.budget_remaining_percent), 8)}  ${padded(fmt_burn(r.burn_rate), 6)}  ${r.good}/${r.total}")
+        }
+        for one in results {
+            if one.unclear == 0 || one.spec.latency_ms is .None { continue }
+            let (from, to) = acore.slo_unclear(one.spec.latency_ms ?? 0)
+            say("${plain(one.spec.name)}: ${one.unclear} of ${one.report.total} requests took ${ms_text(from)} to ${ms_text(to)} ms, too near to ${one.spec.latency_ms ?? 0} ms to tell, and count as too slow")
         }
     }
     if exhausted { 3 } else { 0 }
 }
+
+/// With two decimals.
+priv fn ms_text(ns: u64) -> str { let n = ns / 10_000; "${n / 100}.${if n % 100 < 10 { "0" } else { "" }}${n % 100}" }

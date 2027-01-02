@@ -169,3 +169,126 @@ test "D24 P2: bounded function table folds overflow into other_self" {
     assert summary.other_self == 70
     assert summary.other_count == 7
 }
+
+priv fn check_tree_invariants(summary: acore.ProfileSummary, allow_bug: bool) -> bool {
+    let nodes = summary.tree
+    let n = nodes.len()
+    let child_sum: Vec<u64> = [0u64 for _ in 0..n]
+    let root_sum: u64 = 0
+    let self_by_fn: std.Map<str, u64> = std.Map.new<str, u64>()
+    for i in 0..n {
+        let node = nodes[i]
+        if node.self_value > node.total_value { return false }
+        if node.total_value > summary.total_value { return false }
+        let key = "${node.name}\u{0}${node.file}\u{0}${node.line}"
+        let prev = self_by_fn.get(key) ?? 0
+        let _ = self_by_fn.insert(key, prev.saturating_add(node.self_value))
+        match node.parent {
+            .None => root_sum = root_sum.saturating_add(node.total_value),
+            .Some(p) => {
+                if !allow_bug && p >= i { return false }
+                if p < n { child_sum[p] = child_sum[p].saturating_add(node.total_value) }
+            }
+        }
+    }
+    for i in 0..n {
+        let expected = nodes[i].self_value.saturating_add(child_sum[i])
+        if summary.tree_dropped == 0 {
+            if nodes[i].total_value != expected { return false }
+        } else {
+            if nodes[i].total_value < expected { return false }
+        }
+    }
+    if summary.tree_dropped == 0 && !nodes.is_empty() {
+        if root_sum != summary.total_value { return false }
+        for f in summary.functions {
+            let key = "${f.name}\u{0}${f.file}\u{0}${f.line}"
+            if (self_by_fn.get(key) ?? 0) != f.self_value { return false }
+        }
+    }
+    // Check sibling order: total_value descending, then name ascending.
+    for p_opt_idx in 0..(n + 1) {
+        let prev_total: Option<u64> = .None
+        let prev_name = ""
+        for i in 0..n {
+            let matches_parent = match nodes[i].parent {
+                .None => p_opt_idx == 0,
+                .Some(p) => p_opt_idx == p + 1,
+            }
+            if !matches_parent { continue }
+            if prev_total is .Some(pt) {
+                if pt < nodes[i].total_value { return false }
+                if pt == nodes[i].total_value && prev_name > nodes[i].name { return false }
+            }
+            prev_total = .Some(nodes[i].total_value)
+            prev_name = nodes[i].name.clone()
+        }
+    }
+    true
+}
+
+test "D24 R5 R6: deterministic call-tree simulation satisfies preorder and sum invariants" {
+    let names = ["main", "handle_req", "parse_json", "hash_key", "recurse_a", "recurse_b", "alloc", "write_buf"]
+    let files = ["app.go", "http.go", "json.go", "crypto.go"]
+    let saw_shared_root = false
+    for seed in 1u64..101 {
+        let rng = Rng.new(seed)
+        let agg = acore.ProfileAggregator.new()
+        assert agg.begin_profile("cpu", "nanoseconds") == .Some(1)
+        let n = 2 + rng.below(30)
+        for _ in 0..n {
+            let weight = 1 + rng.below(5_000)
+            let depth = 1 + rng.below(8)
+            let stack: Vec<acore.ProfileFrame> = []
+            for d in 0..depth {
+                let fn_i = if d + 1 == depth && rng.below(2) == 0 { 0u64 } else { rng.below(names.len()) }
+                stack.push(acore.ProfileFrame {
+                    name: names[fn_i].clone(),
+                    file: files[fn_i % files.len()].clone(),
+                    line: (fn_i + 1) * 10,
+                })
+            }
+            agg.add_sample(weight, stack)
+        }
+        let summary = agg.finish(.SelfFirst, 100)
+        assert summary.tree_dropped == 0
+        assert check_tree_invariants(summary, false)
+        let roots = 0u64
+        for node in summary.tree { if node.parent.is_none() { roots += 1 } }
+        if roots < n { saw_shared_root = true }
+    }
+    assert saw_shared_root
+}
+
+test "D24 R7: call-tree checker catches planted total and preorder bugs" {
+    let agg = acore.ProfileAggregator.new()
+    assert agg.begin_profile("cpu", "nanoseconds") == .Some(1)
+    agg.add_sample(100, [
+        acore.ProfileFrame { name: "leaf", file: "a.c", line: 20 },
+        acore.ProfileFrame { name: "root", file: "a.c", line: 10 },
+    ])
+    let summary = agg.finish(.SelfFirst, 10)
+    assert check_tree_invariants(summary, false)
+    let bad_total = summary
+    bad_total.tree[0].total_value = 99
+    assert !check_tree_invariants(bad_total, false)
+    let bad_parent = summary
+    bad_parent.tree[0].parent = .Some(1)
+    assert !check_tree_invariants(bad_parent, false)
+    assert !check_tree_invariants(bad_parent, true)
+}
+
+test "D24 P2: bounded call-tree caps nodes and reports tree_dropped" {
+    let agg = acore.ProfileAggregator.with_caps(100, 5)
+    assert agg.begin_profile("cpu", "nanoseconds") == .Some(1)
+    for i in 0u64..10 {
+        agg.add_sample(10, [
+            acore.ProfileFrame { name: "leaf_$i" },
+            acore.ProfileFrame { name: "root" },
+        ])
+    }
+    let summary = agg.finish(.SelfFirst, 100)
+    assert summary.tree.len() == 5
+    assert summary.tree_dropped > 0
+    assert check_tree_invariants(summary, false)
+}

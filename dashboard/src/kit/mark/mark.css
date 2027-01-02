@@ -1,0 +1,8 @@
+.mark { display: block; width: 26px; height: auto; overflow: visible; fill: var(--fg); }
+.mark--large { width: 88px; }
+.mark__drop, .mark__bead { transform-box: fill-box; }
+.mark__drop { transform-origin: top; animation: mark-drop 7s ease-in-out infinite; }
+.mark__drop--late { animation-duration: 9s; animation-delay: -3s; }
+.mark__bead { opacity: 0; animation: mark-bead 7s ease-in infinite; }
+@keyframes mark-drop { 0%, 60%, 100% { transform: scaleY(.45); } 46% { transform: scaleY(1); } 51% { transform: scaleY(.3); } 55% { transform: scaleY(.6); } }
+@keyframes mark-bead { 0%, 47% { opacity: 0; transform: none; } 48% { opacity: 1; transform: none; } 57% { opacity: 1; } 60%, 100% { opacity: 0; transform: translateY(56px); } }

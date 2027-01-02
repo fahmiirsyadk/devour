@@ -1,8 +1,11 @@
 name: ci
+# The dashboard (SPEC X1) is checked by dashboard.yml.
 on:
   push:
     branches: [main, "feat/**"]
+    paths-ignore: ["dashboard/**"]
   pull_request:
+    paths-ignore: ["dashboard/**"]
 permissions:
   contents: read
 concurrency:

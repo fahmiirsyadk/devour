@@ -1,0 +1,75 @@
+namespace overview
+
+pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, _s: State, mut v: web.View<M>) {
+    v.div(key: "now", class: "overview__now") { v => now(mut v, cx) }
+    v.div(key: "grid", class: "overview__grid") { v =>
+        kit.card(mut v, "Services", href: cx.to(.Services), flush: true) { v => blocks.service_table(mut v, cx) }
+        v.div(class: "overview__side") { v => worst(mut v, cx); deploys(mut v, cx) }
+    }
+}
+
+priv fn now<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let ask = blocks.services_ask(cx)
+    if !blocks.guard(mut v, cx, ask) { return }
+    let .Some(all) = cx.feed.services(ask) else { return }
+    let s = sum_of(all.services)
+    let (down, firing): (Vec<str>, Vec<str>) = ([], [])
+    if cx.feed.uptime(blocks.uptime_ask()) is .Some(u) { for c in u.checks { if c.state == "down" { down.push(calc.safe(c.check)) } }; for a in u.alerts { if a.state == "firing" { firing.push(calc.safe(a.alert)) } } }
+    let (_, title, why) = verdict(s, all.services.len(), down, firing)
+    v.div(class: "overview__said") { v =>
+        v.div { v =>
+            v.p(class: "overview__title") { v => v.text(calc.safe(title)) }
+            v.p(class: "overview__why") { v => v.text(why) }
+        }
+        if !s.sick.is_empty() { kit.link_button(mut v, cx.to(.Services, s.sick[0]), "Open ${calc.safe(s.sick[0])}", .Primary) } else if !down.is_empty() || !firing.is_empty() { kit.link_button(mut v, cx.to(.Uptime), "Open uptime", .Primary) }
+    }
+    if s.requests == 0 { return }
+    let in_all = "Requests over time, ${s.requests} in all"
+    let (to_all, to_failed) = (cx.to(.Traces), cx.place.to(.Traces).set("failed", "yes").address())
+    kit.stats(mut v) { v =>
+        kit.stat(mut v, "Requests", blocks.per_second(s.rate), beside: [("Total", calc.short(s.requests.to_f64())), ("Services", "${all.services.len()}")], trend: REQUESTS, said: in_all, href: to_all)
+        kit.stat(mut v, "Failed", calc.percent(blocks.part(s.failed, s.requests)), bad: !s.sick.is_empty(), beside: [("Requests", calc.short(s.failed.to_f64())), ("Error logs", calc.short(s.error_logs.to_f64()))], trend: FAILED, said: "Part of the requests that failed, over time", href: to_failed)
+        if cx.feed.lens(blocks.lens_ask(cx)) is .Some(l) { let t = blocks.took_of(l); kit.stat(mut v, "Duration, p95", blocks.at_most(t.p95), beside: [("p99", blocks.at_most(t.p99)), ("p50", blocks.at_most(t.p50))], trend: TOOK, said: "Upper bound of p95 over time", href: to_all) }
+    }
+}
+
+priv fn worst<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let ask = errors_ask(cx)
+    kit.card(mut v, "Top errors", note: "24h", href: cx.to(.Errors)) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.errors(ask) else { return }
+        let all = worst_of(got.groups)
+        if all.is_empty() { kit.calm(mut v, NO_ERRORS, NO_ERRORS_WHY); return }
+        let most: u64 = 1
+        for w in all { for (_, _, n) in w.top { most = std.num.max(most, n) } }
+        v.ul(class: "overview__worst") { v =>
+            for i in 0..std.num.min(all.len(), WORST) {
+                let w = all[i].clone()
+                v.li(key: w.service) { v =>
+                    v.div(class: "overview__service") { v => v.el("i") { _v => () }; kit.link(mut v, cx.place.of_service(w.service).to(.Errors).address(), if w.service == "" { "(no service)" } else { calc.safe(w.service) }); v.span(class: "overview__count") { v => v.text(calc.count(w.count)) } }
+                    for k in 0..w.top.len() { let (id, message, n) = w.top[k].clone(); v.link(cx.to(.Errors, id), class: "overview__error") { v => kit.branch(mut v, k + 1 == w.top.len() && w.groups <= w.top.len()); kit.icon(mut v, .Failed); v.span(class: "overview__message") { v => v.text(calc.first_line(calc.safe(message), 90)) }; kit.progress(mut v, blocks.part(n, most), blocks.part(n, most)); v.span(class: "overview__times") { v => v.text(calc.short(n.to_f64())) } } }
+                    if w.groups > w.top.len() { v.link(cx.place.of_service(w.service).to(.Errors).address(), class: "overview__more") { v => v.text("+${w.groups - w.top.len()} more") } }
+                }
+            }
+        }
+        blocks.honest(mut v, blocks.Flags { more: got.more, shown: got.groups.len(), what: "errors" })
+    }
+}
+
+priv fn deploys<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let ask = cx.deploys()
+    kit.card(mut v, "Deploys", note: "24h", flush: true) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.deploys(ask) else { return }
+        if got.deploys.is_empty() { kit.empty(mut v, NO_DEPLOYS, NO_DEPLOYS_WHY) { _v => () }; return }
+        let all: Vec<kit.Happening> = []
+        for i in 0..std.num.min(got.deploys.len(), 5) {
+            let d = got.deploys[i].clone()
+            let bad = d.change == "fails_more" || d.change == "slower"
+            let state = if bad { kit.State.Bad } else if d.change == "too_early" || d.change == "little_data" { kit.State.Off } else { kit.State.Good }
+            all.push(kit.Happening { when: calc.ago(d.at_ms, cx.now_ms), title: "${calc.safe(d.service)} ${calc.safe(d.version)}", text: if bad { calc.safe(after_colon(d.text)) } else { "" }, state, word: d.change.replace("_", " "), href: cx.to(.Services, d.service) })
+        }
+        kit.activity(mut v, "Deploys", all)
+        if got.more || got.deploys.len() > 5 { kit.alert(mut v, .Off, "Older deploys are not shown.") }
+    }
+}

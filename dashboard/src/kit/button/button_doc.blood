@@ -1,0 +1,9 @@
+namespace kit
+
+priv const BUTTON_DOC: Doc = Doc {
+    name: "button",
+    what: "Something to press. `link_button` looks the same and goes to an address.",
+    when: "`button` changes something here. `link` and `link_button` go somewhere, so that a new tab works.",
+    never: "Two primary buttons in one card, or a button that only changes the address.",
+    call: "kit.button(mut v, \"retry\", \"Try again\", Host.lift<M>(.Retry), variant: .Primary)",
+}

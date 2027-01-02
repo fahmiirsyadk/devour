@@ -1,0 +1,50 @@
+namespace place
+
+priv fn sample(seed: u64) -> Place {
+    let words = ["", "shop", "a b&c=d", "ü/#?%", "100%", "x+y"]
+    let p = Place { view: VIEWS[calc.hash(seed, 1) % VIEWS.len].0, id: words[calc.hash(seed, 2) % 6].clone(), service: words[calc.hash(seed, 3) % 6].clone() }
+    if calc.hash(seed, 4) % 2 == 0 { p.env = .Some(words[calc.hash(seed, 5) % 6].clone()) }
+    p.range = if calc.hash(seed, 6) % 2 == 0 { .Last(calc.hash(seed, 7) % 90_000 + 1) } else { calc.Range.between(1_700_000_000_000 + calc.hash(seed, 8) % 10_000_000_000, 1_700_000_000_000 + calc.hash(seed, 9) % 10_000_000_000) }
+    for i in 0..calc.hash(seed, 10) % 5 { p.extra.push(("k$i", words[calc.hash(seed, 11 + i) % 5 + 1].clone())) }
+    p
+}
+
+test "X5: an address read again is the same place" {
+    for seed in 0u64..500 {
+        let p = sample(seed)
+        assert Place.read(p.address()) == p
+    }
+}
+
+test "X5: a damaged address still leads somewhere" {
+    for bad in ["", "/", "/?", "/?&&&", "/?v=nothing", "/?last=0m", "/?last=9999999d", "/?from=2026-01-01T00:00:00", "/?from=2026-02-31T00:00:00&until=2026-03-31T00:00:00", "/?%", "/?=x", "/?v"] {
+        let p = Place.read(bad)
+        assert p.view == View.Overview && p.range == calc.Range.Last(900)
+    }
+    assert Place.read("/a/?v=logs&v=errors").base == "/a/"
+}
+
+test "X5: the address keeps a limited number of own words" {
+    let long = "/?a=1"
+    for i in 0..40 { long.push("&n$i=1") }
+    assert Place.read(long).extra.len() == 12
+}
+
+test "X5: uptime has neither service nor environment" {
+    let p = Place { service: "shop", env: .Some("production"), extra: [("q", "x")] }
+    assert p.to(.Logs).service == "shop" && p.to(.Logs).extra.is_empty()
+    assert p.to(.Uptime).service == "" && p.to(.Uptime).env.is_none()
+}
+
+test "X28: sort helpers fallback, toggle direction, and default text ascending" {
+    let p = Place.read("/?v=services")
+    assert sort_key(p, "failed") == "failed" && !sort_asc(p, false)
+    assert sort_mark(p, "failed", "failed", false) == "desc"
+    assert sort_mark(p, "rate", "failed", false) == ""
+    let flipped = Place.read(sort_href(p, "failed", "failed", false))
+    assert sort_key(flipped, "failed") == "failed" && sort_asc(flipped, false)
+    let by_name = Place.read(sort_href(p, "service", "failed", false))
+    assert sort_key(by_name, "failed") == "service" && sort_asc(by_name, false)
+    let by_rate = Place.read(sort_href(p, "rate", "failed", false))
+    assert sort_key(by_rate, "failed") == "rate" && !sort_asc(by_rate, false)
+}

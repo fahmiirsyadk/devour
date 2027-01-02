@@ -1,0 +1,229 @@
+namespace traces
+
+pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: State, mut v: web.View<M>) {
+    if cx.place.id != "" { one(mut v, cx, s); return }
+    v.div(class: "traces__bar") { v =>
+        kit.input(mut v, "q", "Search", s.typed, wide: true, hint: "POST /checkout", id: "search") { t => Host.lift<M>(.Typing(t.clone())) }
+        blocks.narrow(mut v, s.narrow, offers(cx, s)) { p => Host.lift<M>(.Narrow(p.clone())) }
+        kit.segmented(mut v, "Result", [kit.Segment { text: "All", href: cx.set("failed", ""), on: !cx.place.has("failed") }, kit.Segment { text: "Failed", href: cx.set("failed", "yes"), on: cx.place.has("failed") }])
+        kit.segmented(mut v, "Duration", [kit.Segment { text: text.clone(), href: cx.set("slow", ms), on: cx.place.get("slow") == ms } for (ms, text) in SLOW])
+        kit.segmented(mut v, "Spans", [kit.Segment { text: "Traces", href: cx.set("every", ""), on: !cx.place.has("every") }, kit.Segment { text: "Every span", href: cx.set("every", "yes"), on: cx.place.has("every") }])
+    }
+    if s.narrow.said != "" { kit.alert(mut v, .Off, s.narrow.said) }
+    blocks.wheres(mut v, cx)
+    blocks.lens(mut v, cx, LENS)
+    list(mut v, cx, s)
+}
+
+priv fn list<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State) {
+    let ask = list_ask(cx)
+    kit.card(mut v, if cx.place.has("every") { "Spans" } else { "Traces" }, note: if cx.marked().is_some() { "of the part you marked" } else { "newest first" }, flush: true) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.spans(ask) else { return }
+        if got.spans.is_empty() { kit.empty(mut v, NOTHING, NOTHING_WHY) { v => kit.link_button(mut v, cx.to(.Traces), "Clear filters") }; return }
+        let (by, asc) = (place.sort_key(cx.place, "began"), place.sort_asc(cx.place, false))
+        kit.table(mut v, "Traces", [
+            kit.Column { title: "Name", href: place.sort_href(cx.place, "name", "began", false), sort: place.sort_mark(cx.place, "name", "began", false) },
+            kit.Column { title: "Service", small: true, href: place.sort_href(cx.place, "service", "began", false), sort: place.sort_mark(cx.place, "service", "began", false) },
+            kit.Column { title: "Took", number: true, href: place.sort_href(cx.place, "took", "began", false), sort: place.sort_mark(cx.place, "took", "began", false) },
+            kit.Column { title: "Status", href: place.sort_href(cx.place, "status", "began", false), sort: place.sort_mark(cx.place, "status", "began", false) },
+            kit.Column { title: "Error", wide: true, small: true },
+            kit.Column { title: "Began (UTC)", small: true, href: place.sort_href(cx.place, "began", "began", false), sort: place.sort_mark(cx.place, "began", "began", false) },
+        ]) { v =>
+            for i in sorted_spans(got.spans, by, asc) {
+                let e = got.spans[i].clone()
+                let (bad, open) = (e.status == 2, s.peek == e.trace_id)
+                let key = "${e.trace_id}${e.span_id}"
+                kit.row(mut v, key) { v =>
+                    kit.cell_of(mut v, "table__strong") { v => kit.link(mut v, cx.to(.Traces, e.trace_id), calc.first_line(calc.safe(if e.name == "" { "(no name)" } else { e.name }), 120)) }
+                    kit.cell(mut v, calc.safe(e.service), "table__small")
+                    kit.number(mut v, calc.took(e.took_ns().to_f64() / 1_000_000.0))
+                    kit.cell_of(mut v, "") { v => kit.status(mut v, if bad { .Bad } else { .Good }, if bad { "Failed" } else { "OK" }) }
+                    kit.cell_of(mut v, "table__small") { v => if bad { v.div(class: "traces__error") { v =>
+                        v.span { v => v.text(calc.first_line(calc.safe(if e.status_message == "" { "No message" } else { e.status_message }), 90)) }
+                        kit.press(mut v, "peek", if open { "traces__peek traces__peek--open" } else { "traces__peek" }, Host.lift<M>(.Peek(e.trace_id.clone())), label: "Inspect error", open: .Some(open)) { v => kit.icon(mut v, .Down) }
+                    } } }
+                    kit.cell(mut v, calc.clock_fine(e.start_ns.ns), "table__small table__time")
+                }
+                if open && bad { let more = "more$key"; kit.more(mut v, more, 6) { v => peek(mut v, cx, e.trace_id) } }
+            }
+        }
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.more, shown: got.spans.len(), what: if cx.place.has("every") { "spans" } else { "traces" }, damaged: got.unreadable_batches })
+        if got.more {
+            let oldest = got.spans[0].start_ns.ms()
+            for e in got.spans { let ms = e.start_ns.ms(); if ms < oldest { oldest = ms } }
+            v.div(class: "traces__pager") { v =>
+                if next_limit(limit_of(cx.place)) is .Some(next) { kit.link_button(mut v, cx.set("limit", "$next"), "Show up to $next", .Ghost) }
+                if oldest > 0 { kit.link_button(mut v, older_place(cx.place, cx.now_ms, oldest).address(), "Older before ${calc.clock(oldest)}", .Ghost) }
+            }
+        }
+    }
+}
+
+priv fn peek<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, trace: str) {
+    let ask = spans_ask(trace)
+    if !blocks.guard(mut v, cx, ask) { return }
+    let .Some(got) = cx.feed.spans(ask) else { return }
+    let .Some(at) = cause_of(got.spans, tree_of(got.spans, [])) else { return }
+    let e = got.spans[at].clone()
+    v.p(class: "traces__where") { v => v.text("In ${calc.safe(e.name)}, ${calc.safe(e.service)}") }
+    kit.excerpt(mut v, calc.safe(if error_of(e) == "" { "No message" } else { error_of(e) }), 7)
+    v.div(class: "traces__acts") { v =>
+        kit.link_button(mut v, cx.to(.Traces, trace), "Open trace", .Primary)
+        kit.link_button(mut v, cx.place.to(.Traces, trace).set("only", "failed").set("span", e.span_id).address(), "Inspect span")
+    }
+}
+
+priv fn one<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State) {
+    let ask = trace_ask(cx)
+    if !blocks.guard(mut v, cx, ask) { return }
+    let .Some(got) = cx.feed.spans(ask) else { return }
+    if got.spans.is_empty() { kit.empty(mut v, GONE, GONE_WHY) { v => kit.link_button(mut v, cx.to(.Traces), "All traces") }; return }
+    let (from, to) = begin_of(got.spans)
+    let failed: u64 = 0
+    for e in got.spans { if e.status == 2 { failed += 1 } }
+    let tree = tree_of(got.spans, got.critical_path)
+    let colors = colors_of(got.spans, tree)
+    v.div(key: "head", class: "traces__head") { v =>
+        v.div { v =>
+            v.p(class: "traces__title") { v => v.text(root_name(got.spans)) }
+            v.p(class: "traces__began") { v => v.text("Began ${calc.stamp(from / 1_000_000)} UTC") }
+        }
+        if cause_of(got.spans, tree) is .Some(at) && cx.place.get("span") != got.spans[at].span_id { kit.link_button(mut v, cx.place.set("only", "failed").set("span", got.spans[at].span_id).address(), "Jump to failure", .Primary) }
+    }
+    v.div(class: "traces__top") { v =>
+        kit.stats(mut v) { v =>
+            kit.stat(mut v, "Took", calc.took((to - from).to_f64() / 1_000_000.0), beside: [("Spans", calc.count(got.spans.len())), ("Services", "${colors.len()}")])
+            kit.stat(mut v, "Failed spans", "$failed", bad: failed > 0)
+        }
+        kit.card(mut v, "Time breakdown") { v => shares(mut v, by_service(got.spans, got.critical_path), colors, to - from) }
+    }
+    let only = only_of(cx)
+    let active = cx.place.get("find")
+    let rows = grouped(got.spans, shown_of(got.spans, tree, only, s.closed, active), s.spread, cx.place.get("span"))
+    let most = ROWS + s.extra
+    kit.card(mut v, "Spans", flush: true) { v =>
+        kit.tools(mut v) { v =>
+            kit.segmented(mut v, "Spans", [kit.Segment { text: text.clone(), href: cx.set("only", name), on: only == o, count: if o == Only.Failed { .Some(failed) } else { .None } } for (o, name, text) in ONLY])
+            if !foldable(got.spans, tree).is_empty() { kit.button(mut v, "fold", if s.closed.is_empty() { "Fold all" } else { "Unfold all" }, Host.lift<M>(.FoldAll), variant: .Ghost) }
+        }
+        v.div(class: "traces__find") { v =>
+            kit.input(mut v, "find", "Find span", s.find, hint: "name, service, attribute, ID") { t => Host.lift<M>(.Find(t.clone())) }
+            if active != "" {
+                v.span(class: "traces__matches") { v => v.text("${count_matching(got.spans, tree, only, active)} matching") }
+                kit.link_button(mut v, cx.set("find", ""), "Clear", .Ghost)
+            }
+        }
+        if rows.is_empty() {
+            if active != "" { kit.empty(mut v, "No matching spans", "No span in this trace matches \"${calc.safe(active)}\".") { v => kit.link_button(mut v, cx.set("find", ""), "Clear search") } }
+            else if only == Only.Failed { kit.calm(mut v, "No failed spans", "All spans in this trace completed without error.") }
+            else { kit.empty(mut v, "No critical path", "The root span of this trace is not here.") { _v => () } }
+            return
+        }
+        v.div(class: "falls") { v =>
+            v.div(class: "falls__ruler", decorative: true) { v =>
+                v.span { v => v.text("Span") }
+                v.div { v => for i in 0..5 { let k = i.to_f64() / 4.0; v.span { v => v.attr("style", "left:${calc.fixed(k * 100.0, 0)}%"); v.text(calc.took(k * (to - from).to_f64() / 1_000_000.0)) } } }
+                v.span(class: "fall__own") { v => v.text("Own") }
+                v.span(class: "fall__took") { v => v.text("Took") }
+            }
+            let above: Vec<tokens.Role> = []
+            for i in 0..std.num.min(rows.len(), most) {
+                let (e, d) = (got.spans[rows[i].at].clone(), rows[i].depth)
+                let color = color_in(colors, e.service)
+                above.truncate(d)
+                fall(mut v, cx, s, e, rows[i], color, if d > 0 && d <= above.len() { above[d - 1] } else { color }, from, to)
+                above.push(color)
+            }
+        }
+        if rows.len() > most { v.div(class: "traces__acts") { v => kit.button(mut v, "more", "Show ${std.num.min(rows.len() - most, ROWS)} more of ${calc.count(rows.len() - most)}", Host.lift<M>(.More)) } }
+        v.p(class: "falls__legend") { v => v.text(LEGEND) }
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.more, shown: got.spans.len(), what: "spans", damaged: got.unreadable_batches })
+    }
+    let logs = trace_logs_ask(cx)
+    kit.card(mut v, "Correlated logs", flush: true) { v =>
+        if !blocks.guard(mut v, cx, logs) { return }
+        let .Some(all) = cx.feed.logs(logs) else { return }
+        if all.logs.is_empty() { v.p(class: "traces__none") { v => v.text(NO_LOGS) }; return }
+        v.ul(class: "lines") { v => for e in all.logs { let key = blocks.line_key(e); let name = "l$key"; blocks.log_line(mut v, cx, name, e, s.open.contains(key), { => Host.lift<M>(.Line(key)) }) { _v => () } } }
+        blocks.honest(mut v, blocks.Flags { stopped: all.stopped_early, more: all.more, shown: all.logs.len(), what: "logs", damaged: all.unreadable_batches })
+    }
+}
+
+priv fn shares<M: std.Storable>(mut v: web.View<M>, all: Vec<(str, u64)>, colors: Vec<(str, tokens.Role)>, long: u64) {
+    v.div(class: "traces__shares", decorative: true) { v => for (name, ns) in all { v.el("i") { v => v.attr("style", "--tone:${color_in(colors, name).css()};flex-grow:$ns") } } }
+    v.ul(class: "traces__legend") { v =>
+        for (name, ns) in all { v.li { v =>
+            v.el("i") { v => v.attr("style", "--tone:${color_in(colors, name).css()}") }
+            v.span { v => v.text(if name == "" { "(no name)" } else { calc.safe(name) }) }
+            v.el("b") { v => v.text(calc.percent(ns.to_f64() / long.to_f64())) }
+        } }
+    }
+}
+
+priv fn fall<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State, e: wire.Entry, b: Bar, color: tokens.Role, above: tokens.Role, from: u64, to: u64) {
+    let (bad, folded) = (e.status == 2, b.children > 0 && s.closed.contains(e.span_id))
+    let chosen = cx.place.get("span") == e.span_id && e.span_id != ""
+    let class = "fall${if bad { " fall--bad" } else { "" }}${if b.critical { " fall--path" } else { "" }}${if chosen { " fall--open" } else { "" }}"
+    let key = "s${b.at}"
+    let long = (to - from).to_f64()
+    v.div(key: key, class: class) { v =>
+        v.attr("style", "--service:${color.css()};--above:${(if bad { tokens.Role.Danger } else { above }).css()}")
+        v.div(class: "fall__row") { v =>
+            v.div(class: "fall__name") { v =>
+                v.attr("style", "--depth:${std.num.min(b.depth, DEEPEST)}")
+                v.el("svg", class: "fall__lines", decorative: true) { v => v.el("path") { v => v.attr("d", rails_of(b, b.children > 0 && !folded)) }; if b.depth > 0 { v.el("path", class: "fall__turn") { v => v.attr("d", turn_of(b)) } } }
+                if b.children > 0 { kit.press(mut v, "fold", if folded { "fall__fold fall__fold--shut" } else { "fall__fold" }, Host.lift<M>(.Fold(e.span_id.clone())), label: if folded { "Unfold" } else { "Fold" }, open: .Some(!folded)) { v => kit.icon(mut v, .Down) } } else { v.span(class: "fall__fold fall__fold--leaf", decorative: true) { v => if sign_of(e) is .Some(which) { kit.icon(mut v, which) } else { v.el("i") { _v => () } } } }
+                v.link(cx.set("span", if chosen { "" } else { e.span_id }), class: "fall__link") { v =>
+                    if bad { kit.icon(mut v, .Failed) }
+                    v.span(class: "fall__what") { v => v.text(calc.first_line(calc.safe(if e.name == "" { "(no name)" } else { e.name }), 80)) }
+                    v.span(class: "fall__service") { v => v.text(calc.safe(e.service)) }
+                }
+                if folded { v.span(class: "fall__hidden") { v => v.text("+${b.below}") } }
+                if b.times > 1 { kit.press(mut v, "spread", "fall__hidden", Host.lift<M>(.Spread(e.span_id.clone())), label: "Show each of them") { v => v.text("× ${b.times}") } }
+            }
+            v.div(class: "fall__track") { v =>
+                v.el("i", class: "fall__bar") { v => v.attr("style", "left:${calc.fixed(b.left * 100.0, 3)}%;width:${calc.fixed(b.wide * 100.0, 3)}%${if b.children > 0 || b.times > 1 { ";background:${paint_of(b.work)}" } else { "" }}") }
+                for i in 0..std.num.min(e.events.len(), 8) { let q = e.events[i].clone(); let named = calc.safe(q.name); if q.time_ns.ns >= from && q.time_ns.ns <= to { v.el("i", class: "fall__spot", title: named) { v => v.attr("style", "left:${calc.fixed((q.time_ns.ns - from).to_f64() / long * 100.0, 3)}%") } } }
+            }
+            v.span(class: "fall__own") { v => v.text(if b.children > 0 { calc.took(b.own_ns.to_f64() / 1_000_000.0) } else { "" }) }
+            v.span(class: "fall__took") { v => v.text(calc.took((if b.times > 1 { b.own_ns } else { e.took_ns() }).to_f64() / 1_000_000.0)) }
+        }
+        if chosen { opened(mut v, cx, e, b, from) }
+    }
+}
+
+priv fn opened<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, e: wire.Entry, b: Bar, from: u64) {
+    v.div(class: "fall__more") { v =>
+        let error = error_of(e)
+        if error != "" && e.status == 2 {
+            kit.excerpt(mut v, calc.safe(error), 16)
+        }
+        v.div(class: "traces__acts traces__acts--in") { v =>
+            if error != "" && e.status == 2 { kit.button(mut v, "copy", if cx.copied == error { "Copied" } else { "Copy error" }, blocks.Host.block<M>(.Copy(error.clone()))) }
+            if e.service != "" { kit.link_button(mut v, cx.to(.Services, e.service), "Open ${calc.safe(e.service)}") }
+            kit.link_button(mut v, cx.place.of_service(e.service).to(.Profiles).set("trace", e.trace_id).set("span", e.span_id).address(), "CPU profiles")
+        }
+        let all: Vec<(str, str)> = [("began", "${calc.took((e.start_ns.ns - from).to_f64() / 1_000_000.0)} after the trace"), ("own time", calc.took(b.own_ns.to_f64() / 1_000_000.0)), ("kind", kind_word(e.kind)), ("span", e.span_id.clone()), ("parent", e.parent_id.clone())]
+        for f in blocks.head_of(e) { all.push(f.clone()) }
+        for q in e.events { all.push(("event ${calc.clock_fine(q.time_ns.ns)}", q.name.clone())) }
+        if !e.links.is_empty() {
+            v.div(class: "traces__links") { v =>
+                v.span(class: "traces__links-label") { v => v.text("Links") }
+                for l in e.links {
+                    let target = cx.place.to(.Traces, l.trace_id).set("span", l.span_id).address()
+                    let short_trace = calc.first_line(calc.safe(l.trace_id), 12)
+                    let label = if l.span_id != "" { "Link $short_trace · ${calc.first_line(calc.safe(l.span_id), 8)}" } else { "Link $short_trace" }
+                    v.div(class: "traces__link-item") { v =>
+                        kit.link_button(mut v, target, label, .Ghost)
+                        for a in l.attributes {
+                            let val = calc.safe(a.value.text)
+                            if val != "" { v.span(class: "traces__link-attr") { v => v.text("${calc.safe(a.key)}=$val") } }
+                        }
+                    }
+                }
+            }
+        }
+        blocks.facts(mut v, cx, all, [a.clone() for a in e.attributes if error == "" || !a.key.starts_with("exception.")], .Some(cx.place.to(.Traces).set("every", "yes")))
+    }
+}

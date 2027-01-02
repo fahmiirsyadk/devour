@@ -1,0 +1,7 @@
+namespace uptime
+
+pub fn on(mut s: State, _cx: blocks.Cx, move m: Msg, mut _c: web.Cmds<Msg>) {
+    match move m {
+        .Open(id) => s.open = id
+    }
+}

@@ -1,0 +1,38 @@
+namespace kit
+
+pub struct Column { pub title: str, pub number: bool = false, pub wide: bool = false, pub small: bool = false, pub href: str = "", pub sort: str = "" }
+
+pub fn table<M: std.Storable>(mut v: web.View<M>, label: str, columns: [Column], rows: (mut web.View<M>) -> ()) {
+    v.div(class: "table") { v =>
+        v.el("table", label: label) { v =>
+            v.el("thead") { v => v.el("tr") { v =>
+                for c in columns {
+                    v.el("th", class: cell_class(c)) { v =>
+                        v.attr("scope", "col")
+                        if c.href != "" {
+                            let aria = if c.sort == "asc" { "ascending" } else if c.sort == "desc" { "descending" } else { "none" }
+                            let cls = if c.sort == "asc" { "table__sort table__sort--on table__sort--asc" } else if c.sort == "desc" { "table__sort table__sort--on" } else { "table__sort" }
+                            v.attr("aria-sort", aria)
+                            v.link(c.href, class: cls) { v => v.text(c.title); icon(mut v, .Down) }
+                        } else {
+                            v.text(c.title)
+                        }
+                    }
+                }
+            } }
+            v.el("tbody") { v => rows(mut v) }
+        }
+    }
+}
+
+priv fn cell_class(c: Column) -> str { "${if c.number { "table__number" } else { "" }}${if c.wide { " table__wide" } else { "" }}${if c.small { " table__small" } else { "" }}" }
+
+pub fn row<M: std.Storable>(mut v: web.View<M>, key: str, body: (mut web.View<M>) -> ()) { v.el("tr", key: key, class: "table__row") { v => body(mut v) } }
+
+pub fn cell<M: std.Storable>(mut v: web.View<M>, text: str, class: str = "") { v.el("td", class: class) { v => v.text(text) } }
+
+pub fn number<M: std.Storable>(mut v: web.View<M>, text: str, bad: bool = false) { v.el("td", class: if bad { "table__number table__bad" } else { "table__number" }) { v => v.text(text) } }
+
+pub fn cell_of<M: std.Storable>(mut v: web.View<M>, class: str = "", body: (mut web.View<M>) -> ()) { v.el("td", class: class) { v => body(mut v) } }
+
+pub fn more<M: std.Storable>(mut v: web.View<M>, key: str, columns: u64, body: (mut web.View<M>) -> ()) { v.el("tr", key: key, class: "table__more") { v => v.el("td") { v => v.attr("colspan", "$columns"); body(mut v) } } }

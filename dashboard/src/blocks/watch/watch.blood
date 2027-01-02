@@ -1,0 +1,25 @@
+namespace blocks
+
+priv const SLOTS: u64 = 48
+priv const DAY: u64 = 86_400_000
+
+pub fn uptime_ask() -> wire.Ask { wire.ask(.Uptime, "uptime", []) }
+
+pub fn slots_of(all: Vec<wire.Incident>, name: str, looked_ms: Option<u64>, now_ms: u64) -> Vec<kit.Slot> {
+    let (from, looked) = (now_ms.saturating_sub(DAY), looked_ms ?? 0)
+    let out: Vec<kit.Slot> = []
+    for i in 0..SLOTS {
+        let (a, b) = (from + DAY * i / SLOTS, from + DAY * (i + 1) / SLOTS)
+        let bad = false
+        for x in all { if (x.check == name || x.alert == name) && x.since_ms < b && std.num.min(x.until_ms ?? looked, looked) >= a { bad = true } }
+        out.push(if bad { .Bad } else if a > looked { .Unknown } else { .Quiet })
+    }
+    out
+}
+
+pub fn day_history<M: std.Storable>(mut v: web.View<M>, cx: Cx, all: Vec<wire.Incident>, name: str, looked_ms: Option<u64>) {
+    let slots = slots_of(all, name, looked_ms, cx.now_ms)
+    let bad: u64 = 0
+    for s in slots { if s == kit.Slot.Bad { bad += 1 } }
+    kit.history(mut v, "Last 24 hours of ${calc.safe(name)}: $bad of $SLOTS half hours with an incident", slots)
+}

@@ -1,0 +1,8 @@
+namespace traces
+
+priv const NOTHING: str = "No matching traces"
+priv const NOTHING_WHY: str = "No traces match the current filters and time range."
+priv const GONE: str = "Trace not found"
+priv const GONE_WHY: str = "No spans were found for this trace ID in the selected range."
+priv const NO_LOGS: str = "No correlated logs for this trace."
+priv const LEGEND: str = "Solid: self time. Pale: child time. Underlined: critical path. ×N: collapsed identical sibling spans."

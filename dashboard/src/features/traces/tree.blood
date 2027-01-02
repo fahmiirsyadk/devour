@@ -1,0 +1,190 @@
+namespace traces
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Only { All, Path, Failed }
+
+@derive(std.Eq, std.Show)
+pub struct Bar {
+    pub at: u64, pub depth: u64, pub children: u64, pub below: u64,
+    pub left: f64, pub wide: f64, pub critical: bool,
+    pub own_ns: u64, pub work: Vec<(f64, f64)>,
+    pub rails: u64 = 0, pub last: bool = false, pub times: u64 = 1,
+}
+
+pub const DEEPEST: u64 = 12
+
+pub fn begin_of(all: Vec<wire.Entry>) -> (u64, u64) {
+    let (from, to) = (std.u64.MAX, 0u64)
+    for e in all { from = std.num.min(from, e.start_ns.ns); to = std.num.max(to, std.num.max(e.end_ns.ns, e.start_ns.ns)) }
+    if from > to { (0, 1) } else { (from, std.num.max(to, from + 1)) }
+}
+
+priv fn first_of(ids: Vec<(str, u64)>, want: str) -> Option<u64> {
+    let (lo, hi) = (0u64, ids.len())
+    while lo < hi { let mid = (lo + hi) / 2; if std.Ord.cmp(ids[mid].0, want) == std.Ordering.Less { lo = mid + 1 } else { hi = mid } }
+    if want != "" && lo < ids.len() && ids[lo].0 == want { .Some(ids[lo].1) } else { .None }
+}
+
+pub fn own_parts(e: wire.Entry, kids: Vec<(u64, u64)>) -> (u64, Vec<(f64, f64)>) {
+    let (from, to) = (e.start_ns.ns, std.num.max(e.end_ns.ns, e.start_ns.ns))
+    let parts: Vec<(u64, u64)> = []
+    let (at, sum) = (from, 0u64)
+    for (a, b) in kids {
+        let (x, y) = (std.num.clamp(a, from, to), std.num.clamp(b, from, to))
+        if x > at { parts.push((at, x)); sum += x - at }
+        at = std.num.max(at, y)
+    }
+    if at < to { parts.push((at, to)); sum += to - at }
+    let long = std.num.max(to - from, 1).to_f64()
+    (sum, [((a - from).to_f64() / long, (b - from).to_f64() / long) for (a, b) in parts])
+}
+
+pub fn tree_of(all: Vec<wire.Entry>, critical: Vec<wire.Critical>) -> Vec<Bar> {
+    let n = all.len()
+    let (from, to) = begin_of(all)
+    let long = (to - from).to_f64()
+    let order = [i for i in 0..n]
+    order.sort_by { a, b => if all[a].start_ns.ns != all[b].start_ns.ns { std.Ord.cmp(all[a].start_ns.ns, all[b].start_ns.ns) } else { std.Ord.cmp(all[b].end_ns.ns, all[a].end_ns.ns) } }
+    let ids: Vec<(str, u64)> = [(all[order[k]].span_id.clone(), k) for k in 0..n if all[order[k]].span_id != ""]
+    ids.sort()
+    let kids: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let roots: Vec<u64> = []
+    for i in order {
+        let p: Option<u64> = if first_of(ids, all[i].parent_id) is .Some(k) { .Some(order[k]) } else { .None }
+        if p is .Some(k) && k != i { kids[k].push(i) } else { roots.push(i) }
+    }
+    let path: Vec<(str, u64)> = [(critical[k].span_id.clone(), k) for k in 0..critical.len()]
+    path.sort()
+    let seen = Vec.filled<bool>(n, false)
+    let out: Vec<Bar> = []
+    let stack: Vec<(u64, u64)> = [(roots[roots.len() - 1 - k], 0) for k in 0..roots.len()]
+    let next: u64 = 0
+    while true {
+        if stack.is_empty() { while next < n && seen[order[next]] { next += 1 }; if next >= n { break }; stack.push((order[next], 0)) }
+        let (i, depth) = stack.pop() ?? break
+        if seen[i] { continue }
+        seen[i] = true
+
+        let hot = first_of(path, all[i].span_id).is_some()
+        let (own_ns, work) = own_parts(all[i], [(all[k].start_ns.ns, all[k].end_ns.ns) for k in kids[i]])
+        out.push(Bar { at: i, depth, children: 0, below: 0, left: (all[i].start_ns.ns - from).to_f64() / long, wide: all[i].took_ns().to_f64() / long, critical: hot, own_ns, work })
+        for k in 0..kids[i].len() { stack.push((kids[i][kids[i].len() - 1 - k], depth + 1)) }
+    }
+    for i in 0..n { let k = i + 1; while k < n && out[k].depth > out[i].depth { out[i].below += 1; if out[k].depth == out[i].depth + 1 { out[i].children += 1 }; k += 1 } }
+    out
+}
+
+pub fn shown_of(all: Vec<wire.Entry>, tree: Vec<Bar>, only: Only, closed: Vec<str>, find: str = "") -> Vec<Bar> {
+    let n = tree.len()
+    let keep = Vec.filled<bool>(n, false)
+    let open: Vec<bool> = []
+    for i in 0..n {
+        let k = n - 1 - i
+        let (d, b) = (tree[k].depth, tree[k].clone())
+        while open.len() < d + 2 { open.push(false) }
+        let fits = match only { .All => true, .Path => b.critical, .Failed => all[b.at].status == 2 } && span_matches(all[b.at], find)
+        keep[k] = fits || open[d + 1]
+        for q in d + 1..open.len() { open[q] = false }
+        if keep[k] { open[d] = true }
+    }
+    let out: Vec<Bar> = []
+    let under: Option<u64> = .None
+    for k in 0..n {
+        if under is .Some(d) { if tree[k].depth > d { continue }; under = .None }
+        if !keep[k] { continue }
+        out.push(tree[k].clone())
+        if tree[k].children > 0 && closed.contains(all[tree[k].at].span_id) { under = .Some(tree[k].depth) }
+    }
+    let alive: u64 = 0
+    for i in 0..out.len() {
+        let k = out.len() - 1 - i
+        let d = std.num.min(out[k].depth, 63).to_u8()
+        out[k].last = (alive >> d) & 1 == 0
+        let above = (1u64 << d) - 1
+        out[k].rails = alive & above
+        alive = (alive & above) | (1u64 << d)
+    }
+    out
+}
+
+pub fn span_matches(e: wire.Entry, query: str) -> bool {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q == "" { return true }
+    if std.text.ascii_lower_str(e.name).contains(q) { return true }
+    if std.text.ascii_lower_str(e.service).contains(q) { return true }
+    if std.text.ascii_lower_str(e.status_message).contains(q) { return true }
+    if std.text.ascii_lower_str(e.span_id).contains(q) { return true }
+    for a in e.attributes {
+        if std.text.ascii_lower_str(a.key).contains(q) || std.text.ascii_lower_str(a.value.text).contains(q) { return true }
+    }
+    for l in e.links {
+        if std.text.ascii_lower_str(l.trace_id).contains(q) || std.text.ascii_lower_str(l.span_id).contains(q) { return true }
+    }
+    false
+}
+
+pub fn count_matching(all: Vec<wire.Entry>, tree: Vec<Bar>, only: Only, find: str) -> u64 {
+    let n: u64 = 0
+    for b in tree {
+        let fits = match only { .All => true, .Path => b.critical, .Failed => all[b.at].status == 2 } && span_matches(all[b.at], find)
+        if fits { n += 1 }
+    }
+    n
+}
+
+pub fn cause_of(all: Vec<wire.Entry>, tree: Vec<Bar>) -> Option<u64> {
+    let best: Option<(bool, u64, u64)> = .None
+    for b in tree {
+        if all[b.at].status != 2 { continue }
+        let named = all[b.at].attribute("exception.message") != "" || all[b.at].attribute("exception.stacktrace") != ""
+        let better = if best is .Some(x) { (named && !x.0) || (named == x.0 && b.depth > x.1) } else { true }
+        if better { best = .Some((named, b.depth, b.at)) }
+    }
+    if best is .Some(x) { .Some(x.2) } else { .None }
+}
+
+pub fn error_of(e: wire.Entry) -> str {
+    let (kind, message, stack) = (e.attribute("exception.type"), e.attribute("exception.message"), e.attribute("exception.stacktrace"))
+    if message == "" { message = e.status_message.clone() }
+    let head = if kind == "" || message.starts_with(kind) { message.clone() } else if message == "" { kind.clone() } else { "$kind: $message" }
+    if stack == "" { return head }
+    if head == "" || stack.starts_with(head) || stack.contains(head) { stack } else { "$head\n$stack" }
+}
+
+priv const COLORS: [tokens.Role; 6] = [.Viz1, .Viz3, .Viz7, .Viz4, .Viz5, .Viz6]
+
+pub fn colors_of(all: Vec<wire.Entry>, tree: Vec<Bar>) -> Vec<(str, tokens.Role)> {
+    let out: Vec<(str, tokens.Role)> = []
+    for b in tree { let known = false; for (name, _) in out { if name == all[b.at].service { known = true } }; if !known { let k = out.len(); out.push((all[b.at].service.clone(), if k < COLORS.len { COLORS[k] } else { .Faint })) } }
+    out
+}
+
+pub fn color_in(all: Vec<(str, tokens.Role)>, service: str) -> tokens.Role { for (name, role) in all { if name == service { return role } }; .Faint }
+
+priv const LIKE: u64 = 4
+
+priv fn alike(all: Vec<wire.Entry>, a: Bar, b: Bar) -> bool { let (x, y) = (a.at, b.at); a.depth == b.depth && a.children == 0 && b.children == 0 && a.critical == b.critical && all[x].status == all[y].status && all[x].name == all[y].name && all[x].service == all[y].service && all[x].parent_id == all[y].parent_id }
+
+pub fn grouped(all: Vec<wire.Entry>, rows: Vec<Bar>, spread: Vec<str>, chosen: str) -> Vec<Bar> {
+    let out: Vec<Bar> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let j = i + 1
+        let asked = chosen != "" && all[rows[i].at].span_id == chosen
+        while j < rows.len() && rows[j].depth > 0 && alike(all, rows[i], rows[j]) { if chosen != "" && all[rows[j].at].span_id == chosen { asked = true }; j += 1 }
+        if j - i < LIKE || asked || spread.contains(all[rows[i].at].span_id) { for k in i..j { out.push(rows[k].clone()) }; i = j; continue }
+        let b = rows[i].clone()
+        let end = b.left + b.wide
+        for k in i..j { end = std.f64.max(end, rows[k].left + rows[k].wide); if k > i { b.own_ns += rows[k].own_ns } }
+        b.wide = end - b.left
+        let long = if b.wide > 0.0 { b.wide } else { 1.0 }
+        b.work = []
+        let at: f64 = 0.0
+        for k in i..j { let (from, to) = (std.f64.max((rows[k].left - b.left) / long, at), (rows[k].left + rows[k].wide - b.left) / long); if to > from { b.work.push((from, to)); at = to } }
+        b.times = j - i
+        b.last = rows[j - 1].last
+        out.push(b)
+        i = j
+    }
+    out
+}

@@ -56,17 +56,14 @@ pub enum Limit { Above(f64), Below(f64) }
 
 pub fn Limit.broken_by(l: Limit, v: f64) -> bool { match l { .Above(x) => v > x, .Below(x) => v < x } }
 
-/// `values` are the last known ones of the series that are not silent. Returns which one
-/// is furthest over the limit, too.
-pub fn judge_values(values: [f64], limit: Limit, without_data: bool, behind: bool) -> (Judged, Option<u64>) {
-    if behind { return (.Unknown, .None) }
-    if values.len() == 0 { return (if without_data { .Broken } else { .Unknown }, .None) }
-    let worst: u64 = 0
-    for i in 0..values.len() {
-        let further = match limit { .Above(_) => values[i] > values[worst], .Below(_) => values[i] < values[worst] }
-        if further { worst = i }
+/// The places of `values`, the furthest over the limit first, and whether each is over it (W15).
+pub fn worst_first(values: [f64], limit: Limit) -> Vec<(u64, bool)> {
+    let order: Vec<u64> = [i for i in 0..values.len()]
+    order.sort_by { a, b =>
+        let (x, y) = match limit { .Above(_) => (values[b], values[a]), .Below(_) => (values[a], values[b]) }
+        if x < y { .Less } else if x > y { .Greater } else if a < b { .Less } else { .Greater }
     }
-    if limit.broken_by(values[worst]) { (.Broken, .Some(worst)) } else { (.Fine, .None) }
+    [(i, limit.broken_by(values[i])) for i in order]
 }
 
 /// What an alert can say about requests (W9).

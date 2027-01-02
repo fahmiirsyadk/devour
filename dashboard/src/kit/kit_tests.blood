@@ -1,0 +1,21 @@
+namespace kit
+
+test "G16: every component has a doc that says when and when not" { for d in DOCS { assert d.what != "" && d.when != "" && d.never != "" && d.call.contains("kit.") } }
+
+test "every icon has its path" { for (i, d) in ICONS { assert d.len() > 4; let html = web.page(web.Head { title: "t" }) { v => icon(mut v, i) }; assert html.contains(d) } }
+
+test "a bar never leaves its track" {
+    for (part, bad) in [(-1.0f64, 0.0f64), (0.5, 0.2), (7.0, 9.0), (std.f64.NAN, 0.0)] {
+        let html = web.page(web.Head { title: "t" }) { v => progress(mut v, part, bad) }
+        let at = html.find("--part:")?
+        let wide = std.num.parse_f64(html[at + 7..html.find_from("%", at)?]) ?? 0.0
+        assert wide >= 0.0 && wide <= 100.0
+    }
+}
+
+test "the file and line of a frame are found, and nothing else is taken for one" {
+    for (line, want) in [("    at charge (pay/bank.ts:88:11)", "pay/bank.ts:88:11"), ("  File \"a/b.py\", line 3", ""), ("main.main() /src/a.go:12", "/src/a.go:12"), ("BankTimeout: no answer", ""), ("12:30", "12:30"), ("", ""), (")", ""), ("ünï.ts:7", "ünï.ts:7")] {
+        let (a, b) = place_in(line)
+        assert line[a..b] == want
+    }
+}

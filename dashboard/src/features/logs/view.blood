@@ -1,0 +1,307 @@
+namespace logs
+
+pub fn draw<M: Host + blocks.Host + std.Storable + std.Clone>(cx: blocks.Cx, s: State, mut v: web.View<M>) {
+    let tab = tab_of(cx)
+    if around(cx) is .Some(ns) { near(mut v, cx, s, ns); return }
+    v.div(class: "logs__bar") { v =>
+        kit.segmented(mut v, "Language", [
+            kit.Segment { text: SEARCH, href: cx.place.set("ql", "").address(), on: tab != Tab.Rows },
+            kit.Segment { text: QUERY, href: cx.place.to(.Logs).set("ql", if tab == Tab.Rows { cx.place.get("ql") } else { "*" }).address(), on: tab == Tab.Rows },
+        ])
+        if tab == Tab.Rows {
+            kit.input(mut v, "ql", QUERY, s.typed, wide: true, mono: true, hint: QUERY_HINT, id: "search") { t => Host.lift<M>(.Typing(t.clone())) }
+        } else {
+            kit.input(mut v, "q", SEARCH, s.typed, wide: true, hint: SEARCH_HINT, id: "search") { t => Host.lift<M>(.Typing(t.clone())) }
+            blocks.narrow(mut v, s.narrow, offers(cx, s)) { p => Host.lift<M>(.Narrow(p.clone())) }
+        }
+    }
+    if s.narrow.said != "" { kit.alert(mut v, .Off, s.narrow.said) }
+    blocks.wheres(mut v, cx)
+    if tab == Tab.Rows {
+        v.div(class: "logs__bar") { v =>
+            v.div(class: "logs__bar-end") { v =>
+                let saved_label = if s.saved.is_empty() { "Saved" } else { "Saved (${s.saved.len()})" }
+                kit.button(mut v, "saved-toggle", saved_label, Host.lift<M>(.ToggleSaved), pressed: .Some(s.show_saved))
+            }
+        }
+        if s.show_saved { saved_panel(mut v, cx, s) }
+        rows(mut v, cx)
+        return
+    }
+    v.div(class: "logs__bar") { v =>
+        levels(mut v, cx)
+        kit.segmented(mut v, "View", [kit.Segment { text: text.clone(), href: cx.set("tab", name), on: tab == t } for (t, name, text) in TABS])
+        v.div(class: "logs__bar-end") { v =>
+            let saved_label = if s.saved.is_empty() { "Saved" } else { "Saved (${s.saved.len()})" }
+            kit.button(mut v, "saved-toggle", saved_label, Host.lift<M>(.ToggleSaved), pressed: .Some(s.show_saved))
+        }
+    }
+    if s.show_saved { saved_panel(mut v, cx, s) }
+    kit.card(mut v, VOLUME) { v =>
+        let ask = volume_ask(cx)
+        if !blocks.guard(mut v, cx, ask) { return }
+        if volume(cx) is .Some(c) { blocks.chart(mut v, cx, c) }
+        if cx.feed.counts(ask) is .Some(got) { blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, since_ms: got.since_ms, other: got.other_count, damaged: got.unreadable_batches, what: "logs" }) }
+    }
+    match tab {
+        .Patterns => patterns(mut v, cx)
+        .Groups => groups(mut v, cx, s)
+        _ => v.div(class: "logs__two") { v => lines(mut v, cx, s); fields(mut v, cx) }
+    }
+}
+
+priv fn levels<M: std.Storable>(mut v: web.View<M>, cx: blocks.Cx) {
+    let now = cx.place.get("level")
+    let counted = cx.feed.counts(volume_ask(cx))
+    let all: Vec<kit.Segment> = []
+    for (name, text, icon) in LEVELS {
+        let n: Option<u64> = if counted is .Some(c) { .Some(if name == "" { c.total } else { level_total(c, blocks.severity_rank(name)) }) } else { .None }
+        all.push(kit.Segment { text: text.clone(), href: cx.set("level", name), on: now == name, count: n, icon })
+    }
+    kit.segmented(mut v, "Level", all, true)
+}
+
+priv fn lines<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State) {
+    let ask = lines_ask(cx)
+    kit.card(mut v, LINES, note: "newest first", flush: true) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.logs(ask) else { return }
+        if got.logs.is_empty() { kit.empty(mut v, NOTHING, NOTHING_WHY) { v => kit.link_button(mut v, cx.to(.Logs), "Clear filters") }; return }
+        let ndjson = logs_ndjson(got.logs)
+        kit.tools(mut v) { v =>
+            kit.button(mut v, "wrap", if s.wrap { "Unwrap" } else { "Wrap" }, Host.lift<M>(.Wrap))
+            kit.button(mut v, "copy-json", if cx.copied == ndjson { "Copied" } else { "Copy JSON" }, blocks.Host.block<M>(.Copy(ndjson.clone())))
+        }
+        let cols = cols_of(cx.place)
+        if !cols.is_empty() {
+            v.div(class: "logs__cols") { v =>
+                v.span(class: "logs__cols-label") { v => v.text("Columns") }
+                for col in cols {
+                    let href = toggle_col(cx.place, col).address()
+                    kit.link_button(mut v, href, "${calc.safe(col)} ×", .Ghost)
+                }
+            }
+        }
+        let cls = if s.wrap { "${blocks.lines_class(got.logs)} lines--wrap" } else { blocks.lines_class(got.logs) }
+        let cols_hash = web.wire_hash(13, cx.place.get("cols")) % 10_000
+        v.ul(class: cls) { v =>
+            let n = got.logs.len()
+            for i in 0..n {
+                let e = got.logs[n - 1 - i].clone()
+                let id = blocks.line_key(e)
+                let open = s.open.contains(id)
+                v.memo(id, 1 + (if open { 1 } else { 0 }) + cols_hash * 2 + web.wire_hash(7, cx.copied) % 1_000 * 20_000 + (if open { web.wire_hash(9, cx.place.address()) % 100_000 * 20_000_000 } else { 0 })) { v =>
+                    blocks.log_line(mut v, cx, "l$id", e, open, { => Host.lift<M>(.Toggle(id)) }, { _v => () }, cols.clone())
+                }
+            }
+        }
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.more, shown: got.logs.len(), what: "logs", damaged: got.unreadable_batches })
+        if got.more {
+            let oldest = got.logs[0].time_ns.ms()
+            for e in got.logs { let ms = e.time_ns.ms(); if ms < oldest { oldest = ms } }
+            v.div(class: "logs__pager") { v =>
+                if next_limit(limit_of(cx.place)) is .Some(next) { kit.link_button(mut v, cx.set("limit", "$next"), "Show up to $next", .Ghost) }
+                if oldest > 0 { kit.link_button(mut v, older_place(cx.place, cx.now_ms, oldest).address(), "Older before ${calc.clock(oldest)}", .Ghost) }
+            }
+        }
+    }
+}
+
+priv const MOST_FIELDS: u64 = 40
+
+priv fn fields<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let .Some(got) = cx.feed.logs(lines_ask(cx)) else { return }
+    if got.logs.is_empty() { return }
+    let (names, chosen) = (blocks.names_in(got.logs), cx.place.get("field"))
+    let cols = cols_of(cx.place)
+    kit.card(mut v, FIELDS, note: FIELDS_NOTE, flush: true) { v =>
+        if names.is_empty() { v.p(class: "logs__none") { v => v.text(NO_FIELDS) }; return }
+        v.ul(class: "logs__fields") { v =>
+            for i in 0..std.num.min(names.len(), MOST_FIELDS) {
+                let (name, open) = (names[i].0.clone(), names[i].0 == chosen)
+                let pinned = cols.contains(name)
+                let key = "f-$name"
+                v.li(key: key) { v =>
+                    v.div(class: "logs__field-row") { v =>
+                        v.link(cx.set("field", if open { "" } else { name }), class: if open { "logs__field logs__field--open" } else { "logs__field" }) { v => v.aria(.Expanded(open)); v.span { v => v.text(calc.safe(name)) }; kit.icon(mut v, .Down) }
+                        if pinned || cols.len() < MAX_COLS {
+                            let label = if pinned { "Hide column ${calc.safe(name)}" } else { "Show column ${calc.safe(name)}" }
+                            v.link(toggle_col(cx.place, name).address(), class: if pinned { "logs__col-btn logs__col-btn--on" } else { "logs__col-btn" }, label: label) { v => v.text(if pinned { "−" } else { "+" }) }
+                        }
+                    }
+                    if open { values(mut v, cx, name) }
+                }
+            }
+        }
+        if names.len() > MOST_FIELDS { kit.alert(mut v, .Off, "${calc.count(names.len() - MOST_FIELDS)} rarer fields are not listed.") }
+    }
+}
+
+priv fn saved_panel<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State) {
+    kit.card(mut v, "Saved & history", note: "stored in this browser") { v =>
+        v.div(class: "logs__saved-form") { v =>
+            kit.input(mut v, "save-name", "Save current query as", s.save_name, hint: "e.g. checkout errors") { t => Host.lift<M>(.SaveName(t.clone())) }
+            kit.button(mut v, "save-query", "Save", Host.lift<M>(.SaveQuery), variant: .Primary)
+        }
+        if s.save_said != "" { kit.alert(mut v, .Bad, s.save_said) }
+        v.div(class: "logs__saved-grid") { v =>
+            v.div(class: "logs__saved-col") { v =>
+                v.p(class: "logs__saved-head") { v => v.text("Saved (${s.saved.len()})") }
+                if s.saved.is_empty() { v.p(class: "logs__saved-empty") { v => v.text("No saved queries yet.") } } else {
+                    v.ul(class: "logs__saved-list") { v =>
+                        for i in 0..s.saved.len() {
+                            let item = s.saved[i].clone()
+                            let key = "sq-$i"
+                            v.li(key: key, class: "logs__saved-item") { v =>
+                                kit.link(mut v, query_href(cx.place, item.kind, item.query), calc.first_line(calc.safe(item.name), 48), "logs__saved-link link")
+                                kit.badge(mut v, .Off, if item.kind == "ql" { "LogsQL" } else { "Search" })
+                                kit.button(mut v, "rm-$i", "Remove", Host.lift<M>(.RemoveSaved(item.name.clone())), variant: .Ghost)
+                            }
+                        }
+                    }
+                }
+            }
+            v.div(class: "logs__saved-col") { v =>
+                v.div(class: "logs__saved-head-row") { v =>
+                    v.p(class: "logs__saved-head") { v => v.text("Recent (${s.history.len()})") }
+                    if !s.history.is_empty() { kit.button(mut v, "clear-history", "Clear history", Host.lift<M>(.ClearHistory), variant: .Ghost) }
+                }
+                if s.history.is_empty() { v.p(class: "logs__saved-empty") { v => v.text("Submitted searches appear here.") } } else {
+                    v.ul(class: "logs__saved-list") { v =>
+                        for i in 0..s.history.len() {
+                            let item = s.history[i].clone()
+                            let key = "hi-$i"
+                            v.li(key: key, class: "logs__saved-item") { v =>
+                                kit.link(mut v, query_href(cx.place, item.kind, item.query), calc.first_line(calc.safe(item.query), 64), "logs__saved-link link")
+                                kit.badge(mut v, .Off, if item.kind == "ql" { "LogsQL" } else { "Search" })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn values<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, name: str) {
+    let ask = field_ask(cx)
+    v.div(class: "logs__values") { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.counts(ask) else { return }
+        for i in 0..got.groups.len() {
+            let (value, n) = (got.groups[i].values.get(name), got.groups[i].count)
+            let key = "v$i"
+            v.div(key: key, class: "logs__value") { v =>
+                v.span(class: "logs__what") { v => v.text(if value == "" { "(none)" } else { calc.first_line(calc.safe(value), 120) }) }
+                v.span(class: "logs__count") { v => v.text(calc.count(n)) }
+                kit.progress(mut v, n.to_f64() / std.num.max(got.total, 1).to_f64())
+                if value != "" { v.span(class: "logs__acts") { v => blocks.narrowing(mut v, cx.place, name, value) } }
+            }
+        }
+        if got.group_count > got.groups.len() { kit.link(mut v, cx.place.set("field", "").set("tab", "groups").set("by", name).address(), "All ${calc.count(got.group_count)} values", "logs__all link") }
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, what: "logs", other: got.other_count, damaged: got.unreadable_batches, since_ms: got.since_ms })
+    }
+}
+
+priv fn near<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State, ns: u64) {
+    let ask = around_ask(cx, ns)
+    kit.card(mut v, "Around ${calc.stamp(ns / 1_000_000)}", note: AROUND_NOTE, flush: true) { v =>
+        kit.tools(mut v) { v => kit.link_button(mut v, cx.place.set(blocks.AROUND, "").address(), "All logs", .Ghost) }
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.rows(ask) else { return }
+        let .Some(all) = neighbours(got.rows, ns) else {
+            kit.empty(mut v, NOT_HERE, NOT_HERE_WHY) { _v => () }
+            blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, what: "logs", damaged: got.unreadable_batches, since_ms: got.since_ms })
+            return
+        }
+        v.ul(class: blocks.lines_class(all)) { v =>
+            for e in all {
+                let id = blocks.line_key(e)
+                blocks.log_line(mut v, cx, "l$id", e, s.open.contains(id) != (e.time_ns.ns == ns), { => Host.lift<M>(.Toggle(id)) }) { _v => () }
+            }
+        }
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.more, shown: all.len(), what: "logs", damaged: got.unreadable_batches, since_ms: got.since_ms })
+    }
+}
+
+priv fn patterns<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let ask = patterns_ask(cx)
+    kit.card(mut v, PATTERNS, note: "similar lines, counted together", flush: true) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.patterns(ask) else { return }
+        if got.patterns.is_empty() { kit.empty(mut v, NO_PATTERNS, NOTHING_WHY) { _v => () }; return }
+        let most = got.patterns[0].count
+        kit.table(mut v, PATTERNS, [kit.Column { title: "Pattern", wide: true }, kit.Column { title: "Service", small: true }, kit.Column { title: "Level", small: true }, kit.Column { title: "Share", small: true }, kit.Column { title: "Count", number: true }]) { v =>
+            for i in 0..got.patterns.len() {
+                let p = got.patterns[i].clone()
+                kit.row(mut v, "p$i") { v =>
+                    kit.cell_of(mut v, "table__mono table__strong") { v => kit.link(mut v, cx.place.of_service(p.service).set("tab", "").set("q", longest_word(p.pattern)).address(), calc.first_line(calc.safe(p.pattern), 160)) }
+                    kit.cell(mut v, calc.safe(p.service), "table__small")
+                    kit.cell(mut v, blocks.severity_of(p.severity_max), "table__small")
+                    kit.cell_of(mut v, "table__small") { v => kit.progress(mut v, p.count.to_f64() / std.num.max(most, 1).to_f64(), if p.severity_max >= 17 { 1.0 } else { 0.0 }) }
+                    kit.number(mut v, calc.count(p.count))
+                }
+            }
+        }
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, other: got.other_count, what: "logs", damaged: got.unreadable_batches })
+    }
+}
+
+priv fn longest_word(pattern: str) -> str { let best = ""; for part in pattern.split("<*>") { let t = part.trim(); if t.len() > best.len() { best = t } }; best }
+
+priv fn groups<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, s: State) {
+    let by = cx.place.get("by")
+    kit.card(mut v, GROUPS, note: by, flush: true) { v =>
+        v.div(class: "logs__by") { v => kit.input(mut v, "by", GROUP_LABEL, s.by, hint: GROUP_HINT, mono: true) { t => Host.lift<M>(.Naming(t.clone())) } }
+        if by == "" {
+            let picks: Vec<str> = ["service", "severity", "environment", "version"]
+            if cx.feed.logs(lines_ask(cx)) is .Some(seen) {
+                let extra: u64 = 0
+                for (name, _) in blocks.names_in(seen.logs) {
+                    if extra >= 6 { break }
+                    if !picks.contains(name) { picks.push(name.clone()); extra += 1 }
+                }
+            }
+            v.div(class: "logs__picks") { v =>
+                for name in picks { kit.link_button(mut v, cx.set("by", name), calc.safe(name), .Ghost) }
+            }
+            kit.empty(mut v, "Pick an attribute to group by", "Choose one above or type any attribute name and press Enter.") { _v => () }
+            return
+        }
+        let ask = groups_ask(cx)
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.counts(ask) else { return }
+        kit.table(mut v, GROUPS, [kit.Column { title: by.clone(), wide: true }, kit.Column { title: "Share", small: true }, kit.Column { title: "Count", number: true }]) { v =>
+            for i in 0..got.groups.len() {
+                let g = got.groups[i].clone()
+                let name = g.values.get(by)
+                kit.row(mut v, "g$i") { v =>
+                    kit.cell_of(mut v, "table__mono table__strong") { v => if name == "" { v.text("(none)") } else { kit.link(mut v, cx.place.set("tab", "").set("where", "$by=$name").address(), calc.safe(name)) } }
+                    kit.cell_of(mut v, "table__small") { v => kit.progress(mut v, g.count.to_f64() / std.num.max(got.total, 1).to_f64()) }
+                    kit.number(mut v, calc.count(g.count))
+                }
+            }
+        }
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.more, shown: got.groups.len(), what: "groups", other: got.other_count, damaged: got.unreadable_batches, since_ms: got.since_ms })
+    }
+}
+
+priv fn rows<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx) {
+    let ask = rows_ask(cx)
+    kit.card(mut v, "Query results", note: "LogsQL", flush: true) { v =>
+        if !blocks.guard(mut v, cx, ask) { return }
+        let .Some(got) = cx.feed.rows(ask) else { return }
+        if got.rows.is_empty() { kit.empty(mut v, NO_ROWS, NO_ROWS_WHY) { _v => () }; return }
+        let ndjson = rows_ndjson(got.rows)
+        kit.tools(mut v) { v =>
+            kit.button(mut v, "copy-rows-json", if cx.copied == ndjson { "Copied" } else { "Copy JSON" }, blocks.Host.block<M>(.Copy(ndjson.clone())))
+        }
+        let names = columns_of(got.rows)
+        kit.table(mut v, "Answer", [kit.Column { title: n.clone() } for n in names]) { v =>
+            for i in 0..got.rows.len() {
+                kit.row(mut v, "r$i") { v => for n in names { let text = got.rows[i].get(n); if n == "trace_id" && text != "" { kit.cell_of(mut v, "table__mono") { v => kit.link(mut v, cx.to(.Traces, text), text) } } else { kit.cell(mut v, calc.first_line(calc.safe(text), 300), "table__mono") } } }
+            }
+        }
+        blocks.honest(mut v, blocks.Flags { stopped: got.stopped_early, more: got.more, shown: got.rows.len(), what: "rows", damaged: got.unreadable_batches, since_ms: got.since_ms })
+    }
+}

@@ -1,0 +1,9 @@
+namespace kit
+
+priv const ACTIVITY_DOC: Doc = Doc {
+    name: "activity",
+    what: "What happened, newest first: a title, a state, a time and one sentence.",
+    when: "Errors, deploys and incidents. Inside a card with `flush: true`.",
+    never: "Logs, or more than twenty rows.",
+    call: "kit.activity(mut v, \"Deploys\", [kit.Happening { when: \"3m ago\", title: \"pay 2.4.0\", state: .Bad, word: \"fails more\" }])",
+}

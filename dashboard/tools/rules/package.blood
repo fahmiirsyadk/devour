@@ -1,0 +1,7 @@
+Package {
+    name: "rules"
+    entry: "rules.main"
+    caps: [.Fs, .Stdio, .Env]
+    test_caps: []
+    deps: [Dep { name: "kit", caps: [] }, Dep { name: "tokens", caps: [] }]
+}

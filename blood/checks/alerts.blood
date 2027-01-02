@@ -1,4 +1,4 @@
-/// Alerts of the finished program, with a real webhook, `kill -9` and restarts (SPEC W1-W8).
+/// Alerts of the finished program, with a real webhook, `kill -9` and restarts (SPEC W1-W8, W14, W15).
 namespace checks
 
 /// A webhook on this computer. It answers with `status` and keeps what it got.
@@ -172,6 +172,93 @@ priv fn story(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16) ne
     for body in bodies { must(!body.contains("s3cret") && !body.contains("declined"), "W7: the text of a log was sent: $body")? }
 }
 
+/// Spans of one service that all failed, or none of them.
+priv fn asked_of(service: str, failed: bool) -> str needs { std.sys.Clock } {
+    let now = wall_ns()
+    let all = ["{\"traceId\":\"${"${now + i}00000000000000000000000000000000"[0..32]}\",\"spanId\":\"${"${now + i}0000000000000000"[3..19]}\",\"name\":\"GET /\",\"kind\":2,\"startTimeUnixNano\":\"$now\",\"endTimeUnixNano\":\"${now + 1_000_000}\",\"status\":{${if failed { "\"code\":2" } else { "" }}}}" for i in 0..10]
+    "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"$service\"}}]},\"scopeSpans\":[{\"spans\":[${std.text.join(all, ",")}]}]}]}"
+}
+
+priv fn queue_of(service: str, size: u64) -> str needs { std.sys.Clock } { metrics(service, [metric("queue.size", "{job}", .None, [(wall_ns(), size)])]) }
+
+/// The notices of one rule: `event subject`.
+priv fn told_about(got: Vec<str>, rule: str) -> Vec<str> fails { Failed } {
+    let out: Vec<str> = []
+    for body in got { let v = parsed(body)?; if text_at(v, "check") == rule { out.push("${text_at(v, "event")} ${text_at(v, "subject")}") } }
+    out
+}
+
+/// Two things of one rule fail one after the other, and recover (W15). `killed` is while both are open (E5).
+priv fn two_failures(program: str, root: str, hook: std.sync.Mutex<Hook>, port: u16, killed: bool) needs { http.Client, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    hook.with { mut h => h.got = [] }
+    let (folder, file) = ("$root/two$killed", "$root/two.json")
+    let every = "\"within_seconds\":10,\"every_seconds\":1"
+    std.sys.Fs.write(file, std.bytes.of_str("{\"alerts\":[{\"name\":\"failures\",\"requests\":\"failed_percent\",\"above\":50,\"at_least\":5,$every},{\"name\":\"queue\",\"metric\":\"queue.size\",\"above\":100,$every},{\"name\":\"errors\",\"query\":\"severity:error | stats by (service) count() n\",\"above\":2,$every}],\"webhook\":{\"url\":\"http://127.0.0.1:$port/x\"},\"allow_private_addresses\":true}")) ?? ()
+    let more: Vec<str> = ["--uptime", file.clone()]
+    let s = Server.start_with(program, folder, more)?
+    {
+        errdefer s.kill()
+        for (n, service) in [(3u64, "shop"), (6, "pay")] {
+            s.send("/v1/traces", asked_of(service, true))?
+            s.send("/v1/metrics", queue_of(service, 500))?
+            s.send("/v1/logs", logs(service, [log(wall_ns(), 17, "declined", "") for _ in 0..5]))?
+            let got = hook_has(hook, n, 6_000)?
+            pause(1_200)
+            must(hook_count(hook) == n, "W15: told more than once: ${std.text.show(got)}")?
+        }
+        let said = hook.with { mut h => h.got.clone() }
+        must(told_about(said, "failures")? == ["alert shop", "alert pay"] && told_about(said, "queue")? == ["alert shop method=GET", "alert pay method=GET"] && told_about(said, "errors")? == ["alert service=shop", "alert service=pay"], "W15: ${std.text.show(said)}")?
+        let firing = standing_of(program, folder, "failures")?
+        must(all_at(firing, "firing", "subject") == ["shop", "pay"] && text_at(firing, "firing_since_ms") == text_at(firing, "firing.0.since_ms"), "W15: ${cut(std.text.show(firing))}")?
+        let text = run(program, ["uptime", "--data-dir", folder.clone()], .None)?.out
+        must(text.contains("  shop since ") && text.contains("  pay since "), "W15: ${cut(text)}")?
+    }
+    if killed {
+        s.kill()
+        s = Server.start_with(program, folder, more)?
+    }
+    {
+        errdefer s.kill()
+        // Both are well for a while: the requests and logs that failed grow too old, and the queues are short.
+        for _ in 0..14 {
+            for service in ["shop", "pay"] { s.send("/v1/traces", asked_of(service, false))?; s.send("/v1/metrics", queue_of(service, 5))? }
+            pause(1_000)
+        }
+        let got = hook_has(hook, 12, 12_000)?
+        pause(1_500)
+        must(hook_count(hook) == 12, "E5: ${std.text.show(hook.with { mut h => h.got.clone() })}")?
+        let ids: Vec<str> = []
+        for body in got {
+            let v = parsed(body)?
+            let id = text_at(v, "id")
+            if text_at(v, "event") == "alert" { must(!ids.contains(id), "N1: two incidents called $id")?; ids.push(id) } else { must(ids.contains(id), "W15 E5: $body ends nothing that was told")?; ids = [x.clone() for x in ids if x != id] }
+        }
+        must(ids.is_empty(), "W15: still open: ${std.text.show(ids)}")?
+    }
+    s.end()?
+}
+
+/// More logs than one look may hold, stored before the first look (W14).
+priv fn query_flood(program: str, root: str) needs { http.Client, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let (folder, file) = ("$root/flood", "$root/flood.json")
+    std.sys.Fs.write(file, b"{\"alerts\":[{\"name\":\"rows\",\"query\":\"declined\",\"at_least\":100,\"every_seconds\":1}]}") ?? ()
+    let s = Server.start(program, folder)?
+    { errdefer s.kill(); for _ in 0..30 { s.send("/v1/logs", logs("pay", [log(wall_ns(), 17, "declined ${std.text.repeat("x", 1_000)}", "") for _ in 0..1_000]))? } }
+    s.end()?
+    let s = Server.start_with(program, folder, ["--uptime", file.clone()])?
+    {
+        errdefer s.kill()
+        let limit = std.sys.Clock.now() + 8_000_000_000
+        loop {
+            let v = standing_of(program, folder, "rows")?
+            if text_at(v, "state") == "firing" { must(text_at(v, "reason") == "30000 rows in 5m 0s, limit 100", "W14: ${std.text.show(v)}")?; break }
+            must(std.sys.Clock.now() < limit, "W14: silent in a flood: ${std.text.show(v)}")?
+            pause(100)
+        }
+    }
+    s.end()?
+}
+
 priv fn wrong_settings(program: str, root: str) needs { std.sys.Process, std.sys.Fs } fails { Failed } {
     let file = "$root/wrong.json"
     std.sys.Fs.write(file, b"{\"alerts\":[{\"name\":\"a\",\"at_least\":1,\"abov\":2}]}") ?? ()
@@ -184,7 +271,8 @@ pub fn check_alerts(program: str, root: str) -> bool needs { http.Client, pty.Pt
     let port = std.sync.Channel.new<u16>(1)
     let result = scope {
         let listening = fork { listen(hook, port) }
-        let result = try story(program, root, hook, port.recv() ?? 0)
+        let at = port.recv() ?? 0
+        let result = try { story(program, root, hook, at)?; for killed in [false, true] { two_failures(program, root, hook, at, killed)? } }
         hook.with { mut h => h.over = true }
         listening.join_ok()
         result
@@ -193,5 +281,6 @@ pub fn check_alerts(program: str, root: str) -> bool needs { http.Client, pty.Pt
     std.sync.Channel.release(move port)
     let a = told("alerts, a webhook, kill -9 and restarts", result)
     let b = told("wrong settings", try wrong_settings(program, root))
-    a && b
+    let c = told("a query alert in a flood of logs", try query_flood(program, root))
+    a && b && c
 }

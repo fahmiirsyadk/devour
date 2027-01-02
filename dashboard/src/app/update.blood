@@ -1,0 +1,214 @@
+namespace app
+
+priv const KEPT: str = "devour.door"
+priv const LOOK: str = "devour.look"
+
+pub fn start(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
+    s.cx.now_ms = std.num.max(env.now_ms, 0).to_u64()
+    s.cx.place = place.Place.read("${env.path}${env.query}")
+    s.cx.dark = env.dark
+    c.storage_get(LOOK)
+    c.storage_get(boards.KEPT)
+    c.storage_get(logs.KEPT_QUERIES)
+    c.storage_get(KEPT)
+    c.set_title(s.cx.place.title())
+    s.enter()
+}
+
+fn State.go(mut s: State, to: place.Place) {
+    let same_view = s.cx.place.view == to.view
+    s.cx.place = to.clone()
+    s.cx.hover_ms = .None
+    s.cx.drag = .None
+    if !same_view { s.cx.numbers = "" }
+    s.palette = .None
+    s.time_edit = .None
+    s.help = false
+    s.tries.clear()
+    s.enter()
+}
+
+pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
+    match move m {
+        .Went(to) => { let moved = s.cx.place.view != to.view || s.cx.place.id != to.id; s.go(to); c.set_title(to.title()); if moved { c.scroll_to(0.0, 0.0) } }
+        .Reply(id, result) => {
+            if s.door.trying == .Some(id) { s.opened(result, mut c) }
+            else if s.live.got(id, result, s.cx.now_ms) is .Some(news) { if news { s.cx.feed.new_data() } }
+            else if !s.cx.feed.got(id, result, s.cx.now_ms) { c.skip_draw() }
+        }
+        .Second => { c.clock("now"); c.skip_draw(); return }
+        .Clock(e) => { s.cx.now_ms = std.num.max(e.epoch_ms, 0).to_u64(); s.seek_rooms() }
+        .Room(id, e) => {
+            let room = draw.Room { w: e.width, h: e.height, dpr: std.f32.clamp(e.dpr, 1.0, 3.0) }
+            s.rooms.retain { r => r.0 != id }
+            s.painted.retain { p => p.0 != id }
+            if room.w < 1.0 { s.look_again(id) } else { s.rooms.push((id, room)) }
+            c.skip_draw()
+        }
+        .Visible(on) => { s.live.visible = on; if on { s.tries.clear() } }
+        .Boards(kept) => boards.loaded(mut s.boards, kept)
+        .Queries(kept) => logs.loaded_queries(mut s.logs, kept)
+        .Look(kept) => { if kept is .Some(k) { s.cx.dark = k != "light" }; s.wear(mut c) }
+        .Kept(kept) => {
+            if kept is .Some(text) { let parts = text.split("\n"); if parts.len() == 2 { s.door.base = parts[0].clone(); s.door.key = parts[1].clone(); s.door.keep = true } }
+            s.knock(mut c)
+        }
+        .Theme => s.flip(mut c)
+        .Block(e) => { s.block(move e, mut c); }
+        .Base(.Now(text)) => s.door.base = text
+        .Key(.Now(text)) => s.door.key = text
+        .Base(.Enter) | .Key(.Enter) | .Connect => s.connect(mut c)
+        .Keep(on) => s.door.keep = on
+        .Forget => s.forget(mut c)
+        .Service(name) => {
+            if s.cx.place.view == place.View.Services && s.cx.place.id != "" {
+                c.navigate(if name == "" { s.cx.to(.Services) } else { s.cx.to(.Services, name) })
+            } else {
+                c.navigate(s.cx.place.of_service(name).address())
+            }
+        }
+        .Env(name) => c.navigate(s.cx.place.of_env(if name == "*" { .None } else { .Some(name) }).address())
+        .Range(name) => {
+            if name == "custom" { s.open_time() }
+            else if calc.parse_seconds(name) is .Some(n) { s.time_edit = .None; c.navigate(s.cx.place.within(.Last(n)).address()) }
+        }
+        .OpenTime => s.open_time()
+        .TimeFrom(.Now(text)) => { if s.time_edit is .Some(te) { s.time_edit = .Some(TimeEdit { from: text, until: te.until.clone(), said: "" }) } }
+        .TimeUntil(.Now(text)) => { if s.time_edit is .Some(te) { s.time_edit = .Some(TimeEdit { from: te.from.clone(), until: text, said: "" }) } }
+        .TimeFrom(.Enter) | .TimeUntil(.Enter) | .ApplyTime => s.apply_time(mut c)
+        .Wider => c.navigate(s.cx.place.within(s.cx.place.range.wider(s.cx.now_ms)).address())
+        .Pause => s.pause()
+        .OpenPalette => { s.palette = if s.palette.is_some() { .None } else { .Some(Palette {}) }; s.time_edit = .None; s.help = false; if s.palette.is_some() { c.focus_target(.Doc("#palette")) } }
+        .Close => { s.palette = .None; s.time_edit = .None; s.help = false; s.cx.drag = .None }
+        .Palette(.Now(text)) => s.palette = .Some(Palette { typed: text })
+        .Palette(.Enter) => { if s.palette is .Some(p) { let all = palette_items(s, p.typed); if p.at < all.len() { let i = all[p.at].clone(); s.choose(i, mut c) } } }
+        .Choose(at) => { if s.palette is .Some(p) { let all = palette_items(s, p.typed); if at < all.len() { let i = all[at].clone(); s.choose(i, mut c) } } }
+        .Step(down) => { if s.palette is .Some(p) { let n = palette_items(s, p.typed).len(); if n > 0 { s.palette = .Some(Palette { typed: p.typed.clone(), at: (p.at + (if down { 1 } else { n - 1 })) % n }) } } }
+        .Help => { s.help = !s.help; s.palette = .None }
+        .Search => { c.focus_target(.Doc("#search")); c.skip_draw() }
+        .GoTo(view) => c.navigate(s.cx.to(view))
+        .Copied => s.cx.copied = ""
+        .Inner(m) => s.tell(move m, mut c)
+    }
+    s.settle(mut c)
+}
+
+fn State.flip(mut s: State, mut c: web.Cmds<Msg>) { s.cx.dark = !s.cx.dark; c.storage_set(LOOK, if s.cx.dark { "dark" } else { "light" }); s.wear(mut c) }
+
+fn State.pause(mut s: State) { s.live.on = !s.live.on; s.cx.live = s.live.on; if s.live.on { s.cx.feed.new_data() } }
+
+fn State.open_time(mut s: State) {
+    if s.time_edit.is_some() { s.time_edit = .None; return }
+    let (a, b) = s.cx.place.range.bounds(s.cx.now_ms)
+    s.time_edit = .Some(TimeEdit { from: calc.iso(a), until: calc.iso(b) })
+    s.palette = .None
+    s.help = false
+}
+
+pub fn parse_range_inputs(from: str, until: str) -> Result<calc.Range, str> {
+    let .Some(a) = calc.parse_iso(from.trim()) else { return .Err("From must be a valid UTC time like 2027-01-01T18:00:00Z.") }
+    let .Some(b) = calc.parse_iso(until.trim()) else { return .Err("Until must be a valid UTC time like 2027-01-01T18:15:00Z.") }
+    if a >= b { return .Err("From must be earlier than Until.") }
+    .Ok(calc.Range.Between(a, b))
+}
+
+fn State.apply_time(mut s: State, mut c: web.Cmds<Msg>) {
+    let .Some(te) = s.time_edit.clone() else { return }
+    match parse_range_inputs(te.from, te.until) {
+        .Ok(r) => { s.time_edit = .None; c.navigate(s.cx.place.within(r).address()) }
+        .Err(why) => s.time_edit = .Some(TimeEdit { from: te.from, until: te.until, said: why })
+    }
+}
+
+fn State.forget(mut s: State, mut c: web.Cmds<Msg>) { c.storage_remove(KEPT); s.door = Door { link: .Asking, said: "The key is forgotten." }; s.cx.feed.unlock() }
+
+fn State.wear(mut s: State, mut c: web.Cmds<Msg>) { c.set_doc_attr("data-theme", if s.cx.dark { "dark" } else { "light" }) }
+
+fn State.connect(mut s: State, mut c: web.Cmds<Msg>) {
+    let base = s.door.base.trim()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if safe_base(base) is .Some(why) { s.door.said = why; return }
+    s.door.base = base
+    s.door.said = ""
+    s.cx.feed.unlock()
+    s.knock(mut c)
+}
+
+pub fn safe_base(base: str) -> Option<str> {
+    if base == "" || base.starts_with("https://") { return .None }
+    if !base.starts_with("http://") { return .Some("An address begins with https://, or with http://localhost.") }
+    let host = base["http://".len()..base.len()]
+    for name in ["localhost", "127.0.0.1", "[::1]"] { if host == name || host.starts_with("$name:") { return .None } }
+    .Some("Without https, a key could be read on its way. Only localhost may use http.")
+}
+
+priv const OLDEST: [u64; 3] = [0, 2, 0]
+
+pub fn new_enough(version: str) -> bool {
+    let parts = version.split(".")
+    for i in 0..OLDEST.len { let n = if i < parts.len() { std.num.parse_u64(parts[i]) ?? 0 } else { 0 }; if n != OLDEST[i] { return n > OLDEST[i] } }
+    true
+}
+
+fn State.opened(mut s: State, result: Result<web.Response, web.NetError>, mut c: web.Cmds<Msg>) {
+    s.door.trying = .None
+    s.door.link = .Asking
+    match result {
+        .Ok(r) if r.status == 200 => {
+            let .Ok(.State(state)) = try { wire.read(.State, r.body)? } else { s.door.said = "This address answers, but it is not Devour."; return }
+            if !new_enough(state.version) { s.door.said = "This Devour is ${if state.version == "" { "older than 0.2.0" } else { state.version }}. This page needs 0.2.0 or newer."; return }
+            s.door.link = .Ready
+            s.door.version = state.version.clone()
+            s.live.newest = state.newest.clone()
+            if s.door.keep { c.storage_set(KEPT, "${s.door.base}\n${s.door.key}") }
+        }
+        .Ok(r) => s.door.said = if r.status == 401 { if s.door.key == "" { "" } else { "This key is wrong." } } else if r.status == 403 { "Devour refuses this page (403)." } else { "There is no Devour at this address (error ${r.status})." }
+        .Err(_) => s.door.said = if s.door.base == "" { "Devour does not answer here." } else { "No answer. Is `devour web` running there, with --cors-origin set to the address of this page?" }
+    }
+}
+
+fn State.block(mut s: State, move e: blocks.Event, mut c: web.Cmds<Msg>) {
+    match move e {
+        .Hover(id, at) => { if s.cx.drag.is_some() { s.cx.drag = .None }; s.cx.hover_id = id; s.cx.hover_ms = .Some(at) }
+        .Down { id, at_ms, brush } => s.cx.drag = .Some(blocks.Drag { id, from_ms: at_ms, to_ms: at_ms, brush })
+        .Move(at) => { s.cx.hover_ms = .Some(at); if s.cx.drag is .Some(d) { let q = d.clone(); q.to_ms = at; s.cx.drag = .Some(q) } }
+        .Up(at) => { if s.cx.drag is .Some(d) { let q = d.clone(); q.to_ms = at; s.cx.drag = .Some(q) }; s.drop(mut c) }
+        .Leave => { s.cx.hover_ms = .None; s.drop(mut c) }
+        .Numbers(id) => s.cx.numbers = id
+        .Retry => s.cx.feed.retry()
+        .Copy(text) => { c.clipboard_write(text); s.cx.copied = text }
+    }
+}
+
+fn State.drop(mut s: State, mut c: web.Cmds<Msg>) {
+    let .Some(d) = std.mem.replace(mut s.cx.drag, .None) else { return }
+    let (from, until) = (std.num.min(d.from_ms, d.to_ms), std.num.max(d.from_ms, d.to_ms))
+    if until - from < 1_000 { if d.brush == blocks.Brush.Mark && s.cx.place.has(blocks.MARK) { c.navigate(s.cx.set(blocks.MARK, "")) }; return }
+    c.navigate(if d.brush == blocks.Brush.Mark { s.cx.set(blocks.MARK, "$from-$until") } else { s.cx.place.within(calc.Range.between(from, until)).address() })
+}
+
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    sub.route<place.Place, Msg> { move p => .Went(move p) }
+    sub.responses { id, move r => .Reply(id, feed.whole(move r)) }
+    sub.storage(LOOK) { move k => .Look(move k) }
+    sub.storage(boards.KEPT) { move k => .Boards(move k) }
+    sub.storage(logs.KEPT_QUERIES) { move k => .Queries(move k) }
+    sub.storage(KEPT) { move k => .Kept(move k) }
+    sub.every("second", std.time.seconds(1), .Second)
+    sub.clock("now") { e => .Clock(e) }
+    sub.visible { on => .Visible(on) }
+    if s.cx.copied != "" { sub.after("copied", std.time.millis(1_600), .Copied) }
+    for f in s.shown_figures() { let id = f.id.clone(); sub.resize("room:$id:${s.tried(id)}", .Doc("#$id")) { e => .Room(id.clone(), e) } }
+    if s.door.link != Link.Ready { return }
+    sub.shortcut("k", .OpenPalette, ctrl: true, ignore_inputs: false)
+    sub.shortcut("k", .OpenPalette, meta: true, ignore_inputs: false)
+    sub.shortcut("Escape", .Close, ignore_inputs: false, prevent: false)
+    if s.palette.is_some() { sub.shortcut("ArrowDown", .Step(true), ignore_inputs: false); sub.shortcut("ArrowUp", .Step(false), ignore_inputs: false); return }
+    for (view, _, _, key) in place.VIEWS { sub.shortcut(key, .GoTo(view)) }
+    sub.shortcut("/", .Search)
+    sub.shortcut("?", .Help, shift: true)
+    sub.shortcut(".", .Pause)
+    sub.shortcut("z", .Wider)
+    sub.shortcut("i", .Theme)
+}
+

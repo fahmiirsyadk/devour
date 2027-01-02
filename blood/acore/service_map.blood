@@ -4,6 +4,8 @@ pub const MAX_MAP_SPANS: u64 = 200_000
 pub const MAX_MAP_BYTES: u64 = 16_777_216
 pub const MAX_MAP_EDGES: u64 = 512
 priv const NAMES_COMPARED: u64 = 64
+/// Of more spans with one id, only the first ones are looked at.
+priv const SAME_ID: u64 = 16
 
 @derive(std.Eq, std.Show)
 pub struct MapEdge {
@@ -24,7 +26,7 @@ pub struct ServiceMap {
 }
 
 @derive(Copy)
-priv struct MapRow { priv at: u64, priv trace: u32, priv span: u32, priv parent: u32, priv service: u32, priv peer: u32, priv error: bool, priv took_ns: u64 }
+priv struct MapRow { priv at: u64, priv trace: u32, priv span: u32, priv parent: u32, priv service: u32, priv peer: u32, priv client: bool, priv error: bool, priv took_ns: u64 }
 
 priv struct EdgeCount { priv from: u64, priv to: u64, priv external: bool, priv calls: u64, priv errors: u64, priv took: Vec<u64> }
 
@@ -57,7 +59,7 @@ priv fn ServiceMapBuilder.number_of(mut b: ServiceMapBuilder, name: str) -> u64 
 
 pub fn ServiceMapBuilder.from(mut b: ServiceMapBuilder, service: str) { b.service = b.number_of(service) }
 
-pub fn ServiceMapBuilder.add(mut b: ServiceMapBuilder, trace: [u8], span: [u8], parent: [u8], peer: str, error: bool, took_ns: u64) {
+pub fn ServiceMapBuilder.add(mut b: ServiceMapBuilder, trace: [u8], span: [u8], parent: [u8], peer: str, client: bool, error: bool, took_ns: u64) {
     if b.truncated { return }
     if b.rows.len() >= b.max_spans { b.truncated = true; return }
     let to = b.number_of(peer)
@@ -66,7 +68,7 @@ pub fn ServiceMapBuilder.add(mut b: ServiceMapBuilder, trace: [u8], span: [u8], 
     b.ids.push_bytes(trace)
     b.ids.push_bytes(span)
     b.ids.push_bytes(parent)
-    b.rows.push(MapRow { at, trace: trace.len.to_u32(), span: span.len.to_u32(), parent: parent.len.to_u32(), service: b.service.to_u32(), peer: to.to_u32(), error, took_ns })
+    b.rows.push(MapRow { at, trace: trace.len.to_u32(), span: span.len.to_u32(), parent: parent.len.to_u32(), service: b.service.to_u32(), peer: to.to_u32(), client, error, took_ns })
 }
 
 pub fn ServiceMapBuilder.is_cut(b: ServiceMapBuilder) -> bool { b.truncated }
@@ -123,6 +125,32 @@ priv fn ServiceMapBuilder.find(b: ServiceMapBuilder, order: Vec<u64>, start: u64
     if lo < end && b.span_of(b.rows[order[lo]]).eq(wanted) { .Some(lo) } else { .None }
 }
 
+/// The span that called `order[i]`, if one of another service did, as its place in `order`. Zipkin can give both
+/// halves of a call, a CLIENT span and what it caused, the same id: then the first half called the second, and
+/// what names this id as its parent is below the second, unless it is of the service of the first.
+priv fn ServiceMapBuilder.caller(b: ServiceMapBuilder, order: Vec<u64>, name: Vec<u64>, start: u64, end: u64, i: u64) -> Option<u64> {
+    let r = b.rows[order[i]]
+    let own = name[r.service.to_u64()]
+    if !r.client && r.span > 0 {
+        let first = b.find(order, start, end, b.span_of(r)) ?? i
+        for k in first..std.num.min(first + SAME_ID, end) {
+            let other = b.rows[order[k]]
+            if !b.span_of(other).eq(b.span_of(r)) { break }
+            if other.client && name[other.service.to_u64()] != own && name[other.service.to_u64()] != name[0] { return .Some(k) }
+        }
+    }
+    if r.parent == 0 { return .None }
+    let first = b.find(order, start, end, b.parent_of(r))?
+    let best = first
+    for k in first..std.num.min(first + SAME_ID, end) {
+        let other = b.rows[order[k]]
+        if !b.span_of(other).eq(b.parent_of(r)) { break }
+        if name[other.service.to_u64()] == own { return .None }
+        if b.rows[order[best]].client && !other.client { best = k }
+    }
+    if name[b.rows[order[best]].service.to_u64()] == name[0] { .None } else { .Some(best) }
+}
+
 priv fn same_names(names: Vec<str>) -> Vec<u64> {
     let order = order_of_words(names)
     let first = Vec.filled<u64>(names.len(), 0u64)
@@ -168,10 +196,9 @@ pub fn ServiceMapBuilder.finish(b: ServiceMapBuilder, only_service: Option<str> 
             for i in start..end {
                 let r = b.rows[order[i]]
                 let to = name[r.service.to_u64()]
-                if r.parent == 0 || to == none { continue }
-                let .Some(p) = b.find(order, start, end, b.parent_of(r)) else { continue }
+                if to == none { continue }
+                let .Some(p) = b.caller(order, name, start, end, i) else { continue }
                 let from = name[b.rows[order[p]].service.to_u64()]
-                if from == none || from == to { continue }
                 answered[p] = true
                 if !count_call(mut all, b.max_edges, from, to, false, r) { truncated = true }
             }

@@ -110,6 +110,8 @@ pub struct Trace {
     priv logs: Vec<TraceLog>,
     priv summary: acore.TraceSummary,
     priv more: bool,
+    /// The spans of the critical path when the bars are not all of the trace.
+    priv path: Option<Vec<str>>,
 }
 
 /// A page over the list: one entry, or one trace.
@@ -834,7 +836,7 @@ priv fn paint_page(p: Page, mut g: terminal.Grid) {
         }
         right(mut g, g.cols - 1, 3, took_text(total_ns), style(.Soft, false))
     }
-    let (prefixes, critical) = trace_visuals(t.bars)
+    let (prefixes, critical) = trace_visuals(t)
     let vis = trace_list_rows(g.cols, g.rows)
     let top = scrolled(0, p.cursor, vis, len)
     for i in 0..std.num.min(vis, len - top) {
@@ -894,7 +896,8 @@ priv fn has_sibling_below(bars: Vec<Bar>, from: u64, level: u64) -> bool {
     false
 }
 
-priv fn trace_visuals(bars: Vec<Bar>) -> (Vec<str>, Vec<bool>) {
+priv fn trace_visuals(t: Trace) -> (Vec<str>, Vec<bool>) {
+    let bars = t.bars.clone()
     let prefixes: Vec<str> = []
     for i in 0..bars.len() {
         let d = bars[i].depth
@@ -904,6 +907,7 @@ priv fn trace_visuals(bars: Vec<Bar>) -> (Vec<str>, Vec<bool>) {
         p.push(if has_sibling_below(bars, i, d) { "├─" } else { "└─" })
         prefixes.push(p)
     }
+    if t.path is .Some(ids) { return (prefixes, [ids.contains(b.span_id) for b in bars]) }
     let critical: Vec<bool> = Vec.filled<bool>(bars.len(), false)
     let nodes = [acore.TraceSpan { id: b.span_id.clone(), parent_id: b.parent_id.clone(), start_ns: b.start_ns, end_ns: b.start_ns.saturating_add(b.took_ns) } for b in bars]
     let (_, steps) = acore.critical_path(nodes)
@@ -1323,14 +1327,22 @@ priv fn load_trace(data_dir: str, id: str, within: u64) -> Trace needs { std.sys
     o.filter.trace_id = .Some(id.clone())
     let spans = find_spans(o)?
     let logs = find_logs(o)?
-    whole_trace(id, spans.entries, logs.entries, spans.more || logs.more)
+    // Without the first span, the others would show a path that is none (D19).
+    let path: Option<Vec<str>> = if outline_of(o, spans) is .Some(all) { .Some(path_ids(find_spans(all)?)) } else { .None }
+    whole_trace(id, spans.entries, logs.entries, spans.more || logs.more, move path)
 }
 
-pub fn whole_trace(id: str, spans: Vec<aingest.SpanEntry>, logs: Vec<aingest.LogEntry>, more: bool) -> Trace {
+priv fn path_ids(whole: Found<aingest.SpanEntry>) -> Vec<str> {
+    if whole.more { return [] }
+    let (_, steps) = acore.critical_path([acore.TraceSpan { id: e.span_id.clone(), parent_id: e.parent_id.clone(), start_ns: e.start_ns, end_ns: e.end_ns } for e in whole.entries])
+    [whole.entries[s.index].span_id.clone() for s in steps]
+}
+
+pub fn whole_trace(id: str, spans: Vec<aingest.SpanEntry>, logs: Vec<aingest.LogEntry>, more: bool, move path: Option<Vec<str>> = .None) -> Trace {
     let bars = tree_of(spans)
     let sum_spans: Vec<acore.SummarySpan> = [acore.SummarySpan { span_id: b.span_id.clone(), parent_id: b.parent_id.clone(), service: b.row.service.clone(), name: b.row.text.clone(), start_ns: b.start_ns, took_ns: b.took_ns, failed: b.row.bad, message: b.status_message.clone() } for b in bars]
     let summary = acore.summarize_trace(sum_spans)
-    Trace { id: id.clone(), bars, logs: [TraceLog { at_ns: e.at_ns(), row: log_row(e) } for e in logs], summary, more }
+    Trace { id: id.clone(), bars, logs: [TraceLog { at_ns: e.at_ns(), row: log_row(e) } for e in logs], summary, more, path }
 }
 
 priv fn load_uptime(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
@@ -1339,12 +1351,12 @@ priv fn load_uptime(mut t: Tui, data_dir: str) needs { std.sys.Fs, std.sys.Clock
     let reader = match move astore.UptimeReader.open(data_dir)? { .Some(r) => move r, .None => return }
     defer reader.close()
     let incidents = reader.incidents(1_000)?
-    let (checks, alerts) = apart(check_rows(mut reader, incidents, wall_now())?)
+    let (checks, alerts) = apart(check_rows(mut reader, wall_now())?)
     if !alerts.is_empty() {
         t.uptime.push(("STATE    ALERT", .Soft))
         for r in alerts {
-            let reason = if !r.last.up && r.last.reason != "" { "  ${plain(r.last.reason)}" } else { "" }
-            t.uptime.push(("${padded(r.state, 7)}  ${plain(r.last.check)}$reason${pause_text(r.paused)}", if is_trouble(r.state) { .Bad } else { .Usual }))
+            t.uptime.push(("${padded(r.state, 7)}  ${plain(r.last.check)}${why_shown(r)}${pause_text(r.paused)}", if is_trouble(r.state) { .Bad } else { .Usual }))
+            for line in subject_lines(r) { t.uptime.push(("           $line", .Bad)) }
         }
         if !checks.is_empty() { t.uptime.push(("", .Usual)) }
     }

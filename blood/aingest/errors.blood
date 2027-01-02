@@ -141,7 +141,7 @@ priv fn span_error(m: [u8], record: Part, from: Origin, mut out: Failures) fails
         while next_part(m, mut inner, p.to)? is .Some(s) { if s.number == 3 { failed = s.value == 2 } }
     }
     if !failed { return }
-    let e = span_entry(m, record, from, [])?
+    let e = span_entry(m, record, from, [], false)?
     let own = Said {}
     for a in e.attributes { if a.key == SENTRY_STATUS { return }; own.hear(a) }
     let kind = if own.kind != "" { own.kind.clone() } else { e.name.clone() }

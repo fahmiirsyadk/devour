@@ -1,0 +1,16 @@
+namespace kit
+
+pub struct Segment { pub text: str, pub href: str, pub on: bool, pub count: Option<u64> = .None, pub icon: Option<Icon> = .None }
+
+pub fn segmented<M: std.Storable>(mut v: web.View<M>, label: str, all: Vec<Segment>, chips: bool = false) {
+    v.nav(class: if chips { "segmented segmented--chips" } else { "segmented" }, label: label) { v =>
+        for s in all {
+            v.link(s.href, class: "segmented__one") { v =>
+                if s.on { v.aria(.Current("true")) }
+                if s.icon is .Some(i) { icon(mut v, i) }
+                v.text(s.text)
+                if s.count is .Some(n) { v.span(class: "segmented__count") { v => v.text(calc.short(n.to_f64())) } }
+            }
+        }
+    }
+}

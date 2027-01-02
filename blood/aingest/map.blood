@@ -46,7 +46,7 @@ priv fn map_span(m: [u8], record: Part, mut into: acore.ServiceMapBuilder) fails
         }
     }
     let peer = if kind == CLIENT { peer_of(m, record)? } else { "" }
-    into.add(m[trace.from..trace.to], m[span.from..span.to], m[parent.from..parent.to], peer, status == 2, end.saturating_sub(start))
+    into.add(m[trace.from..trace.to], m[span.from..span.to], m[parent.from..parent.to], peer, kind == CLIENT, status == 2, end.saturating_sub(start))
 }
 
 priv fn peer_of(m: [u8], record: Part) -> str fails { Why } {

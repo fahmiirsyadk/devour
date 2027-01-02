@@ -1,0 +1,5 @@
+namespace kit
+
+pub fn skeleton<M: std.Storable>(mut v: web.View<M>, rows: u64) {
+    v.div(class: "skeleton", role: "status", label: "Reading") { v => for _ in 0..rows { v.el("i", class: "skeleton__row") { _v => () } } }
+}

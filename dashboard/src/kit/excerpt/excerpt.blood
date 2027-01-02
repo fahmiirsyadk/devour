@@ -1,0 +1,27 @@
+namespace kit
+
+pub fn place_in(line: str) -> (u64, u64) {
+    let n = line.len()
+    let to = if n > 0 && line.byte(n - 1) == ')' { n - 1 } else { n }
+    let i = to
+    let (digits, colons) = (0u64, 0u64)
+    while i > 0 { let b = line.byte(i - 1); if b >= '0' && b <= '9' { digits += 1 } else if b == ':' && digits > 0 { colons += 1; digits = 0 } else { break }; i -= 1 }
+    if colons == 0 { return (n, n) }
+    while i > 0 { let b = line.byte(i - 1); if b == ' ' || b == '(' || b == '\t' || b == '"' { break }; i -= 1 }
+    (i, to)
+}
+
+pub fn excerpt<M: std.Storable>(mut v: web.View<M>, text: str, most: u64 = 0) {
+    v.pre(class: "excerpt") { v =>
+        let lines = text.split("\n")
+        let shown = if most > 0 { std.num.min(lines.len(), most) } else { lines.len() }
+        for i in 0..shown {
+            let line = lines[i].clone()
+            let (a, b) = place_in(line)
+            v.text(line[0..a])
+            if a < b { v.span(class: "excerpt__place") { v => v.text(line[a..b]) } }
+            v.text("${line[b..line.len()]}\n")
+        }
+        if shown < lines.len() { v.span(class: "excerpt__rest") { v => v.text("${lines.len() - shown} more lines") } }
+    }
+}

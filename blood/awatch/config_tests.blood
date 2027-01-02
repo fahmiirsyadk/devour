@@ -84,7 +84,7 @@ test "W8 N4: an alert has its own words, and mentions nobody" {
     let n = acore.Notice { check: "<!channel> x", since: acore.Millis { ms: 60_000 }, until: .None, reason: "3 logs in 5m 0s, limit 3", alert: true }
     let c = parsed(alert("\"at_least\":1").replace("}]}", "}],\"webhook\":{\"url\":\"https://h.example/x\",\"format\":\"slack\"}}"))?
     assert c.destinations[0].body(n) == "{\"text\":\"ALERT: &lt;!channel&gt; x (3 logs in 5m 0s, limit 3) since 1970-01-01T00:01:00.000Z\"}"
-    assert awatch.sentence(acore.Notice { until: .Some(acore.Millis { ms: 125_000 }), ..n }, "x") == "RESOLVED: x after 1m 5s, since 1970-01-01T00:01:00.000Z"
+    assert awatch.sentence(acore.Notice { until: .Some(acore.Millis { ms: 125_000 }), check: "x", reason: "", ..n }) == "RESOLVED: x after 1m 5s, since 1970-01-01T00:01:00.000Z"
 }
 
 /// One check that is not a URL.

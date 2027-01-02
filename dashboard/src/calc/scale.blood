@@ -1,0 +1,46 @@
+namespace calc
+
+@derive(Copy)
+pub struct Scale { pub lo: f64, pub hi: f64, pub from: f64, pub to: f64 }
+
+pub fn Scale.at(s: Scale, x: f64) -> f64 { if s.hi == s.lo { s.from } else { s.from + (x - s.lo) / (s.hi - s.lo) * (s.to - s.from) } }
+
+pub fn Scale.back(s: Scale, y: f64) -> f64 { if s.to == s.from { s.lo } else { s.lo + (y - s.from) / (s.to - s.from) * (s.hi - s.lo) } }
+
+priv fn nice(x: f64) -> f64 {
+    if !(x > 0.0) { return 1.0 }
+    let size = std.f64.pow(10.0, std.f64.floor(std.f64.log10(x)))
+    let part = x / size
+    size * (if part <= 1.0001 { 1.0 } else if part <= 2.0001 { 2.0 } else if part <= 2.5001 { 2.5 } else if part <= 5.0001 { 5.0 } else { 10.0 })
+}
+
+pub fn ticks(lo: f64, hi: f64, want: u64) -> Vec<f64> {
+    if !(hi > lo) || want == 0 { return [lo] }
+    let step = nice((hi - lo) / want.to_f64())
+    let out: Vec<f64> = []
+    let i = std.f64.ceil(lo / step - 0.0001)
+    while i * step <= hi + step * 0.0001 && out.len() < 64 { out.push(i * step + 0.0); i += 1.0 }
+    out
+}
+
+pub fn top_of(most: f64) -> f64 {
+    if !(most > 0.0) { return 1.0 }
+    let step = nice(most / 4.0)
+    std.f64.ceil(most / step - 0.0001) * step
+}
+
+priv const TIME_STEPS: [u64; 17] = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1_800, 3_600, 7_200, 10_800, 21_600, 43_200]
+
+pub fn time_ticks(from_ms: u64, until_ms: u64, want: u64) -> Vec<(u64, str)> {
+    let span = until_ms.saturating_sub(from_ms)
+    if span == 0 || want == 0 { return [] }
+    let step = DAY_MS * (span / DAY_MS / want + 1)
+    for s in TIME_STEPS { if span / (s * 1_000) <= want { step = s * 1_000; break } }
+    let out: Vec<(u64, str)> = []
+    let at = (from_ms + step - 1) / step * step
+    while at <= until_ms && out.len() < 64 {
+        out.push((at, if at % DAY_MS == 0 { day_words(at) } else if step < 60_000 { clock(at) } else { clock_short(at) }))
+        at += step
+    }
+    out
+}

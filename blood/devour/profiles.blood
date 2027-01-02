@@ -16,6 +16,7 @@ OPTIONS:
   --day <YYYY-MM-DD>     only what was received on this day (UTC)
   --since, --until <..>  only what was received from then on, or before (default: last 1h)
   --limit <number>       1 to 1000, default 50
+  --tree yes             include the call tree in --json output
   --data-dir <directory> default devour-data
   --json                 one JSON document instead of text
 
@@ -34,6 +35,7 @@ priv struct ProfileOptions {
     priv filter: aingest.ProfileFilter = aingest.ProfileFilter {},
     priv sort: acore.ProfileSort = .SelfFirst,
     priv limit: u64 = 50,
+    priv tree: bool = false,
     priv until: Option<u64> = .None,
 }
 
@@ -80,6 +82,10 @@ priv fn parse_profiles(args: [str], now: acore.Millis) -> ProfileOptions fails {
                 o.limit = number(name, value)?
                 if o.limit < 1 || o.limit > PROFILES_MAX_LIMIT { fail BadOption { message: "--limit $value is outside 1..=$PROFILES_MAX_LIMIT" } }
             }
+            "--tree" => {
+                if value != "yes" { fail BadOption { message: "--tree $value: use yes" } }
+                o.tree = true
+            }
             _ => fail BadOption { message: "unknown option $name" },
         }
     }
@@ -94,6 +100,7 @@ priv struct ProfilesResult {
     priv newest: Option<acore.Millis>,
     priv damaged: u64,
     priv stopped: bool,
+    priv tree: bool,
 }
 
 priv fn collect_profiles(o: ProfileOptions) -> ProfilesResult needs { std.sys.Fs, std.sys.Clock } fails { astore.StoreError } {
@@ -125,6 +132,7 @@ priv fn collect_profiles(o: ProfileOptions) -> ProfilesResult needs { std.sys.Fs
         newest,
         damaged,
         stopped,
+        tree: o.tree,
     }
 }
 
@@ -178,6 +186,21 @@ priv fn render_profiles_json(res: ProfilesResult) -> std.bytes.Bytes {
         out.push_str(",\"samples\":${f.samples}}")
     }
     out.push_str("],\"other_self\":${s.other_self},\"other_count\":${s.other_count},\"stopped_early\":${if res.stopped { "true" } else { "false" }}")
+    if res.tree {
+        out.push_str(",\"tree\":[")
+        for i in 0..s.tree.len() {
+            if i > 0 { out.push_byte(',') }
+            let n = s.tree[i]
+            out.push_str("{\"name\":")
+            std.json.push_str_with(mut out, n.name, std.json.PutStrOptions {})
+            out.push_str(",\"file\":")
+            std.json.push_str_with(mut out, n.file, std.json.PutStrOptions {})
+            out.push_str(",\"line\":${n.line}")
+            if n.parent is .Some(p) { out.push_str(",\"parent\":$p") }
+            out.push_str(",\"self\":${n.self_value},\"total\":${n.total_value}}")
+        }
+        out.push_str("],\"tree_dropped\":${s.tree_dropped}")
+    }
     if res.newest is .Some(n) { out.push_str(",\"newest_received_ms\":${n.ms}") }
     if res.damaged > 0 { out.push_str(",\"damaged\":${res.damaged}") }
     out.push_byte('}')

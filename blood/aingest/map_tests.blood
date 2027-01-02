@@ -63,7 +63,7 @@ test "D28 R6: the spans of a map are those that a search reads, in any order of 
             add_to_map(.Protobuf, body, environment, mut direct)?
             for e in read_spans(.Protobuf, body, Filter { environment: environment.clone() })? {
                 by_hand.from(e.service)
-                by_hand.add(std.bytes.of_str(e.trace_id), std.bytes.of_str(e.span_id), std.bytes.of_str(e.parent_id), peer_by_hand(e), e.status == 2, e.took_ns())
+                by_hand.add(std.bytes.of_str(e.trace_id), std.bytes.of_str(e.span_id), std.bytes.of_str(e.parent_id), peer_by_hand(e), e.kind == 3, e.status == 2, e.took_ns())
             }
             let (got, want) = (direct.finish(), by_hand.finish())
             assert got.edges == want.edges && got.spans == want.spans && got.services == want.services && !got.truncated

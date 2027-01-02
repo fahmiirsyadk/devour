@@ -1,0 +1,17 @@
+namespace kit
+
+pub fn empty<M: std.Storable>(mut v: web.View<M>, title: str, why: str, more: (mut web.View<M>) -> ()) {
+    v.div(class: "empty") { v =>
+        v.p(class: "empty__title") { v => v.text(title) }
+        if why != "" { v.p(class: "empty__why") { v => v.text(why) } }
+        v.div(class: "empty__more") { v => more(mut v) }
+    }
+}
+
+pub fn calm<M: std.Storable>(mut v: web.View<M>, title: str, why: str) {
+    v.div(class: "empty empty--calm") { v =>
+        icon(mut v, .Good)
+        v.p(class: "empty__title") { v => v.text(title) }
+        if why != "" { v.p(class: "empty__why") { v => v.text(why) } }
+    }
+}

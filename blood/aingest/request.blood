@@ -499,9 +499,9 @@ priv fn wall_now() -> acore.Millis needs { std.sys.Clock } {
 priv fn finish(mut peer: Peer, config: ServerConfig, request: Accepted, stopping: bool, now: http.Now) needs { Intake, std.sys.Clock } {
     let body = std.mem.replace<std.bytes.Bytes>(mut peer.body, std.bytes.Bytes.new())
     if request.form is .ElasticInfo { return answer_text(mut peer, config, true, request.head, request.keep && !stopping, now) }
-    if request.form is (.Lines | .Elastic | .Journald | .Datadog | .Splunk) {
+    if request.form is (.Lines | .Elastic | .Journald | .Datadog | .Splunk | .Zipkin) {
         match (try store_lines(mut peer, request, move body, config, stopping)) {
-            .Ok(_) => answer_text(mut peer, config, request.form is .Elastic, false, request.keep && !stopping, now)
+            .Ok(_) => if request.form is .Zipkin { accepted(mut peer, config, request.keep && !stopping, now) } else { answer_text(mut peer, config, request.form is .Elastic, false, request.keep && !stopping, now) }
             .Err(r) => answer(mut peer, config, .Json, .Some(r), false, request.keep && !stopping, now)
         }
         return
@@ -512,7 +512,6 @@ priv fn finish(mut peer: Peer, config: ServerConfig, request: Accepted, stopping
         .Err(r) => .Some(r),
     }
     if refused is .None && (request.form is .RemoteWrite | .Loki) { return no_content(mut peer, config, request.keep && !stopping, now, false) }
-    if refused is .None && request.form is .Zipkin { return accepted_empty(mut peer, config, request.keep && !stopping, now) }
     answer(mut peer, config, request.encoding, move refused, false, request.keep && !stopping, now)
 }
 
@@ -521,6 +520,12 @@ priv fn store_lines(mut peer: Peer, request: Accepted, move body: std.bytes.Byte
     let content = if request.gzip { gunzip(body, config)? } else { body.into_vec() }
     let wants = std.mem.replace(mut peer.wants, [])
     let now = std.sys.Clock.wall().ns
+    if request.form is .Zipkin {
+        let Written { body: written, records, reply } = from_zipkin(content, config.max_body, now)?
+        if records > 0 { keep(.Traces, .Protobuf, written.into_vec(), config)? }
+        peer.reply = reply
+        return
+    }
     let Written { body: written, records, reply } = match request.form {
         .Lines => from_json_lines(content, wants[0], config.max_body, now)?
         .Elastic => from_elastic(content, wants[0], config.max_body, now)?
@@ -563,7 +568,6 @@ priv fn store(request: Accepted, move body: std.bytes.Bytes, config: ServerConfi
     if request.form != Form.Otlp {
         let pushed = match (request.form, request.snappy) {
             (.RemoteWrite, _) => from_remote_write(content, config.max_body)?,
-            (.Zipkin, _) => from_zipkin(content, config.max_body)?,
             (_, true) => from_loki(content, config.max_body)?,
             (_, false) => from_loki_json(content, config.max_body)?,
         }
@@ -656,12 +660,15 @@ priv fn status_body(encoding: acore.Encoding, message: Option<str>) -> std.bytes
     body
 }
 
-/// The answer to a push that was stored.
-priv fn accepted_empty(mut peer: Peer, config: ServerConfig, keep: bool, now: http.Now) {
+/// The answer to spans that were stored, with what was left out, if anything (H38).
+priv fn accepted(mut peer: Peer, config: ServerConfig, keep: bool, now: http.Now) {
+    let body = std.mem.replace(mut peer.reply, "")
     let w = http.begin_response(mut peer.conn.tx, 202, now.date)
+    if body != "" { let _ = http.push_header(mut peer.conn.tx, w, "content-type", "application/json") }
     if !keep { let _ = http.push_header(mut peer.conn.tx, w, "connection", "close") }
-    let _ = http.push_header(mut peer.conn.tx, w, "content-length", "0")
+    let _ = http.push_header(mut peer.conn.tx, w, "content-length", std.text.show(body.len()))
     http.finish_headers(mut peer.conn.tx, move w)
+    peer.conn.tx.push_str(body)
     answered(mut peer, config, keep, now)
 }
 
