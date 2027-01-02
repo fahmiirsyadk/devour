@@ -83,3 +83,11 @@ test "X27: period comparison parses offsets, shifts windows, and formats deltas"
     assert delta_words(120.0, 100.0) == "+20%" && delta_words(75.0, 100.0) == "-25%"
     assert delta_words(5.0, 0.0) == "new" && delta_words(0.0, 0.0) == "0%"
 }
+
+test "X26: Panel.ask omits unresolved template filter lines when variable is unset" {
+    let p = Panel { title: "Errors in {{route}}", source: .Logs, filter: "http.route={{route}}", look: .Number }
+    let unset = blocks.Cx { place: place.Place.read("/?v=boards&id=b"), feed: feed.none() }
+    assert !p.ask(unset).path.contains("where=")
+    let set = blocks.Cx { place: place.Place.read("/?v=boards&id=b&var.route=%2Fcheckout"), feed: feed.none() }
+    assert p.ask(set).path.contains("where=http.route%3D%2Fcheckout")
+}

@@ -29,6 +29,7 @@ pub struct State {
     pub traces: traces.State,
     pub metrics: metrics.State,
     pub profiles: profiles.State,
+    pub ai: ai.State,
     pub uptime: uptime.State,
     pub boards: boards.State,
 }
@@ -39,7 +40,7 @@ impl web.Wire for State {
     fn take(mut _src: web.WireIn) -> Self fails { web.WireError } { std.Default.default<State>() }
 }
 
-impl std.Default for State { fn default() -> Self { State { cx: std.Default.default<blocks.Cx>(), overview: std.Default.default<overview.State>(), services: std.Default.default<services.State>(), errors: std.Default.default<errors.State>(), logs: std.Default.default<logs.State>(), traces: std.Default.default<traces.State>(), metrics: std.Default.default<metrics.State>(), profiles: std.Default.default<profiles.State>(), uptime: std.Default.default<uptime.State>(), boards: std.Default.default<boards.State>() } } }
+impl std.Default for State { fn default() -> Self { State { cx: std.Default.default<blocks.Cx>(), overview: std.Default.default<overview.State>(), services: std.Default.default<services.State>(), errors: std.Default.default<errors.State>(), logs: std.Default.default<logs.State>(), traces: std.Default.default<traces.State>(), metrics: std.Default.default<metrics.State>(), profiles: std.Default.default<profiles.State>(), ai: std.Default.default<ai.State>(), uptime: std.Default.default<uptime.State>(), boards: std.Default.default<boards.State>() } } }
 
 @derive(std.Eq, std.Show, std.Default)
 pub struct Palette { pub typed: str = "", pub at: u64 = 0 }

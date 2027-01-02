@@ -176,7 +176,7 @@ marked with it.
 12. **Longer tests before "production ready".** Tested most on Linux x86-64, with only short live soak runs and never for
     days. On arm64 only the checks from outside run, on macOS only the core, and power cuts are only simulated. Run a
     multi-day soak test (R11, R5) and record the result in [VERIFICATION.md](VERIFICATION.md).
-13. ~~Web interface~~: done (X1–X27), in `dev`. It only reads: it cannot resolve an error or pause a check.
+13. ~~Web interface~~: done (X1–X28), in `dev`. It only reads: it cannot resolve an error or pause a check.
 14. **Quiet hours and pauses per destination.** Today quiet hours are the same each UTC day, and a pause is for all
     destinations (the roadmap lists quiet hours for one destination).
 15. **New alert rules and `allow_private_addresses` without a restart.** Today both need a restart (roadmap, Alerts).

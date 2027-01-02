@@ -10,11 +10,12 @@ pub enum View {
     Traces
     Metrics
     Profiles
+    Ai
     Uptime
     Boards
 }
 
-pub const VIEWS: [(View, str, str, str); 9] = [
+pub const VIEWS: [(View, str, str, str); 10] = [
     (.Overview, "overview", "Overview", "o"),
     (.Services, "services", "Services", "s"),
     (.Errors, "errors", "Errors", "e"),
@@ -22,6 +23,7 @@ pub const VIEWS: [(View, str, str, str); 9] = [
     (.Traces, "traces", "Traces", "t"),
     (.Metrics, "metrics", "Metrics", "m"),
     (.Profiles, "profiles", "Profiles", "p"),
+    (.Ai, "ai", "AI", "a"),
     (.Uptime, "uptime", "Uptime", "u"),
     (.Boards, "boards", "Dashboards", "d"),
 ]
