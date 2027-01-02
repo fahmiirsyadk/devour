@@ -1,13 +1,24 @@
 namespace kit
 
-@derive(Copy)
-pub struct Column { pub title: view str, pub number: bool = false, pub wide: bool = false, pub small: bool = false }
+pub struct Column { pub title: str, pub number: bool = false, pub wide: bool = false, pub small: bool = false, pub href: str = "", pub sort: str = "" }
 
 pub fn table<M: std.Storable>(mut v: web.View<M>, label: str, columns: [Column], rows: (mut web.View<M>) -> ()) {
     v.div(class: "table") { v =>
         v.el("table", label: label) { v =>
             v.el("thead") { v => v.el("tr") { v =>
-                for c in columns { v.el("th", class: cell_class(c)) { v => v.attr("scope", "col"); v.text(c.title) } }
+                for c in columns {
+                    v.el("th", class: cell_class(c)) { v =>
+                        v.attr("scope", "col")
+                        if c.href != "" {
+                            let aria = if c.sort == "asc" { "ascending" } else if c.sort == "desc" { "descending" } else { "none" }
+                            let cls = if c.sort == "asc" { "table__sort table__sort--on table__sort--asc" } else if c.sort == "desc" { "table__sort table__sort--on" } else { "table__sort" }
+                            v.attr("aria-sort", aria)
+                            v.link(c.href, class: cls) { v => v.text(c.title); icon(mut v, .Down) }
+                        } else {
+                            v.text(c.title)
+                        }
+                    }
+                }
             } }
             v.el("tbody") { v => rows(mut v) }
         }

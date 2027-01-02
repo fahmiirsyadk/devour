@@ -9,10 +9,24 @@ pub fn at_most(ms: Option<f64>) -> str { if ms is .Some(x) { "≤ ${calc.took(x)
 pub fn per_second(x: f64) -> str { "${calc.short(x)}/s" }
 
 pub fn by_trouble(all: Vec<wire.ServiceRow>) -> Vec<u64> {
+    sorted_services(all, "failed", false)
+}
+
+pub fn sorted_services(all: Vec<wire.ServiceRow>, by: str, asc: bool) -> Vec<u64> {
     let order = [i for i in 0..all.len()]
     order.sort_by { a, b =>
-        let (x, y) = (part(all[a].failed, all[a].requests), part(all[b].failed, all[b].requests))
-        if x > y { std.Ordering.Less } else if x < y { std.Ordering.Greater } else { std.Ord.cmp(all[b].requests + all[b].logs, all[a].requests + all[a].logs) }
+        let cmp = match by {
+            "service" => std.Ord.cmp(std.text.ascii_lower_str(all[a].service), std.text.ascii_lower_str(all[b].service))
+            "rate" => std.Ord.cmp(all[a].requests_per_second, all[b].requests_per_second)
+            "p50" => std.Ord.cmp(all[a].p50_ms_at_most ?? -1.0, all[b].p50_ms_at_most ?? -1.0)
+            "p95" => std.Ord.cmp(all[a].p95_ms_at_most ?? -1.0, all[b].p95_ms_at_most ?? -1.0)
+            "errors" => std.Ord.cmp(all[a].error_logs, all[b].error_logs)
+            _ => {
+                let (x, y) = (part(all[a].failed, all[a].requests), part(all[b].failed, all[b].requests))
+                if x < y { std.Ordering.Less } else if x > y { std.Ordering.Greater } else { std.Ord.cmp(all[a].requests + all[a].logs, all[b].requests + all[b].logs) }
+            }
+        }
+        if asc { cmp } else { cmp.reverse() }
     }
     order
 }
@@ -30,8 +44,17 @@ pub fn service_table<M: Host + std.Storable + std.Clone>(mut v: web.View<M>, cx:
     if !guard(mut v, cx, ask) { return }
     let .Some(all) = cx.feed.services(ask) else { return }
     if all.services.is_empty() { kit.empty(mut v, "No service sent anything in this time", "Point an OTLP exporter at port 4318, or take a longer time.") { _v => () }; return }
-    kit.table(mut v, "Services", [kit.Column { title: "Service", wide: true }, kit.Column { title: "Trend", small: true }, kit.Column { title: "Rate", number: true }, kit.Column { title: "Failed", number: true }, kit.Column { title: "p50", number: true, small: true }, kit.Column { title: "p95", number: true }, kit.Column { title: "Error logs", number: true, small: true }]) { v =>
-        for i in by_trouble(all.services) {
+    let (by, asc) = (place.sort_key(cx.place, "failed"), place.sort_asc(cx.place, false))
+    kit.table(mut v, "Services", [
+        kit.Column { title: "Service", wide: true, href: place.sort_href(cx.place, "service", "failed", false), sort: place.sort_mark(cx.place, "service", "failed", false) },
+        kit.Column { title: "Trend", small: true },
+        kit.Column { title: "Rate", number: true, href: place.sort_href(cx.place, "rate", "failed", false), sort: place.sort_mark(cx.place, "rate", "failed", false) },
+        kit.Column { title: "Failed", number: true, href: place.sort_href(cx.place, "failed", "failed", false), sort: place.sort_mark(cx.place, "failed", "failed", false) },
+        kit.Column { title: "p50", number: true, small: true, href: place.sort_href(cx.place, "p50", "failed", false), sort: place.sort_mark(cx.place, "p50", "failed", false) },
+        kit.Column { title: "p95", number: true, href: place.sort_href(cx.place, "p95", "failed", false), sort: place.sort_mark(cx.place, "p95", "failed", false) },
+        kit.Column { title: "Error logs", number: true, small: true, href: place.sort_href(cx.place, "errors", "failed", false), sort: place.sort_mark(cx.place, "errors", "failed", false) },
+    ]) { v =>
+        for i in sorted_services(all.services, by, asc) {
             let r = all.services[i].clone()
             let sick = is_sick(r)
             kit.row(mut v, r.service) { v =>

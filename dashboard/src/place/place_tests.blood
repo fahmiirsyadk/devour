@@ -35,3 +35,16 @@ test "X5: uptime has neither service nor environment" {
     assert p.to(.Logs).service == "shop" && p.to(.Logs).extra.is_empty()
     assert p.to(.Uptime).service == "" && p.to(.Uptime).env.is_none()
 }
+
+test "X28: sort helpers fallback, toggle direction, and default text ascending" {
+    let p = Place.read("/?v=services")
+    assert sort_key(p, "failed") == "failed" && !sort_asc(p, false)
+    assert sort_mark(p, "failed", "failed", false) == "desc"
+    assert sort_mark(p, "rate", "failed", false) == ""
+    let flipped = Place.read(sort_href(p, "failed", "failed", false))
+    assert sort_key(flipped, "failed") == "failed" && sort_asc(flipped, false)
+    let by_name = Place.read(sort_href(p, "service", "failed", false))
+    assert sort_key(by_name, "failed") == "service" && sort_asc(by_name, false)
+    let by_rate = Place.read(sort_href(p, "rate", "failed", false))
+    assert sort_key(by_rate, "failed") == "rate" && !sort_asc(by_rate, false)
+}

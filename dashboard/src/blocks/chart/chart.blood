@@ -135,7 +135,7 @@ pub fn last_of(at: Vec<Option<f64>>) -> Option<f64> { for i in 0..at.len() { if 
 
 priv fn numbers<M: std.Storable>(mut v: web.View<M>, c: Chart) {
     let columns: Vec<kit.Column> = [kit.Column { title: "Time (UTC)", wide: true }]
-    for l in c.lines { columns.push(kit.Column { title: l.name, number: true }) }
+    for l in c.lines { columns.push(kit.Column { title: l.name.clone(), number: true }) }
     v.div(class: "chart__numbers") { v =>
         kit.table(mut v, c.label, columns) { v =>
             let n = c.steps()

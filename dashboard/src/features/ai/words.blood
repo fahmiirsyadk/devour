@@ -1,9 +1,0 @@
-namespace ai
-
-pub const SEARCH: str = "Search"
-pub const SEARCH_HINT: str = "model, provider, operation"
-pub const NOTHING: str = "No AI calls in this time"
-pub const NOTHING_WHY: str = "Spans with OpenTelemetry gen_ai.* attributes (such as gen_ai.request.model, gen_ai.usage.input_tokens, or gen_ai.usage.output_tokens) appear here."
-pub const BY_MODEL: str = "By model"
-pub const CALLS: str = "AI calls"
-pub const EST_NOTE: str = "Costs marked ~ are estimated from public per-token rates when gen_ai.usage.cost is absent."

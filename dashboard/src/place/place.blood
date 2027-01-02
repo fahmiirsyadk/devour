@@ -10,12 +10,11 @@ pub enum View {
     Traces
     Metrics
     Profiles
-    Ai
     Uptime
     Boards
 }
 
-pub const VIEWS: [(View, str, str, str); 10] = [
+pub const VIEWS: [(View, str, str, str); 9] = [
     (.Overview, "overview", "Overview", "o"),
     (.Services, "services", "Services", "s"),
     (.Errors, "errors", "Errors", "e"),
@@ -23,7 +22,6 @@ pub const VIEWS: [(View, str, str, str); 10] = [
     (.Traces, "traces", "Traces", "t"),
     (.Metrics, "metrics", "Metrics", "m"),
     (.Profiles, "profiles", "Profiles", "p"),
-    (.Ai, "ai", "AI", "a"),
     (.Uptime, "uptime", "Uptime", "u"),
     (.Boards, "boards", "Dashboards", "d"),
 ]
@@ -119,3 +117,29 @@ pub fn Place.of_env(p: Place, env: Option<str>) -> Place { let q = p.clone(); q.
 pub fn Place.within(p: Place, range: calc.Range) -> Place { let q = p.clone(); q.range = range; q }
 
 pub fn Place.title(p: Place) -> str { if p.id == "" { "${p.view.title()} · Devour" } else { "${calc.first_line(p.id, 24)} · ${p.view.title()} · Devour" } }
+
+pub fn sort_key(p: Place, fallback: str) -> str {
+    let k = p.get("sort")
+    if k == "" { fallback.clone() } else { k }
+}
+
+pub fn sort_asc(p: Place, default_asc: bool) -> bool {
+    match p.get("dir") { "asc" => true, "desc" => false, _ => default_asc }
+}
+
+pub fn sort_href(p: Place, col: str, default_col: str, default_asc: bool) -> str {
+    let cur = sort_key(p, default_col)
+    if cur == col {
+        let next = if sort_asc(p, default_asc) { "desc" } else { "asc" }
+        p.set("sort", col).set("dir", next).address()
+    } else {
+        let init = if col == "service" || col == "name" || col == "error" || col == "function" { "asc" } else { "desc" }
+        p.set("sort", col).set("dir", init).address()
+    }
+}
+
+pub fn sort_mark(p: Place, col: str, default_col: str, default_asc: bool) -> str {
+    if sort_key(p, default_col) == col {
+        if sort_asc(p, default_asc) { "asc" } else { "desc" }
+    } else { "" }
+}

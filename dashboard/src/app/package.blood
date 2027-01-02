@@ -4,6 +4,6 @@ Package {
     test_caps: []
     deps: [
         Dep { name: "tokens" }, Dep { name: "calc" }, Dep { name: "place" }, Dep { name: "wire" }, Dep { name: "feed" }, Dep { name: "draw" }, Dep { name: "kit" }, Dep { name: "blocks" }, Dep { name: "web" }
-        Dep { name: "overview" }, Dep { name: "services" }, Dep { name: "errors" }, Dep { name: "logs" }, Dep { name: "traces" }, Dep { name: "metrics" }, Dep { name: "profiles" }, Dep { name: "ai" }, Dep { name: "uptime" }, Dep { name: "boards" }
+        Dep { name: "overview" }, Dep { name: "services" }, Dep { name: "errors" }, Dep { name: "logs" }, Dep { name: "traces" }, Dep { name: "metrics" }, Dep { name: "profiles" }, Dep { name: "uptime" }, Dep { name: "boards" }
     ]
 }

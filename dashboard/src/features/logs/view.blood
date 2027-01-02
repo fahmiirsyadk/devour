@@ -271,7 +271,7 @@ priv fn groups<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View
         let ask = groups_ask(cx)
         if !blocks.guard(mut v, cx, ask) { return }
         let .Some(got) = cx.feed.counts(ask) else { return }
-        kit.table(mut v, GROUPS, [kit.Column { title: by, wide: true }, kit.Column { title: "Share", small: true }, kit.Column { title: "Count", number: true }]) { v =>
+        kit.table(mut v, GROUPS, [kit.Column { title: by.clone(), wide: true }, kit.Column { title: "Share", small: true }, kit.Column { title: "Count", number: true }]) { v =>
             for i in 0..got.groups.len() {
                 let g = got.groups[i].clone()
                 let name = g.values.get(by)
@@ -297,7 +297,7 @@ priv fn rows<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: 
             kit.button(mut v, "copy-rows-json", if cx.copied == ndjson { "Copied" } else { "Copy JSON" }, blocks.Host.block<M>(.Copy(ndjson.clone())), variant: .Ghost)
         }
         let names = columns_of(got.rows)
-        kit.table(mut v, "Answer", [kit.Column { title: n } for n in names]) { v =>
+        kit.table(mut v, "Answer", [kit.Column { title: n.clone() } for n in names]) { v =>
             for i in 0..got.rows.len() {
                 kit.row(mut v, "r$i") { v => for n in names { let text = got.rows[i].get(n); if n == "trace_id" && text != "" { kit.cell_of(mut v, "table__mono") { v => kit.link(mut v, cx.to(.Traces, text), text) } } else { kit.cell(mut v, calc.first_line(calc.safe(text), 300), "table__mono") } } }
             }

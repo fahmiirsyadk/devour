@@ -173,3 +173,14 @@ test "X22: trace pagination limits step cleanly and older_place always produces 
     let p2 = older_place(place.Place.read("/?v=traces"), 1_000_000, 50_000)
     assert p2.range == calc.Range.Between(0, 50_000)
 }
+
+test "X28: sorted_spans orders by took, name, and began ascending or descending" {
+    let a = span("1", "", 100, 500)
+    a.name = "zebra"
+    let b = span("2", "", 300, 400)
+    b.name = "alpha"
+    let all: Vec<wire.Entry> = [a, b]
+    assert sorted_spans(all, "began", false) == [1, 0]
+    assert sorted_spans(all, "took", false) == [0, 1]
+    assert sorted_spans(all, "name", true) == [1, 0]
+}

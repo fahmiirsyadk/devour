@@ -161,14 +161,14 @@ Ordered by what most blocks parity, then by effort. Each item must get its entry
 with its time limits and events in the environment (R14, R17), before any code. Items already on the roadmap are
 marked with it.
 
-1. ~~Syslog ingest~~: done (H34), without TLS, compression and Unix sockets.
-2. ~~JSON lines and Elasticsearch bulk ingest~~: done (H31–H33). journald, Datadog and Splunk remain.
-3. **Retention by disk space** (absolute and percentage). Devour keeps days, not disk space. Already on the roadmap.
-4. **Alerts on a query** (a LogsQL expression with a stats pipe). Already on the roadmap.
+1. ~~Syslog ingest~~: done (H34: UDP, TCP, Unix sockets); TLS and compression remain.
+2. ~~JSON lines, Elasticsearch bulk, journald, Datadog and Splunk HEC ingest~~: done (H31–H33, H35–H37).
+3. ~~Retention by disk space (MiB)~~: absolute limit done (R9–R10); percentage of disk remains.
+4. ~~Alerts on a query~~: done (W14).
 5. **Live tail of a query.** `devour tui` tails logs, not a query. Already on the roadmap.
 6. **Retention per service or per stream** (label selectors, a minimum period). Loki has it.
-7. **Service dependency graph** (one hop, and transitive paths). Jaeger has it. Already on the roadmap as a service map.
-8. **Zipkin ingest** (v2 JSON). Jaeger accepts it, and many services still send it.
+7. **Service dependency graph:** one-hop graph done (`/api/net`, Services view); transitive paths remain.
+8. ~~Zipkin ingest~~: done (H38, v2 JSON).
 9. **Prometheus remote write 2.0 and native histograms with their own buckets** (see [LIMITATIONS.md](LIMITATIONS.md)).
 10. **Grafana data source, and PromQL, LogQL and TraceQL.** The roadmap lists them as "later". Without them, Grafana users
     cannot use Devour's data.
@@ -176,7 +176,7 @@ marked with it.
 12. **Longer tests before "production ready".** Tested most on Linux x86-64, with only short live soak runs and never for
     days. On arm64 only the checks from outside run, on macOS only the core, and power cuts are only simulated. Run a
     multi-day soak test (R11, R5) and record the result in [VERIFICATION.md](VERIFICATION.md).
-13. ~~Web interface~~: done (X1–X28), in `dev`. It only reads: it cannot resolve an error or pause a check.
+13. ~~Web interface~~: done (X1–X28), in `dev`. Read-only (B2, X1): resolving errors, pausing checks, acknowledging incidents, and editing alert rules happen via CLI/config.
 14. **Quiet hours and pauses per destination.** Today quiet hours are the same each UTC day, and a pause is for all
     destinations (the roadmap lists quiet hours for one destination).
 15. **New alert rules and `allow_private_addresses` without a restart.** Today both need a restart (roadmap, Alerts).

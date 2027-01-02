@@ -20,15 +20,16 @@ priv fn list<M: blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>, cx: 
             kit.empty(mut v, NOTHING, NOTHING_WHY) { v => kit.link_button(mut v, cx.to(.Errors), CLEAR) }
             return
         }
+        let (by, asc) = (place.sort_key(cx.place, "last"), place.sort_asc(cx.place, false))
         kit.table(mut v, LIST, [
-            kit.Column { title: STATE },
-            kit.Column { title: COL_ERROR, wide: true },
-            kit.Column { title: COL_SERVICE, small: true },
-            kit.Column { title: COL_SEEN, number: true },
-            kit.Column { title: COL_LAST, small: true },
-            kit.Column { title: COL_FIRST, small: true },
+            kit.Column { title: STATE, href: place.sort_href(cx.place, "state", "last", false), sort: place.sort_mark(cx.place, "state", "last", false) },
+            kit.Column { title: COL_ERROR, wide: true, href: place.sort_href(cx.place, "error", "last", false), sort: place.sort_mark(cx.place, "error", "last", false) },
+            kit.Column { title: COL_SERVICE, small: true, href: place.sort_href(cx.place, "service", "last", false), sort: place.sort_mark(cx.place, "service", "last", false) },
+            kit.Column { title: COL_SEEN, number: true, href: place.sort_href(cx.place, "seen", "last", false), sort: place.sort_mark(cx.place, "seen", "last", false) },
+            kit.Column { title: COL_LAST, small: true, href: place.sort_href(cx.place, "last", "last", false), sort: place.sort_mark(cx.place, "last", "last", false) },
+            kit.Column { title: COL_FIRST, small: true, href: place.sort_href(cx.place, "first", "last", false), sort: place.sort_mark(cx.place, "first", "last", false) },
         ]) { v =>
-            for i in 0..got.groups.len() {
+            for i in sorted_groups(got.groups, by, asc) {
                 let g = got.groups[i].clone()
                 let key = "e$i"
                 kit.row(mut v, key) { v =>

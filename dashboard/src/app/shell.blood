@@ -1,6 +1,6 @@
 namespace app
 
-priv const ICONS: [(place.View, kit.Icon); 10] = [(.Overview, .Panels), (.Services, .Nodes), (.Errors, .Bug), (.Logs, .Rows), (.Traces, .Bars), (.Metrics, .Line), (.Profiles, .Flame), (.Ai, .Spark), (.Uptime, .Pulse), (.Boards, .Grid)]
+priv const ICONS: [(place.View, kit.Icon); 9] = [(.Overview, .Panels), (.Services, .Nodes), (.Errors, .Bug), (.Logs, .Rows), (.Traces, .Bars), (.Metrics, .Line), (.Profiles, .Flame), (.Uptime, .Pulse), (.Boards, .Grid)]
 
 pub fn draw_app(s: State, mut v: web.View<Msg>) {
     if s.door.link != Link.Ready { draw_door(s, mut v); return }

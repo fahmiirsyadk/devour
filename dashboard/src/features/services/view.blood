@@ -54,7 +54,7 @@ priv fn one<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M>
 }
 
 priv fn work<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, what: str, all: Vec<wire.Work>) {
-    kit.table(mut v, what, [kit.Column { title: what, wide: true }, kit.Column { title: "Part of time", small: true }, kit.Column { title: "Rate", number: true }, kit.Column { title: "Failed", number: true }, kit.Column { title: "p50", number: true, small: true }, kit.Column { title: "p95", number: true }, kit.Column { title: "p99", number: true, small: true }]) { v =>
+    kit.table(mut v, what, [kit.Column { title: what.clone(), wide: true }, kit.Column { title: "Part of time", small: true }, kit.Column { title: "Rate", number: true }, kit.Column { title: "Failed", number: true }, kit.Column { title: "p50", number: true, small: true }, kit.Column { title: "p95", number: true }, kit.Column { title: "p99", number: true, small: true }]) { v =>
         for i in 0..all.len() {
             let w = all[i].clone()
             let bad = blocks.part(w.failed, w.requests) >= 0.01 && w.failed >= 3

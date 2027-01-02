@@ -1,9 +1,0 @@
-namespace ai
-
-pub fn on(mut s: State, cx: blocks.Cx, move m: Msg, mut c: web.Cmds<Msg>) {
-    match move m {
-        .Typing(.Now(text)) => s.typed = text
-        .Typing(.Enter) => c.navigate(cx.set("q", s.typed.trim()))
-        .Model(name) => c.navigate(cx.set("model", name))
-    }
-}

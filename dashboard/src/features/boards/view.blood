@@ -135,7 +135,7 @@ priv fn rows<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, p: 
     }
     let titles = names.clone()
     let columns: Vec<kit.Column> = []
-    for t in titles { columns.push(kit.Column { title: t, number: !columns.is_empty(), wide: columns.is_empty() }) }
+    for t in titles { columns.push(kit.Column { title: t.clone(), number: !columns.is_empty(), wide: columns.is_empty() }) }
     kit.table(mut v, p.title, columns) { v =>
         for i in 0..std.num.min(all.len(), 50) { let key = "r$i"; kit.row(mut v, key) { v => for k in 0..all[i].len() { if k == 0 { kit.cell(mut v, calc.first_line(calc.safe(if all[i][k] == "" { "(none)" } else { all[i][k] }), 200), "table__mono table__strong") } else { kit.number(mut v, calc.first_line(calc.safe(all[i][k]), 60)) } } } }
     }

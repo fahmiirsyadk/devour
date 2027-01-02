@@ -118,3 +118,18 @@ pub fn sign_of(e: wire.Entry) -> Option<kit.Icon> {
     if e.attribute("db.system.name") != "" || e.attribute("db.system") != "" { return .Some(.Store) }
     match e.kind { 3 => .Some(.Go), 4 | 5 => .Some(.Queue), _ => .None }
 }
+
+pub fn sorted_spans(all: Vec<wire.Entry>, by: str, asc: bool) -> Vec<u64> {
+    let order = [i for i in 0..all.len()]
+    order.sort_by { a, b =>
+        let cmp = match by {
+            "name" => std.Ord.cmp(std.text.ascii_lower_str(all[a].name), std.text.ascii_lower_str(all[b].name))
+            "service" => std.Ord.cmp(std.text.ascii_lower_str(all[a].service), std.text.ascii_lower_str(all[b].service))
+            "took" => std.Ord.cmp(all[a].took_ns(), all[b].took_ns())
+            "status" => std.Ord.cmp(all[a].status, all[b].status)
+            _ => std.Ord.cmp(all[a].start_ns.ns, all[b].start_ns.ns)
+        }
+        if asc { cmp } else { cmp.reverse() }
+    }
+    order
+}

@@ -21,10 +21,17 @@ priv fn list<M: Host + blocks.Host + std.Storable + std.Clone>(mut v: web.View<M
         if !blocks.guard(mut v, cx, ask) { return }
         let .Some(got) = cx.feed.spans(ask) else { return }
         if got.spans.is_empty() { kit.empty(mut v, NOTHING, NOTHING_WHY) { v => kit.link_button(mut v, cx.to(.Traces), "Clear the filters") }; return }
-        kit.table(mut v, "Traces", [kit.Column { title: "Name" }, kit.Column { title: "Service", small: true }, kit.Column { title: "Took", number: true }, kit.Column { title: "Status" }, kit.Column { title: "Error", wide: true, small: true }, kit.Column { title: "Began (UTC)", small: true }]) { v =>
-            let n = got.spans.len()
-            for i in 0..n {
-                let e = got.spans[n - 1 - i].clone()
+        let (by, asc) = (place.sort_key(cx.place, "began"), place.sort_asc(cx.place, false))
+        kit.table(mut v, "Traces", [
+            kit.Column { title: "Name", href: place.sort_href(cx.place, "name", "began", false), sort: place.sort_mark(cx.place, "name", "began", false) },
+            kit.Column { title: "Service", small: true, href: place.sort_href(cx.place, "service", "began", false), sort: place.sort_mark(cx.place, "service", "began", false) },
+            kit.Column { title: "Took", number: true, href: place.sort_href(cx.place, "took", "began", false), sort: place.sort_mark(cx.place, "took", "began", false) },
+            kit.Column { title: "Status", href: place.sort_href(cx.place, "status", "began", false), sort: place.sort_mark(cx.place, "status", "began", false) },
+            kit.Column { title: "Error", wide: true, small: true },
+            kit.Column { title: "Began (UTC)", small: true, href: place.sort_href(cx.place, "began", "began", false), sort: place.sort_mark(cx.place, "began", "began", false) },
+        ]) { v =>
+            for i in sorted_spans(got.spans, by, asc) {
+                let e = got.spans[i].clone()
                 let (bad, open) = (e.status == 2, s.peek == e.trace_id)
                 let key = "${e.trace_id}${e.span_id}"
                 kit.row(mut v, key) { v =>

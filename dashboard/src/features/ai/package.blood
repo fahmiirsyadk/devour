@@ -1,6 +1,0 @@
-Package {
-    name: "ai"
-    caps: []
-    test_caps: []
-    deps: [Dep { name: "tokens" }, Dep { name: "calc" }, Dep { name: "place" }, Dep { name: "wire" }, Dep { name: "feed" }, Dep { name: "draw" }, Dep { name: "kit" }, Dep { name: "blocks" }, Dep { name: "web" }]
-}

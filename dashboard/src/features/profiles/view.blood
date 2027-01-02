@@ -111,15 +111,16 @@ priv fn flame_card<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.C
 }
 
 priv fn table<M: std.Storable + std.Clone>(mut v: web.View<M>, cx: blocks.Cx, got: view wire.Profiles) {
+    let (by, asc) = (place.sort_key(cx.place, "own"), place.sort_asc(cx.place, false))
     kit.table(mut v, FUNCTIONS, [
-        kit.Column { title: FUNCTION, wide: true },
+        kit.Column { title: FUNCTION, wide: true, href: place.sort_href(cx.place, "function", "own", false), sort: place.sort_mark(cx.place, "function", "own", false) },
         kit.Column { title: OWN_SHARE, small: true },
-        kit.Column { title: OWN_VALUE, number: true },
+        kit.Column { title: OWN_VALUE, number: true, href: place.sort_href(cx.place, "own", "own", false), sort: place.sort_mark(cx.place, "own", "own", false) },
         kit.Column { title: TOTAL_SHARE, small: true },
-        kit.Column { title: TOTAL_VALUE, number: true },
-        kit.Column { title: SAMPLE_COUNT, number: true },
+        kit.Column { title: TOTAL_VALUE, number: true, href: place.sort_href(cx.place, "total", "own", false), sort: place.sort_mark(cx.place, "total", "own", false) },
+        kit.Column { title: SAMPLE_COUNT, number: true, href: place.sort_href(cx.place, "samples", "own", false), sort: place.sort_mark(cx.place, "samples", "own", false) },
     ]) { v =>
-        for i in 0..got.functions.len() {
+        for i in sorted_functions(got.functions, by, asc) {
             let f = got.functions[i].clone()
             let key = "f$i"
             let node_idx = first_node_of(got.tree, f.name, f.file, f.line)

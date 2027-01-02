@@ -49,6 +49,8 @@ from what its tests can show. Work that is not done yet is not a limitation; it 
   was, and `serve` says once that it cannot be judged. `at_least` counts without keeping, and has no such limit.
 - **`dns` checks** look only at addresses and rely on the system resolver timeout.
 
+- **The dashboard is read-only (B2, X1).** It does not resolve errors, pause checks, acknowledge incidents, or edit alert rules from the browser.
+- **Log export uses the clipboard (X21).** Copying visible rows as NDJSON uses the browser clipboard rather than a file download, as the Wasm host exposes no file-download command.
 - **The dashboard shows the query of its address to the server that sends its files** (X5). With `devour web --dashboard` that is Devour itself.
 - **The dashboard asks again for whole answers.** With new data every second, an open tab costs `devour web` the time of three searches at most, every 2
   seconds. A hidden or paused tab costs nothing.
